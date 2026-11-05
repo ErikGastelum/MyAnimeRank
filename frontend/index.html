@@ -150,9 +150,10 @@ const api={
   authStatus:()=>apiFetch('/auth/status'),
   authLogout:()=>apiFetch('/auth/logout',{method:'POST'}),
   getLibrary:()=>apiFetch('/library'),
-  putStatus:(id,status)=>apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})}),
-  putProgress:(id,progress)=>apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})}),
-  putRepeat:(id,repeat_count)=>apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})}),
+  getMedia:(id)=>apiFetch(`/media/${id}`),
+  putStatus:(id,status)=>pushes(id,apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})})),
+  putProgress:(id,progress)=>pushes(id,apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})})),
+  putRepeat:(id,repeat_count)=>pushes(id,apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})})),
   deleteMedia:(id)=>apiFetch(`/media/${id}`,{method:'DELETE'}),
   search:(q,type)=>apiFetch(`/search?q=${encodeURIComponent(q)}&type=${type}`),
   searchCharacters:(q)=>apiFetch(`/characters/search?q=${encodeURIComponent(q)}`),
@@ -161,8 +162,8 @@ const api={
   searchUsers:(q)=>apiFetch(`/users/search?q=${encodeURIComponent(q)}`),
   getStudio:(anilistId)=>apiFetch(`/studios/${anilistId}`),
   getUser:(anilistId)=>apiFetch(`/users/${anilistId}`),
-  importMedia:(body)=>apiFetch('/media',{method:'POST',body:JSON.stringify(body)}),
-  putRating:(id,scores)=>apiFetch(`/media/${id}/rating`,{method:'PUT',body:JSON.stringify(scores)}),
+  importMedia:(body)=>apiFetch('/media',{method:'POST',body:JSON.stringify(body)}).then(r=>{watchPush(r.id);return r;}),
+  putRating:(id,scores)=>pushes(id,apiFetch(`/media/${id}/rating`,{method:'PUT',body:JSON.stringify(scores)})),
   getDiscover:(section,mediaType)=>apiFetch(`/discover?section=${section}&media_type=${mediaType}`),
   getMediaByAnilist:(anilistId)=>apiFetch(`/media/by-anilist/${anilistId}`),
   getProfileStats:()=>apiFetch('/profile/stats'),
@@ -171,6 +172,7 @@ const api={
   getCharacter:(anilistId)=>apiFetch(`/characters/${anilistId}`),
   getStaff:(anilistId)=>apiFetch(`/staff/${anilistId}`),
   syncPull:()=>apiFetch('/sync/pull',{method:'POST'}),
+  getPendingConflicts:()=>apiFetch('/sync/pending-conflicts'),
   resolveConflict:(mediaId,winner)=>apiFetch(`/sync/resolve/${mediaId}`,{method:'POST',body:JSON.stringify({winner})}),
   getFeed:(type)=>apiFetch(`/feed?type=${type}`),
   getCommunity:(mediaId)=>apiFetch(`/media/${mediaId}/community`),
@@ -564,6 +566,56 @@ function setMenuOpen(id,open){const n=document.getElementById(id);if(n){n.style.
 // refresh convention.
 function refreshModal(id,fn){const n=document.getElementById(id);if(n)n.outerHTML=fn();}
 
+// FR-58: a push skipped for a conflict is never silently dropped. The push runs
+// in the background after the edit returns, possibly delayed by the request
+// budget, so read the row's local flag (no AniList call) a few times after it.
+const PUSH_CHECKS_MS=[1500,4000,10000,30000];
+const _pushChecks=new Map();
+function pushes(id,edit){return edit.then(r=>{watchPush(id);return r;});}
+function watchPush(id){
+  clearTimeout(_pushChecks.get(id));
+  const check=async(i)=>{
+    let row=null;
+    try{row=await api.getMedia(id);}catch(e){console.error('push check failed:',e);}
+    if(row&&row.pending_conflict){_pushChecks.delete(id);showSkippedPush(row);}
+    else if(i+1<PUSH_CHECKS_MS.length)_pushChecks.set(id,setTimeout(()=>check(i+1),PUSH_CHECKS_MS[i+1]-PUSH_CHECKS_MS[i]));
+    else _pushChecks.delete(id);
+  };
+  _pushChecks.set(id,setTimeout(()=>check(0),PUSH_CHECKS_MS[0]));
+}
+async function showSkippedPush(row){
+  // Listing conflicts fetches from AniList, so only when this one isn't listed.
+  if(!(state.pendingConflicts||[]).some(c=>c.media_id===row.id)){
+    try{
+      const resp=await api.getPendingConflicts();
+      state.pendingConflicts=resp.conflicts||[];
+      state.conflictLoadFailed=null;
+    }catch(e){
+      console.error('loading conflicts failed:',e);
+      state.conflictLoadFailed=displayTitle(row);
+    }
+  }
+  state.syncWarningHidden=false;
+  refreshModal('sync-warning',syncWarning);
+  refreshModal('modal-profileSettings',profileSettingsModal);
+}
+H.hideSyncWarning = ()=>{state.syncWarningHidden=true;refreshModal('sync-warning',syncWarning);};
+// Fixed over every screen, stepper included, and refreshed alone: a render()
+// would rebuild whatever the user is in the middle of.
+function syncWarning(){
+  const list=state.pendingConflicts||[];
+  const failed=state.conflictLoadFailed;
+  if(!state.connected||state.syncWarningHidden||!(list.length||failed))return `<div id="sync-warning" style="display:none;"></div>`;
+  const what=list.length===1?displayTitle(list[0]):list.length?`${list.length} titles`:failed;
+  const verb=list.length>1?'changed':'also changed';
+  return `<div id="sync-warning" role="alert" style="position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:85;display:flex;align-items:center;gap:12px;width:max-content;max-width:calc(100vw - 32px);padding:10px 12px 10px 14px;border-radius:11px;background:var(--s1);border:1px solid color-mix(in srgb,#e0a24a 55%,transparent);box-shadow:0 12px 40px rgba(0,0,0,.5);font-size:12.5px;color:var(--t2);">
+    <span style="color:#e0a24a;font-weight:700;flex:0 0 auto;">Not synced to AniList</span>
+    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${esc(what)} ${verb} there</span>
+    <span data-act="${list.length?'openConflicts':'pull'}" style="flex:0 0 auto;color:#e0a24a;font-weight:700;cursor:pointer;">${list.length?'Review':'Pull'}</span>
+    <span data-act="hideSyncWarning" aria-label="Hide" style="flex:0 0 auto;color:var(--t4);cursor:pointer;padding:0 2px;">&times;</span>
+  </div>`;
+}
+
 // Login can't navigate this page to AniList and back: AniList redirects to
 // the fixed OAuth listener port (8931), not to this page. So login opens
 // elsewhere (the system browser in the desktop app, a new tab in browser dev)
@@ -861,6 +913,7 @@ H.pull = async ()=>{
     const resp=await api.syncPull();
     await loadRealLibrary();
     state.pendingConflicts=resp.conflicts||[];
+    state.conflictLoadFailed=null;
   }catch(e){ console.error('pull failed:',e); }
   state.pulling=false;render();
 };
@@ -1740,7 +1793,7 @@ function render(){
 function view(){
   if(state.backendUnreachable)return backendDownView();
   if(state.booting)return bootView();
-  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + rewatchDialog() + conflictDialog();
+  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + rewatchDialog() + conflictDialog() + syncWarning();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock

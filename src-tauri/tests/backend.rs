@@ -1184,6 +1184,46 @@ async fn guarded_push_refuses_on_conflict_and_never_writes_to_anilist() {
     assert!(!st.push_queue.lock().unwrap().contains(&id));
 }
 
+// The page's "not synced" warning relies on this: the edit returns before its
+// background push runs, then GET /media/{id} shows the flag and
+// GET /sync/pending-conflicts has what the conflict dialog needs.
+#[tokio::test]
+async fn a_push_skipped_after_an_edit_is_visible_to_the_page() {
+    let future = chrono::Utc::now().timestamp() + 3600;
+    let fake = fake_anilist(move |q, v| {
+        if q.contains("MediaList(userId") {
+            (200, json!({"data": {"Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}},
+                "MediaList": {"id": 1, "status": "CURRENT", "progress": 3, "repeat": 0, "score": 7.8, "updatedAt": future}}}), None)
+        } else if q.contains("MediaListCollection") {
+            let (id, al_type) = if v["type"] == "ANIME" { (9, "ANIME") } else { (10, "MANGA") };
+            (200, collection(vec![list_node(id, al_type, future, 7.8)]), None)
+        } else {
+            save_ok()
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    for (anilist_id, media_type, remote_status) in [(9, "anime", "watching"), (10, "manga", "reading")] {
+        let id = st.db.insert_or_update_media(&fields(anilist_id, media_type), Some("paused")).unwrap();
+        st.db.set_last_synced(id, "2026-01-01T00:00:00+00:00").unwrap();
+
+        let (s, _) = call(&st, "PUT", &format!("/media/{id}/status"), Some(json!({"status": "completed"}))).await;
+        assert_eq!(s, 200);
+        wait_for(|| st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict).await;
+
+        let (_, row) = call(&st, "GET", &format!("/media/{id}"), None).await;
+        assert_eq!(row["pending_conflict"], true);
+
+        let (s, body) = call(&st, "GET", "/sync/pending-conflicts", None).await;
+        assert_eq!(s, 200);
+        let entry = body["conflicts"].as_array().unwrap().iter().find(|c| c["media_id"] == id).unwrap().clone();
+        assert_eq!(entry["local"]["status"], "completed");
+        assert_eq!(entry["remote"]["status"], remote_status);
+    }
+    assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+}
+
 #[tokio::test]
 async fn guarded_push_rechecks_score_format_from_the_entry_lookup() {
     // FR-28: a format changed on the AniList website is caught before any
