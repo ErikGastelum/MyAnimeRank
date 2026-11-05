@@ -1038,9 +1038,9 @@ H.setAnchorScope = (el)=>{
     const pill=document.getElementById('rs-pill-'+s);
     if(pill){pill.style.background=scope===s?'var(--accent)':'transparent';pill.style.color=scope===s?'#04121d':'var(--t3)';}
   });
-  const anchors=renderAnchorList();renderSliderAnchors(anchors);
+  refreshAnchors();
 };
-H.nudge = (el)=>{const d=+el.dataset.arg;const r=state.rating;const c=curCrit();let v=(r.scores[c.key]||5)+d;v=Math.max(1,Math.min(10,Math.round(v*2)/2));r.scores[c.key]=v;updateScoreDisplay();renderStepsNav();};
+H.nudge = (el)=>{const d=+el.dataset.arg;const r=state.rating;const c=curCrit();let v=(r.scores[c.key]||5)+d;v=Math.max(1,Math.min(10,Math.round(v*2)/2));r.scores[c.key]=v;updateScoreDisplay();renderStepsNav();scheduleAnchorRefresh();};
 H.gotoStep = (el)=>{state.rating.step=+el.dataset.arg;updateCriterionPanel();};
 H.prevStep = ()=>{const r=state.rating;if(r.step>0){r.step--;updateCriterionPanel();}};
 H.nextStep = async ()=>{const r=state.rating;const cs=crits(curRatingItem().media_type);
@@ -1152,7 +1152,7 @@ H.chainAddAndRate = async ()=>{
 // the engine's own native widget internals, never JS-tracked mouse events.
 H.trackInput = (el)=>{
   const v=+el.value;
-  state.rating.scores[curCrit().key]=v;updateScoreDisplay();renderStepsNav();
+  state.rating.scores[curCrit().key]=v;updateScoreDisplay();renderStepsNav();scheduleAnchorRefresh();
 };
 
 /* person */
@@ -1521,15 +1521,30 @@ async function commitRating(){
   }catch(e){ console.error('rating submit failed:',e); }
   invalidateInsights();
 }
-function anchorsFor(it,critKey,scope){
-  // FR-8: 'genre' scope keeps only titles sharing >=1 genre; 'all' drops the genre filter
-  // entirely (same media_type only); 'series' keeps the title's franchise (FR-69,
-  // loadSeries()). Sort desc by the criterion either way.
+const ANCHOR_SIDE=3,ANCHOR_NEAR=1.5,ANCHOR_SPARSE=3;
+// FR-8: 'genre' scope keeps only titles sharing >=1 genre; 'all' drops the genre filter
+// entirely (same media_type only); 'series' keeps the title's franchise (FR-69,
+// loadSeries()). The title itself and titles with no score here never count.
+function scopeAnchors(it,critKey,scope){
   const series=scope==='series'?(_seriesIds[it.id]||[]):null;
-  return library.filter(x=>x.media_type===it.media_type && x.id!==it.id && x.rating
+  return library.filter(x=>x.media_type===it.media_type && x.id!==it.id && x.rating && x.rating[critKey]>0
       && (scope==='all' || (series?series.includes(x.anilist_id):x.genres.some(g=>it.genres.includes(g)))))
-    .map(x=>({title:x.title,title_english:x.title_english,score:x.rating[critKey]||0,cover_url:x.cover_url,media_type:x.media_type}))
-    .sort((a,b)=>b.score-a.score).slice(0,6);
+    .map(x=>({title:x.title,title_english:x.title_english,score:x.rating[critKey],overall:x.rating.overall,rated_at:Date.parse(x.rating.updated_at)||0,cover_url:x.cover_url,media_type:x.media_type}));
+}
+// The titles closest to `value`, up to ANCHOR_SIDE on each side of it and filled
+// from the other side when one is short, each side high to low. A title exactly
+// on the value sits just above it. Ties go to the closer overall, then the most
+// recently rated. `sparse` is how few same-genre titles are near the value, when
+// that's too few to place against (null otherwise).
+function nearestAnchors(it,critKey,scope,value,overall){
+  const pool=scopeAnchors(it,critKey,scope);
+  const closer=(a,b)=>Math.abs(a.score-value)-Math.abs(b.score-value)||Math.abs(a.overall-overall)-Math.abs(b.overall-overall)||b.rated_at-a.rated_at;
+  const up=pool.filter(a=>a.score>=value).sort(closer),down=pool.filter(a=>a.score<value).sort(closer);
+  let nUp=Math.min(ANCHOR_SIDE,up.length),nDown=Math.min(ANCHOR_SIDE,down.length);
+  nUp=Math.min(up.length,ANCHOR_SIDE*2-nDown);nDown=Math.min(down.length,ANCHOR_SIDE*2-nUp);
+  const near=pool.filter(a=>Math.abs(a.score-value)<=ANCHOR_NEAR).length;
+  return {above:up.slice(0,nUp).sort((a,b)=>b.score-a.score),below:down.slice(0,nDown).sort((a,b)=>b.score-a.score),
+    sparse:scope==='genre'&&near<ANCHOR_SPARSE?near:null};
 }
 
 /* ---- rating screen fragments, shared between ratingView()'s full render and the
@@ -1553,12 +1568,20 @@ function stepsNavHtml(){
 function sliderTicksHtml(anchors){
   return anchors.map(a=>`<div title="${esc(displayTitle(a))} · ${fmtScore(a.score)}" style="position:absolute;left:${pct(a.score-1,9)};top:-3px;transform:translateX(-50%);pointer-events:none;"><div style="width:2px;height:14px;background:var(--t4);border-radius:2px;"></div></div>`).join('');
 }
-function anchorListHtml(anchors){
-  return anchors.length?anchors.map(a=>`<div style="display:flex;align-items:center;gap:11px;padding:9px;border-radius:10px;background:var(--s2);border:1px solid var(--line2);">
+function anchorRowHtml(a){
+  return `<div style="display:flex;align-items:center;gap:11px;padding:9px;border-radius:10px;background:var(--s2);border:1px solid var(--line2);">
     <div style="flex:0 0 34px;height:48px;border-radius:5px;position:relative;overflow:hidden;background:${cover(a.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.05);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:11px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(a)))}</span>${povr(a.cover_url,displayTitle(a))}</div>
     <div style="min-width:0;flex:1;"><div style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(a))}</div><div style="height:4px;border-radius:3px;background:var(--s3);margin-top:6px;overflow:hidden;"><div style="height:100%;width:${pct(a.score,10)};background:var(--t3);border-radius:3px;"></div></div></div>
     <span style="font-family:'Overpass Mono',monospace;font-size:15px;font-weight:700;color:var(--t2);">${fmtScore(a.score)}</span>
-  </div>`).join(''):`<div style="text-align:center;padding:30px 10px;color:var(--t4);font-family:'Overpass Mono',monospace;font-size:11px;line-height:1.6;">no comparable<br>titles rated yet</div>`;
+  </div>`;
+}
+function anchorListHtml(view,value,allLabel){
+  const rows=[...view.above,...view.below];
+  // FR-8: scope only ever changes through the pills, so a thin genre says so and offers the pill's own action.
+  const note=view.sparse==null?'':`<div id="rs-anchor-sparse" style="font-size:11.5px;color:var(--t4);line-height:1.45;">${view.sparse===0?'No':'Only '+view.sparse} same-genre ${view.sparse===1?'title':'titles'} within ${ANCHOR_NEAR} of ${fmtScore(value)}. <span data-act="setAnchorScope" data-arg="all" style="color:var(--accent);font-weight:600;cursor:pointer;">Try ${allLabel}</span></div>`;
+  if(!rows.length)return note+`<div style="text-align:center;padding:30px 10px;color:var(--t4);font-family:'Overpass Mono',monospace;font-size:11px;line-height:1.6;">no comparable<br>titles rated yet</div>`;
+  const divider=`<div id="rs-anchor-divider" style="text-align:center;font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:var(--accent);">— ${fmtScore(value)} —</div>`;
+  return note+view.above.map(anchorRowHtml).join('')+divider+view.below.map(anchorRowHtml).join('');
 }
 // Track and Dial are both always in the DOM (see ratingView()'s `control`), so both
 // get updated every time regardless of which is currently visible -- otherwise the
@@ -1575,14 +1598,26 @@ function updateScoreDisplay(){
   const overallEl=document.getElementById('rs-overall');if(overallEl)overallEl.textContent=fmtScore(computeOverall(it.media_type,r.scores));
 }
 function renderStepsNav(){const n=document.getElementById('rs-steps');if(n)n.innerHTML=stepsNavHtml();}
+function allAnchorsLabel(it){return 'All '+(it.media_type==='manga'?'Manga':'Anime');}
+function curAnchorView(){
+  const r=state.rating;const it=curRatingItem();const c=crits(it.media_type)[r.step];
+  return nearestAnchors(it,c.key,r.anchorScope,r.scores[c.key]||5,computeOverall(it.media_type,r.scores));
+}
 function renderAnchorList(){
   const r=state.rating;const it=curRatingItem();const c=crits(it.media_type)[r.step];
-  const anchors=anchorsFor(it,c.key,r.anchorScope);
-  const list=document.getElementById('rs-anchor-list');if(list)list.innerHTML=anchorListHtml(anchors);
-  return anchors;
+  const view=curAnchorView();
+  const list=document.getElementById('rs-anchor-list');if(list)list.innerHTML=anchorListHtml(view,r.scores[c.key]||5,allAnchorsLabel(it));
+  return [...view.above,...view.below];
 }
 function renderSliderAnchors(anchors){
   const n=document.getElementById('rs-slider-anchors');if(n)n.innerHTML=sliderTicksHtml(anchors);
+}
+// The list follows the slider, a beat behind it while dragging.
+let _anchorTimer=null;
+function refreshAnchors(){clearTimeout(_anchorTimer);renderSliderAnchors(renderAnchorList());}
+function scheduleAnchorRefresh(){
+  clearTimeout(_anchorTimer);
+  _anchorTimer=setTimeout(()=>{if(state.view==='rating'&&state.rating&&curRatingItem())refreshAnchors();},150);
 }
 // Full step-change update: criterion label/desc, score/slider/dial, overall,
 // steps-nav, anchor list + scope label, Previous/Next button state. Deliberately
@@ -1595,8 +1630,7 @@ function updateCriterionPanel(){
   const descEl=document.getElementById('rs-desc');if(descEl)descEl.textContent=c.desc;
   const anchorCritLabelEl=document.getElementById('rs-anchor-crit-label');if(anchorCritLabelEl)anchorCritLabelEl.textContent=c.label;
   updateScoreDisplay();
-  const anchors=renderAnchorList();
-  renderSliderAnchors(anchors);
+  refreshAnchors();
   renderStepsNav();
   const prevEl=document.getElementById('rs-prev');
   if(prevEl){prevEl.style.cursor=r.step>0?'pointer':'default';prevEl.style.opacity=r.step>0?'1':'.45';}
@@ -2634,8 +2668,9 @@ function ratingView(){
   if(_seriesIds[it.id]===undefined)loadSeries(it);
   const seriesShown=hasSeriesPeers(it);
   if(r.anchorScope==='series'&&!seriesShown)r.anchorScope='genre';
-  const anchors=anchorsFor(it,c.key,r.anchorScope);
-  const allLabel='All '+(it.media_type==='manga'?'Manga':'Anime');
+  const anchorView=curAnchorView();
+  const anchors=[...anchorView.above,...anchorView.below];
+  const allLabel=allAnchorsLabel(it);
   const scPct=pct(score-1,9);
 
   const steps=stepsNavHtml();
@@ -2676,13 +2711,13 @@ function ratingView(){
 
   const anchorPanel=`<div style="background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:22px;display:flex;flex-direction:column;min-height:0;">
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M12 2v6m0 0l3-3m-3 3L9 5M5 12H2m20 0h-3M12 22v-3"/><circle cx="12" cy="12" r="3"/></svg><span style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1px;color:var(--t2);text-transform:uppercase;">Your calibration</span></div>
-    <p style="font-size:11.5px;color:var(--t4);line-height:1.45;margin-bottom:12px;">How you scored <b id="rs-anchor-crit-label" style="color:var(--t3);">${c.label}</b> on similar ${it.media_type==='manga'?'manga':'anime'}. Place this title against them.</p>
+    <p style="font-size:11.5px;color:var(--t4);line-height:1.45;margin-bottom:12px;">${it.media_type==='manga'?'Manga':'Anime'} you scored closest to this value for <b id="rs-anchor-crit-label" style="color:var(--t3);">${c.label}</b>. Place this title against them.</p>
     <div style="display:flex;background:var(--s2);border:1px solid var(--line);border-radius:9px;padding:3px;gap:3px;margin-bottom:14px;">
       <div id="rs-pill-genre" data-act="setAnchorScope" data-arg="genre" style="flex:1;text-align:center;padding:7px 10px;border-radius:6px;cursor:pointer;font-size:11.5px;font-weight:600;white-space:nowrap;background:${r.anchorScope==='genre'?'var(--accent)':'transparent'};color:${r.anchorScope==='genre'?'#04121d':'var(--t3)'};transition:all .14s;">Same Genre</div>
       <div id="rs-pill-all" data-act="setAnchorScope" data-arg="all" style="flex:1;text-align:center;padding:7px 10px;border-radius:6px;cursor:pointer;font-size:11.5px;font-weight:600;white-space:nowrap;background:${r.anchorScope==='all'?'var(--accent)':'transparent'};color:${r.anchorScope==='all'?'#04121d':'var(--t3)'};transition:all .14s;">${allLabel}</div>
       <div id="rs-pill-series" data-act="setAnchorScope" data-arg="series" style="display:${seriesShown?'block':'none'};flex:1;text-align:center;padding:7px 10px;border-radius:6px;cursor:pointer;font-size:11.5px;font-weight:600;white-space:nowrap;background:${r.anchorScope==='series'?'var(--accent)':'transparent'};color:${r.anchorScope==='series'?'#04121d':'var(--t3)'};transition:all .14s;">Same Series</div>
     </div>
-    <div id="rs-anchor-list" style="display:flex;flex-direction:column;gap:8px;overflow-y:auto;flex:1;">${anchorListHtml(anchors)}</div>
+    <div id="rs-anchor-list" style="display:flex;flex-direction:column;gap:8px;overflow-y:auto;flex:1;">${anchorListHtml(anchorView,score,allLabel)}</div>
   </div>`;
 
   const isLast=r.step===cs.length-1 && r.idx===r.ids.length-1;
