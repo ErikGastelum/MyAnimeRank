@@ -178,8 +178,8 @@ pub struct Rating {
     pub enjoyment: f64,
     pub overall: f64,
     pub updated_at: String,
-    /// "app" (rated in the stepper) or "anilist" (seeded by Pull); FR-82.
-    #[serde(skip)]
+    /// "app" (rated in the stepper) or "anilist" (seeded by Pull); FR-82. The
+    /// stepper reads it too: seeded criteria aren't real scores.
     pub source: String,
 }
 

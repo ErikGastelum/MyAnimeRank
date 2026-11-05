@@ -701,6 +701,61 @@ async fn import_pushes_the_new_title_to_anilist_in_the_background() {
 }
 
 #[tokio::test]
+async fn a_status_change_keeps_a_seeded_score_exactly_locally_and_on_anilist() {
+    let fake = fake_anilist(|q, _| {
+        if q.contains("MediaList(userId") {
+            (404, json!({"data": {"Viewer": null, "MediaList": null}, "errors": [{"message": "Not Found.", "status": 404}]}), None)
+        } else if q.contains("Viewer") {
+            (200, json!({"data": {"Viewer": {"id": 1, "name": "tester", "mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}}}}), None)
+        } else {
+            save_ok()
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    for (anilist_id, media_type, from, to) in [(7, "anime", "dropped", "completed"), (8, "manga", "dropped", "completed")] {
+        let id = st.db.insert_or_update_media(&fields(anilist_id, media_type), None).unwrap();
+        st.db.apply_remote_entry(id, from, 12, 0, Some(7.8), "2026-01-01T00:00:00.000000+00:00").unwrap();
+
+        let (s, _) = call(&st, "PUT", &format!("/media/{id}/status"), Some(json!({"status": to}))).await;
+        assert_eq!(s, 200);
+        wait_for(|| fake.calls_containing("SaveMediaListEntry").iter().any(|v| v["mediaId"].as_i64() == Some(anilist_id))).await;
+
+        // AniList is sent the score it already had, not the snapped criterion.
+        let saves = fake.calls_containing("SaveMediaListEntry");
+        let save = saves.iter().find(|v| v["mediaId"].as_i64() == Some(anilist_id)).unwrap();
+        assert_eq!((save["status"].as_str(), save["score"].as_f64()), (Some("COMPLETED"), Some(7.8)));
+
+        let (_, row) = call(&st, "GET", &format!("/media/{id}"), None).await;
+        assert_eq!(row["status"], "completed");
+        assert_eq!(row["rating"]["overall"], json!(7.8));
+        assert_eq!(row["rating"]["story"], json!(8.0));
+        assert_eq!(row["rating"]["source"], "anilist");
+    }
+}
+
+// The stepper needs this to tell seeded criteria from ones the user set.
+#[tokio::test]
+async fn the_rating_says_whether_its_criteria_are_seeded_or_rated_here() {
+    let st = offline_state().await;
+    login(&st);
+    for (anilist_id, media_type, audio) in [(7, "anime", 6.0), (8, "manga", 0.0)] {
+        let id = st.db.insert_or_update_media(&fields(anilist_id, media_type), None).unwrap();
+        st.db.apply_remote_entry(id, "completed", 12, 0, Some(7.8), "2026-01-01T00:00:00.000000+00:00").unwrap();
+        let (_, seeded) = call(&st, "GET", &format!("/media/{id}"), None).await;
+        assert_eq!(seeded["rating"]["source"], "anilist");
+
+        let scores = json!({"story": 9.0, "characters": 8.0, "animation": 7.0, "audio": audio, "enjoyment": 6.0});
+        assert_eq!(call(&st, "PUT", &format!("/media/{id}/rating"), Some(scores)).await.0, 200);
+        let (_, rated) = call(&st, "GET", &format!("/media/{id}"), None).await;
+        assert_eq!(rated["rating"]["source"], "app");
+    }
+    let (_, listed) = call(&st, "GET", "/library", None).await;
+    assert!(listed["results"].as_array().unwrap().iter().all(|m| m["rating"]["source"] == "app"), "{listed}");
+}
+
+#[tokio::test]
 async fn import_502s_when_anilist_is_unreachable() {
     let st = offline_state().await;
     login(&st);

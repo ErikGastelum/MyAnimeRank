@@ -1040,22 +1040,25 @@ H.setAnchorScope = (el)=>{
   });
   refreshAnchors();
 };
-H.nudge = (el)=>{const d=+el.dataset.arg;const r=state.rating;const c=curCrit();let v=(r.scores[c.key]||5)+d;v=Math.max(1,Math.min(10,Math.round(v*2)/2));r.scores[c.key]=v;updateScoreDisplay();renderStepsNav();scheduleAnchorRefresh();};
+H.nudge = (el)=>{const d=+el.dataset.arg;const r=state.rating;const c=curCrit();let v=(r.scores[c.key]||5)+d;v=Math.max(1,Math.min(10,Math.round(v*2)/2));r.scores[c.key]=v;r.touched[c.key]=true;updateScoreDisplay();renderStepsNav();scheduleAnchorRefresh();};
 H.gotoStep = (el)=>{state.rating.step=+el.dataset.arg;updateCriterionPanel();};
 H.prevStep = ()=>{const r=state.rating;if(r.step>0){r.step--;updateCriterionPanel();}};
-H.nextStep = async ()=>{const r=state.rating;const cs=crits(curRatingItem().media_type);
+H.nextStep = async ()=>{const r=state.rating;const it=curRatingItem();const cs=crits(it.media_type);
   if(r.step<cs.length-1){r.step++;updateCriterionPanel();return;}
+  // A save needs every criterion set by the user, and with nothing touched
+  // there's nothing to save, so a walk through a rated title rewrites nothing.
+  if(unsetCrits(it).length)return;
   // finishing this item (or advancing to the next title in a chain) is a real
   // content change — title/poster/anchors all change — so it keeps the full render()
-  await commitRating();
-  r.lastRealId=curRatingItem().id;
+  if(Object.keys(r.touched).length)await commitRating();
+  r.lastRealId=it.id;
   if(r.queue)r.queue[r.lastRealId]='rated';
   if(r.idx<r.ids.length-1){
     r.idx++;
     // The next chain position may be a not-yet-imported {pending:true} marker
     // (no local id yet) -- render() dispatches those to pendingImportView()
     // instead of the normal stepper, so there's no score/step to prime here.
-    if(typeof r.ids[r.idx]!=='object'){r.step=0;r.scores=existingScores(curRatingItem());}
+    if(typeof r.ids[r.idx]!=='object')primeTitle(r,curRatingItem());
   }else{ if(r.queue)finishQueue();else finishChain();return; }
   render();
 };
@@ -1078,7 +1081,7 @@ H.startUnratedQueue = ()=>{
 H.queueSkip = ()=>{
   const r=state.rating;const id=r.ids[r.idx];
   if(r.queue[id]!=='rated')r.queue[id]='skipped';
-  if(r.idx<r.ids.length-1){r.idx++;r.step=0;r.scores=existingScores(curRatingItem());render();}
+  if(r.idx<r.ids.length-1){r.idx++;primeTitle(r,curRatingItem());render();}
   else finishQueue();
 };
 function finishQueue(){state.rating.done=true;render();}
@@ -1087,7 +1090,7 @@ H.backSeason = ()=>{
   // Skip backward past pending/skipped markers -- "undo a skip" isn't a
   // feature here, land on the nearest real (rated or imported) step instead.
   while(i>=0 && typeof r.ids[i]==='object')i--;
-  if(i>=0){r.idx=i;r.step=0;r.scores=existingScores(curRatingItem());render();}
+  if(i>=0){r.idx=i;primeTitle(r,curRatingItem());render();}
 };
 // Shared by H.nextStep's normal finish and H.chainSkipStep's finish -- reopens
 // Detail for the last REAL (rated or imported) title in the chain, tracked via
@@ -1101,12 +1104,14 @@ function finishChain(){
   state.detailReturn=returnView;state.detailReturnTab=r.returnTab;
 }
 // FR-44 skip: leaves no library row (an unseen prequel/sequel shouldn't get a
-// permanent unrated entry) -- just advances past this chain position.
+// permanent unrated entry) -- just advances past this chain position. Also the
+// way past a title already in the library, saving nothing, since Next Title
+// won't save a title whose criteria aren't all set.
 H.chainSkipStep = ()=>{
   const r=state.rating;
   if(r.idx<r.ids.length-1){
     r.idx++;
-    if(typeof r.ids[r.idx]!=='object'){r.step=0;r.scores=existingScores(curRatingItem());}
+    if(typeof r.ids[r.idx]!=='object')primeTitle(r,curRatingItem());
     render();
   }else{ finishChain(); }
 };
@@ -1136,7 +1141,7 @@ H.chainAddAndRate = async ()=>{
   }
   const added=await addFromCatalog(full,'planning');
   if(!added)return;
-  r.ids[r.idx]=added.id;r.lastRealId=added.id;r.step=0;r.scores=existingScores(added);render();
+  r.ids[r.idx]=added.id;r.lastRealId=added.id;primeTitle(r,added);render();
 };
 // A JS-tracked mousemove/pointermove drag was tried and confirmed unreliable
 // specifically inside the real WebView2 desktop window (this app's
@@ -1151,9 +1156,12 @@ H.chainAddAndRate = async ()=>{
 // ticks stay as pure decoration, pointer-events:none) so drag is handled by
 // the engine's own native widget internals, never JS-tracked mouse events.
 H.trackInput = (el)=>{
-  const v=+el.value;
-  state.rating.scores[curCrit().key]=v;updateScoreDisplay();renderStepsNav();scheduleAnchorRefresh();
+  const v=+el.value;const r=state.rating;const k=curCrit().key;
+  r.scores[k]=v;r.touched[k]=true;updateScoreDisplay();renderStepsNav();scheduleAnchorRefresh();
 };
+// Clicking the slider where it already sits fires no input event, but it's how
+// you accept a pre-filled value as your own.
+H.trackClick = ()=>{state.rating.touched[curCrit().key]=true;updateScoreDisplay();renderStepsNav();};
 
 /* person */
 // FR-54/FR-38: open Character/Staff detail from a real anilist_id (data-arg)
@@ -1501,7 +1509,8 @@ function openRating(ids,extra){
   // in release order: it has no scores to prime until it's added, and Rate
   // Series passes lastRealId, the title it was opened from, for finishChain().
   const first=byId(ids[0]);
-  state.rating={ids:ids,idx:0,step:0,variant:'track',anchorScope:'genre',scores:first?existingScores(first):{},returnView:returnView,returnTab:returnTab,lastRealId:ids[0],...extra};
+  state.rating={ids:ids,idx:0,step:0,variant:'track',anchorScope:'genre',scores:{},touched:{},previous:{},returnView:returnView,returnTab:returnTab,lastRealId:ids[0],...extra};
+  if(first)primeTitle(state.rating,first);
   go('rating');
 }
 function curRatingItem(){const r=state.rating;return byId(r.ids[r.idx]);}
@@ -1510,14 +1519,42 @@ function curCrit(){return crits(curRatingItem().media_type)[state.rating.step];}
 function existingScores(it){
   const s={};crits(it.media_type).forEach(c=>{s[c.key]=(it.rating&&it.rating[c.key])||5;});return s;
 }
+// Pull seeds every criterion from AniList's one score, snapped to a 0.5 step
+// (7.8 -> 8.0), and a later Pull can replace just the overall. So criteria only
+// count as yours if they were rated here and still explain the overall (within
+// rounding); saving any others would quietly replace a real score.
+function hasRealCriteria(it){
+  const x=it.rating;if(!x||x.source!=='app')return false;
+  const vals=crits(it.media_type).map(c=>x[c.key]);
+  if(vals.some(v=>!v))return false;
+  return Math.abs(vals.reduce((a,v)=>a+v,0)/vals.length-x.overall)<=0.051;
+}
+// Starts the stepper on a title. r.previous keeps the score it came in with,
+// for the whole session, even if it's saved over and revisited.
+function primeTitle(r,it){
+  r.step=0;r.scores=existingScores(it);r.touched={};r.realCriteria=hasRealCriteria(it);
+  if(!(it.id in r.previous))r.previous[it.id]=it.rating?it.rating.overall:null;
+}
+function critIsSet(key){const r=state.rating;return r.realCriteria||!!r.touched[key];}
+function unsetCrits(it){return crits(it.media_type).filter(c=>!critIsSet(c.key));}
+// A pre-filled value shows as "~8.0", dimmed, until it's the user's own.
+function estText(isSet,n){return (isSet?'':'~')+fmtScore(n);}
+// Shown on a title's last step while Next Title/Finish can't save.
+function saveBlockNote(it){
+  const r=state.rating;const cs=crits(it.media_type);const unset=unsetCrits(it);
+  if(r.step<cs.length-1||!unset.length)return '';
+  const prev=r.previous[it.id];
+  return `Set ${unset.map(c=>c.label).join(', ')} to save.${prev!=null?` Leaving keeps ${fmtScore(prev)}.`:''}`;
+}
 async function commitRating(){
   const it=curRatingItem();const r=state.rating;const mt=it.media_type;
   const rating={story:r.scores.story,characters:r.scores.characters,animation:r.scores.animation||0,audio:mt==='anime'?(r.scores.audio||0):0,enjoyment:r.scores.enjoyment};
-  rating.overall=computeOverall(mt,rating); // optimistic local value -- mirrors the server's exact formula (ported in M3)
-  it.rating=rating;it.updated_at=new Date().toISOString();
+  const now=new Date().toISOString();
+  // optimistic local value -- mirrors the server's exact formula (ported in M3)
+  it.rating={...rating,overall:computeOverall(mt,rating),source:'app',updated_at:now};it.updated_at=now;
   try{
     const resp=await api.putRating(it.id,rating);
-    rating.overall=resp.overall; // FR-9: server-computed value is authoritative
+    it.rating.overall=resp.overall; // FR-9: server-computed value is authoritative
   }catch(e){ console.error('rating submit failed:',e); }
   invalidateInsights();
 }
@@ -1560,7 +1597,7 @@ function stepsNavHtml(){
       <div style="display:flex;align-items:center;gap:7px;">
         <div style="width:18px;height:18px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:'Overpass Mono',monospace;font-size:10px;font-weight:700;background:${cur?'var(--accent)':'transparent'};color:${cur?'#04121d':done?'var(--accent)':'var(--t4)'};border:1px solid ${cur||done?'var(--accent)':'var(--line)'};">${i+1}</div>
         <span style="font-size:12px;font-weight:600;color:${cur?'var(--t1)':'var(--t3)'};">${cc.label}</span>
-        <span style="margin-left:auto;font-family:'Overpass Mono',monospace;font-size:12px;font-weight:600;color:${r.scores[cc.key]!=null?'var(--t2)':'var(--t4)'};">${fmtScore(r.scores[cc.key])}</span>
+        <span style="margin-left:auto;font-family:'Overpass Mono',monospace;font-size:12px;font-weight:600;color:${critIsSet(cc.key)?'var(--t2)':'var(--t4)'};">${estText(critIsSet(cc.key),r.scores[cc.key])}</span>
       </div>
     </div>`;
   }).join('');
@@ -1589,13 +1626,17 @@ function anchorListHtml(view,value,allLabel){
 function updateScoreDisplay(){
   const r=state.rating;const it=curRatingItem();const c=crits(it.media_type)[r.step];
   const score=r.scores[c.key]||5;const scPct=pct(score-1,9);
-  const trackScoreEl=document.getElementById('rs-score-track');if(trackScoreEl)trackScoreEl.textContent=fmtScore(score);
-  const dialScoreEl=document.getElementById('rs-score-dial');if(dialScoreEl)dialScoreEl.textContent=fmtScore(score);
+  const isSet=critIsSet(c.key);
+  ['rs-score-track','rs-score-dial'].forEach(id=>{const el=document.getElementById(id);if(el){el.textContent=estText(isSet,score);el.style.color=isSet?'':'var(--t4)';}});
   const fill=document.getElementById('rs-slider-fill');if(fill)fill.style.width=scPct;
   const thumb=document.getElementById('rs-slider-thumb');if(thumb)thumb.style.left=scPct;
   const trackInput=document.getElementById('rs-track-input');if(trackInput&&+trackInput.value!==score)trackInput.value=score;
   const dial=document.getElementById('rs-dial');if(dial)dial.style.background=`conic-gradient(var(--accent) ${scPct}, var(--s3) 0)`;
-  const overallEl=document.getElementById('rs-overall');if(overallEl)overallEl.textContent=fmtScore(computeOverall(it.media_type,r.scores));
+  const allSet=!unsetCrits(it).length;
+  const overallEl=document.getElementById('rs-overall');if(overallEl){overallEl.textContent=estText(allSet,computeOverall(it.media_type,r.scores));overallEl.style.color=allSet?'var(--accent)':'var(--t4)';}
+  const note=saveBlockNote(it);
+  const noteEl=document.getElementById('rs-save-note');if(noteEl)noteEl.textContent=note;
+  const nextEl=document.getElementById('rs-next');if(nextEl){nextEl.style.opacity=note?'.45':'1';nextEl.style.cursor=note?'default':'pointer';}
 }
 function renderStepsNav(){const n=document.getElementById('rs-steps');if(n)n.innerHTML=stepsNavHtml();}
 function allAnchorsLabel(it){return 'All '+(it.media_type==='manga'?'Manga':'Anime');}
@@ -2660,6 +2701,7 @@ function ratingView(){
   const r=state.rating;const it=curRatingItem();const cs=crits(it.media_type);const c=cs[r.step];
   const score=r.scores[c.key]||5;
   const overall=computeOverall(it.media_type,r.scores);
+  const isSet=critIsSet(c.key),allSet=!unsetCrits(it).length,saveNote=saveBlockNote(it),previous=r.previous[it.id];
   const isChain=r.ids.length>1||!!r.queue;
   // Same Series (FR-8/FR-69) needs this title's franchise, which arrives after
   // this render; loadSeries() shows the pill then. Until the title has another
@@ -2684,7 +2726,7 @@ function ratingView(){
   const control = `<div style="position:relative;margin-top:auto;padding-top:24px;min-height:210px;">
       <div id="score-widget-track" style="position:absolute;inset:0;opacity:${r.variant==='track'?'1':'0'};pointer-events:${r.variant==='track'?'auto':'none'};">
         <div style="display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:18px;">
-          <div style="display:flex;align-items:baseline;gap:3px;"><span id="rs-score-track" style="font-family:'Overpass Mono',monospace;font-size:64px;font-weight:700;line-height:.9;letter-spacing:-2px;">${fmtScore(score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:20px;color:var(--t4);">/10</span></div>
+          <div style="display:flex;align-items:baseline;gap:3px;"><span id="rs-score-track" style="font-family:'Overpass Mono',monospace;font-size:64px;font-weight:700;line-height:.9;letter-spacing:-2px;${isSet?'':'color:var(--t4);'}">${estText(isSet,score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:20px;color:var(--t4);">/10</span></div>
           <div style="display:flex;gap:8px;">
             <div data-act="nudge" data-arg="-0.5" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t2);font-size:22px;">−</div>
             <div data-act="nudge" data-arg="0.5" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t2);font-size:22px;">+</div>
@@ -2694,13 +2736,13 @@ function ratingView(){
           <div style="position:absolute;left:0;right:0;height:8px;border-radius:5px;background:var(--s3);overflow:hidden;pointer-events:none;"><div id="rs-slider-fill" style="position:absolute;left:0;top:0;bottom:0;width:${scPct};background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 55%,#000),var(--accent));border-radius:5px;"></div></div>
           <div id="rs-slider-anchors" style="position:absolute;inset:0;pointer-events:none;">${sliderTicksHtml(anchors)}</div>
           <div id="rs-slider-thumb" style="position:absolute;left:${scPct};top:50%;transform:translate(-50%,-50%);width:26px;height:26px;border-radius:50%;background:var(--t1);box-shadow:0 2px 8px rgba(0,0,0,.5),0 0 0 4px color-mix(in srgb,var(--accent) 30%,transparent);border:3px solid var(--accent);pointer-events:none;"></div>
-          <input id="rs-track-input" type="range" min="1" max="10" step="0.5" value="${score}" data-input="trackInput" style="position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;opacity:0;cursor:pointer;-webkit-appearance:none;appearance:none;background:transparent;" />
+          <input id="rs-track-input" type="range" min="1" max="10" step="0.5" value="${score}" data-input="trackInput" data-act="trackClick" style="position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;opacity:0;cursor:pointer;-webkit-appearance:none;appearance:none;background:transparent;" />
         </div>
         <div style="display:flex;justify-content:space-between;margin-top:10px;font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t4);"><span>1</span><span>click · snaps to 0.5</span><span>10</span></div>
       </div>
       <div id="score-widget-dial" style="position:absolute;inset:0;display:flex;align-items:center;gap:30px;opacity:${r.variant==='dial'?'1':'0'};pointer-events:${r.variant==='dial'?'auto':'none'};">
         <div id="rs-dial" style="position:relative;width:170px;height:170px;border-radius:50%;background:conic-gradient(var(--accent) ${scPct}, var(--s3) 0);display:flex;align-items:center;justify-content:center;flex:0 0 auto;">
-          <div style="position:absolute;inset:14px;border-radius:50%;background:var(--s1);display:flex;flex-direction:column;align-items:center;justify-content:center;border:1px solid var(--line2);"><span id="rs-score-dial" style="font-family:'Overpass Mono',monospace;font-size:46px;font-weight:700;line-height:.9;letter-spacing:-1px;">${fmtScore(score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);margin-top:2px;">out of 10</span></div>
+          <div style="position:absolute;inset:14px;border-radius:50%;background:var(--s1);display:flex;flex-direction:column;align-items:center;justify-content:center;border:1px solid var(--line2);"><span id="rs-score-dial" style="font-family:'Overpass Mono',monospace;font-size:46px;font-weight:700;line-height:.9;letter-spacing:-1px;${isSet?'':'color:var(--t4);'}">${estText(isSet,score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);margin-top:2px;">out of 10</span></div>
         </div>
         <div style="flex:1;display:flex;flex-direction:column;gap:12px;">
           <div data-act="nudge" data-arg="0.5" data-hover="border-color:var(--accent);color:var(--t1)" style="height:52px;border-radius:12px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;gap:10px;cursor:pointer;font-weight:600;color:var(--t2);"><span style="font-size:22px;">+</span> 0.5</div>
@@ -2738,13 +2780,13 @@ function ratingView(){
       <span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t2);font-weight:600;">${r.queue?'Rate unrated':'Rate Series'} &middot; ${r.idx+1} of ${r.ids.length}${!r.queue&&it.format?` &middot; ${esc(enumLabel(it.format))}`:''}</span>
       <div style="flex:1;"></div>
       <div data-act="backSeason" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:${r.idx>0?'pointer':'default'};opacity:${r.idx>0?1:.4};font-size:11.5px;font-weight:700;color:var(--t2);"><svg width="12" height="12" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back a Season</div>
-      ${r.queue?`<div data-act="queueSkip" title="Next title, nothing saved" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:11.5px;font-weight:700;color:var(--t2);">Skip<svg width="12" height="12" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`:''}
+      <div data-act="${r.queue?'queueSkip':'chainSkipStep'}" title="Next title, nothing saved" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:11.5px;font-weight:700;color:var(--t2);">Skip<svg width="12" height="12" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
     </div>`:''}
 
     <div style="display:flex;align-items:center;gap:16px;background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin-bottom:20px;">
       <div style="flex:0 0 52px;height:72px;border-radius:7px;position:relative;overflow:hidden;background:${cover(it.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:16px;color:rgba(255,255,255,.82);">${esc(initials(displayTitle(it)))}</span>${povr(it.cover_url,displayTitle(it))}</div>
       <div style="min-width:0;flex:1;"><div style="display:flex;align-items:center;gap:10px;"><span style="font-weight:700;font-size:17px;">${esc(displayTitle(it))}</span>${pill(it.media_type)}</div><div style="font-size:12px;color:var(--t4);margin-top:2px;">${esc(it.title_native)}</div></div>
-      <div style="text-align:right;"><div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;">live overall</div><div id="rs-overall" style="font-family:'Overpass Mono',monospace;font-size:28px;font-weight:700;color:var(--accent);line-height:1;">${fmtScore(overall)}</div></div>
+      <div style="text-align:right;"><div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;">live overall</div><div id="rs-overall" style="font-family:'Overpass Mono',monospace;font-size:28px;font-weight:700;color:${allSet?'var(--accent)':'var(--t4)'};line-height:1;">${estText(allSet,overall)}</div>${previous!=null?`<div id="rs-previous" style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t3);margin-top:5px;">Previous: ${fmtScore(previous)}</div>`:''}</div>
     </div>
 
     <div id="rs-steps" style="display:flex;gap:8px;margin-bottom:22px;">${steps}</div>
@@ -2772,8 +2814,8 @@ function ratingView(){
 
     <div style="display:flex;align-items:center;gap:12px;margin-top:22px;">
       <div id="rs-prev" data-act="prevStep" style="padding:13px 22px;border-radius:11px;border:1px solid var(--line);background:var(--s1);cursor:${r.step>0?'pointer':'default'};opacity:${r.step>0?1:.45};font-weight:600;font-size:14px;color:var(--t2);">Previous</div>
-      <div style="flex:1;"></div>
-      <div data-act="nextStep" style="padding:13px 30px;border-radius:11px;background:var(--accent);color:#04121d;cursor:pointer;font-weight:700;font-size:14px;display:flex;align-items:center;gap:9px;box-shadow:0 6px 22px color-mix(in srgb,var(--accent) 30%,transparent);"><span id="rs-next-label">${nextLabel}</span><svg width="16" height="16" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+      <div id="rs-save-note" style="flex:1;text-align:right;font-size:12px;line-height:1.4;color:var(--t3);">${esc(saveNote)}</div>
+      <div id="rs-next" data-act="nextStep" style="padding:13px 30px;border-radius:11px;background:var(--accent);color:#04121d;cursor:${saveNote?'default':'pointer'};opacity:${saveNote?'.45':'1'};font-weight:700;font-size:14px;display:flex;align-items:center;gap:9px;box-shadow:0 6px 22px color-mix(in srgb,var(--accent) 30%,transparent);"><span id="rs-next-label">${nextLabel}</span><svg width="16" height="16" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
     </div>
   </div>`;
 }
