@@ -106,6 +106,18 @@ CREATE TABLE IF NOT EXISTS friend_entry (
     progress INTEGER,
     PRIMARY KEY (friend_id, anilist_id)
 );
+
+CREATE TABLE IF NOT EXISTS comparison (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_type TEXT NOT NULL CHECK (media_type IN ('anime','manga')),
+    criterion TEXT NOT NULL,
+    a_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    b_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    result TEXT NOT NULL CHECK (result IN ('a','b','tie','skip')),
+    a_score REAL NOT NULL,
+    b_score REAL NOT NULL,
+    created_at TEXT NOT NULL
+);
 ";
 
 pub const ANIME_CRITERIA: [&str; 5] = ["story", "characters", "animation", "audio", "enjoyment"];
@@ -284,6 +296,18 @@ pub struct Scores {
 }
 
 impl Scores {
+    /// One criterion by name; unknown names change nothing.
+    pub fn set(&mut self, name: &str, value: f64) {
+        match name {
+            "story" => self.story = value,
+            "characters" => self.characters = value,
+            "animation" => self.animation = value,
+            "audio" => self.audio = value,
+            "enjoyment" => self.enjoyment = value,
+            _ => {}
+        }
+    }
+
     fn get(&self, name: &str) -> f64 {
         match name {
             "story" => self.story,
@@ -1189,7 +1213,75 @@ impl Db {
 
     // ---------------------------------------------------------- insights ----
 
-    /// FR-60 through FR-63, computed from local rated titles only.
+    // ------------------------------------------------------- this or that ----
+
+    /// FR-87: every title of this media type rated in the app's stepper.
+    pub fn duel_titles(&self, media_type: &str) -> DbResult<Vec<Media>> {
+        self.select_media(
+            "SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id WHERE m.media_type = ? AND r.source = 'app' ORDER BY m.id",
+            &[&media_type],
+        )
+    }
+
+    /// FR-88: pairs (either way round, per criterion) answered since `since`.
+    pub fn duel_recent_pairs(&self, media_type: &str, since: &str) -> DbResult<HashSet<(i64, i64, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT a_id, b_id, criterion FROM comparison WHERE media_type = ? AND created_at >= ?")?;
+        let rows = stmt.query_map(params![media_type, since], |r| {
+            Ok(crate::duel::pair_key(r.get(0)?, r.get(1)?, &r.get::<_, String>(2)?))
+        })?;
+        rows.collect()
+    }
+
+    /// FR-91: every earlier pick of one title over another, oldest first.
+    pub fn duel_wins(&self, media_type: &str) -> DbResult<Vec<crate::duel::Win>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT a_id, b_id, criterion, result FROM comparison WHERE media_type = ? AND result IN ('a','b') ORDER BY id",
+        )?;
+        let rows = stmt.query_map([media_type], |r| {
+            let (a, b): (i64, i64) = (r.get(0)?, r.get(1)?);
+            let a_won = r.get::<_, String>(3)? == "a";
+            Ok(crate::duel::Win { winner: if a_won { a } else { b }, loser: if a_won { b } else { a }, criterion: r.get(2)? })
+        })?;
+        rows.collect()
+    }
+
+    /// FR-90: one round's answers, each with both scores as they were when
+    /// it was asked, in one transaction.
+    pub fn record_comparisons(&self, media_type: &str, rows: &[(crate::duel::Answer, f64, f64)]) -> DbResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        for (a, a_score, b_score) in rows {
+            tx.execute(
+                "INSERT INTO comparison (media_type, criterion, a_id, b_id, result, a_score, b_score, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![media_type, a.criterion, a.a, a.b, a.outcome.as_str(), a_score, b_score, now],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// FR-94: how many answered (not skipped) duels agreed with the scores
+    /// at the time, per media type.
+    pub fn duel_consistency(&self, media_type: &str) -> DbResult<Value> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT result, a_score, b_score FROM comparison WHERE media_type = ? AND result != 'skip'")?;
+        let rows = stmt.query_map([media_type], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)))?;
+        let (mut agreed, mut total) = (0, 0);
+        for row in rows {
+            let (result, a, b) = row?;
+            if let Some(ok) = crate::duel::Outcome::parse(&result).and_then(|o| crate::duel::agrees(o, a, b)) {
+                total += 1;
+                agreed += ok as i64;
+            }
+        }
+        Ok(json!({"agreed": agreed, "total": total}))
+    }
+
+    /// FR-60 through FR-63, computed from local rated titles only, plus
+    /// FR-94's duel consistency.
     pub fn get_insights(&self) -> DbResult<Value> {
         let rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
         Ok(json!({
@@ -1202,6 +1294,10 @@ impl Db {
             "distribution": {
                 "anime": insights_distribution(&rated, "anime"),
                 "manga": insights_distribution(&rated, "manga"),
+            },
+            "duel_consistency": {
+                "anime": self.duel_consistency("anime")?,
+                "manga": self.duel_consistency("manga")?,
             },
         }))
     }
