@@ -62,13 +62,53 @@ impl Outcome {
     }
 }
 
-/// One answer: the titles as shown, the criterion, and the pick.
+/// FR-95: how much better the picked title is. Each margin is the least
+/// gap the scores should show for that pick to agree with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Margin {
+    #[default]
+    Slightly,
+    Clearly,
+    Way,
+}
+
+impl Margin {
+    pub fn gap(self) -> f64 {
+        match self {
+            Margin::Slightly => 0.5,
+            Margin::Clearly => 1.0,
+            Margin::Way => 2.0,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Margin::Slightly => "slightly",
+            Margin::Clearly => "clearly",
+            Margin::Way => "way",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "slightly" => Some(Margin::Slightly),
+            "clearly" => Some(Margin::Clearly),
+            "way" => Some(Margin::Way),
+            _ => None,
+        }
+    }
+}
+
+/// One answer: the titles as shown, the criterion, the pick, and for a
+/// pick of one title (A or B) how much better it is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
     pub a: i64,
     pub b: i64,
     pub criterion: String,
     pub outcome: Outcome,
+    pub margin: Margin,
 }
 
 /// A pair to ask about.
@@ -86,6 +126,8 @@ pub struct Reason {
     pub other_score: f64,
     /// "this" (you picked the moved title), "other", or "equal".
     pub your_pick: &'static str,
+    /// How much better, for "this" and "other" (FR-95).
+    pub margin: Option<&'static str>,
 }
 
 /// FR-91: move one criterion of one title from `from` to `to`.
@@ -179,12 +221,13 @@ pub fn pick_pairs(titles: &[Media], scope: &str, cooldown: &HashSet<(i64, i64, S
 }
 
 /// Whether an answer agreed with the scores it was given against (FR-94):
-/// the pick had the higher score, or "about equal" on a gap under 1.5.
-/// None for a skip, which counts for nothing.
-pub fn agrees(outcome: Outcome, a_score: f64, b_score: f64) -> Option<bool> {
+/// the pick was ahead by at least its margin's gap (FR-95; 0.5 for
+/// "slightly", the same as just being higher), or "about equal" on a gap
+/// under 1.5. None for a skip, which counts for nothing.
+pub fn agrees(outcome: Outcome, margin: Margin, a_score: f64, b_score: f64) -> Option<bool> {
     match outcome {
-        Outcome::A => Some(a_score > b_score),
-        Outcome::B => Some(b_score > a_score),
+        Outcome::A => Some(a_score - b_score >= margin.gap()),
+        Outcome::B => Some(b_score - a_score >= margin.gap()),
         Outcome::Tie => Some((a_score - b_score).abs() < TIE_CONTRADICTION),
         Outcome::Skip => None,
     }
@@ -240,11 +283,13 @@ pub fn suggest(titles: &HashMap<i64, &Media>, history: &[Win], answers: &[Answer
             Outcome::Skip => continue,
             Outcome::A | Outcome::B => {
                 let (w, l, sw, sl) = if ans.outcome == Outcome::A { (ans.a, ans.b, sa, sb) } else { (ans.b, ans.a, sb, sa) };
-                if sw > sl {
+                // FR-95: the pick should lead by at least its margin's gap.
+                let gap = ans.margin.gap();
+                if sw - sl >= gap {
                     wins.push(Win { winner: w, loser: l, criterion: c.to_string() });
                     continue;
                 }
-                older_first(w, l).iter().map(|&m| if m == w { (w, sl + 0.5) } else { (l, sw - 0.5) }).collect()
+                older_first(w, l).iter().map(|&m| if m == w { (w, sl + gap) } else { (l, sw - gap) }).collect()
             }
             Outcome::Tie => {
                 if (sa - sb).abs() < TIE_CONTRADICTION {
@@ -280,7 +325,8 @@ pub fn suggest(titles: &HashMap<i64, &Media>, history: &[Win], answers: &[Answer
                 Outcome::B if mover == ans.b => "this",
                 _ => "other",
             };
-            let reason = Reason { other_id: other, other_score: current(&work, other, c).unwrap_or(0.0), your_pick };
+            let margin = (your_pick != "equal").then(|| ans.margin.as_str());
+            let reason = Reason { other_id: other, other_score: current(&work, other, c).unwrap_or(0.0), your_pick, margin };
             let original = titles.get(&mover).and_then(|m| score(m, c)).unwrap_or(target);
             work.insert((mover, c.to_string()), target);
             match out.iter_mut().find(|s| s.media_id == mover && s.criterion == c) {

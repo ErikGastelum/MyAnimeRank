@@ -251,6 +251,7 @@ Anchors (FR-8) calibrate a title only when it is first rated, so older scores dr
 | FR-92 | The end-of-round review (decided 2026-12-09: suggest and review, not apply instantly or wait for repeated evidence) opens with "N of M picks matched your scores", then lists each suggestion: cover, title, criterion, old → new score, the title's overall before and after the changes ticked for it, and why ("You picked it over X (8.5)", "You picked X (8.0) over it", "You called it about equal to X (6.0)"). All start ticked; clicking a row toggles it. "Apply N changes" writes the ticked ones; "Discard all" writes nothing. With no suggestions it says so and offers another round. |
 | FR-93 | Applying goes through the same upsert as the rating stepper (FR-9/FR-10): overall recomputed server-side, rating.updated_at and media.updated_at bumped, source stays 'app'. A change is skipped, not forced, when the title's score for that criterion is no longer the `from` the round saw (re-rated in the meantime). A title pushes to AniList when its overall actually changed, or when its criteria are already on AniList as advanced scores (it has a criteria_synced row, FR-25/FR-28), through the guarded push (FR-58) at background priority (FR-86), so a round's pushes never crowd out what you're doing. A title whose changes cancel out pushes nothing unless its criteria are on AniList; otherwise a later Pull would read AniList's old criteria as the unchanged side. |
 | FR-94 | A swap-arrows button in the Anime and Manga tabs' header (next to Sort) opens a round for that tab's media type, shown once there are 2 rated titles. It lights up when 10 or more titles have been rated or re-rated since the last finished round of that type. Insights adds "This or That? Consistency" per media type: the share of answered picks (skips excluded) that agreed with the scores at the time, as a percentage and "N of M picks matched your scores", or "No rounds yet". |
+| FR-95 | Margin ("how much better"): a pick of one title can say how much better it is. **Slightly** (the default: clicking a card, or the arrow key) means the picked title should lead by at least 0.5, **Clearly** (the card's Clearly button, or Shift+arrow) by 1.0, **Way** (the Way button, or Alt+arrow) by 2.0. A pick that leads by less than its margin is a contradiction (FR-91), and the fix moves the older title to exactly that gap: up to the other's score plus the gap if it was picked, down to the other's minus the gap if not; when that leaves 1.0–10.0, or breaks an earlier pick, the other title moves instead. "About equal" and skips take no margin. The margin is stored with the answer (§5); answers from before margins read as Slightly. Agreement (FR-94) uses the same rule, so a Clearly pick only counts as agreeing when the scores are at least 1.0 apart. The review names the margin: "You picked it clearly over X (7.5)". (Decided 2026-12-09.) |
 
 # 5. Data Model
 
@@ -369,6 +370,7 @@ One row per answer in a This or That? round (FR-90). Created on open if missing 
 | criterion | TEXT | One of that media type's criteria (manga's Art is `animation`), NOT NULL |
 | a_id / b_id | INTEGER | The two titles as asked; References media.id, ON DELETE CASCADE, NOT NULL |
 | result | TEXT | 'a' \| 'b' (that one is better), 'tie' (about equal) or 'skip', NOT NULL, CHECK |
+| margin | TEXT | FR-95: 'slightly' \| 'clearly' \| 'way' for an 'a' or 'b' result, NULL otherwise (and on answers from before margins, read as 'slightly'), CHECK. Added on open to an older table. |
 | a_score / b_score | REAL | Both titles' scores on the criterion when the round ended, NOT NULL |
 | created_at | TEXT | ISO timestamp; the cooldown (FR-88) reads it |
 
@@ -794,14 +796,16 @@ Response: { "media_type": string, "scope": string, "eligible": number,
 
 ```
 Body: { "media_type": "anime"|"manga",
-  "answers": [ { a_id, b_id, criterion, result: "a"|"b"|"tie"|"skip" } ] }   // 1-30 answers
+  "answers": [ { a_id, b_id, criterion, result: "a"|"b"|"tie"|"skip",
+    margin?: "slightly"|"clearly"|"way" } ] }   // 1-30 answers; margin (FR-95) only with "a"/"b", default "slightly"
 Response: { "agreed": number, "total": number,
   "suggestions": [ { media_id, criterion, from, to, overall_from, overall_to,
     title: { ...as in a round },
-    reasons: [ { other_id, other_score, your_pick: "this"|"other"|"equal", other: { ...title } } ] } ] }
+    reasons: [ { other_id, other_score, your_pick: "this"|"other"|"equal",
+      margin: "slightly"|"clearly"|"way"|null, other: { ...title } } ] } ] }
 // FR-90/FR-91. Stores every answer, then returns the suggested moves; writes no score.
 // overall_to assumes every suggestion for that title is accepted.
-// 422 on an unknown result or criterion (manga has no audio), a title compared with itself,
+// 422 on an unknown result, margin or criterion (manga has no audio), a margin with "tie"/"skip", a title compared with itself,
 // or a title not rated in the app / not of this media_type; nothing is stored then.
 ```
 

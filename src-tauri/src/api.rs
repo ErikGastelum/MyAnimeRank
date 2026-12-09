@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
 use crate::db::{self, AnchorError, Auth, Media, MediaFields, Rating, Scores};
-use crate::duel::{self, Answer, Outcome};
+use crate::duel::{self, Answer, Margin, Outcome};
 use crate::limiter::Priority;
 use crate::sync::{self, SyncError};
 use crate::{oauth, Shared};
@@ -433,6 +433,9 @@ struct DuelAnswerIn {
     b_id: i64,
     criterion: String,
     result: String,
+    /// FR-95: "slightly" (default), "clearly" or "way"; only with "a" or "b".
+    #[serde(default)]
+    margin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -468,7 +471,14 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
         if a.a_id == a.b_id {
             return Err(ApiError::new(422, "a title can't be compared with itself"));
         }
-        let ans = Answer { a: a.a_id, b: a.b_id, criterion: a.criterion.clone(), outcome };
+        let margin = match (&a.margin, outcome) {
+            (None, _) => Margin::default(),
+            (Some(m), Outcome::A | Outcome::B) => {
+                Margin::parse(m).ok_or_else(|| ApiError::new(422, "margin must be 'slightly', 'clearly' or 'way'"))?
+            }
+            (Some(_), _) => return Err(ApiError::new(422, "margin only goes with a pick of 'a' or 'b'")),
+        };
+        let ans = Answer { a: a.a_id, b: a.b_id, criterion: a.criterion.clone(), outcome, margin };
         rows.push((ans.clone(), sa, sb));
         answers.push(ans);
     }
@@ -478,7 +488,7 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
 
     let (mut agreed, mut total) = (0, 0);
     for (ans, sa, sb) in &rows {
-        if let Some(ok) = duel::agrees(ans.outcome, *sa, *sb) {
+        if let Some(ok) = duel::agrees(ans.outcome, ans.margin, *sa, *sb) {
             total += 1;
             agreed += ok as i64;
         }
