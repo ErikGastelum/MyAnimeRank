@@ -377,11 +377,14 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
     let Some(format) = score_format.filter(|f| scoring::can_push_in(Some(f))) else {
         return Ok(json!({"synced_at": null, "score_format_drift": true}));
     };
+    // While a criteria conflict is open, neither side's rating is settled:
+    // pushing the local overall or criteria would overwrite AniList's, and
+    // "Use AniList's" would then take back this app's own values. Status,
+    // progress and repeats still push; the rating waits for the user.
+    let rating = if st.db.get_criteria_conflict(local.id)?.is_some() { None } else { local.rating.as_ref() };
     // The local overall keeps its decimal; only the pushed copy is converted.
-    let score = local.rating.as_ref().and_then(|r| scoring::to_anilist_score(r.overall, format));
-    let advanced = local
-        .rating
-        .as_ref()
+    let score = rating.and_then(|r| scoring::to_anilist_score(r.overall, format));
+    let advanced = rating
         .and_then(|r| scoring::advanced_scores(&local.fields.media_type, r, &lookup.options, lookup.remote_advanced.as_ref()));
     let entry_id = anilist
         .push_list_entry(
@@ -397,7 +400,7 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
     let now = now_iso();
     st.db.set_last_synced(local.id, &now)?;
     // AniList now has exactly these criteria.
-    if let (Some(_), Some(r)) = (&advanced, &local.rating) {
+    if let (Some(_), Some(r)) = (&advanced, rating) {
         st.db.set_criteria_synced(local.id, &r.scores())?;
     }
     // A brand-new local-only entry gets its list entry id from its first push.

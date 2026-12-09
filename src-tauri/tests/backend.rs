@@ -5294,3 +5294,44 @@ async fn deleting_a_title_removes_its_duels_and_anilist_only_ratings_cannot_be_a
     let body = json!({"media_type": "anime", "answers": [{"a_id": al.id, "b_id": ids[1], "criterion": "story", "result": "a"}]});
     assert_eq!(call(&st, "POST", "/duel/answers", Some(body)).await.0, 422);
 }
+
+#[tokio::test]
+async fn an_open_criteria_conflict_keeps_the_rating_off_every_push() {
+    let anilist_criteria = Scores { story: 9.0, characters: 8.0, animation: 8.0, audio: 7.0, enjoyment: 7.5 };
+    let fake = fake_anilist(|q, v| {
+        if q.contains("MediaListCollection") {
+            let node = advanced_node(7, "ANIME", 1_700_000_000, 7.9, json!({"Story": 9, "Characters": 8, "Visuals": 8, "Audio": 7, "Enjoyment": 7.5}));
+            (200, collection_with(if v["type"] == "ANIME" { vec![node] } else { vec![] }, "POINT_10_DECIMAL", true), None)
+        } else if q.contains("MediaList(userId") {
+            on_list_advanced("POINT_10_DECIMAL", "animeList", json!(DEFAULT_CATEGORIES), true, json!({"Story": 9, "Characters": 8, "Visuals": 8, "Audio": 7, "Enjoyment": 7.5}))
+        } else {
+            save_ok()
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = rated_locally(&st, 7, neverland());
+    st.db.save_criteria_conflict(id, &anilist_criteria).unwrap();
+
+    // A guarded push (say, a progress change) still sends status and
+    // progress, but neither the overall nor the criteria.
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    // The retry queue goes through the same push.
+    st.push_queue.lock().unwrap().insert(id);
+    assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 1);
+    let saves = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!(saves.len(), 2);
+    for save in &saves {
+        assert!(save.get("advancedScores").is_none_or(Value::is_null), "{save}");
+        assert!(save.get("score").is_none_or(Value::is_null), "{save}");
+        assert_eq!(save["status"], json!("COMPLETED"), "{save}");
+    }
+    assert_eq!(st.db.get_criteria_conflict(id).unwrap(), Some(anilist_criteria));
+
+    // "Use AniList's" then holds through the next pull.
+    let (s, _) = call(&st, "POST", &format!("/sync/criteria-conflicts/{id}"), Some(json!({"winner": "anilist"}))).await;
+    assert_eq!(s, 200);
+    sync::pull(&st).await.unwrap();
+    assert_eq!(criteria_of(&st, 7).0, vec![9.0, 8.0, 8.0, 7.0, 7.5]);
+}
