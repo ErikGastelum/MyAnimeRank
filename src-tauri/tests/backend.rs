@@ -5430,3 +5430,36 @@ async fn an_open_criteria_conflict_keeps_the_rating_off_every_push() {
     sync::pull(&st).await.unwrap();
     assert_eq!(criteria_of(&st, 7).0, vec![9.0, 8.0, 8.0, 7.0, 7.5]);
 }
+
+#[tokio::test]
+async fn duel_change_that_keeps_the_overall_pushes_criteria_already_on_anilist() {
+    let fake = fake_anilist(|q, _| {
+        if q.contains("MediaList(userId") {
+            on_list_advanced("POINT_10_DECIMAL", "animeList", json!(DEFAULT_CATEGORIES), true, json!({"Story": 7, "Characters": 7, "Visuals": 7, "Audio": 7, "Enjoyment": 7}))
+        } else {
+            save_ok()
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    // AniList already has this title's criteria as advanced scores.
+    let id = rated_locally(&st, 8, scores(7.0));
+    st.db.set_criteria_synced(id, &scores(7.0)).unwrap();
+    // Two moves that cancel out: the overall stays 7.0, the criteria don't.
+    let apply = json!({"changes": [
+        {"media_id": id, "criterion": "story", "from": 7.0, "to": 7.5},
+        {"media_id": id, "criterion": "characters", "from": 7.0, "to": 6.5},
+    ]});
+    let (status, res) = call(&st, "POST", "/duel/apply", Some(apply)).await;
+    assert_eq!(status, 200, "{res}");
+    assert_eq!(res["applied"][0]["pushed"], true);
+    wait_for(|| !fake.calls_containing("SaveMediaListEntry").is_empty()).await;
+    let saves = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0]["advancedScores"], json!([7.5, 6.5, 7.0, 7.0, 7.0]));
+    assert_eq!(saves[0]["score"], json!(7.0));
+    // Both sides agree on the new criteria, so a Pull won't take AniList's old ones back.
+    let synced = st.db.get_criteria_synced(id).unwrap().unwrap();
+    assert_eq!((synced.story, synced.characters), (7.5, 6.5));
+}

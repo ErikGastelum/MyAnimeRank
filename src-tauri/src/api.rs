@@ -567,12 +567,18 @@ async fn duel_apply(State(st): State<Shared>, Body(body): Body<DuelApplyIn>) -> 
             scores.set(&c.criterion, c.to);
         }
         validate_scores(mt, &scores, Some(r))?;
+        // AniList has this title's criteria as advanced scores once they've
+        // been synced (criteria_synced): then a moved criterion is pushed even
+        // when the overall stays, or a later Pull would read AniList's old
+        // values as the only side unchanged and the two would never meet.
+        let criteria_on_anilist = st.db.get_criteria_synced(id)?.is_some();
         let (overall, _) = st.db.upsert_rating(id, &scores)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
-        if overall != r.overall {
+        let push = overall != r.overall || criteria_on_anilist;
+        if push {
             sync::spawn_push_at(&st, id, Priority::Background);
         }
         let rating = st.db.get_media_by_id(id)?.and_then(|m| m.rating);
-        applied.push(json!({"media_id": id, "rating": rating, "pushed": overall != r.overall}));
+        applied.push(json!({"media_id": id, "rating": rating, "pushed": push}));
     }
     ok(json!({"applied": applied, "skipped": skipped}))
 }
