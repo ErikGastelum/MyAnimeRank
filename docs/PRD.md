@@ -880,6 +880,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M10 | Friend Comparison (4.12): `friend` / `friend_entry` / `friend_sync` tables (additive, CREATE TABLE IF NOT EXISTS, plus the additive `friend` migration in §5), /friends endpoints, friends synced from your AniList following (FR-79), the background list queue (FR-80), the comparison view, and friends' scores on the detail view. |
 | M11 | Pick an anime (4.13): /pick/options, /pick, and the picker modal on the Anime tab — live AniList filtering, no schema changes; FR-85's prequel check reads relations live and the library's statuses. |
 | M12 | This or That? re-ranking (4.15): the additive `comparison` table, /duel/round, /duel/answers, /duel/apply, the duel and review screens from the Anime/Manga tabs, and the Insights consistency card. |
+| M13 | Advanced scores and Rate Series (shipped 2026-12-09): criteria push to AniList as advanced scores and pull back (FR-25, FR-28), with the additive `criteria_conflict` / `criteria_synced` tables and /sync/criteria-conflicts; Rate Series walks the whole franchise from GET /media/{id}/series (FR-44, FR-69). |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
