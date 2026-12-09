@@ -1136,7 +1136,8 @@ function finishChain(){
   state.detailReturn=returnView;state.detailReturnTab=r.returnTab;
 }
 // FR-44 skip: leaves no library row (an unseen prequel/sequel shouldn't get a
-// permanent unrated entry) -- just advances past this chain position.
+// permanent unrated entry) -- just advances past this chain position. Also the
+// way past a library title with copied criteria, saving nothing.
 H.chainSkipStep = ()=>{
   const r=state.rating;
   if(r.idx<r.ids.length-1){
@@ -2846,7 +2847,7 @@ function ratingView(){
       <span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t2);font-weight:600;">${r.queue?'Rate unrated':'Rate Series'} &middot; ${r.idx+1} of ${r.ids.length}${!r.queue&&it.format?` &middot; ${esc(enumLabel(it.format))}`:''}</span>
       <div style="flex:1;"></div>
       <div data-act="backSeason" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:${r.idx>0?'pointer':'default'};opacity:${r.idx>0?1:.4};font-size:11.5px;font-weight:700;color:var(--t2);"><svg width="12" height="12" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back a Season</div>
-      ${r.queue?`<div data-act="queueSkip" title="Next title, nothing saved" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:11.5px;font-weight:700;color:var(--t2);">Skip<svg width="12" height="12" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`:''}
+      <div data-act="${r.queue?'queueSkip':'chainSkipStep'}" title="Next title, nothing saved" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:11.5px;font-weight:700;color:var(--t2);">Skip<svg width="12" height="12" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
     </div>`:''}
 
     <div style="display:flex;align-items:center;gap:16px;background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin-bottom:20px;">
