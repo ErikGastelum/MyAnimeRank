@@ -30,7 +30,7 @@ Comparison, M11 Pick an anime).
 | DB | SQLite via rusqlite (bundled), same schema as the Python app |
 | Frontend | single vanilla HTML/JS file, no build step |
 | Login | AniList implicit grant, built-in client ID, no secret |
-| Tests / lint | `cargo test` (179), `cargo clippy --all-targets` (clean) |
+| Tests / lint | `cargo test` (184), `cargo clippy --all-targets` (clean) |
 
 Platforms: Windows (WebView2), macOS (WebKit), Linux (WebKitGTK).
 
@@ -92,7 +92,7 @@ database.
   fixture database and sent the same requests, including writes and error
   cases. Responses and final database state were identical (46/46 in the first
   run, 80 requests in a later review), apart from error-detail wording.
-- **Tests:** 179 Rust tests (178 in `tests/backend.rs`, 1 in `config.rs`);
+- **Tests:** 184 Rust tests (183 in `tests/backend.rs`, 1 in `config.rs`);
   the shared limiter's 13 (FR-86) are listed under its own heading below.
   Pick an anime's 28 run against a fake AniList that pages like the real
   one (5000-entry limit included) and, for the prequel check (FR-85), has
