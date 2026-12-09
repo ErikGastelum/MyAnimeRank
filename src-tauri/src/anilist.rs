@@ -4,7 +4,7 @@
 //! No MAL/Jikan calls anywhere: this is the ONLY module that talks to an
 //! external metadata API.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +12,9 @@ use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::db::{normalize_score, round1, FollowedUser, FriendEntry, FriendList, MediaFields};
+use crate::db::{normalize_score, round1, FollowedUser, FriendEntry, FriendList, MediaFields, Scores};
 use crate::limiter::{Lane, Limiter, Priority, MAX_PAUSE_WAIT};
+use crate::scoring::{self, ListOptions, LIST_OPTIONS_FIELDS};
 
 pub const ANILIST_URL: &str = "https://graphql.anilist.co";
 pub const AUTHORIZE_URL: &str = "https://anilist.co/api/v2/oauth/authorize";
@@ -84,6 +85,10 @@ pub struct ListEntry {
     pub score: Option<f64>,
     pub updated_at: Option<String>,
     pub media: MediaFields,
+    /// FR-23: AniList's advanced scores as this app's criteria, mapped by
+    /// name (scoring::criteria_from_advanced); None when AniList has no
+    /// complete set for this entry.
+    pub criteria: Option<Scores>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +99,9 @@ pub struct EntryState {
     pub repeat_count: i64,
     pub score: Option<f64>,
     pub updated_at: Option<String>,
+    /// `MediaList.advancedScores` as AniList has them (category -> score,
+    /// in the account's format). Read only by the push lookup.
+    pub advanced_scores: Option<BTreeMap<String, f64>>,
 }
 
 /// FR-73: what looking up a friend found.
@@ -110,6 +118,7 @@ pub struct Viewer {
     pub id: i64,
     pub name: String,
     pub score_format: Option<String>,
+    pub options: ListOptions,
 }
 
 impl Default for AniList {
@@ -227,13 +236,15 @@ impl AniList {
     // app that writes to the user's real AniList account.
 
     pub async fn get_viewer(&self, token: &str) -> AlResult<Viewer> {
-        let q = "query { Viewer { id name mediaListOptions { scoreFormat } } }";
-        let data = self.graphql(q, None, Some(token), 15).await?;
+        let q = format!("query {{ Viewer {{ id name {LIST_OPTIONS_FIELDS} }} }}");
+        let data = self.graphql(&q, None, Some(token), 15).await?;
         let v = &data["Viewer"];
+        let options = ListOptions::from_json(&v["mediaListOptions"]);
         Ok(Viewer {
             id: v["id"].as_i64().ok_or_else(|| unexpected("Viewer.id missing"))?,
             name: v["name"].as_str().unwrap_or_default().to_string(),
-            score_format: str_of(&v["mediaListOptions"]["scoreFormat"]),
+            score_format: options.score_format.clone(),
+            options,
         })
     }
 
@@ -244,19 +255,26 @@ impl AniList {
         str_of(&data["UpdateUser"]["mediaListOptions"]["scoreFormat"]).ok_or_else(|| unexpected("scoreFormat missing"))
     }
 
-    /// FR-23. One flat list of entries (AniList's per-status lists flattened).
+    /// FR-23. One flat list of entries (AniList's per-status lists
+    /// flattened). The same request brings the list owner's mediaListOptions
+    /// (score format, advanced-scoring categories), which say how to read
+    /// each entry's advancedScores.
     pub async fn get_media_list_collection(&self, token: &str, user_id: i64, media_type: &str) -> AlResult<Vec<ListEntry>> {
         let q = format!(
             "query ($userId: Int, $type: MediaType) {{ MediaListCollection(userId: $userId, type: $type) {{
-               lists {{ entries {{ id status progress repeat score(format: POINT_10_DECIMAL) updatedAt
+               user {{ {LIST_OPTIONS_FIELDS} }}
+               lists {{ entries {{ id status progress repeat score(format: POINT_10_DECIMAL) advancedScores updatedAt
                  media {{ {MEDIA_FIELDS} }} }} }} }} }}"
         );
         let vars = json!({"userId": user_id, "type": al_type(media_type)});
         let data = self.graphql(&q, Some(vars), Some(token), 20).await?;
+        let options = ListOptions::from_json(&data["MediaListCollection"]["user"]["mediaListOptions"]);
         let mut out = Vec::new();
         for list in arr(&data["MediaListCollection"]["lists"]) {
             for e in arr(&list["entries"]) {
                 let state = list_entry(&e, media_type);
+                let criteria = scoring::parse_advanced_scores(&e["advancedScores"])
+                    .and_then(|raw| scoring::criteria_from_advanced(media_type, &raw, &options));
                 out.push(ListEntry {
                     list_entry_id: state.list_entry_id,
                     status: state.status,
@@ -265,35 +283,57 @@ impl AniList {
                     score: state.score,
                     updated_at: state.updated_at,
                     media: map_media(&e["media"])?,
+                    criteria,
                 });
             }
         }
         Ok(out)
     }
 
-    /// FR-24/FR-28/FR-58: one request for this title's own list entry plus a
-    /// fresh scoreFormat. When the title isn't on the list AniList 404s the
-    /// whole query (Viewer included), so score_format is None then.
-    pub async fn get_list_entry(&self, token: &str, user_id: i64, anilist_id: i64, media_type: &str) -> AlResult<(Option<EntryState>, Option<String>)> {
-        let q = "query ($userId: Int, $mediaId: Int) {
-            Viewer { mediaListOptions { scoreFormat } }
-            MediaList(userId: $userId, mediaId: $mediaId) { id status progress repeat score(format: POINT_10_DECIMAL) updatedAt } }";
-        match self.graphql(q, Some(json!({"userId": user_id, "mediaId": anilist_id})), Some(token), 15).await {
+    /// FR-24/FR-28/FR-58: one request for this title's own list entry (its
+    /// advanced scores included) plus fresh list options: scoreFormat and
+    /// the advanced-scoring categories. When the title isn't on the list
+    /// AniList 404s the whole query (Viewer included), so options are None.
+    pub async fn get_list_entry(&self, token: &str, user_id: i64, anilist_id: i64, media_type: &str) -> AlResult<(Option<EntryState>, Option<ListOptions>)> {
+        let q = format!(
+            "query ($userId: Int, $mediaId: Int) {{
+            Viewer {{ {LIST_OPTIONS_FIELDS} }}
+            MediaList(userId: $userId, mediaId: $mediaId) {{ id status progress repeat score(format: POINT_10_DECIMAL) advancedScores updatedAt }} }}"
+        );
+        match self.graphql(&q, Some(json!({"userId": user_id, "mediaId": anilist_id})), Some(token), 15).await {
             Err(AlError::NotFound(_)) => Ok((None, None)),
             Err(e) => Err(e),
             Ok(data) => {
                 let node = &data["MediaList"];
-                let entry = (!node.is_null()).then(|| list_entry(node, media_type));
-                Ok((entry, str_of(&data["Viewer"]["mediaListOptions"]["scoreFormat"])))
+                let entry = (!node.is_null()).then(|| EntryState {
+                    advanced_scores: scoring::parse_advanced_scores(&node["advancedScores"]),
+                    ..list_entry(node, media_type)
+                });
+                let options = &data["Viewer"]["mediaListOptions"];
+                Ok((entry, (!options.is_null()).then(|| ListOptions::from_json(options))))
             }
         }
     }
 
-    /// FR-24/FR-25. `score` is omitted entirely when there's no rating yet:
-    /// AniList rejects an explicit `score: null` but accepts the key absent.
-    pub async fn push_list_entry(&self, token: &str, anilist_id: i64, local_status: &str, progress: i64, repeat_count: i64, overall: Option<f64>) -> AlResult<i64> {
-        let q = "mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $repeat: Int, $score: Float) {
-            SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, repeat: $repeat, score: $score) {
+    /// FR-24/FR-25. `score` is already in the account's scoreFormat
+    /// (scoring::to_anilist_score), and `advanced_scores` in its category
+    /// order (scoring::advanced_scores). Each is omitted entirely when
+    /// there's nothing to send: AniList rejects an explicit `score: null`
+    /// but accepts the key absent, and an absent `advancedScores` leaves
+    /// AniList's as they are.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn push_list_entry(
+        &self,
+        token: &str,
+        anilist_id: i64,
+        local_status: &str,
+        progress: i64,
+        repeat_count: i64,
+        score: Option<f64>,
+        advanced_scores: Option<&[f64]>,
+    ) -> AlResult<i64> {
+        let q = "mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $repeat: Int, $score: Float, $advancedScores: [Float]) {
+            SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, repeat: $repeat, score: $score, advancedScores: $advancedScores) {
               id status progress updatedAt } }";
         let mut vars = json!({
             "mediaId": anilist_id,
@@ -301,8 +341,11 @@ impl AniList {
             "progress": progress,
             "repeat": repeat_count,
         });
-        if let Some(score) = overall {
+        if let Some(score) = score {
             vars["score"] = json!(score);
+        }
+        if let Some(advanced) = advanced_scores {
+            vars["advancedScores"] = json!(advanced);
         }
         let data = self.graphql(q, Some(vars), Some(token), 15).await?;
         data["SaveMediaListEntry"]["id"].as_i64().ok_or_else(|| unexpected("SaveMediaListEntry.id missing"))
@@ -731,7 +774,7 @@ impl AniList {
     /// FR-49/FR-55: by anilist_id only, never re-derived by title.
     pub async fn get_community(&self, anilist_id: i64) -> AlResult<Option<Value>> {
         let q = "query ($id: Int) { Media(id: $id) {
-            relations { edges { relationType node { id title { romaji english native } coverImage { large } type startDate { year } } } }
+            relations { edges { relationType node { id title { romaji english native } coverImage { large } type format startDate { year month day } } } }
             characters(sort: ROLE, perPage: 10) { edges { role node { id name { full } image { large } } } }
             recommendations(sort: RATING_DESC, perPage: 6) { nodes { rating mediaRecommendation { id title { romaji english native } coverImage { large } } } }
             popularity favourites trending rankings { rank type allTime } } }";
@@ -750,7 +793,10 @@ impl AniList {
                     "title": pick_title(&n["title"]),
                     "title_english": str_of(&n["title"]["english"]),
                     "cover_url": str_of(&n["coverImage"]["large"]),
+                    "format": str_of(&n["format"]),
                     "year": n["startDate"]["year"].as_i64(),
+                    "month": n["startDate"]["month"].as_i64(),
+                    "day": n["startDate"]["day"].as_i64(),
                     "media_type": str_of(&n["type"]).map(|t| t.to_lowercase()).filter(|t| !t.is_empty()),
                 })
             })
@@ -797,6 +843,49 @@ impl AniList {
             "rank_rated": rank("RATED"),
             "rank_popular": rank("POPULAR"),
         })))
+    }
+
+    // --------------------------------------------------------------- series ----
+
+    /// FR-44/FR-69: the franchise of `anilist_id`, walked over PREQUEL and
+    /// SEQUEL edges both ways, following every candidate, so it comes out the
+    /// same from every entry in it. Each lookup brings the related entries in
+    /// full with their own relations (notes #29), so one request settles
+    /// several entries. A failed request ends the walk with `error` set and
+    /// what was reached so far; a related id AniList can't find is a dead end.
+    pub async fn get_series(&self, anilist_id: i64, media_type: &str) -> Series {
+        let q = format!(
+            "query ($id: Int) {{ Media(id: $id) {{ {SERIES_FIELDS}
+               relations {{ edges {{ relationType node {{ {SERIES_FIELDS}
+                 relations {{ edges {{ relationType node {{ id type }} }} }} }} }} }} }} }}"
+        );
+        let mut walk = SeriesWalk { media_type, ..Default::default() };
+        walk.queue.push(anilist_id);
+        let mut error = None;
+        while let Some(id) = walk.queue.pop() {
+            if walk.settled.contains(&id) {
+                continue;
+            }
+            match self.graphql(&q, Some(json!({"id": id})), None, 15).await {
+                Ok(data) if !data["Media"].is_null() => walk.absorb(&data["Media"]),
+                Ok(_) | Err(AlError::NotFound(_)) => {
+                    walk.settled.insert(id);
+                }
+                Err(e) => {
+                    log::warn!("series lookup for anilist_id={id} failed: {e}");
+                    error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if error.is_none() && !walk.entries.contains_key(&anilist_id) {
+            error = Some(format!("AniList has no entry {anilist_id}"));
+        }
+        let SeriesWalk { entries, side, .. } = walk;
+        let side_anilist_ids = side.into_iter().filter(|id| !entries.contains_key(id)).collect();
+        let mut entries: Vec<Value> = entries.into_values().collect();
+        entries.sort_by_key(series_order);
+        Series { entries, side_anilist_ids, error }
     }
 
     // -------------------------------------------------------------- profile ----
@@ -1038,6 +1127,85 @@ impl AniList {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- series ----
+
+/// GET /media/{id}/series, before the library's part of each entry.
+pub struct Series {
+    /// In FR-44's order.
+    pub entries: Vec<Value>,
+    /// FR-69: one side edge from any entry, entries themselves left out.
+    pub side_anilist_ids: Vec<i64>,
+    /// Set when a request failed, so `entries` may be short.
+    pub error: Option<String>,
+}
+
+const SERIES_FIELDS: &str = "id type format title { romaji english native } coverImage { large } startDate { year month day }";
+
+/// FR-69: the edges that put a title beside a franchise, not in its chain.
+const SERIES_SIDE_RELATIONS: [&str; 5] = ["PARENT", "SIDE_STORY", "ALTERNATIVE", "SPIN_OFF", "SUMMARY"];
+
+#[derive(Default)]
+struct SeriesWalk<'a> {
+    media_type: &'a str,
+    entries: BTreeMap<i64, Value>,
+    side: BTreeSet<i64>,
+    /// Entries whose relations have been read.
+    settled: HashSet<i64>,
+    queue: Vec<i64>,
+}
+
+impl SeriesWalk<'_> {
+    /// Takes in a looked-up entry, then any related entry that came along
+    /// with its own relations. Only the other ones wait in the queue.
+    fn absorb(&mut self, node: &Value) {
+        let Some(id) = node["id"].as_i64() else { return };
+        if !self.settled.insert(id) {
+            return;
+        }
+        self.entries.insert(id, series_entry(node));
+        for edge in arr(&node["relations"]["edges"]) {
+            let related = &edge["node"];
+            let Some(related_id) = related["id"].as_i64() else { continue };
+            if !related["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(self.media_type)) {
+                continue;
+            }
+            let relation = edge["relationType"].as_str().unwrap_or_default();
+            if SERIES_SIDE_RELATIONS.contains(&relation) {
+                self.side.insert(related_id);
+            } else if relation == "PREQUEL" || relation == "SEQUEL" {
+                self.queue.push(related_id);
+                if related["relations"]["edges"].is_array() {
+                    self.absorb(related);
+                }
+            }
+        }
+    }
+}
+
+fn series_entry(node: &Value) -> Value {
+    let date = &node["startDate"];
+    json!({
+        "anilist_id": node["id"].as_i64(),
+        "media_type": str_of(&node["type"]).map(|t| t.to_lowercase()),
+        "title": pick_title(&node["title"]),
+        "title_english": str_of(&node["title"]["english"]),
+        "cover_url": str_of(&node["coverImage"]["large"]),
+        "format": str_of(&node["format"]),
+        "start_date": {"year": date["year"].as_i64(), "month": date["month"].as_i64(), "day": date["day"].as_i64()},
+    })
+}
+
+/// FR-44: by start date, a missing part after the known ones and undated
+/// entries last, then by id.
+fn series_order(entry: &Value) -> (i64, i64, i64, i64) {
+    let date = &entry["start_date"];
+    let year = date["year"].as_i64();
+    let month = year.and(date["month"].as_i64());
+    let day = month.and(date["day"].as_i64());
+    let last = |part: Option<i64>| part.unwrap_or(i64::MAX);
+    (last(year), last(month), last(day), last(entry["anilist_id"].as_i64()))
 }
 
 // --------------------------------------------------------- pick an anime ----
@@ -1497,6 +1665,7 @@ fn list_entry(e: &Value, media_type: &str) -> EntryState {
         repeat_count: e["repeat"].as_i64().unwrap_or(0),
         score: e["score"].as_f64(),
         updated_at: e["updatedAt"].as_i64().filter(|t| *t != 0).map(iso_from_unix),
+        advanced_scores: None,
     }
 }
 

@@ -10,8 +10,9 @@ use tokio::sync::watch;
 use serde_json::{json, Value};
 
 use crate::anilist::{AlError, AniList, FriendLookup, ListEntry};
-use crate::db::{detect_conflict, now_iso, Media, SyncOutcome};
+use crate::db::{detect_conflict, now_iso, Media, Scores, SyncOutcome};
 use crate::limiter::{Lane, Priority};
+use crate::scoring::{self, ListOptions};
 use crate::Shared;
 
 const PUSH_RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -87,12 +88,20 @@ enum Pulled {
 
 /// FR-23. One-sided changes apply automatically; both-sides-changed entries
 /// come back as conflicts and are NOT auto-resolved. At normal priority (FR-86).
+///
+/// Criteria come from AniList's advanced scores (see `criteria_step`). A
+/// title whose real local criteria differ from AniList's, where it can't be
+/// told which side changed them, is changed on neither side and listed in
+/// `criteria_conflicts` for the user to settle (`resolve_criteria`). Every
+/// rating saved before advanced scores were read is in that position the
+/// first time it's compared.
 pub async fn pull(st: &Shared) -> SyncResult<Value> {
     let auth = auth(st)?;
     let (mut imported, mut updated) = (0, 0);
     let mut conflicts = Vec::new();
     let now = now_iso();
     let anilist = st.anilist.at(Priority::Normal);
+    let ctx = PullContext { now: &now, format: auth.score_format.as_deref() };
 
     for media_type in ["anime", "manga"] {
         let entries = anilist
@@ -102,7 +111,7 @@ pub async fn pull(st: &Shared) -> SyncResult<Value> {
             // One entry failing (say, a write that fails for a moment) must
             // not stop the rest. It's left untouched locally, so the next
             // pull tries it again.
-            match pull_entry(st, &entry, &now) {
+            match pull_entry(st, &entry, &ctx) {
                 Ok(Pulled::Imported) => imported += 1,
                 Ok(Pulled::Updated) => updated += 1,
                 Ok(Pulled::Conflict(c)) => conflicts.push(c),
@@ -111,14 +120,81 @@ pub async fn pull(st: &Shared) -> SyncResult<Value> {
             }
         }
     }
-    Ok(json!({"imported": imported, "updated": updated, "conflicts": conflicts}))
+    Ok(json!({
+        "imported": imported,
+        "updated": updated,
+        "conflicts": conflicts,
+        "criteria_conflicts": st.db.get_criteria_conflicts()?,
+    }))
 }
 
-fn pull_entry(st: &Shared, entry: &ListEntry, now: &str) -> SyncResult<Pulled> {
+struct PullContext<'a> {
+    now: &'a str,
+    format: Option<&'a str>,
+}
+
+/// What a pull does with AniList's criteria (advanced scores) for a title
+/// already in the library.
+#[derive(Debug, PartialEq)]
+enum CriteriaStep {
+    /// They become the title's real criteria.
+    Take(Scores),
+    /// Real local criteria differ and it can't be told which side changed
+    /// them: neither side changes, and the user is asked.
+    Ask(Scores),
+    /// Both sides already agree: remembered as the agreed criteria.
+    Agree(Scores),
+    /// Only this app changed them; its next push sends them.
+    Leave,
+}
+
+/// Decides by the criteria both sides last agreed on (`synced`), never by
+/// the entry's updatedAt, which moves for any change. A real local rating
+/// is only replaced when it is still what was agreed and AniList's differ;
+/// with nothing agreed yet (any rating from before advanced scores were
+/// read), or both sides changed, or a question already open (`asking`),
+/// the user is asked.
+fn criteria_step(local: &Media, remote: Option<&Scores>, synced: Option<&Scores>, asking: bool) -> CriteriaStep {
+    let Some(remote) = remote.copied() else { return CriteriaStep::Leave };
+    // Copied values (or no rating) carry nothing AniList's real ones don't.
+    let Some(real) = local.rating.as_ref().filter(|r| r.source == "app") else {
+        return CriteriaStep::Take(remote);
+    };
+    let mt = &local.fields.media_type;
+    let same = |a: &Scores, b: &Scores| scoring::same_criteria(mt, a, b);
+    let mine = real.scores();
+    if same(&mine, &remote) {
+        return CriteriaStep::Agree(remote);
+    }
+    match synced {
+        _ if asking => CriteriaStep::Ask(remote),
+        // AniList's are still the agreed ones: only this app changed.
+        Some(base) if same(&remote, base) => CriteriaStep::Leave,
+        // This app's are still the agreed ones: only AniList changed.
+        Some(base) if same(&mine, base) => CriteriaStep::Take(remote),
+        // Both changed, or never compared.
+        _ => CriteriaStep::Ask(remote),
+    }
+}
+
+/// FR-23 with FR-25's conversion: when AniList's score is just what pushing
+/// the local overall in `format` left there (7.9 pushed as POINT_10 reads
+/// back 8.0), the local decimal stays.
+fn remote_score(local: &Media, remote: Option<f64>, format: Option<&str>) -> Option<f64> {
+    match (local.rating.as_ref(), remote) {
+        (Some(r), Some(s)) if scoring::same_on_anilist(r.overall, s, format) => Some(r.overall),
+        _ => remote,
+    }
+}
+
+fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<Pulled> {
+    let (now, format) = (ctx.now, ctx.format);
     let Some(local) = st.db.get_media_by_anilist_id(entry.media.anilist_id)? else {
         // New AniList entry with no local row: import directly. Its
         // status/progress/score land exactly as AniList has them, with
-        // updated_at == last_synced_at, so the row starts in sync.
+        // updated_at == last_synced_at, so the row starts in sync. Its
+        // advanced scores, when complete, are its real criteria; otherwise
+        // the criteria are copied from the overall.
         st.db.import_remote_entry(
             &entry.media,
             entry.list_entry_id,
@@ -126,6 +202,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, now: &str) -> SyncResult<Pulled> {
             entry.progress,
             entry.repeat_count,
             entry.score,
+            entry.criteria.as_ref(),
             now,
         )?;
         return Ok(Pulled::Imported);
@@ -140,23 +217,72 @@ fn pull_entry(st: &Shared, entry: &ListEntry, now: &str) -> SyncResult<Pulled> {
         st.db.set_media_popularity(local.id, popularity)?;
     }
 
-    Ok(match detect_conflict(local.updated_at.as_deref(), entry.updated_at.as_deref(), local.last_synced_at.as_deref()) {
-        SyncOutcome::Conflict => {
-            // FR-58: same flag push_now_guarded() sets.
-            st.db.set_pending_conflict(local.id, true)?;
-            Pulled::Conflict(conflict_entry(&local, Some((&entry.status, entry.progress, entry.updated_at.as_deref()))))
-        }
+    let outcome = detect_conflict(local.updated_at.as_deref(), entry.updated_at.as_deref(), local.last_synced_at.as_deref());
+    let asking = st.db.get_criteria_conflict(local.id)?.is_some();
+    let synced = st.db.get_criteria_synced(local.id)?;
+    let step = criteria_step(&local, entry.criteria.as_ref(), synced.as_ref(), asking);
+    match &step {
+        CriteriaStep::Ask(remote) => st.db.save_criteria_conflict(local.id, remote)?,
+        CriteriaStep::Agree(remote) => st.db.set_criteria_synced(local.id, remote)?,
+        _ => {}
+    }
+    Ok(match outcome {
         SyncOutcome::Remote => {
-            st.db.apply_remote_entry(local.id, &entry.status, entry.progress, entry.repeat_count, entry.score, now)?;
+            let (score, criteria) = match &step {
+                CriteriaStep::Take(c) => (entry.score, Some(c)),
+                // Neither rating side changes while the user is asked.
+                CriteriaStep::Ask(_) => (None, None),
+                // This app's criteria are the newer ones: its overall stays too.
+                CriteriaStep::Leave if entry.criteria.is_some() => (None, None),
+                CriteriaStep::Leave | CriteriaStep::Agree(_) => (remote_score(&local, entry.score, format), None),
+            };
+            st.db.apply_remote_entry(local.id, &entry.status, entry.progress, entry.repeat_count, score, criteria, now)?;
             Pulled::Updated
         }
-        // Local wins but is pushed separately (FR-24); just mark seen.
-        SyncOutcome::Local => {
-            st.db.set_last_synced(local.id, now)?;
-            Pulled::Unchanged
+        other => {
+            // Taking AniList's criteria isn't a local edit, so nothing is
+            // pushed for it.
+            let took = match &step {
+                CriteriaStep::Take(c) => {
+                    st.db.set_criteria_from_anilist(local.id, c)?;
+                    true
+                }
+                _ => false,
+            };
+            match other {
+                SyncOutcome::Conflict => {
+                    // FR-58: same flag push_now_guarded() sets.
+                    st.db.set_pending_conflict(local.id, true)?;
+                    Pulled::Conflict(conflict_entry(&local, Some((&entry.status, entry.progress, entry.updated_at.as_deref()))))
+                }
+                // Local wins but is pushed separately (FR-24); just mark seen.
+                SyncOutcome::Local => {
+                    st.db.set_last_synced(local.id, now)?;
+                    if took { Pulled::Updated } else { Pulled::Unchanged }
+                }
+                _ if took => Pulled::Updated,
+                _ => Pulled::Unchanged,
+            }
         }
-        SyncOutcome::None => Pulled::Unchanged,
     })
+}
+
+/// Settles one criteria conflict the backfill found. "anilist": AniList's
+/// criteria replace the local ones (nothing is pushed). "local": the local
+/// criteria stay and are pushed to AniList as advanced scores right away
+/// (an explicit choice, so without push_now_guarded's conflict check).
+pub async fn resolve_criteria(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Value> {
+    let anilist = st
+        .db
+        .get_criteria_conflict(media_id)?
+        .ok_or_else(|| SyncError::NotFound("no criteria conflict for this title".into()))?;
+    if winner == "anilist" {
+        st.db.set_criteria_from_anilist(media_id, &anilist)?;
+        return Ok(json!({"pushed": false}));
+    }
+    st.db.keep_local_criteria(media_id)?;
+    push_now(st, media_id, None, Priority::Interactive).await?;
+    Ok(json!({"pushed": true}))
 }
 
 async fn find_remote(st: &Shared, auth: &crate::db::Auth, local: &Media) -> SyncResult<Option<ListEntry>> {
@@ -176,7 +302,9 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
         let remote = find_remote(st, &auth, &local)
             .await?
             .ok_or_else(|| SyncError::NotFound("remote entry not found".into()))?;
-        st.db.apply_remote_entry(media_id, &remote.status, remote.progress, remote.repeat_count, remote.score, &now)?;
+        let score = remote_score(&local, remote.score, auth.score_format.as_deref());
+        // The user chose AniList's side, its criteria included.
+        st.db.apply_remote_entry(media_id, &remote.status, remote.progress, remote.repeat_count, score, remote.criteria.as_ref(), &now)?;
         st.db.set_pending_conflict(media_id, false)?;
         return Ok(json!({"status": remote.status, "progress": remote.progress}));
     }
@@ -197,14 +325,36 @@ fn queue(st: &Shared) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<i6
     st.push_queue.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What a push needs to know about the account and the entry on AniList,
+/// fetched fresh for every push (FR-28).
+#[derive(Debug, Clone, Default)]
+pub struct PushLookup {
+    /// scoreFormat and the advanced-scoring categories.
+    pub options: ListOptions,
+    /// The entry's advanced scores as AniList has them now, if it's on the list.
+    pub remote_advanced: Option<std::collections::BTreeMap<String, f64>>,
+}
+
+async fn lookup(anilist: &AniList, auth: &crate::db::Auth, local: &Media) -> SyncResult<PushLookup> {
+    let (remote, options) = anilist
+        .get_list_entry(&auth.access_token, auth.anilist_user_id, local.fields.anilist_id, &local.fields.media_type)
+        .await?;
+    let options = match options {
+        Some(o) => o,
+        // AniList nulls Viewer when the title isn't on the list.
+        None => anilist.get_viewer(&auth.access_token).await?.options,
+    };
+    Ok(PushLookup { options, remote_advanced: remote.and_then(|r| r.advanced_scores) })
+}
+
 /// FR-24/FR-25/FR-28. Transient network failures are queued for retry
 /// (FR-26); permanent errors are not, since retrying them never succeeds.
-/// `score_format` is one the caller already fetched fresh for this push;
-/// when None it is fetched here. Either way it's re-checked every push.
-pub async fn push_now(st: &Shared, media_id: i64, score_format: Option<String>, priority: Priority) -> SyncResult<Value> {
+/// `lookup` is one the caller already fetched fresh for this push; when
+/// None it is fetched here. Either way the format is re-checked every push.
+pub async fn push_now(st: &Shared, media_id: i64, lookup: Option<PushLookup>, priority: Priority) -> SyncResult<Value> {
     let auth = auth(st)?;
     let local = local(st, media_id)?;
-    match push_inner(st, &st.anilist.at(priority), &auth, &local, score_format).await {
+    match push_inner(st, &st.anilist.at(priority), &auth, &local, lookup).await {
         Err(SyncError::AniList(e)) if e.is_network() => {
             log::warn!("push failed for media_id={media_id} (network), queued for retry");
             queue(st).insert(media_id);
@@ -214,23 +364,45 @@ pub async fn push_now(st: &Shared, media_id: i64, score_format: Option<String>, 
     }
 }
 
-async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, local: &Media, score_format: Option<String>) -> SyncResult<Value> {
-    let score_format = match score_format {
-        Some(f) => Some(f),
-        None => anilist.get_viewer(&auth.access_token).await?.score_format,
+async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, local: &Media, lookup: Option<PushLookup>) -> SyncResult<Value> {
+    let lookup = match lookup {
+        Some(l) => l,
+        None => self::lookup(anilist, auth, local).await?,
     };
-    if auth.score_format != score_format {
-        st.db.update_score_format(score_format.as_deref())?;
+    let score_format = lookup.options.score_format.as_deref();
+    if auth.score_format.as_deref() != score_format {
+        st.db.update_score_format(score_format)?;
     }
-    if score_format.as_deref() != Some("POINT_10_DECIMAL") {
+    // FR-28: only formats with an explicit conversion are written to.
+    let Some(format) = score_format.filter(|f| scoring::can_push_in(Some(f))) else {
         return Ok(json!({"synced_at": null, "score_format_drift": true}));
-    }
-    let overall = local.rating.as_ref().map(|r| r.overall);
+    };
+    // While a criteria conflict is open, neither side's rating is settled:
+    // pushing the local overall or criteria would overwrite AniList's, and
+    // "Use AniList's" would then take back this app's own values. Status,
+    // progress and repeats still push; the rating waits for the user.
+    let rating = if st.db.get_criteria_conflict(local.id)?.is_some() { None } else { local.rating.as_ref() };
+    // The local overall keeps its decimal; only the pushed copy is converted.
+    let score = rating.and_then(|r| scoring::to_anilist_score(r.overall, format));
+    let advanced = rating
+        .and_then(|r| scoring::advanced_scores(&local.fields.media_type, r, &lookup.options, lookup.remote_advanced.as_ref()));
     let entry_id = anilist
-        .push_list_entry(&auth.access_token, local.fields.anilist_id, &local.status, local.progress, local.repeat_count, overall)
+        .push_list_entry(
+            &auth.access_token,
+            local.fields.anilist_id,
+            &local.status,
+            local.progress,
+            local.repeat_count,
+            score,
+            advanced.as_deref(),
+        )
         .await?;
     let now = now_iso();
     st.db.set_last_synced(local.id, &now)?;
+    // AniList now has exactly these criteria.
+    if let (Some(_), Some(r)) = (&advanced, rating) {
+        st.db.set_criteria_synced(local.id, &r.scores())?;
+    }
     // A brand-new local-only entry gets its list entry id from its first push.
     if local.anilist_list_entry_id.is_none() {
         st.db.set_anilist_list_entry_id(local.id, entry_id)?;
@@ -258,7 +430,7 @@ pub async fn delete_remote_entry(st: &Shared, media_id: i64) -> SyncResult<()> {
 pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) -> SyncResult<Value> {
     let auth = auth(st)?;
     let local = local(st, media_id)?;
-    let (remote, score_format) = match st
+    let (remote, options) = match st
         .anilist
         .at(priority)
         .get_list_entry(&auth.access_token, auth.anilist_user_id, local.fields.anilist_id, &local.fields.media_type)
@@ -273,7 +445,14 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
         Err(e) => return Err(e.into()),
     };
     let Some(remote) = remote else {
-        return push_now(st, media_id, None, priority).await;
+        // Not on the list: AniList nulled Viewer too, so fetch it alone.
+        let options = st.anilist.at(priority).get_viewer(&auth.access_token).await.map_err(|e| {
+            if e.is_network() {
+                queue(st).insert(media_id);
+            }
+            SyncError::from(e)
+        })?;
+        return push_now(st, media_id, Some(PushLookup { options: options.options, remote_advanced: None }), priority).await;
     };
     if detect_conflict(local.updated_at.as_deref(), remote.updated_at.as_deref(), local.last_synced_at.as_deref())
         == SyncOutcome::Conflict
@@ -284,7 +463,8 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
         log::warn!("automatic push skipped for media_id={media_id}: conflict with remote change");
         return Ok(json!({"synced_at": null, "score_format_drift": false, "conflict": true}));
     }
-    push_now(st, media_id, score_format, priority).await
+    let lookup = PushLookup { options: options.unwrap_or_default(), remote_advanced: remote.advanced_scores };
+    push_now(st, media_id, Some(lookup), priority).await
 }
 
 /// Background push for a local edit: never awaited by the request, so a slow
