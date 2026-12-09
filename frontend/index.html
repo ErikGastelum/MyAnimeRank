@@ -3259,6 +3259,9 @@ H.duelApply=async()=>{
 };
 document.addEventListener('keydown',(e)=>{
   const d=state.duel;
+  // Alt+Left/Right is the webview's Back/Forward (WebView2 on Windows): never
+  // let it through on this screen, in any phase, or a "way" pick navigates.
+  if(state.view==='duel'&&e.altKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight'))e.preventDefault();
   if(state.view!=='duel'||!d||d.phase!=='pick'||e.isComposing||e.ctrlKey||e.metaKey)return;
   if(e.target&&/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
   // FR-95: an arrow alone is "slightly", Shift+arrow "clearly", Alt+arrow "way".
