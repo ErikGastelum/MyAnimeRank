@@ -351,7 +351,7 @@ fn apply_remote_entry_seeds_snapped_criteria_but_keeps_exact_overall() {
         for (score, snapped) in [(7.3, 7.5), (7.2, 7.0), (7.25, 7.5), (7.75, 8.0), (9.9, 10.0), (0.2, 1.0)] {
             anilist_id += 1;
             let id = db.insert_or_update_media(&fields(anilist_id, media_type), None).unwrap();
-            db.apply_remote_entry(id, "completed", 12, 0, Some(score), "2026-01-01T00:00:00+00:00").unwrap();
+            db.apply_remote_entry(id, "completed", 12, 0, Some(score), None, "2026-01-01T00:00:00+00:00").unwrap();
             let r = db.get_media_by_id(id).unwrap().unwrap().rating.unwrap();
             let audio = if media_type == "anime" { snapped } else { 0.0 };
             assert_eq!(
@@ -371,7 +371,7 @@ fn apply_remote_entry_overwrites_overall_but_keeps_the_criteria() {
     let id = db.insert_or_update_media(&fields(1, "anime"), Some("watching")).unwrap();
     db.upsert_rating(id, &Scores { story: 6.0, characters: 7.0, animation: 8.0, audio: 9.0, enjoyment: 10.0 }).unwrap();
     let ts = "2026-01-01T00:20:00+00:00";
-    db.apply_remote_entry(id, "completed", 12, 1, Some(9.5), ts).unwrap();
+    db.apply_remote_entry(id, "completed", 12, 1, Some(9.5), None, ts).unwrap();
     let m = db.get_media_by_id(id).unwrap().unwrap();
     assert_eq!((m.status.as_str(), m.progress, m.repeat_count), ("completed", 12, 1));
     assert_eq!((m.updated_at.as_deref(), m.last_synced_at.as_deref()), (Some(ts), Some(ts)));
@@ -388,8 +388,8 @@ fn apply_remote_entry_ignores_an_empty_score() {
         let unrated = db.insert_or_update_media(&fields(10 + n as i64, "anime"), None).unwrap();
         let rated = db.insert_or_update_media(&fields(20 + n as i64, "anime"), None).unwrap();
         db.upsert_rating(rated, &scores(6.5)).unwrap();
-        db.apply_remote_entry(unrated, "watching", 4, 0, score, "2026-01-01T00:00:00+00:00").unwrap();
-        db.apply_remote_entry(rated, "watching", 4, 0, score, "2026-01-01T00:00:00+00:00").unwrap();
+        db.apply_remote_entry(unrated, "watching", 4, 0, score, None, "2026-01-01T00:00:00+00:00").unwrap();
+        db.apply_remote_entry(rated, "watching", 4, 0, score, None, "2026-01-01T00:00:00+00:00").unwrap();
         assert!(db.get_media_by_id(unrated).unwrap().unwrap().rating.is_none(), "{score:?}");
         assert_eq!(db.get_media_by_id(rated).unwrap().unwrap().rating.unwrap().overall, 6.5, "{score:?}");
     }
@@ -789,15 +789,22 @@ async fn http_429_without_a_usable_retry_after_waits_the_default_then_retries() 
 async fn get_list_entry_returns_the_entry_and_score_format_in_one_request() {
     let fake = fake_anilist(|_, _| {
         (200, json!({"data": {
-            "Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}},
-            "MediaList": {"id": 77, "status": "REPEATING", "progress": 4, "repeat": 1, "score": 8.5, "updatedAt": 1_767_225_600},
+            "Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL",
+                "animeList": {"advancedScoring": ["Story", "Visuals"], "advancedScoringEnabled": true},
+                "mangaList": {"advancedScoring": ["Story", "Art"], "advancedScoringEnabled": false}}},
+            "MediaList": {"id": 77, "status": "REPEATING", "progress": 4, "repeat": 1, "score": 8.5,
+                "advancedScores": {"Story": 9, "Art": 7.5}, "updatedAt": 1_767_225_600},
         }}), None)
     })
     .await;
-    let (entry, score_format) = AniList::with_url(&fake.url).get_list_entry("token", 1, 42, "manga").await.unwrap();
+    let (entry, options) = AniList::with_url(&fake.url).get_list_entry("token", 1, 42, "manga").await.unwrap();
     assert_eq!(fake.calls().iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(), vec![json!({"userId": 1, "mediaId": 42})]);
+    assert!(fake.calls()[0].0.contains("advancedScores"));
     assert_eq!(fake.auths(), vec![Some("Bearer token".to_string())]);
-    assert_eq!(score_format.as_deref(), Some("POINT_10_DECIMAL"));
+    let options = options.unwrap();
+    assert_eq!(options.score_format.as_deref(), Some("POINT_10_DECIMAL"));
+    assert_eq!((options.anime.enabled, options.anime.categories.clone()), (true, vec!["Story".to_string(), "Visuals".to_string()]));
+    assert_eq!((options.manga.enabled, options.manga.categories.clone()), (false, vec!["Story".to_string(), "Art".to_string()]));
     let expected = EntryState {
         list_entry_id: 77,
         status: "rereading".into(),
@@ -805,6 +812,7 @@ async fn get_list_entry_returns_the_entry_and_score_format_in_one_request() {
         repeat_count: 1,
         score: Some(8.5),
         updated_at: Some("2026-01-01T00:00:00+00:00".into()),
+        advanced_scores: Some([("Art".to_string(), 7.5), ("Story".to_string(), 9.0)].into()),
     };
     assert_eq!(entry, Some(expected));
 
@@ -851,7 +859,7 @@ async fn pull_imports_both_media_types_and_seeds_ratings_from_anilist_scores() {
     login(&st);
 
     // New entries import without prompting.
-    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 3, "updated": 0, "conflicts": []}));
+    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 3, "updated": 0, "conflicts": [], "criteria_conflicts": []}));
     let anime = st.db.get_media_by_anilist_id(1).unwrap().unwrap();
     let manga = st.db.get_media_by_anilist_id(2).unwrap().unwrap();
     assert_eq!((anime.fields.media_type.as_str(), anime.status.as_str(), anime.anilist_list_entry_id), ("anime", "watching", Some(1001)));
@@ -890,7 +898,7 @@ async fn a_pull_that_only_changes_the_overall_keeps_the_ratings_source() {
 
     // Both scores change on AniList later; Pull overwrites the overall only.
     *remote.lock().unwrap() = (1_900_000_000, 6.0, 7.0);
-    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 0, "updated": 2, "conflicts": []}));
+    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 0, "updated": 2, "conflicts": [], "criteria_conflicts": []}));
     let (one, two) = (rating(1), rating(2));
     assert_eq!((one.overall, one.source.as_str(), one.story, one.enjoyment), (6.0, "anilist", 8.5, 8.5));
     assert_eq!((two.overall, two.source.as_str(), two.story, two.animation, two.enjoyment), (7.0, "app", 9.0, Some(7.0), 9.5));
@@ -930,7 +938,7 @@ async fn pull_leaves_local_only_rows_alone() {
     let id = st.db.insert_or_update_media(&fields(1, "anime"), Some("watching")).unwrap();
     st.db.update_progress(id, 3).unwrap();
     let before = st.db.get_media_by_id(id).unwrap().unwrap();
-    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 0, "updated": 0, "conflicts": []}));
+    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 0, "updated": 0, "conflicts": [], "criteria_conflicts": []}));
     assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap(), before);
 }
 
@@ -1131,9 +1139,9 @@ async fn guarded_push_refuses_on_conflict_and_never_writes_to_anilist() {
 
 #[tokio::test]
 async fn guarded_push_rechecks_score_format_from_the_entry_lookup() {
-    // FR-28: a format changed on the AniList website is caught before any
-    // score is written.
-    let fake = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_100", 1_700_000_000) } else { save_ok() }).await;
+    // FR-28: a format changed on the AniList website to one with no
+    // explicit conversion is caught before any score is written.
+    let fake = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_5", 1_700_000_000) } else { save_ok() }).await;
     let st = state_with(&fake);
     login(&st);
     let id = synced_then_edited(&st, 9);
@@ -1141,14 +1149,16 @@ async fn guarded_push_rechecks_score_format_from_the_entry_lookup() {
     let out = sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
     assert_eq!(out, json!({"synced_at": null, "score_format_drift": true}));
     assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
-    assert_eq!(st.db.get_auth().unwrap().unwrap().score_format.as_deref(), Some("POINT_100"));
+    assert_eq!(st.db.get_auth().unwrap().unwrap().score_format.as_deref(), Some("POINT_5"));
 }
 
 #[tokio::test]
-async fn push_skips_and_reports_drift_when_score_format_is_not_decimal() {
+async fn push_skips_and_reports_drift_when_score_format_has_no_conversion() {
     let fake = fake_anilist(|q, _| {
-        if q.contains("Viewer") {
-            (200, json!({"data": {"Viewer": {"id": 1, "name": "t", "mediaListOptions": {"scoreFormat": "POINT_100"}}}}), None)
+        if q.contains("MediaList(userId") {
+            (404, json!({"data": {"Viewer": null, "MediaList": null}, "errors": [{"message": "Not Found.", "status": 404}]}), None)
+        } else if q.contains("Viewer") {
+            (200, json!({"data": {"Viewer": {"id": 1, "name": "t", "mediaListOptions": {"scoreFormat": "POINT_3"}}}}), None)
         } else {
             save_ok()
         }
@@ -1160,7 +1170,172 @@ async fn push_skips_and_reports_drift_when_score_format_is_not_decimal() {
     let (s, b) = call(&st, "POST", &format!("/sync/push/{id}"), None).await;
     assert_eq!((s, b), (200, json!({"synced_at": null, "score_format_drift": true})));
     assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
-    assert_eq!(st.db.get_auth().unwrap().unwrap().score_format.as_deref(), Some("POINT_100"));
+    assert_eq!(st.db.get_auth().unwrap().unwrap().score_format.as_deref(), Some("POINT_3"));
+}
+
+// ------------------------------------------------- advanced scores (push) ----
+
+/// The Promised Neverland as rated in the stepper: overall 7.9.
+fn neverland() -> Scores {
+    Scores { story: 8.5, characters: 8.0, animation: 8.0, audio: 7.0, enjoyment: 8.0 }
+}
+
+/// get_list_entry's reply for an entry on the list, with the account's
+/// format, one list's advanced-scoring categories, and the entry's current
+/// advanced scores.
+fn on_list_advanced(format: &str, list: &str, categories: Value, enabled: bool, advanced: Value) -> Reply {
+    let mut options = json!({"scoreFormat": format,
+        "animeList": {"advancedScoring": [], "advancedScoringEnabled": false},
+        "mangaList": {"advancedScoring": [], "advancedScoringEnabled": false}});
+    options[list] = json!({"advancedScoring": categories, "advancedScoringEnabled": enabled});
+    (200, json!({"data": {"Viewer": {"mediaListOptions": options},
+        "MediaList": {"id": 1009, "status": "CURRENT", "progress": 3, "repeat": 0, "score": 7.5,
+            "advancedScores": advanced, "updatedAt": 1_700_000_000}}}), None)
+}
+
+/// Rates a synced title and runs the guarded push against `reply`; returns
+/// the one SaveMediaListEntry's variables and the media id.
+async fn push_rated(media_type: &str, s: Scores, reply: Reply) -> (Value, i64, Shared) {
+    let fake = fake_anilist(move |q, _| if q.contains("MediaList(userId") { reply.clone() } else { save_ok() }).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = st.db.insert_or_update_media(&fields(9, media_type), None).unwrap();
+    st.db.set_anilist_list_entry_id(id, 1009).unwrap();
+    st.db.set_last_synced(id, "2026-01-01T00:00:00+00:00").unwrap();
+    st.db.upsert_rating(id, &s).unwrap();
+    let out = sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    assert_eq!(out["score_format_drift"], false, "{out}");
+    let saves = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!(saves.len(), 1);
+    let q = fake.calls().into_iter().find(|(q, _)| q.contains("SaveMediaListEntry")).unwrap().0;
+    assert!(q.contains("advancedScores: $advancedScores") && q.contains("$advancedScores: [Float]"), "{q}");
+    (saves[0].clone(), id, st)
+}
+
+const DEFAULT_CATEGORIES: [&str; 5] = ["Story", "Characters", "Visuals", "Audio", "Enjoyment"];
+
+#[tokio::test]
+async fn rating_save_sends_advanced_scores_mapped_by_name() {
+    let reply = on_list_advanced("POINT_10_DECIMAL", "animeList", json!(DEFAULT_CATEGORIES), true, json!({"Story": 0, "Enjoyment": 7.5}));
+    let (save, id, st) = push_rated("anime", neverland(), reply).await;
+    assert_eq!(save["score"], json!(7.9));
+    // Animation lands in Visuals.
+    assert_eq!(save["advancedScores"], json!([8.5, 8.0, 8.0, 7.0, 8.0]));
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap().overall, 7.9);
+}
+
+#[tokio::test]
+async fn advanced_scores_follow_the_accounts_order_and_keep_unknown_categories() {
+    // Reordered, differently cased, plus a category the app has no criterion for.
+    let cats = json!(["enjoyment", "Visuals", "Pacing", "Story", "Characters", "Audio"]);
+    let reply = on_list_advanced("POINT_10_DECIMAL", "animeList", cats, true, json!({"Pacing": 6.5}));
+    let (save, ..) = push_rated("anime", neverland(), reply).await;
+    assert_eq!(save["advancedScores"], json!([8.0, 8.0, 6.5, 8.5, 8.0, 7.0]));
+}
+
+#[tokio::test]
+async fn manga_advanced_scores_put_art_in_visuals_and_leave_audio_as_it_was() {
+    let s = Scores { story: 9.0, characters: 8.5, animation: 7.5, audio: 0.0, enjoyment: 9.5 };
+    let reply = on_list_advanced("POINT_10_DECIMAL", "mangaList", json!(DEFAULT_CATEGORIES), true, json!({"Audio": 3}));
+    let (save, ..) = push_rated("manga", s, reply).await;
+    assert_eq!(save["advancedScores"], json!([9.0, 8.5, 7.5, 3.0, 9.5]));
+    // An account that names it Art gets the same value there.
+    let reply = on_list_advanced("POINT_10_DECIMAL", "mangaList", json!(["Art", "Story"]), true, json!(null));
+    let (save, ..) = push_rated("manga", s, reply).await;
+    assert_eq!(save["advancedScores"], json!([7.5, 9.0]));
+}
+
+#[tokio::test]
+async fn overall_converts_explicitly_for_each_score_format_and_stays_decimal_locally() {
+    let cases = [
+        ("POINT_10_DECIMAL", json!(7.9), json!([8.5, 8.0, 8.0, 7.0, 8.0])),
+        ("POINT_100", json!(79.0), json!([85.0, 80.0, 80.0, 70.0, 80.0])),
+        // POINT_10 has no advanced scoring on AniList, so none are sent.
+        ("POINT_10", json!(8.0), Value::Null),
+    ];
+    for (format, score, advanced) in cases {
+        let reply = on_list_advanced(format, "animeList", json!(DEFAULT_CATEGORIES), true, json!({}));
+        let (save, id, st) = push_rated("anime", neverland(), reply).await;
+        assert_eq!(save["score"], score, "{format}");
+        assert_eq!(save.get("advancedScores").cloned().unwrap_or(Value::Null), advanced, "{format}");
+        assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap().overall, 7.9, "{format}");
+    }
+}
+
+#[tokio::test]
+async fn no_advanced_scores_when_disabled_or_when_the_rating_is_only_anilists_seed() {
+    let reply = on_list_advanced("POINT_10_DECIMAL", "animeList", json!(DEFAULT_CATEGORIES), false, json!({}));
+    let (save, ..) = push_rated("anime", neverland(), reply).await;
+    assert!(save.get("advancedScores").is_none(), "{save}");
+
+    // FR-82: a rating seeded from AniList's overall has no real criteria.
+    let fake = fake_anilist(|q, _| {
+        if q.contains("MediaList(userId") {
+            on_list_advanced("POINT_10_DECIMAL", "animeList", json!(DEFAULT_CATEGORIES), true, json!({"Story": 9}))
+        } else {
+            save_ok()
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = st.db.import_remote_entry(&fields(9, "anime"), 1009, "completed", 12, 0, Some(8.0), None, "2026-01-01T00:00:00+00:00").unwrap();
+    st.db.update_progress(id, 11).unwrap();
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    let saves = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0]["score"], json!(8.0));
+    assert!(saves[0].get("advancedScores").is_none(), "{}", saves[0]);
+}
+
+#[tokio::test]
+async fn pull_keeps_the_local_decimal_when_anilist_holds_its_rounded_copy() {
+    // Pushed 7.9 as POINT_10 = 8; AniList reads back 8.0 later. Local stays 7.9.
+    let later = chrono::Utc::now().timestamp() + 3600;
+    let fake = fake_anilist(move |q, v| {
+        if q.contains("MediaListCollection") && v["type"] == "ANIME" {
+            (200, collection(vec![list_node(9, "ANIME", later, 8.0)]), None)
+        } else {
+            (200, collection(vec![]), None)
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    st.db.save_auth("test-token", None, 1, "tester", Some("POINT_10")).unwrap();
+    let id = st.db.insert_or_update_media(&fields(9, "anime"), None).unwrap();
+    st.db.upsert_rating(id, &neverland()).unwrap();
+    st.db.set_last_synced(id, &chrono::Utc::now().to_rfc3339()).unwrap();
+    sync::pull(&st).await.unwrap();
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap().overall, 7.9);
+
+    // A real change on AniList (8.0 vs local 7.2 -> 7) still lands.
+    st.db.upsert_rating(id, &scores(7.2)).unwrap();
+    st.db.set_last_synced(id, &chrono::Utc::now().to_rfc3339()).unwrap();
+    sync::pull(&st).await.unwrap();
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap().overall, 8.0);
+}
+
+#[test]
+fn score_conversion_and_category_names_live_in_one_table() {
+    use myanimerank_lib::scoring::{criterion_for_category, same_on_anilist, to_anilist_score};
+    assert_eq!(to_anilist_score(7.9, "POINT_10_DECIMAL"), Some(7.9));
+    assert_eq!(to_anilist_score(7.9, "POINT_10"), Some(8.0));
+    assert_eq!(to_anilist_score(7.5, "POINT_10"), Some(8.0));
+    assert_eq!(to_anilist_score(7.9, "POINT_100"), Some(79.0));
+    assert_eq!(to_anilist_score(7.25, "POINT_10_DECIMAL"), Some(7.2));
+    assert_eq!(to_anilist_score(7.9, "POINT_5"), None);
+    assert_eq!(to_anilist_score(7.9, "POINT_3"), None);
+    assert!(same_on_anilist(7.9, 8.0, Some("POINT_10")));
+    assert!(same_on_anilist(7.9, 7.9, Some("POINT_100")));
+    assert!(!same_on_anilist(7.9, 8.0, Some("POINT_10_DECIMAL")));
+    assert!(!same_on_anilist(7.9, 8.0, None));
+
+    assert_eq!(criterion_for_category("anime", "Visuals"), Some("animation"));
+    assert_eq!(criterion_for_category("anime", " audio "), Some("audio"));
+    assert_eq!(criterion_for_category("manga", "Visuals"), Some("animation"));
+    assert_eq!(criterion_for_category("manga", "Art"), Some("animation"));
+    assert_eq!(criterion_for_category("manga", "Audio"), None);
+    assert_eq!(criterion_for_category("anime", "Pacing"), None);
 }
 
 #[tokio::test]
@@ -1755,7 +1930,7 @@ async fn compare_rows_carry_your_criteria_and_whether_you_rated_in_the_app() {
     // 1: rated here; 2: seeded by a Pull from AniList's 8.0; 3: a manga rated here.
     let one = st.db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
     st.db.upsert_rating(one, &Scores { story: 9.0, characters: 8.0, animation: 7.0, audio: 6.0, enjoyment: 10.0 }).unwrap();
-    st.db.import_remote_entry(&fields(2, "anime"), 1002, "completed", 12, 0, Some(8.0), "2026-01-01T00:00:00.000000+00:00").unwrap();
+    st.db.import_remote_entry(&fields(2, "anime"), 1002, "completed", 12, 0, Some(8.0), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
     let three = st.db.insert_or_update_media(&fields(3, "manga"), Some("reading")).unwrap();
     st.db.upsert_rating(three, &Scores { story: 6.0, characters: 7.0, animation: 9.0, audio: 0.0, enjoyment: 8.0 }).unwrap();
     let mut entries = vec![their(1, "anime", "watching", Some(7.0), &["Action"]), their(2, "anime", "completed", Some(8.0), &["Action"]), their(3, "manga", "reading", Some(7.5), &["Action"])];
@@ -1789,7 +1964,7 @@ async fn compare_rows_carry_your_criteria_and_whether_you_rated_in_the_app() {
 
     // A Pull that only updates the overall keeps a rating made here; rating
     // the seeded title here makes it real.
-    st.db.apply_remote_entry(one, "completed", 12, 0, Some(6.0), "2026-02-01T00:00:00.000000+00:00").unwrap();
+    st.db.apply_remote_entry(one, "completed", 12, 0, Some(6.0), None, "2026-02-01T00:00:00.000000+00:00").unwrap();
     let two = st.db.get_media_by_anilist_id(2).unwrap().unwrap().id;
     st.db.upsert_rating(two, &Scores { story: 5.0, characters: 6.0, animation: 7.0, audio: 8.0, enjoyment: 9.0 }).unwrap();
     let (_, b) = call(&st, "GET", "/friends/42/compare?media_type=anime", None).await;
@@ -4022,4 +4197,460 @@ async fn the_whole_app_stays_within_the_budget_in_every_window_under_a_mixed_loa
     assert!(st.push_queue.lock().unwrap().is_empty(), "every retried push went through");
     let fetched = st.db.get_friends().unwrap().iter().filter(|f| f.fetched_at.is_some()).count();
     assert!(fetched >= 3, "the friend-list queue ran too: {fetched} fetched");
+}
+
+// ---------------------------------------------- advanced scores (pull) ----
+
+/// A MediaListCollection reply whose owner has advanced scoring on (or off)
+/// for both lists with AniList's default categories, in `format`.
+fn collection_with(entries: Vec<Value>, format: &str, enabled: bool) -> Value {
+    let list = json!({"advancedScoring": DEFAULT_CATEGORIES, "advancedScoringEnabled": enabled});
+    json!({"data": {"MediaListCollection": {
+        "user": {"mediaListOptions": {"scoreFormat": format, "animeList": list, "mangaList": list}},
+        "lists": [{"entries": entries}]}}})
+}
+
+fn advanced_node(anilist_id: i64, al_type: &str, updated_at: i64, score: f64, advanced: Value) -> Value {
+    let mut node = list_node(anilist_id, al_type, updated_at, score);
+    node["advancedScores"] = advanced;
+    node
+}
+
+fn criteria_of(st: &Shared, anilist_id: i64) -> (Vec<f64>, f64, String) {
+    let r = st.db.get_media_by_anilist_id(anilist_id).unwrap().unwrap().rating.unwrap();
+    (vec![r.story, r.characters, r.animation.unwrap(), r.audio, r.enjoyment], r.overall, r.source)
+}
+
+#[tokio::test]
+async fn pull_fills_criteria_from_advanced_scores_mapped_by_name() {
+    let fake = fake_anilist(|q, v| {
+        assert!(q.contains("advancedScores") && q.contains("advancedScoring"), "{q}");
+        let ts = 1_700_000_000;
+        match v["type"].as_str() {
+            Some("ANIME") => (200, collection_with(vec![
+                // The Promised Neverland, POINT_100: Visuals -> Animation.
+                advanced_node(1, "ANIME", ts, 7.9, json!({"Story": 85, "Characters": 80, "Visuals": 80, "Audio": 70, "Enjoyment": 80})),
+                // Enjoyment unscored: no complete set, so copied from the overall.
+                advanced_node(2, "ANIME", ts, 7.0, json!({"Story": 85, "Characters": 80, "Visuals": 80, "Audio": 70, "Enjoyment": 0})),
+                // No advanced scores at all.
+                list_node(3, "ANIME", ts, 6.0),
+            ], "POINT_100", true), None),
+            // Manga: Visuals -> Art, Audio and unknown categories ignored.
+            _ => (200, collection_with(vec![
+                advanced_node(4, "MANGA", ts, 8.7, json!({"Story": 90, "Characters": 85, "Visuals": 75, "Audio": 30, "Enjoyment": 95, "Pacing": 10})),
+            ], "POINT_100", true), None),
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let out = sync::pull(&st).await.unwrap();
+    assert_eq!(out["imported"], 4);
+
+    assert_eq!(criteria_of(&st, 1), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.9, "app".into()));
+    assert_eq!(criteria_of(&st, 2), (vec![7.0; 5], 7.0, "anilist".into()));
+    assert_eq!(criteria_of(&st, 3), (vec![6.0; 5], 6.0, "anilist".into()));
+    // (9 + 8.5 + 7.5 + 9.5) / 4 = 8.625 -> 8.6
+    assert_eq!(criteria_of(&st, 4), (vec![9.0, 8.5, 7.5, 0.0, 9.5], 8.6, "app".into()));
+    assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+}
+
+#[tokio::test]
+async fn pull_ignores_advanced_scores_when_advanced_scoring_is_off() {
+    let fake = fake_anilist(|_, v| {
+        let node = advanced_node(1, "ANIME", 1_700_000_000, 7.9, json!({"Story": 8.5, "Characters": 8, "Visuals": 8, "Audio": 7, "Enjoyment": 8}));
+        (200, collection_with(if v["type"] == "ANIME" { vec![node] } else { vec![] }, "POINT_10_DECIMAL", false), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    sync::pull(&st).await.unwrap();
+    assert_eq!(criteria_of(&st, 1), (vec![8.0; 5], 7.9, "anilist".into()));
+}
+
+#[test]
+fn advanced_scores_read_back_by_name_and_format() {
+    use myanimerank_lib::scoring::{criteria_from_advanced, AdvancedScoring, ListOptions};
+    let options = |format: &str| ListOptions {
+        score_format: Some(format.into()),
+        anime: AdvancedScoring { enabled: true, categories: vec![] },
+        manga: AdvancedScoring { enabled: true, categories: vec![] },
+    };
+    let raw = |pairs: &[(&str, f64)]| pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    // POINT_10_DECIMAL kept exactly, never snapped (7.3 stays 7.3).
+    let anime = raw(&[("story", 8.5), ("Characters", 8.0), ("Visuals", 7.3), ("Audio", 7.0), ("Enjoyment", 8.0)]);
+    let c = criteria_from_advanced("anime", &anime, &options("POINT_10_DECIMAL")).unwrap();
+    assert_eq!((c.story, c.characters, c.animation, c.audio, c.enjoyment), (8.5, 8.0, 7.3, 7.0, 8.0));
+    // POINT_100: 83 -> 8.3, 77 -> 7.7.
+    let hundred = raw(&[("Story", 83.0), ("Characters", 77.0), ("Visuals", 80.0), ("Audio", 70.0), ("Enjoyment", 85.0)]);
+    let c = criteria_from_advanced("anime", &hundred, &options("POINT_100")).unwrap();
+    assert_eq!((c.story, c.characters, c.animation, c.audio, c.enjoyment), (8.3, 7.7, 8.0, 7.0, 8.5));
+    // Manga's Art can be named Art.
+    let manga = raw(&[("Story", 9.0), ("Characters", 8.5), ("Art", 7.5), ("Enjoyment", 9.5)]);
+    let c = criteria_from_advanced("manga", &manga, &options("POINT_10_DECIMAL")).unwrap();
+    assert_eq!((c.animation, c.audio), (7.5, 0.0));
+    // Anime with no Audio category: incomplete.
+    assert!(criteria_from_advanced("anime", &manga, &options("POINT_10_DECIMAL")).is_none());
+    // Formats without advanced scoring read nothing.
+    assert!(criteria_from_advanced("anime", &anime, &options("POINT_10")).is_none());
+}
+
+#[tokio::test]
+async fn copied_criteria_from_a_pull_are_never_pushed_as_advanced_scores() {
+    let fake = fake_anilist(|q, v| {
+        if q.contains("MediaListCollection") {
+            let node = list_node(9, "ANIME", 1_700_000_000, 8.0);
+            (200, collection_with(if v["type"] == "ANIME" { vec![node] } else { vec![] }, "POINT_10_DECIMAL", true), None)
+        } else if q.contains("MediaList(userId") {
+            on_list_advanced("POINT_10_DECIMAL", "animeList", json!(DEFAULT_CATEGORIES), true, json!({"Story": 9.5}))
+        } else {
+            save_ok()
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    sync::pull(&st).await.unwrap();
+    let id = st.db.get_media_by_anilist_id(9).unwrap().unwrap().id;
+    assert_eq!(criteria_of(&st, 9).2, "anilist");
+    let (s, _) = call(&st, "PUT", &format!("/media/{id}/progress"), Some(json!({"progress": 4}))).await;
+    assert_eq!(s, 200);
+    wait_for(|| !fake.calls_containing("SaveMediaListEntry").is_empty()).await;
+    let save = &fake.calls_containing("SaveMediaListEntry")[0];
+    assert_eq!(save["score"], json!(8.0));
+    assert!(save.get("advancedScores").is_none(), "{save}");
+}
+
+/// A library title rated in the app with `s`, synced just now.
+fn rated_locally(st: &Shared, anilist_id: i64, s: Scores) -> i64 {
+    let id = st.db.insert_or_update_media(&fields(anilist_id, "anime"), Some("completed")).unwrap();
+    st.db.set_anilist_list_entry_id(id, 1000 + anilist_id).unwrap();
+    st.db.upsert_rating(id, &s).unwrap();
+    st.db.set_last_synced(id, &chrono::Utc::now().to_rfc3339()).unwrap();
+    id
+}
+
+#[tokio::test]
+async fn backfill_replaces_copied_criteria_and_asks_about_real_ones_that_differ() {
+    let later = chrono::Utc::now().timestamp() + 3600;
+    let neverland_al = json!({"Story": 9, "Characters": 8, "Visuals": 8, "Audio": 7, "Enjoyment": 7.5});
+    let same = json!({"Story": 8.5, "Characters": 8, "Visuals": 8, "Audio": 7, "Enjoyment": 8});
+    let (a, b) = (neverland_al.clone(), same.clone());
+    let fake = fake_anilist(move |q, v| {
+        if q.contains("MediaListCollection") {
+            let old = 1_700_000_000;
+            let entries = if v["type"] == "ANIME" {
+                vec![
+                    advanced_node(1, "ANIME", old, 7.5, b.clone()),   // copied locally
+                    advanced_node(2, "ANIME", old, 7.9, b.clone()),   // real, the same
+                    advanced_node(3, "ANIME", old, 7.9, a.clone()),   // real, differs
+                    advanced_node(4, "ANIME", later, 7.9, a.clone()), // real, differs, and AniList changed since
+                ]
+            } else {
+                vec![]
+            };
+            (200, collection_with(entries, "POINT_10_DECIMAL", true), None)
+        } else if q.contains("MediaList(userId") {
+            on_list_advanced("POINT_10_DECIMAL", "animeList", json!(DEFAULT_CATEGORIES), true, a.clone())
+        } else {
+            save_ok()
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    st.db.import_remote_entry(&fields(1, "anime"), 1001, "completed", 12, 0, Some(7.5), None, "2026-01-01T00:00:00+00:00").unwrap();
+    rated_locally(&st, 2, neverland());
+    let three = rated_locally(&st, 3, neverland());
+    let four = rated_locally(&st, 4, neverland());
+
+    let out = sync::pull(&st).await.unwrap();
+    // Copied values replaced by AniList's real ones.
+    assert_eq!(criteria_of(&st, 1), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.9, "app".into()));
+    // Real local criteria never change in the backfill, on either side.
+    for n in [2, 3, 4] {
+        assert_eq!(criteria_of(&st, n), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.9, "app".into()), "{n}");
+    }
+    // #4's status/progress change still applies; only its rating waits.
+    assert_eq!(st.db.get_media_by_anilist_id(4).unwrap().unwrap().progress, 3);
+    assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+    let expected = |id: i64, n: i64| json!({"media_id": id, "title": format!("Title {n}"), "title_english": null, "media_type": "anime",
+        "criteria": [{"criterion": "story", "local": 8.5, "anilist": 9.0}, {"criterion": "enjoyment", "local": 8.0, "anilist": 7.5}]});
+    assert_eq!(out["criteria_conflicts"], json!([expected(three, 3), expected(four, 4)]));
+    let (s, b) = call(&st, "GET", "/sync/criteria-conflicts", None).await;
+    assert_eq!((s, b["criteria_conflicts"].as_array().unwrap().len()), (200, 2));
+
+    // One-time: a second pull asks nothing new, and the open ones stay open.
+    let again = sync::pull(&st).await.unwrap();
+    assert_eq!(again["criteria_conflicts"].as_array().unwrap().len(), 2);
+
+    // Use AniList's: taken locally, nothing pushed.
+    let (s, b) = call(&st, "POST", &format!("/sync/criteria-conflicts/{three}"), Some(json!({"winner": "anilist"}))).await;
+    assert_eq!((s, b), (200, json!({"pushed": false})));
+    assert_eq!(criteria_of(&st, 3), (vec![9.0, 8.0, 8.0, 7.0, 7.5], 7.9, "app".into()));
+    assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+
+    // Keep mine: pushed to AniList as advanced scores.
+    let (s, b) = call(&st, "POST", &format!("/sync/criteria-conflicts/{four}"), Some(json!({"winner": "local"}))).await;
+    assert_eq!((s, b), (200, json!({"pushed": true})));
+    let saves = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0]["advancedScores"], json!([8.5, 8.0, 8.0, 7.0, 8.0]));
+    assert_eq!(criteria_of(&st, 4).0, vec![8.5, 8.0, 8.0, 7.0, 8.0]);
+
+    let (_, b) = call(&st, "GET", "/sync/criteria-conflicts", None).await;
+    assert_eq!(b, json!({"criteria_conflicts": []}));
+    let (s, _) = call(&st, "POST", &format!("/sync/criteria-conflicts/{four}"), Some(json!({"winner": "local"}))).await;
+    assert_eq!(s, 404);
+}
+
+#[tokio::test]
+async fn criteria_changed_only_on_anilist_since_they_last_agreed_are_taken() {
+    let later = chrono::Utc::now().timestamp() + 3600;
+    let fake = fake_anilist(move |_, v| {
+        let node = advanced_node(5, "ANIME", later, 8.0, json!({"Story": 9, "Characters": 8, "Visuals": 8, "Audio": 7, "Enjoyment": 8}));
+        (200, collection_with(if v["type"] == "ANIME" { vec![node] } else { vec![] }, "POINT_10_DECIMAL", true), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    // Both sides agreed on these (say, pushed by this app); AniList's Story
+    // has changed since, this app's criteria haven't.
+    let id = rated_locally(&st, 5, neverland());
+    st.db.set_criteria_synced(id, &neverland()).unwrap();
+    let out = sync::pull(&st).await.unwrap();
+    assert_eq!(out["criteria_conflicts"], json!([]));
+    assert_eq!(criteria_of(&st, 5), (vec![9.0, 8.0, 8.0, 7.0, 8.0], 8.0, "app".into()));
+}
+
+#[tokio::test]
+async fn the_stepper_gets_real_criteria_and_knows_copied_ones() {
+    let st = offline_state().await;
+    login(&st);
+    let real = rated_locally(&st, 1, neverland());
+    let copied = st.db.import_remote_entry(&fields(2, "anime"), 1002, "completed", 12, 0, Some(7.8), None, "2026-01-01T00:00:00+00:00").unwrap();
+    let (_, b) = call(&st, "GET", &format!("/media/{real}"), None).await;
+    let r = &b["rating"];
+    assert_eq!(
+        (r["story"].clone(), r["characters"].clone(), r["animation"].clone(), r["audio"].clone(), r["enjoyment"].clone(), r["source"].clone()),
+        (json!(8.5), json!(8.0), json!(8.0), json!(7.0), json!(8.0), json!("app"))
+    );
+    let (_, b) = call(&st, "GET", &format!("/media/{copied}"), None).await;
+    assert_eq!((b["rating"]["story"].clone(), b["rating"]["overall"].clone(), b["rating"]["source"].clone()), (json!(8.0), json!(7.8), json!("anilist")));
+    let (_, lib) = call(&st, "GET", "/library", None).await;
+    let sources: Vec<Value> = lib["results"].as_array().unwrap().iter().map(|m| m["rating"]["source"].clone()).collect();
+    assert!(sources.contains(&json!("anilist")) && sources.contains(&json!("app")), "{sources:?}");
+}
+
+#[tokio::test]
+async fn pulled_exact_scores_survive_an_untouched_save_and_snap_only_when_moved() {
+    let fake = fake_anilist(|q, v| {
+        if q.contains("MediaListCollection") {
+            let node = advanced_node(1, "ANIME", 1_700_000_000, 7.9, json!({"Story": 83, "Characters": 77, "Visuals": 80, "Audio": 70, "Enjoyment": 85}));
+            (200, collection_with(if v["type"] == "ANIME" { vec![node] } else { vec![] }, "POINT_100", true), None)
+        } else {
+            (500, json!({}), None) // the background push after a save; not what this test checks
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    sync::pull(&st).await.unwrap();
+    // (8.3 + 7.7 + 8 + 7 + 8.5) / 5 = 7.9
+    assert_eq!(criteria_of(&st, 1), (vec![8.3, 7.7, 8.0, 7.0, 8.5], 7.9, "app".into()));
+    let id = st.db.get_media_by_anilist_id(1).unwrap().unwrap().id;
+    let path = format!("/media/{id}/rating");
+
+    // Saved untouched: every exact value stays as it was.
+    let untouched = json!({"story": 8.3, "characters": 7.7, "animation": 8.0, "audio": 7.0, "enjoyment": 8.5});
+    let (s, b) = call(&st, "PUT", &path, Some(untouched)).await;
+    assert_eq!((s, b["overall"].clone()), (200, json!(7.9)));
+    assert_eq!(criteria_of(&st, 1).0, vec![8.3, 7.7, 8.0, 7.0, 8.5]);
+
+    // Story moved (to the 0.5 grid), the rest untouched.
+    let moved = json!({"story": 8.5, "characters": 7.7, "animation": 8.0, "audio": 7.0, "enjoyment": 8.5});
+    assert_eq!(call(&st, "PUT", &path, Some(moved)).await.0, 200);
+    assert_eq!(criteria_of(&st, 1).0, vec![8.5, 7.7, 8.0, 7.0, 8.5]);
+
+    // An off-grid value that isn't the stored one is still refused.
+    let invented = json!({"story": 8.4, "characters": 7.7, "animation": 8.0, "audio": 7.0, "enjoyment": 8.5});
+    assert_eq!(call(&st, "PUT", &path, Some(invented)).await.0, 422);
+    // ...including the old exact 8.3, now that Story is 8.5.
+    let back = json!({"story": 8.3, "characters": 7.7, "animation": 8.0, "audio": 7.0, "enjoyment": 8.5});
+    assert_eq!(call(&st, "PUT", &path, Some(back)).await.0, 422);
+}
+
+#[tokio::test]
+async fn a_difference_that_is_only_snapping_is_never_a_conflict() {
+    // Local 8.5 / 8.0 rated here; AniList 8.3 / 7.8 snap to the same.
+    let fake = fake_anilist(|_, v| {
+        let node = advanced_node(2, "ANIME", 1_700_000_000, 7.9, json!({"Story": 8.3, "Characters": 7.8, "Visuals": 8, "Audio": 7, "Enjoyment": 8}));
+        (200, collection_with(if v["type"] == "ANIME" { vec![node] } else { vec![] }, "POINT_10_DECIMAL", true), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    rated_locally(&st, 2, neverland());
+    let out = sync::pull(&st).await.unwrap();
+    assert_eq!(out["criteria_conflicts"], json!([]));
+    // Nothing changes locally either.
+    assert_eq!(criteria_of(&st, 2), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.9, "app".into()));
+}
+
+#[test]
+fn an_advanced_score_of_zero_is_unscored_never_raised_to_one() {
+    use myanimerank_lib::scoring::{criteria_from_advanced, AdvancedScoring, ListOptions};
+    let options = |format: &str| ListOptions {
+        score_format: Some(format.into()),
+        anime: AdvancedScoring { enabled: true, categories: vec![] },
+        manga: AdvancedScoring { enabled: true, categories: vec![] },
+    };
+    let set = |enjoyment: f64, scale: f64| -> std::collections::BTreeMap<String, f64> {
+        [("Story", 8.5), ("Characters", 8.0), ("Visuals", 8.0), ("Audio", 7.0), ("Enjoyment", enjoyment)]
+            .iter()
+            .map(|(k, v)| (k.to_string(), if *k == "Enjoyment" { *v } else { v * scale }))
+            .collect()
+    };
+    // 0 means "not scored" in both formats: no complete set, so None (the
+    // title keeps copied criteria), never a criterion of 1.0.
+    assert!(criteria_from_advanced("anime", &set(0.0, 1.0), &options("POINT_10_DECIMAL")).is_none());
+    assert!(criteria_from_advanced("anime", &set(0.0, 10.0), &options("POINT_100")).is_none());
+    // A real score below the app's scale is not 0: it is raised to 1.0.
+    let c = criteria_from_advanced("anime", &set(0.4, 1.0), &options("POINT_10_DECIMAL")).unwrap();
+    assert_eq!(c.enjoyment, 1.0);
+    let c = criteria_from_advanced("anime", &set(4.0, 10.0), &options("POINT_100")).unwrap();
+    assert_eq!(c.enjoyment, 1.0);
+}
+
+// ------------------------------- ratings saved before advanced scores ----
+
+/// The Promised Neverland's AniList entry: overall 7.9, advanced scores
+/// with Enjoyment 7.5 (or none), last changed at `updated_at`.
+fn neverland_on_anilist(updated_at: i64, advanced: Value) -> Value {
+    collection_with(vec![advanced_node(101, "ANIME", updated_at, 7.9, advanced)], "POINT_10_DECIMAL", true)
+}
+
+fn anilist_enjoyment_7_5() -> Value {
+    json!({"Story": 8.5, "Characters": 8, "Visuals": 8, "Audio": 7, "Enjoyment": 7.5})
+}
+
+#[tokio::test]
+async fn a_stepper_rating_from_an_old_build_that_differs_from_anilist_is_asked_about_never_taken() {
+    // Whether AniList's entry looks older or newer than the last sync
+    // (a push, a progress edit, clock skew) must not matter.
+    for offset in [-3600_i64, 3600] {
+        let reply = Arc::new(Mutex::new(neverland_on_anilist(1_700_000_000, Value::Null)));
+        let r = reply.clone();
+        let fake = fake_anilist(move |q, v| {
+            if q.contains("MediaListCollection") && v["type"] == "ANIME" {
+                (200, r.lock().unwrap().clone(), None)
+            } else if q.contains("MediaListCollection") {
+                (200, collection_with(vec![], "POINT_10_DECIMAL", true), None)
+            } else {
+                save_ok()
+            }
+        })
+        .await;
+        let st = state_with(&fake);
+        login(&st);
+
+        // The old build's history: a pull that read no advanced scores
+        // imported the title with copied criteria; then it was rated in
+        // the stepper and that rating was pushed (overall only).
+        sync::pull(&st).await.unwrap();
+        let id = st.db.get_media_by_anilist_id(101).unwrap().unwrap().id;
+        assert_eq!(criteria_of(&st, 101).2, "anilist");
+        let (s, _) = call(&st, "PUT", &format!("/media/{id}/rating"), Some(json!({"story": 8.5, "characters": 8.0, "animation": 8.0, "audio": 7.0, "enjoyment": 8.0}))).await;
+        assert_eq!(s, 200);
+        let synced = chrono::Utc::now();
+        st.db.set_last_synced(id, &synced.to_rfc3339()).unwrap();
+        assert_eq!(st.db.get_criteria_synced(id).unwrap(), None, "the old build never compared criteria");
+        let saves_before = fake.calls_containing("SaveMediaListEntry").len();
+
+        // This build's pull sees AniList's Enjoyment 7.5.
+        *reply.lock().unwrap() = neverland_on_anilist(synced.timestamp() + offset, anilist_enjoyment_7_5());
+        let out = sync::pull(&st).await.unwrap();
+        assert_eq!(criteria_of(&st, 101), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.9, "app".into()), "offset {offset}");
+        assert_eq!(
+            out["criteria_conflicts"],
+            json!([{"media_id": id, "title": "Title 101", "title_english": null, "media_type": "anime",
+                "criteria": [{"criterion": "enjoyment", "local": 8.0, "anilist": 7.5}]}]),
+            "offset {offset}"
+        );
+        // Asked again on every pull until answered, never taken meanwhile.
+        let again = sync::pull(&st).await.unwrap();
+        assert_eq!(again["criteria_conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(criteria_of(&st, 101).0[4], 8.0);
+        // And nothing was written to AniList by any of these pulls.
+        assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), saves_before);
+    }
+}
+
+#[tokio::test]
+async fn a_rating_from_before_the_copied_marker_existed_counts_as_real() {
+    // A library file older than rating.source: the one-time classification
+    // marks only all-equal criteria (how Pull copied them) as copied.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        drop(Db::open(&path).unwrap()); // today's media table, then the old rating table
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE rating;
+             CREATE TABLE rating (media_id INTEGER PRIMARY KEY REFERENCES media(id), story REAL NOT NULL,
+                characters REAL NOT NULL, animation REAL, audio REAL NOT NULL DEFAULT 0.0,
+                enjoyment REAL NOT NULL, overall REAL NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO media (id, anilist_id, media_type, title, genres, tags, producers, status, progress, anilist_list_entry_id, updated_at, last_synced_at)
+                VALUES (1, 101, 'anime', 'The Promised Neverland', '[]', '[]', '[]', 'completed', 12, 1101,
+                        '2026-10-01T00:00:00+00:00', '2026-10-01T00:00:00+00:00'),
+                       (2, 102, 'anime', 'Copied', '[]', '[]', '[]', 'completed', 12, 1102,
+                        '2026-10-01T00:00:00+00:00', '2026-10-01T00:00:00+00:00');
+             INSERT INTO rating VALUES (1, 8.5, 8.0, 8.0, 7.0, 8.0, 7.9, '2026-10-01T00:00:00+00:00');
+             INSERT INTO rating VALUES (2, 8.0, 8.0, 8.0, 8.0, 8.0, 7.8, '2026-10-01T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+    let fake = fake_anilist(|_, v| {
+        let entries = if v["type"] == "ANIME" {
+            vec![
+                advanced_node(101, "ANIME", 1_800_000_000, 7.9, anilist_enjoyment_7_5()),
+                advanced_node(102, "ANIME", 1_800_000_000, 7.8, json!({"Story": 7.5, "Characters": 8, "Visuals": 8, "Audio": 7.5, "Enjoyment": 8})),
+            ]
+        } else {
+            vec![]
+        };
+        (200, collection_with(entries, "POINT_10_DECIMAL", true), None)
+    })
+    .await;
+    let st = AppState::new(Db::open(&path).unwrap(), AniList::with_url(&fake.url), Config { client_id: "1".into() });
+    login(&st);
+    assert_eq!(criteria_of(&st, 101).2, "app");
+    assert_eq!(criteria_of(&st, 102).2, "anilist");
+
+    let out = sync::pull(&st).await.unwrap();
+    // The real one is asked about and kept; the copied one is replaced.
+    assert_eq!(criteria_of(&st, 101), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.9, "app".into()));
+    assert_eq!(out["criteria_conflicts"].as_array().unwrap().iter().map(|c| c["media_id"].clone()).collect::<Vec<_>>(), vec![json!(1)]);
+    assert_eq!(criteria_of(&st, 102), (vec![7.5, 8.0, 8.0, 7.5, 8.0], 7.8, "app".into()));
+    assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+}
+
+#[tokio::test]
+async fn criteria_changed_only_here_since_they_last_agreed_stay_and_push() {
+    // Agreed on Enjoyment 7.5 (taken from AniList); since then rated 8.0
+    // here, and AniList still has 7.5: not a conflict, nothing taken.
+    let later = chrono::Utc::now().timestamp() + 3600;
+    let fake = fake_anilist(move |_, v| {
+        let entries = if v["type"] == "ANIME" { vec![advanced_node(101, "ANIME", later, 7.8, anilist_enjoyment_7_5())] } else { vec![] };
+        (200, collection_with(entries, "POINT_10_DECIMAL", true), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = rated_locally(&st, 101, neverland());
+    st.db.set_criteria_synced(id, &Scores { enjoyment: 7.5, ..neverland() }).unwrap();
+    let out = sync::pull(&st).await.unwrap();
+    assert_eq!(out["criteria_conflicts"], json!([]));
+    // Criteria and overall stay this app's, even though AniList's entry is newer.
+    assert_eq!(criteria_of(&st, 101), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.9, "app".into()));
 }
