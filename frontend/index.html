@@ -3372,7 +3372,7 @@ function duelView(){
     const a=d.applied,pushed=a.applied.filter(x=>x.pushed).length;
     return shell(`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:20px;margin-top:14px;font-size:13.5px;color:var(--t2);line-height:1.6;">
       Updated ${a.applied.length} title${a.applied.length===1?'':'s'}.${pushed?` ${pushed} title${pushed===1?'':'s'} syncing to AniList in the background.`:''}
-      ${a.skipped.length?`<div style="color:var(--t4);margin-top:6px;">${a.skipped.length} skipped because the score changed since the round.</div>`:''}
+      ${a.skipped.map(x=>{const it=byId(x.media_id);return `<div style="color:var(--t4);margin-top:6px;">Skipped ${esc(it?displayTitle(it):'a title')}: ${esc(x.reason)}.</div>`;}).join('')}
     </div><div style="display:flex;gap:10px;margin-top:16px;">${btn('duelRetry','Another round',true)}${btn('duelExit','Done',false)}</div>`);
   }
   return shell('');

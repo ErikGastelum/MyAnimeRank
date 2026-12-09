@@ -152,6 +152,23 @@ pub fn eligible(m: &Media) -> bool {
     m.rating.as_ref().is_some_and(|r| r.source == "app")
 }
 
+/// A score in tenths. AniList's advanced scores carry one decimal (7.2), and
+/// plain f64 subtraction gets those wrong at the edges (8.2 - 7.2 is
+/// 0.9999999999999996), so every comparison here is made on tenths.
+fn tenths(x: f64) -> i64 {
+    (x * 10.0).round() as i64
+}
+
+/// Onto the 0.5 grid, up or down, so a target from a decimal score (7.8 - 0.5)
+/// is still a value the rating stepper and duel_apply accept (FR-91).
+fn snap_up(x: f64) -> f64 {
+    (tenths(x) as f64 / 5.0).ceil() * 0.5
+}
+
+fn snap_down(x: f64) -> f64 {
+    (tenths(x) as f64 / 5.0).floor() * 0.5
+}
+
 fn score(m: &Media, criterion: &str) -> Option<f64> {
     m.rating.as_ref().and_then(|r| r.criterion(criterion)).filter(|s| *s >= 1.0)
 }
@@ -184,13 +201,14 @@ pub fn pick_pairs(titles: &[Media], scope: &str, cooldown: &HashSet<(i64, i64, S
             }
             for (ci, c) in criteria.iter().enumerate() {
                 let (Some(sa), Some(sb)) = (score(a, c), score(b, c)) else { continue };
-                let gap = (sa - sb).abs();
-                if gap > WIDE_GAP || cooldown.contains(&pair_key(a.id, b.id, c)) {
+                let gap = (tenths(sa) - tenths(sb)).abs();
+                if gap > tenths(WIDE_GAP) || cooldown.contains(&pair_key(a.id, b.id, c)) {
                     continue;
                 }
                 // The staler of the two goes on the left.
                 let (x, y) = if rated_at(a) <= rated_at(b) { (a, b) } else { (b, a) };
-                candidates.push(((gap * 2.0).round() as i64, rated_at(x), x.id, y.id, ci));
+                // In half steps, rounded: a decimal 0.3 apart sorts with 0.5.
+                candidates.push(((gap as f64 / 5.0).round() as i64, rated_at(x), x.id, y.id, ci));
             }
         }
     }
@@ -226,9 +244,9 @@ pub fn pick_pairs(titles: &[Media], scope: &str, cooldown: &HashSet<(i64, i64, S
 /// under 1.5. None for a skip, which counts for nothing.
 pub fn agrees(outcome: Outcome, margin: Margin, a_score: f64, b_score: f64) -> Option<bool> {
     match outcome {
-        Outcome::A => Some(a_score - b_score >= margin.gap()),
-        Outcome::B => Some(b_score - a_score >= margin.gap()),
-        Outcome::Tie => Some((a_score - b_score).abs() < TIE_CONTRADICTION),
+        Outcome::A => Some(tenths(a_score) - tenths(b_score) >= tenths(margin.gap())),
+        Outcome::B => Some(tenths(b_score) - tenths(a_score) >= tenths(margin.gap())),
+        Outcome::Tie => Some((tenths(a_score) - tenths(b_score)).abs() < tenths(TIE_CONTRADICTION)),
         Outcome::Skip => None,
     }
 }
@@ -278,28 +296,37 @@ pub fn suggest(titles: &HashMap<i64, &Media>, history: &[Win], answers: &[Answer
             if rx <= ry { [x, y] } else { [y, x] }
         };
 
-        // (mover, target) for each side that could move, older first.
-        let moves: Vec<(i64, f64)> = match ans.outcome {
+        // (mover, target, moving up) for each side that could move, older
+        // first. Targets are snapped onto the 0.5 grid in the direction that
+        // satisfies the pick.
+        let moves: Vec<(i64, f64, bool)> = match ans.outcome {
             Outcome::Skip => continue,
             Outcome::A | Outcome::B => {
                 let (w, l, sw, sl) = if ans.outcome == Outcome::A { (ans.a, ans.b, sa, sb) } else { (ans.b, ans.a, sb, sa) };
                 // FR-95: the pick should lead by at least its margin's gap.
                 let gap = ans.margin.gap();
-                if sw - sl >= gap {
+                if tenths(sw) - tenths(sl) >= tenths(gap) {
                     wins.push(Win { winner: w, loser: l, criterion: c.to_string() });
                     continue;
                 }
-                older_first(w, l).iter().map(|&m| if m == w { (w, sl + gap) } else { (l, sw - gap) }).collect()
+                older_first(w, l)
+                    .iter()
+                    .map(|&m| if m == w { (w, snap_up(sl + gap), true) } else { (l, snap_down(sw - gap), false) })
+                    .collect()
             }
             Outcome::Tie => {
-                if (sa - sb).abs() < TIE_CONTRADICTION {
+                if (tenths(sa) - tenths(sb)).abs() < tenths(TIE_CONTRADICTION) {
                     continue;
                 }
                 older_first(ans.a, ans.b)
                     .iter()
                     .map(|&m| {
                         let (mine, other) = if m == ans.a { (sa, sb) } else { (sb, sa) };
-                        (m, if mine > other { other + TIE_TARGET } else { other - TIE_TARGET })
+                        if mine > other {
+                            (m, snap_down(other + TIE_TARGET), false)
+                        } else {
+                            (m, snap_up(other - TIE_TARGET), true)
+                        }
                     })
                     .collect()
             }
@@ -308,14 +335,25 @@ pub fn suggest(titles: &HashMap<i64, &Media>, history: &[Win], answers: &[Answer
         let breaks_nothing = |work: &HashMap<(i64, String), f64>, mover: i64, target: f64| {
             wins.iter().filter(|w| w.criterion == c && (w.winner == mover || w.loser == mover)).all(|w| {
                 let (Some(ws), Some(ls)) = (current(work, w.winner, c), current(work, w.loser, c)) else { return true };
-                let holds_now = ws > ls;
+                let holds_now = tenths(ws) > tenths(ls);
                 let (ws2, ls2) = if w.winner == mover { (target, ls) } else { (ws, target) };
-                !holds_now || ws2 > ls2
+                !holds_now || tenths(ws2) > tenths(ls2)
             })
         };
-        let chosen = moves
-            .into_iter()
-            .find(|&(m, t)| (1.0..=10.0).contains(&t) && breaks_nothing(&work, m, t));
+        // A full fix on the 1-10 scale, older title first. Failing that (a
+        // "way" pick of 2.0 over 9.0 has no room either way), the move is
+        // clamped to the end of the scale so it still goes as far as it can,
+        // as long as it still moves the right way.
+        let full = moves.iter().copied().find(|&(m, t, _)| (1.0..=10.0).contains(&t) && breaks_nothing(&work, m, t));
+        let chosen = full
+            .or_else(|| {
+                moves.iter().copied().map(|(m, t, up)| (m, t.clamp(1.0, 10.0), up)).find(|&(m, t, up)| {
+                    let Some(cur) = current(&work, m, c) else { return false };
+                    let moves_right_way = if up { tenths(t) > tenths(cur) } else { tenths(t) < tenths(cur) };
+                    moves_right_way && breaks_nothing(&work, m, t)
+                })
+            })
+            .map(|(m, t, _)| (m, t));
 
         if let Some((mover, target)) = chosen {
             let other = if mover == ans.a { ans.b } else { ans.a };
@@ -342,6 +380,6 @@ pub fn suggest(titles: &HashMap<i64, &Media>, history: &[Win], answers: &[Answer
         }
     }
     // A title moved away and back again needs no change.
-    out.retain(|s| s.from != s.to);
+    out.retain(|s| tenths(s.from) != tenths(s.to));
     out
 }
