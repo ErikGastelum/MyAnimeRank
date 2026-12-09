@@ -189,6 +189,9 @@ const api={
   unhideFriend:(id)=>apiFetch(`/friends/${id}/unhide`,{method:'POST'}),
   compareFriend:(id,mediaType)=>apiFetch(`/friends/${id}/compare?media_type=${mediaType}`),
   getFriendScores:(anilistId)=>apiFetch(`/media/by-anilist/${anilistId}/friend-scores`),
+  duelRound:(mediaType,scope)=>apiFetch(`/duel/round?media_type=${mediaType}&scope=${scope}`),
+  duelAnswers:(body)=>apiFetch('/duel/answers',{method:'POST',body:JSON.stringify(body)}),
+  duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
 };
 let _communityCache={};
 // it.id is a real local media_id for in-library items, or a synthetic locally-
@@ -531,6 +534,7 @@ const state = {
   // scrolled when a title was opened, so Back finds it as it was left.
   compareShowAll:{they:false,you:false}, compareScroll:0,
   compareOpen:null,          // FR-82: the one expanded title, "dis:<id>" / "agr:<id>" / "all:<id>"
+  duel:null,                 // PRD 4.13 This or That?: {mt, scope, phase, pairs, idx, answers, flips, result, accept, applied, error}
 };
 function persistExpanded(){localStorage.setItem('mar_expanded',JSON.stringify(state.expanded));}
 
@@ -1702,7 +1706,8 @@ function screenKey(){
   const sub={library:state.mediaType,detail:state.current&&state.current.item.anilist_id,
     person:state.person&&state.person.favType+state.person.anilist_id,studio:state.studio&&state.studio.anilist_id,
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
-    compare:state.compare&&state.compare.friendId+state.compare.mediaType}[v];
+    compare:state.compare&&state.compare.friendId+state.compare.mediaType,
+    duel:state.duel&&state.duel.phase+state.duel.idx}[v];
   return `${state.connected}:${v}:${sub}`;
 }
 
@@ -1890,6 +1895,7 @@ function shell(){
     case 'studio': body=studioView(); break;
     case 'user': body=userView(); break;
     case 'compare': body=compareView(); break;
+    case 'duel': body=duelView(); break;
     default: body=libraryView();
   }
   return `<div style="flex:1;display:flex;flex-direction:column;min-height:0;min-width:0;">
@@ -1988,6 +1994,7 @@ function libraryView(){
         </div>
         ${filterMenu('menu-libYear',yearOpts,state.libYear,'All years','setLibYear')}
       </div>
+      ${duelButton(mt)}
       <div style="position:relative;flex:0 0 auto;">
         <div data-act="toggleLibSortMenu" title="Sort" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M7 12h10M10 17h4"/></svg>
@@ -3020,6 +3027,12 @@ function insightsView(){
     const c=I.top_criterion[mt];
     return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;flex:1;"><div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;margin-bottom:10px;">${label}</div>${c?`<div style="font-size:20px;font-weight:700;text-transform:capitalize;">${esc(c.criterion)}</div><div style="font-family:'Overpass Mono',monospace;font-size:12px;color:var(--accent);margin-top:4px;">${fmtScore(c.avg_score)} avg</div>`:`<div style="font-size:12.5px;color:var(--t4);">Not enough rated titles yet.</div>`}</div>`;
   };
+  // FR-94: how often your head-to-head picks agreed with your scores.
+  const consistencyCard=(mt,label)=>{
+    const c=(I.duel_consistency||{})[mt]||{agreed:0,total:0};
+    const pctv=c.total?Math.round(c.agreed/c.total*100):null;
+    return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;flex:1;"><div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;margin-bottom:10px;">${label}</div>${pctv==null?`<div style="font-size:12.5px;color:var(--t4);">No rounds yet.</div>`:`<div style="font-size:20px;font-weight:700;">${pctv}%</div><div style="font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t3);margin-top:4px;">${c.agreed} of ${c.total} picks matched your scores</div>`}</div>`;
+  };
   const divergenceRow=(e)=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line2);"><span style="font-size:13px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(e))}</span><span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t4);flex:0 0 auto;">${fmtScore(e.your_score)} vs ${fmtScore(e.avg_score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:${e.delta>=0?'#6bd08a':'#e57373'};flex:0 0 48px;text-align:right;">${e.delta>=0?'+':''}${e.delta.toFixed(1)}</span></div>`;
   const distChart=(mt)=>{
     const buckets=I.distribution[mt];
@@ -3040,6 +3053,9 @@ function insightsView(){
     <div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">Top Criterion</div>
     <div style="display:flex;gap:18px;margin-bottom:28px;">${criterionCard('anime','Anime')}${criterionCard('manga','Manga')}</div>
 
+    <div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">This or That? Consistency</div>
+    <div style="display:flex;gap:18px;margin-bottom:28px;">${consistencyCard('anime','Anime')}${consistencyCard('manga','Manga')}</div>
+
     <div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">Community Divergence</div>
     <div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;margin-bottom:28px;">
       <div style="display:flex;align-items:baseline;gap:8px;margin-bottom:18px;"><span style="font-family:'Overpass Mono',monospace;font-size:26px;font-weight:700;color:${d.avg_divergence>=0?'#6bd08a':'#e57373'};">${d.avg_divergence>=0?'+':''}${d.avg_divergence.toFixed(2)}</span><span style="font-size:12px;color:var(--t4);">avg vs community</span></div>
@@ -3055,6 +3071,209 @@ function insightsView(){
       <div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;"><div style="font-size:12px;color:var(--t4);margin-bottom:6px;">Manga</div>${distChart('manga')}</div>
     </div>
   </div>`;
+}
+
+
+/* ============================================================= this or that (PRD 4.13) */
+// A round of blind head-to-heads between titles you've already rated. The
+// page only collects picks; the backend picks the pairs, stores the answers,
+// suggests 0.5-step fixes, and applies only the ones you accept (FR-92).
+const DUEL_PROMPT_AFTER=10; // FR-94: new ratings since the last round before the button lights up
+function duelLastKey(mt){return 'mar_duel_last_'+mt;}
+function duelNewRatings(mt){
+  let last='';try{last=localStorage.getItem(duelLastKey(mt))||'';}catch(e){}
+  return library.filter(x=>x.media_type===mt&&x.rating&&String(x.rating.updated_at||'')>last).length;
+}
+function duelButton(mt){
+  const rated=library.filter(x=>x.media_type===mt&&x.rating).length;
+  if(rated<2)return '';
+  const fresh=duelNewRatings(mt)>=DUEL_PROMPT_AFTER;
+  return `<div style="position:relative;flex:0 0 auto;">
+    <div data-act="openDuel" title="This or that? Re-check your scores head to head${fresh?' (you have new ratings to check)':''}" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s1);border:1px solid ${fresh?'color-mix(in srgb,var(--accent) 55%,var(--line))':'var(--line)'};display:flex;align-items:center;justify-content:center;cursor:pointer;color:${fresh?'var(--accent)':'var(--t3)'};">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4 3 8l4 4"/><path d="M3 8h13"/><path d="m17 12 4 4-4 4"/><path d="M21 16H8"/></svg>
+    </div>
+    ${fresh?`<span style="position:absolute;top:-3px;right:-3px;width:9px;height:9px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--bg,#0c0d10);pointer-events:none;"></span>`:''}
+  </div>`;
+}
+function duelCritLabel(mt,key){const c=crits(mt).find(x=>x.key===key);return c?c.label:key;}
+function duelCritDesc(mt,key){const c=crits(mt).find(x=>x.key===key);return c?c.desc:'';}
+async function startDuel(mt,scope){
+  const d=state.duel={mt,scope,phase:'loading',pairs:[],idx:0,answers:[],flips:[],result:null,accept:{},applied:null,error:null};
+  state.libSortMenuOpen=false;
+  go('duel');
+  try{
+    const r=await api.duelRound(mt,scope);
+    if(state.duel!==d)return;
+    d.pairs=r.pairs;d.eligible=r.eligible;
+    // Which side each title shows on is random, so "left" never means "older".
+    d.flips=r.pairs.map(()=>Math.random()<.5);
+    d.phase=r.pairs.length?'pick':'empty';
+  }catch(e){
+    if(state.duel!==d)return;
+    d.phase='error';d.error="Couldn't load a round. Try again in a moment.";
+  }
+  render();
+}
+H.openDuel=()=>startDuel(state.mediaType,(state.duel&&state.duel.mt===state.mediaType&&state.duel.scope)||'genre');
+H.duelScope=(el)=>{const d=state.duel;if(d&&d.idx===0&&el.dataset.arg!==d.scope)startDuel(d.mt,el.dataset.arg);};
+H.duelRetry=()=>{const d=state.duel;startDuel(d.mt,d.scope);};
+H.duelExit=()=>{state.duel=null;backTo('library');};
+function duelPick(side){
+  const d=state.duel;if(!d||d.phase!=='pick')return;
+  const p=d.pairs[d.idx],flip=d.flips[d.idx];
+  const result=side==='left'?(flip?'b':'a'):side==='right'?(flip?'a':'b'):side;
+  d.answers.push({a_id:p.a.id,b_id:p.b.id,criterion:p.criterion,result});
+  d.idx++;
+  if(d.idx>=d.pairs.length)finishDuel();else render();
+}
+H.duelPick=(el)=>duelPick(el.dataset.arg);
+H.duelUndo=()=>{const d=state.duel;if(d&&d.phase==='pick'&&d.idx>0){d.answers.pop();d.idx--;render();}};
+H.duelFinish=()=>{const d=state.duel;if(d&&d.answers.length)finishDuel();};
+async function finishDuel(){
+  const d=state.duel;
+  d.phase='submitting';render();
+  try{
+    const r=await api.duelAnswers({media_type:d.mt,answers:d.answers});
+    if(state.duel!==d)return;
+    d.result=r;d.accept={};r.suggestions.forEach((s,i)=>{d.accept[i]=true;});
+    d.phase='review';
+    try{localStorage.setItem(duelLastKey(d.mt),new Date().toISOString());}catch(e){}
+    invalidateInsights();
+  }catch(e){
+    if(state.duel!==d)return;
+    d.phase='error';d.error="Couldn't save this round's answers. Nothing was changed.";
+  }
+  render();
+}
+H.duelToggle=(el)=>{const d=state.duel;const i=+el.dataset.arg;d.accept[i]=!d.accept[i];render();};
+H.duelApply=async()=>{
+  const d=state.duel;if(!d||d.phase!=='review')return;
+  const changes=d.result.suggestions.filter((s,i)=>d.accept[i]).map(s=>({media_id:s.media_id,criterion:s.criterion,from:s.from,to:s.to}));
+  if(!changes.length){H.duelExit();return;}
+  d.phase='applying';render();
+  try{
+    const r=await api.duelApply(changes);
+    if(state.duel!==d)return;
+    // Same in-memory update the rating stepper makes after a save.
+    r.applied.forEach(a=>{const it=byId(a.media_id);if(it&&a.rating){it.rating=a.rating;it.updated_at=a.rating.updated_at;}});
+    d.applied=r;d.phase='done';
+    invalidateInsights();
+  }catch(e){
+    if(state.duel!==d)return;
+    d.phase='review';d.error="Couldn't apply the changes. Nothing was changed; try again.";
+  }
+  render();
+};
+document.addEventListener('keydown',(e)=>{
+  const d=state.duel;
+  if(state.view!=='duel'||!d||d.phase!=='pick'||e.isComposing||e.ctrlKey||e.metaKey||e.altKey)return;
+  if(e.target&&/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
+  const map={ArrowLeft:'left',ArrowRight:'right',ArrowDown:'tie',s:'skip',S:'skip'};
+  if(map[e.key]){e.preventDefault();duelPick(map[e.key]);}
+  else if(e.key==='Backspace'||e.key==='z'||e.key==='Z'){e.preventDefault();H.duelUndo();}
+});
+
+function duelCard(t,side){
+  const meta=joinMeta([t.year,t.format?enumLabel(t.format):null]);
+  return `<div data-act="duelPick" data-arg="${side}" data-hover="border-color:var(--accent);transform:translateY(-2px)" style="flex:1;min-width:0;max-width:220px;background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:14px;cursor:pointer;transition:transform .12s,border-color .12s;">
+    <div style="position:relative;width:100%;aspect-ratio:2/3;border-radius:10px;overflow:hidden;background:${cover(t.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:28px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(t)))}</span>${povr(t.cover_url,displayTitle(t))}</div>
+    <div style="margin-top:12px;font-size:15px;font-weight:700;line-height:1.3;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(displayTitle(t))}</div>
+    <div style="margin-top:4px;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);">${esc(meta)}</div>
+    <div style="margin-top:10px;font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t4);letter-spacing:.5px;">${side==='left'?'&larr; LEFT':'RIGHT &rarr;'}</div>
+  </div>`;
+}
+function duelReasonText(r){
+  const other=`${esc(displayTitle(r.other||{title:'another title'}))} (${fmtScore(r.other_score)})`;
+  if(r.your_pick==='this')return `You picked it over ${other}`;
+  if(r.your_pick==='other')return `You picked ${other} over it`;
+  return `You called it about equal to ${other}`;
+}
+function duelView(){
+  const d=state.duel;
+  const mtLabel=d&&d.mt==='manga'?'manga':'anime';
+  const shell=(inner)=>`<div style="padding:26px 30px 60px;max-width:820px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;">
+      <div data-act="duelExit" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>${d&&d.phase==='pick'&&d.answers.length?'Leave (discards this round)':'Back'}</div>
+      ${d&&d.phase==='pick'?`<div style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t3);">${d.idx+1} / ${d.pairs.length}</div>`:''}
+    </div>
+    <h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;margin-bottom:4px;">This or that?</h1>
+    ${inner}
+  </div>`;
+  if(!d)return shell('');
+  if(d.phase==='loading')return shell(`<div style="padding:40px 0;">${syncingBlock('Finding close calls…')}</div>`);
+  if(d.phase==='submitting')return shell(`<div style="padding:40px 0;">${syncingBlock('Checking your picks…')}</div>`);
+  if(d.phase==='applying')return shell(`<div style="padding:40px 0;">${syncingBlock('Updating scores…')}</div>`);
+  const btn=(act,label,primary,arg)=>`<div data-act="${act}"${arg!=null?` data-arg="${arg}"`:''} style="padding:11px 18px;border-radius:11px;font-weight:700;font-size:13px;cursor:pointer;text-align:center;${primary?'background:var(--accent);color:#04121d;':'background:var(--s3);border:1px solid var(--line);color:var(--t2);'}">${label}</div>`;
+  if(d.phase==='error')return shell(`<div style="margin-top:18px;font-size:13px;color:#e57373;">${esc(d.error)}</div><div style="display:flex;gap:10px;margin-top:16px;">${btn('duelRetry','Try again',true)}${btn('duelExit','Back',false)}</div>`);
+  if(d.phase==='empty'){
+    const why=d.eligible<2
+      ?`You need at least two ${mtLabel} rated in this app (not just on AniList) to compare.`
+      :d.scope==='genre'?`No close calls left in shared genres right now. Pairs you've answered rest for 30 days.`
+      :`No close calls left right now. Pairs you've answered rest for 30 days.`;
+    return shell(`<div style="margin-top:18px;font-size:13.5px;color:var(--t3);line-height:1.6;">${why}</div><div style="display:flex;gap:10px;margin-top:16px;">${d.scope==='genre'&&d.eligible>=2?btn('duelScope','Try all '+mtLabel,true,'all'):''}${btn('duelExit','Back',false)}</div>`);
+  }
+  if(d.phase==='pick'){
+    const p=d.pairs[d.idx],flip=d.flips[d.idx];
+    const left=flip?p.b:p.a,right=flip?p.a:p.b;
+    const scopePill=(k,label)=>`<span data-act="duelScope" data-arg="${k}" style="padding:5px 11px;border-radius:7px;font-size:11.5px;font-weight:600;cursor:${d.idx===0?'pointer':'default'};${d.scope===k?'background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent);':'color:var(--t3);'}">${label}</span>`;
+    return shell(`
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:22px;">
+        <div style="font-size:12.5px;color:var(--t4);">Pick the better one. Scores stay hidden until the round ends.</div>
+        <div title="${d.idx===0?'Which titles to pair':'Scope is fixed once the round starts'}" style="display:flex;gap:2px;background:var(--s1);border:1px solid var(--line);border-radius:9px;padding:3px;opacity:${d.idx===0?1:.55};">${scopePill('genre','Shared genre')}${scopePill('all','All '+mtLabel)}</div>
+      </div>
+      <div style="text-align:center;margin-bottom:18px;">
+        <div style="font-family:'Overpass Mono',monospace;font-size:10px;letter-spacing:1.5px;color:var(--t4);text-transform:uppercase;">Which has the better</div>
+        <div style="font-size:30px;font-weight:800;letter-spacing:-.5px;color:var(--accent);margin-top:4px;">${esc(duelCritLabel(d.mt,p.criterion))}</div>
+        <div style="font-size:12.5px;color:var(--t3);margin-top:4px;">${esc(duelCritDesc(d.mt,p.criterion))}</div>
+      </div>
+      <div style="display:flex;gap:18px;justify-content:center;align-items:stretch;">${duelCard(left,'left')}<div style="align-self:center;font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t4);">vs</div>${duelCard(right,'right')}</div>
+      <div style="display:flex;gap:10px;justify-content:center;margin-top:20px;flex-wrap:wrap;">
+        ${btn('duelPick','About equal &darr;',false,'tie')}
+        ${btn('duelPick',"Don't remember (S)",false,'skip')}
+        ${d.idx>0?btn('duelUndo','Undo last',false):''}
+        ${d.answers.length?btn('duelFinish','Finish round now',false):''}
+      </div>
+      <div style="text-align:center;margin-top:14px;font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">&larr; / &rarr; pick &middot; &darr; about equal &middot; S skip &middot; Backspace undo</div>`);
+  }
+  if(d.phase==='review'){
+    const r=d.result,sug=r.suggestions;
+    const head=`<div style="font-size:13.5px;color:var(--t3);margin:6px 0 20px;">${r.total?`${r.agreed} of ${r.total} picks matched your scores.`:'You skipped every pair, so nothing to check.'}</div>`;
+    if(!sug.length)return shell(head+`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:20px;font-size:13.5px;color:var(--t2);">${r.total?'Nothing to change: no pick contradicted your scores enough to move one.':'Nothing to change.'}</div><div style="display:flex;gap:10px;margin-top:16px;">${btn('duelRetry','Another round',true)}${btn('duelExit','Done',false)}</div>`);
+    const n=sug.filter((s,i)=>d.accept[i]).length;
+    // A title's overall after the changes you have ticked for it (the server
+    // recomputes it on apply; this is the preview).
+    const overallAfter=(s)=>{
+      const it=byId(s.media_id);if(!it||!it.rating)return s.overall_to;
+      const r=Object.assign({},it.rating);
+      sug.forEach((x,j)=>{if(x.media_id===s.media_id&&d.accept[j])r[x.criterion]=x.to;});
+      return computeOverall(d.mt,r);
+    };
+    const rows=sug.map((s,i)=>{
+      const on=!!d.accept[i];
+      return `<div data-act="duelToggle" data-arg="${i}" style="display:flex;gap:14px;align-items:flex-start;padding:14px;border-radius:12px;cursor:pointer;background:${on?'color-mix(in srgb,var(--accent) 7%,var(--s1))':'var(--s1)'};border:1px solid ${on?'color-mix(in srgb,var(--accent) 35%,var(--line))':'var(--line)'};opacity:${on?1:.6};">
+        <div style="flex:0 0 18px;height:18px;margin-top:2px;border-radius:5px;border:1.5px solid ${on?'var(--accent)':'var(--t4)'};background:${on?'var(--accent)':'transparent'};display:flex;align-items:center;justify-content:center;">${on?'<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#04121d" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>':''}</div>
+        ${titleThumb(s.title,40,58)}
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(s.title))}</div>
+          <div style="margin-top:4px;font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t2);">${esc(duelCritLabel(d.mt,s.criterion))} <span style="color:var(--t4);">${fmtScore(s.from)}</span> &rarr; <span style="color:${s.to>s.from?'#6bd08a':'#e57373'};font-weight:700;">${fmtScore(s.to)}</span> <span style="color:var(--t4);margin-left:10px;">overall ${fmtScore(s.overall_from)} &rarr; ${fmtScore(overallAfter(s))}</span></div>
+          ${s.reasons.map(x=>`<div style="margin-top:4px;font-size:12px;color:var(--t4);">${duelReasonText(x)}</div>`).join('')}
+        </div>
+      </div>`;
+    }).join('');
+    return shell(head+(d.error?`<div style="font-size:12.5px;color:#e57373;margin-bottom:12px;">${esc(d.error)}</div>`:'')+
+      `<div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:10px;">Suggested changes</div>
+      <div style="display:flex;flex-direction:column;gap:8px;">${rows}</div>
+      <div style="font-size:12px;color:var(--t4);margin-top:12px;">Only the overall score syncs to AniList, and only for titles whose overall actually changes.</div>
+      <div style="display:flex;gap:10px;margin-top:16px;">${btn('duelApply',n?`Apply ${n} change${n===1?'':'s'}`:'Keep my scores',true)}${btn('duelExit','Discard all',false)}</div>`);
+  }
+  if(d.phase==='done'){
+    const a=d.applied,pushed=a.applied.filter(x=>x.pushed).length;
+    return shell(`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:20px;margin-top:14px;font-size:13.5px;color:var(--t2);line-height:1.6;">
+      Updated ${a.applied.length} title${a.applied.length===1?'':'s'}.${pushed?` ${pushed} overall score${pushed===1?'':'s'} syncing to AniList in the background.`:''}
+      ${a.skipped.length?`<div style="color:var(--t4);margin-top:6px;">${a.skipped.length} skipped because the score changed since the round.</div>`:''}
+    </div><div style="display:flex;gap:10px;margin-top:16px;">${btn('duelRetry','Another round',true)}${btn('duelExit','Done',false)}</div>`);
+  }
+  return shell('');
 }
 
 /* ---- character / staff ---- */

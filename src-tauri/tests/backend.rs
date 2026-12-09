@@ -4969,3 +4969,328 @@ async fn community_relations_carry_the_full_start_date_format_and_media_type() {
     let (query, _) = &fake.calls()[0];
     assert!(query.contains("startDate { year month day }") && query.contains("format"), "{query}");
 }
+
+
+// ------------------------------------------------------------ this or that ----
+// PRD 4.13, FR-87 to FR-94.
+
+use myanimerank_lib::db::{Media, Rating};
+use myanimerank_lib::duel::{self, Answer, Outcome, Win};
+use std::collections::{HashMap as Map, HashSet as Set};
+
+/// An anime rated at `story` on Story and `rest` on every other criterion.
+fn duel_media(id: i64, genres: &[&str], story: f64, rest: f64, rated_at: &str, source: &str) -> Media {
+    Media {
+        id,
+        fields: MediaFields {
+            anilist_id: id,
+            media_type: "anime".into(),
+            title: Some(format!("Title {id}")),
+            genres: genres.iter().map(|g| g.to_string()).collect(),
+            ..Default::default()
+        },
+        status: "completed".into(),
+        progress: 12,
+        repeat_count: 0,
+        anilist_list_entry_id: None,
+        updated_at: None,
+        last_synced_at: None,
+        pending_conflict: false,
+        rating: Some(Rating {
+            story,
+            characters: rest,
+            animation: Some(rest),
+            audio: rest,
+            enjoyment: rest,
+            overall: 0.0,
+            updated_at: rated_at.into(),
+            source: source.into(),
+        }),
+    }
+}
+
+fn ans(a: i64, b: i64, outcome: Outcome) -> Answer {
+    Answer { a, b, criterion: "story".into(), outcome }
+}
+
+fn by_id(titles: &[Media]) -> Map<i64, &Media> {
+    titles.iter().map(|m| (m.id, m)).collect()
+}
+
+#[test]
+fn duel_pairs_are_close_same_genre_app_rated_and_off_cooldown() {
+    // Other criteria far apart (1, 5, 9) so only story pairs can be close.
+    let titles = vec![
+        duel_media(1, &["Action"], 8.0, 1.0, "2024-01-01", "app"),
+        duel_media(2, &["Action"], 8.0, 5.0, "2025-01-01", "app"),
+        duel_media(3, &["Action"], 8.5, 9.0, "2023-01-01", "app"),
+        duel_media(4, &["Romance"], 8.0, 1.0, "2020-01-01", "app"), // no shared genre
+        duel_media(5, &["Action"], 8.0, 1.0, "2020-01-01", "anilist"), // AniList-only rating
+        duel_media(6, &["Action"], 3.0, 1.0, "2020-01-01", "app"), // too far on story
+    ];
+    let pairs = duel::pick_pairs(&titles, "genre", &Set::new(), 10);
+    let keys: Vec<(i64, i64, &str)> = pairs.iter().map(|p| (p.a, p.b, p.criterion.as_str())).collect();
+    // Exact ties first (stalest on the left), then the 0.5 gaps.
+    assert!(keys.contains(&(1, 2, "story")), "{keys:?}");
+    let gap = |p: &duel::Pair| {
+        let s = |id: i64| titles.iter().find(|m| m.id == id).unwrap().rating.as_ref().unwrap().criterion(&p.criterion).unwrap();
+        (s(p.a) - s(p.b)).abs()
+    };
+    assert!(pairs.windows(2).all(|w| gap(&w[0]) <= gap(&w[1])), "{keys:?}");
+    assert!(keys.contains(&(3, 1, "story")) || keys.contains(&(3, 2, "story")));
+    for p in &pairs {
+        for id in [p.a, p.b] {
+            assert!(![4, 5].contains(&id), "pair {p:?} should not include title {id}");
+        }
+        assert!(!(p.a == 6 || p.b == 6) || p.criterion != "story");
+    }
+    // The same two titles never come up twice in one round.
+    let unique: Set<(i64, i64)> = pairs.iter().map(|p| (p.a.min(p.b), p.a.max(p.b))).collect();
+    assert_eq!(unique.len(), pairs.len());
+
+    // "All" scope drops the genre rule; cooldown drops answered pairs.
+    let all = duel::pick_pairs(&titles, "all", &Set::new(), 10);
+    assert!(all.iter().any(|p| p.a == 4 || p.b == 4));
+    let cooldown: Set<_> = [duel::pair_key(2, 1, "story")].into_iter().collect();
+    let again = duel::pick_pairs(&titles, "genre", &cooldown, 10);
+    assert!(!again.iter().any(|p| duel::pair_key(p.a, p.b, &p.criterion) == duel::pair_key(1, 2, "story")));
+}
+
+#[test]
+fn duel_round_caps_size_and_appearances() {
+    let titles: Vec<Media> = (1..=4).map(|i| duel_media(i, &["Action"], 7.0, 7.0, "2024-01-01", "app")).collect();
+    let pairs = duel::pick_pairs(&titles, "genre", &Set::new(), 3);
+    assert_eq!(pairs.len(), 3);
+    let big = duel::pick_pairs(&titles, "genre", &Set::new(), 30);
+    let mut uses: Map<i64, usize> = Map::new();
+    for p in &big {
+        *uses.entry(p.a).or_default() += 1;
+        *uses.entry(p.b).or_default() += 1;
+    }
+    assert!(uses.values().all(|n| *n <= 2), "{uses:?}");
+    assert!(duel::pick_pairs(&[], "genre", &Set::new(), 10).is_empty());
+}
+
+#[test]
+fn duel_suggests_the_smallest_move_on_the_older_rating() {
+    let titles = vec![
+        duel_media(1, &["Action"], 8.0, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 8.5, 5.0, "2025-01-01", "app"),
+    ];
+    let t = by_id(&titles);
+    // Agreeing picks and skips suggest nothing.
+    assert!(duel::suggest(&t, &[], &[ans(2, 1, Outcome::A), ans(1, 2, Outcome::Skip)]).is_empty());
+    // Picking the lower score moves the older title (1) just past the other.
+    let s = duel::suggest(&t, &[], &[ans(1, 2, Outcome::A)]);
+    assert_eq!(s.len(), 1);
+    assert_eq!((s[0].media_id, s[0].criterion.as_str(), s[0].from, s[0].to), (1, "story", 8.0, 9.0));
+    assert_eq!((s[0].reasons[0].other_id, s[0].reasons[0].your_pick), (2, "this"));
+    // Picked the other way round, the older title is the loser: it drops.
+    let titles = vec![
+        duel_media(1, &["Action"], 8.5, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 8.5, 5.0, "2025-01-01", "app"),
+    ];
+    let s = duel::suggest(&by_id(&titles), &[], &[ans(1, 2, Outcome::B)]);
+    assert_eq!((s[0].media_id, s[0].to, s[0].reasons[0].your_pick), (1, 8.0, "other"));
+}
+
+#[test]
+fn duel_about_equal_closes_only_a_wide_gap() {
+    let titles = vec![
+        duel_media(1, &["Action"], 6.0, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 7.0, 5.0, "2025-01-01", "app"),
+        duel_media(3, &["Action"], 8.5, 5.0, "2025-01-01", "app"),
+    ];
+    let t = by_id(&titles);
+    assert!(duel::suggest(&t, &[], &[ans(1, 2, Outcome::Tie)]).is_empty()); // 1.0 apart is fine
+    let s = duel::suggest(&t, &[], &[ans(1, 3, Outcome::Tie)]); // 2.5 apart
+    assert_eq!((s[0].media_id, s[0].to, s[0].reasons[0].your_pick), (1, 7.5, "equal"));
+}
+
+#[test]
+fn duel_never_breaks_an_earlier_pick_and_moves_the_other_title_instead() {
+    let titles = vec![
+        duel_media(1, &["Action"], 8.0, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 8.5, 5.0, "2025-01-01", "app"),
+        duel_media(3, &["Action"], 9.0, 5.0, "2025-01-01", "app"),
+    ];
+    let t = by_id(&titles);
+    // An earlier pick the scores agree with: 1 (8.0) beat 5 (7.0).
+    let mut titles2 = titles.clone();
+    titles2.push(duel_media(4, &["Action"], 7.5, 5.0, "2025-01-01", "app"));
+    titles2.push(duel_media(5, &["Action"], 7.0, 5.0, "2025-01-01", "app"));
+    let t2 = by_id(&titles2);
+    let history = vec![Win { winner: 1, loser: 5, criterion: "story".into() }];
+    // Losing to 4 (7.5) would drop the older 1 to 7.0, tying 5 and breaking
+    // "1 beat 5": so 4 moves up instead.
+    let s = duel::suggest(&t2, &history, &[ans(4, 1, Outcome::A)]);
+    assert_eq!(s.len(), 1);
+    assert_eq!((s[0].media_id, s[0].from, s[0].to), (4, 7.5, 8.5));
+    // Two moves on one title in a round merge into one suggestion: past 2
+    // (8.5) to 9.0, then past 3 (9.0) to 9.5.
+    let s = duel::suggest(&t, &[], &[ans(1, 2, Outcome::A), ans(1, 3, Outcome::A)]);
+    assert_eq!(s.len(), 1);
+    assert_eq!((s[0].media_id, s[0].from, s[0].to, s[0].reasons.len()), (1, 8.0, 9.5, 2));
+}
+
+#[test]
+fn duel_agreement_rule() {
+    assert_eq!(duel::agrees(Outcome::A, 8.0, 7.5), Some(true));
+    assert_eq!(duel::agrees(Outcome::A, 7.5, 7.5), Some(false));
+    assert_eq!(duel::agrees(Outcome::B, 8.0, 7.5), Some(false));
+    assert_eq!(duel::agrees(Outcome::Tie, 8.0, 7.0), Some(true));
+    assert_eq!(duel::agrees(Outcome::Tie, 8.5, 7.0), Some(false));
+    assert_eq!(duel::agrees(Outcome::Skip, 8.0, 1.0), None);
+}
+
+/// Three anime rated in order (so 101 is the stalest), all Action, story
+/// 7.5 / 8.0 / 8.0 and every other criterion 7.0; plus one AniList-only
+/// rating and one manga, neither of which may show up.
+fn seed_duel_library(st: &Shared) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for (aid, story) in [(101, 7.5), (102, 8.0), (103, 8.0)] {
+        let id = st.db.insert_or_update_media(&fields(aid, "anime"), Some("completed")).unwrap();
+        // On the AniList list and synced, so a push is a plain local change.
+        st.db.set_anilist_list_entry_id(id, 1009).unwrap();
+        st.db.set_last_synced(id, "2026-01-01T00:00:00+00:00").unwrap();
+        st.db.upsert_rating(id, &Scores { story, ..scores(7.0) }).unwrap();
+        ids.push(id);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let al = st.db.insert_or_update_media(&fields(104, "anime"), Some("completed")).unwrap();
+    st.db.apply_remote_entry(al, "completed", 12, 0, Some(8.0), None, &db::now_iso()).unwrap();
+    let manga = st.db.insert_or_update_media(&fields(105, "manga"), Some("completed")).unwrap();
+    st.db.upsert_rating(manga, &Scores { audio: 0.0, ..scores(8.0) }).unwrap();
+    ids
+}
+
+#[tokio::test]
+async fn duel_round_answers_and_apply_end_to_end() {
+    // Pushes check the list entry, then save.
+    let fake = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }).await;
+    let st = state_with(&fake);
+    login(&st);
+    let ids = seed_duel_library(&st);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+
+    let (status, round) = call(&st, "GET", "/duel/round?media_type=anime", None).await;
+    assert_eq!(status, 200, "{round}");
+    assert_eq!(round["eligible"], 3);
+    let pairs = round["pairs"].as_array().unwrap();
+    assert!(!pairs.is_empty());
+    let seen: Set<i64> = pairs.iter().flat_map(|p| [p["a"]["id"].as_i64().unwrap(), p["b"]["id"].as_i64().unwrap()]).collect();
+    assert!(seen.is_subset(&[a, b, c].into_iter().collect()), "{seen:?}");
+    // Blind: the round never carries scores.
+    assert!(pairs[0]["a"].get("rating").is_none() && pairs[0]["a"].get("score").is_none());
+
+    // Bad input is refused before anything is stored.
+    for (body, why) in [
+        (json!({"media_type": "anime", "answers": []}), "empty"),
+        (json!({"media_type": "anime", "answers": [{"a_id": a, "b_id": b, "criterion": "story", "result": "maybe"}]}), "result"),
+        (json!({"media_type": "manga", "answers": [{"a_id": a, "b_id": b, "criterion": "audio", "result": "a"}]}), "manga audio"),
+        (json!({"media_type": "anime", "answers": [{"a_id": a, "b_id": a, "criterion": "story", "result": "a"}]}), "self"),
+    ] {
+        assert_eq!(call(&st, "POST", "/duel/answers", Some(body)).await.0, 422, "{why}");
+    }
+    assert_eq!(call(&st, "GET", "/duel/round?media_type=both", None).await.0, 400);
+    assert_eq!(call(&st, "GET", "/duel/round?media_type=anime&size=0", None).await.0, 422);
+
+    // You say the 7.5 (oldest) beats an 8.0 on story; the other answers agree or skip.
+    let answers = json!({"media_type": "anime", "answers": [
+        {"a_id": a, "b_id": b, "criterion": "story", "result": "a"},
+        {"a_id": b, "b_id": c, "criterion": "story", "result": "tie"},
+        {"a_id": a, "b_id": c, "criterion": "characters", "result": "skip"},
+    ]});
+    let (status, out) = call(&st, "POST", "/duel/answers", Some(answers)).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!((out["agreed"].as_i64(), out["total"].as_i64()), (Some(1), Some(2)));
+    let sugg = out["suggestions"].as_array().unwrap();
+    assert_eq!(sugg.len(), 1, "{out}");
+    assert_eq!((sugg[0]["media_id"].as_i64(), sugg[0]["from"].as_f64(), sugg[0]["to"].as_f64()), (Some(a), Some(7.5), Some(8.5)));
+    assert_eq!((sugg[0]["overall_from"].as_f64(), sugg[0]["overall_to"].as_f64()), (Some(7.1), Some(7.3)));
+    assert_eq!(sugg[0]["reasons"][0]["other"]["id"].as_i64(), Some(b));
+    // Nothing was written yet, and nothing pushed.
+    assert_eq!(st.db.get_media_by_id(a).unwrap().unwrap().rating.unwrap().story, 7.5);
+    assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+
+    // Stored: Insights counts them, and answered pairs sit out the next round.
+    let (_, insights) = call(&st, "GET", "/insights", None).await;
+    assert_eq!(insights["duel_consistency"]["anime"], json!({"agreed": 1, "total": 2}));
+    assert_eq!(insights["duel_consistency"]["manga"], json!({"agreed": 0, "total": 0}));
+    let (_, next) = call(&st, "GET", "/duel/round?media_type=anime&size=30", None).await;
+    for p in next["pairs"].as_array().unwrap() {
+        let key = duel::pair_key(p["a"]["id"].as_i64().unwrap(), p["b"]["id"].as_i64().unwrap(), p["criterion"].as_str().unwrap());
+        assert!(![duel::pair_key(a, b, "story"), duel::pair_key(b, c, "story"), duel::pair_key(a, c, "characters")].contains(&key), "{key:?}");
+    }
+
+    // Apply: one current change goes through, a stale one is skipped.
+    let apply = json!({"changes": [
+        {"media_id": a, "criterion": "story", "from": 7.5, "to": 8.5},
+        {"media_id": c, "criterion": "story", "from": 6.0, "to": 6.5},
+    ]});
+    let (status, res) = call(&st, "POST", "/duel/apply", Some(apply)).await;
+    assert_eq!(status, 200, "{res}");
+    assert_eq!(res["applied"].as_array().unwrap().len(), 1);
+    assert_eq!(res["applied"][0]["rating"]["story"], 8.5);
+    assert_eq!(res["applied"][0]["rating"]["overall"], 7.3);
+    assert_eq!(res["applied"][0]["pushed"], true);
+    assert_eq!(res["skipped"][0]["media_id"].as_i64(), Some(c));
+    let m = st.db.get_media_by_id(a).unwrap().unwrap();
+    let r = m.rating.unwrap();
+    assert_eq!((r.story, r.characters, r.overall, r.source.as_str()), (8.5, 7.0, 7.3, "app"));
+    assert_eq!(st.db.get_media_by_id(c).unwrap().unwrap().rating.unwrap().story, 8.0);
+
+    // The changed overall reaches AniList through the normal guarded push.
+    wait_for(|| !fake.calls_containing("SaveMediaListEntry").is_empty()).await;
+    let saves = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0]["score"], 7.3);
+
+    // Off-grid values are refused.
+    let bad = json!({"changes": [{"media_id": a, "criterion": "story", "from": 8.5, "to": 8.3}]});
+    assert_eq!(call(&st, "POST", "/duel/apply", Some(bad)).await.0, 422);
+}
+
+#[tokio::test]
+async fn duel_change_that_keeps_the_overall_does_not_push() {
+    let fake = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }).await;
+    let st = state_with(&fake);
+    login(&st);
+    // Two moves on one manga that cancel out: the overall stays 7.0.
+    let id = st.db.insert_or_update_media(&fields(7, "manga"), Some("completed")).unwrap();
+    st.db.set_anilist_list_entry_id(id, 1009).unwrap();
+    st.db.set_last_synced(id, "2026-01-01T00:00:00+00:00").unwrap();
+    st.db.upsert_rating(id, &Scores { audio: 0.0, ..scores(7.0) }).unwrap();
+    let apply = json!({"changes": [
+        {"media_id": id, "criterion": "story", "from": 7.0, "to": 7.5},
+        {"media_id": id, "criterion": "enjoyment", "from": 7.0, "to": 6.5},
+    ]});
+    let (status, res) = call(&st, "POST", "/duel/apply", Some(apply)).await;
+    assert_eq!(status, 200, "{res}");
+    assert_eq!(res["applied"][0]["pushed"], false);
+    let r = st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap();
+    assert_eq!((r.story, r.enjoyment, r.audio, r.overall), (7.5, 6.5, 0.0, 7.0));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+}
+
+#[tokio::test]
+async fn deleting_a_title_removes_its_duels_and_anilist_only_ratings_cannot_be_applied() {
+    let st = offline_state().await;
+    login(&st);
+    let ids = seed_duel_library(&st);
+    let body = json!({"media_type": "anime", "answers": [{"a_id": ids[0], "b_id": ids[1], "criterion": "story", "result": "b"}]});
+    assert_eq!(call(&st, "POST", "/duel/answers", Some(body)).await.0, 200);
+    assert_eq!(st.db.duel_wins("anime").unwrap().len(), 1);
+    assert!(st.db.delete_media(ids[0]).unwrap());
+    assert!(st.db.duel_wins("anime").unwrap().is_empty());
+
+    let al = st.db.get_media_by_anilist_id(104).unwrap().unwrap();
+    let apply = json!({"changes": [{"media_id": al.id, "criterion": "story", "from": 8.0, "to": 8.5}]});
+    let (_, res) = call(&st, "POST", "/duel/apply", Some(apply)).await;
+    assert_eq!(res["applied"].as_array().unwrap().len(), 0);
+    assert_eq!(res["skipped"][0]["reason"], "not rated in this app");
+    // And an AniList-only title can't be put in a duel either.
+    let body = json!({"media_type": "anime", "answers": [{"a_id": al.id, "b_id": ids[1], "criterion": "story", "result": "a"}]});
+    assert_eq!(call(&st, "POST", "/duel/answers", Some(body)).await.0, 422);
+}

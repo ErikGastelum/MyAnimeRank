@@ -237,6 +237,21 @@ AniList allows 30 requests a minute per client (`X-RateLimit-Limit: 30`), across
 | --- | --- |
 | FR-86 | Every AniList request in the app goes through one shared limiter in the backend, which sends at most 27 in any rolling 60 seconds: under AniList's 30, with 3 to spare. Each request has a priority. **Interactive** (you clicked something: search, Pick an anime, opening a comparison, a detail page, Refresh, adding a title, and the pushes that follow your edits) may use the whole 27. **Normal** (Pull, Discover, Feed, friend sync) only while fewer than 23 went out in the last minute, so 4 stay free for a pick. **Background** (the friend-list queue, FR-80, and push retries, FR-26) only while fewer than 19 went out, so 8 stay free, and only while no interactive or normal request is queued or in flight. Waiting requests go out highest priority first, oldest first within a priority, so a click never waits behind queued background work. The limiter reads `X-RateLimit-Remaining` on every response: when AniList has counted more requests than the limiter has (another client on the same connection, or a run that just closed), the difference counts as sent just now, for 60 seconds or until `X-RateLimit-Reset` when AniList sends it. On a 429 everything pauses for Retry-After (2 seconds when it's missing or unusable): nothing is sent until then, and then waiting requests resume in priority order. Interactive and normal requests retry a 429 at most twice; background requests don't retry, and background work stays off for 60 seconds after any 429 (longer if Retry-After says so, up to an hour). A request that would have to wait more than 30 seconds for a pause to end fails at once with "try again shortly" rather than leaving you waiting. The push retry loop (FR-26) runs every 30 seconds at background priority, one title at a time, at least 5 seconds apart, and stops for that round as soon as there's no spare background budget or a 429 has paused requests. Startup traffic (the Pull, its friend sync, the queue and anything the page opens) goes through the same limiter, so the first minute stays within it too. `GET /debug/rate-limit` reports the limiter's state for testing. |
 
+## 4.15 This or That? Re-ranking
+
+Anchors (FR-8) calibrate a title only when it is first rated, so older scores drift as your scale settles. This mode shows two titles you've already rated, side by side, and asks which is better on one criterion. When a pick contradicts the stored scores, the app suggests a small fix, and you decide at the end of the round whether to keep it. Nothing changes a score without that review.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-87 | Pairing: both titles have the same media_type and are judged on one of that type's criteria (5 for anime, 4 for manga). Scope "Shared genre" (default) also requires at least one shared genre; "All anime/manga" drops that rule. Pairs within 1.0 of each other come first, exact ties before 0.5 before 1.0, and within a gap the pair with the stalest rating (oldest rating.updated_at) first. If that leaves the round short, pairs up to 2.0 apart fill it. A round is 10 pairs by default (1 to 30); the same two titles appear at most once per round, and any one title at most twice. |
+| FR-88 | Only titles rated in the app's stepper take part (rating.source = 'app'). An AniList-only rating (source = 'anilist') copies one number into every criterion, so a duel on it means nothing; it's left out of rounds, refused by POST /duel/answers, and skipped by POST /duel/apply. A pair answered on a criterion (in either order, skips included) isn't asked again on that criterion for 30 days. |
+| FR-89 | Blind duel: two covers side by side, title, year and format, with the criterion large above them and its description underneath. Scores stay hidden until the round ends. Which title shows on which side is random. Keys: Left / Right pick, Down is "about equal", S is "don't remember it well enough" (skip), Backspace undoes the last pick. Buttons do the same, plus "Finish round now" to end early with the picks so far. The scope switch can only change before the first pick. Leaving mid-round discards that round's picks. |
+| FR-90 | When a round ends, every answer is stored in `comparison` (§5) with both titles' scores at that moment, in one transaction, before any score changes. Stored answers drive the cooldown (FR-88), the history check (FR-91), and the consistency stat (FR-94). Deleting a title deletes its comparisons. |
+| FR-91 | A contradiction is picking the title with the lower or equal score, or "about equal" when the two are 1.5 or more apart. Each gets the smallest 0.5-step move that resolves it: a picked title moves to 0.5 above the other, a passed-over one to 0.5 below, and "about equal" closes the gap to 1.0. The title rated longer ago moves; the other moves only if that one can't (it would leave 1.0–10.0, or break an earlier pick that the scores currently agree with). If neither can, nothing is suggested for that pick. Picks are worked through in order, each seeing the moves before it, so a title moved twice in a round shows one suggestion with both reasons; a move that ends where it started is dropped. A pick the scores already agree with suggests nothing, and skips count for nothing. |
+| FR-92 | The end-of-round review (decided 2026-12-09: suggest and review, not apply instantly or wait for repeated evidence) opens with "N of M picks matched your scores", then lists each suggestion: cover, title, criterion, old → new score, the title's overall before and after the changes ticked for it, and why ("You picked it over X (8.5)", "You picked X (8.0) over it", "You called it about equal to X (6.0)"). All start ticked; clicking a row toggles it. "Apply N changes" writes the ticked ones; "Discard all" writes nothing. With no suggestions it says so and offers another round. |
+| FR-93 | Applying goes through the same upsert as the rating stepper (FR-9/FR-10): overall recomputed server-side, rating.updated_at and media.updated_at bumped, source stays 'app'. A change is skipped, not forced, when the title's score for that criterion is no longer the `from` the round saw (re-rated in the meantime). Only a title whose overall actually changed pushes to AniList, through the guarded push (FR-58) at background priority (FR-86), so a round's pushes never crowd out what you're doing; a title whose changes cancel out pushes nothing. Only the overall travels (FR-25). |
+| FR-94 | A swap-arrows button in the Anime and Manga tabs' header (next to Sort) opens a round for that tab's media type, shown once there are 2 rated titles. It lights up when 10 or more titles have been rated or re-rated since the last finished round of that type. Insights adds "This or That? Consistency" per media type: the share of answered picks (skips excluded) that agreed with the scores at the time, as a percentage and "N of M picks matched your scores", or "No rounds yet". |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -342,6 +357,20 @@ A friend's public list as of `friend.fetched_at` (FR-71). Replaced wholesale on 
 | genres | TEXT (JSON) | List of genre strings, for FR-78 |
 | progress | INTEGER | Their episode/chapter progress, shown in FR-82; NULL for lists fetched before this column |
 | popularity | INTEGER | The title's AniList popularity, FR-77's tie-break; NULL for lists fetched before this column |
+
+## comparison
+
+One row per answer in a This or That? round (FR-90). Created on open if missing (CREATE TABLE IF NOT EXISTS), so older databases need no migration.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| id | INTEGER PK | Autoincrement; answer order |
+| media_type | TEXT | 'anime' \| 'manga', NOT NULL, same CHECK as media |
+| criterion | TEXT | One of that media type's criteria (manga's Art is `animation`), NOT NULL |
+| a_id / b_id | INTEGER | The two titles as asked; References media.id, ON DELETE CASCADE, NOT NULL |
+| result | TEXT | 'a' \| 'b' (that one is better), 'tie' (about equal) or 'skip', NOT NULL, CHECK |
+| a_score / b_score | REAL | Both titles' scores on the criterion when the round ended, NOT NULL |
+| created_at | TEXT | ISO timestamp; the cooldown (FR-88) reads it |
 
 # 6. Technical Architecture
 
@@ -527,8 +556,10 @@ Response: {
   by_genre: [ { genre, media_type, avg_overall, count } ],
   top_criterion: { anime: { criterion, avg_score } | null, manga: { criterion, avg_score } | null },
   community_divergence: { avg_divergence, most_above: [ { media_id, title, your_score, avg_score, delta } ], most_below: [ ... ] },
-  distribution: { anime: [ { bucket, count } ], manga: [ { bucket, count } ] }
+  distribution: { anime: [ { bucket, count } ], manga: [ { bucket, count } ] },
+  duel_consistency: { anime: { agreed, total }, manga: { agreed, total } }
 }
+// duel_consistency is FR-94: answered This or That? picks (skips excluded) that agreed with the scores at the time.
 // FR-60 through FR-63. Computed from local rating data (community_divergence uses avg_score already captured at import, no live AniList call needed).
 ```
 
@@ -748,6 +779,43 @@ Response: {
 // sending `size` back on the next reroll (same source and filters) skips that, making a reroll one AniList request.
 ```
 
+## GET /duel/round?media_type=anime|manga&scope=genre|all&size=
+
+```
+Response: { "media_type": string, "scope": string, "eligible": number,
+  "pairs": [ { "criterion": string,
+    "a": { id, title, title_english, cover_url, year, format, genres },
+    "b": { ...same } } ] }
+// FR-87/FR-88. No scores: the duel is blind. eligible = titles rated in the app of this media type.
+// 400 on a bad media_type or scope; 422 when size isn't 1-30 (default 10). Never calls AniList.
+```
+
+## POST /duel/answers
+
+```
+Body: { "media_type": "anime"|"manga",
+  "answers": [ { a_id, b_id, criterion, result: "a"|"b"|"tie"|"skip" } ] }   // 1-30 answers
+Response: { "agreed": number, "total": number,
+  "suggestions": [ { media_id, criterion, from, to, overall_from, overall_to,
+    title: { ...as in a round },
+    reasons: [ { other_id, other_score, your_pick: "this"|"other"|"equal", other: { ...title } } ] } ] }
+// FR-90/FR-91. Stores every answer, then returns the suggested moves; writes no score.
+// overall_to assumes every suggestion for that title is accepted.
+// 422 on an unknown result or criterion (manga has no audio), a title compared with itself,
+// or a title not rated in the app / not of this media_type; nothing is stored then.
+```
+
+## POST /duel/apply
+
+```
+Body: { "changes": [ { media_id, criterion, from, to } ] }    // to: 1.0-10.0 in 0.5 steps
+Response: { "applied": [ { media_id, rating: { ...as in GET /media/{id} }, pushed: boolean } ],
+  "skipped": [ { media_id, reason } ] }
+// FR-92/FR-93. Per title, all or nothing: skipped when the title is gone, its rating came from AniList,
+// or any change's `from` no longer matches. pushed = the overall changed, so a background push was queued.
+// 422 when a `to` is off the 0.5 grid.
+```
+
 ## GET /debug/rate-limit
 
 ```
@@ -811,6 +879,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M9 | Studios & Users (4.11): /studios/search, /studios/{id}, /users/search, /users/{id}, and the Studios/Users categories in catalog Search — live pass-throughs to AniList, no schema changes. |
 | M10 | Friend Comparison (4.12): `friend` / `friend_entry` / `friend_sync` tables (additive, CREATE TABLE IF NOT EXISTS, plus the additive `friend` migration in §5), /friends endpoints, friends synced from your AniList following (FR-79), the background list queue (FR-80), the comparison view, and friends' scores on the detail view. |
 | M11 | Pick an anime (4.13): /pick/options, /pick, and the picker modal on the Anime tab — live AniList filtering, no schema changes; FR-85's prequel check reads relations live and the library's statuses. |
+| M12 | This or That? re-ranking (4.15): the additive `comparison` table, /duel/round, /duel/answers, /duel/apply, the duel and review screens from the Anime/Manga tabs, and the Insights consistency card. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
