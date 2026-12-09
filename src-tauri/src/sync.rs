@@ -290,9 +290,15 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
 /// Background push for a local edit: never awaited by the request, so a slow
 /// or unreachable AniList never blocks the response.
 pub fn spawn_push(st: &Shared, media_id: i64) {
+    spawn_push_at(st, media_id, Priority::Interactive);
+}
+
+/// spawn_push at a chosen priority: FR-93 pushes a round's accepted changes
+/// in the background so they never crowd out what you're doing.
+pub fn spawn_push_at(st: &Shared, media_id: i64, priority: Priority) {
     let st = st.clone();
     tokio::spawn(async move {
-        if let Err(e) = push_now_guarded(&st, media_id, Priority::Interactive).await {
+        if let Err(e) = push_now_guarded(&st, media_id, priority).await {
             log::warn!("background push for media_id={media_id} failed: {e}");
         }
     });

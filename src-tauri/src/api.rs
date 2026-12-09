@@ -23,7 +23,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
-use crate::db::{self, AnchorError, Auth, MediaFields, Scores};
+use crate::db::{self, AnchorError, Auth, Media, MediaFields, Scores};
+use crate::duel::{self, Answer, Outcome};
 use crate::limiter::Priority;
 use crate::sync::{self, SyncError};
 use crate::{oauth, Shared};
@@ -200,6 +201,9 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/status", put(put_status))
         .route("/media/{id}/progress", put(put_progress))
         .route("/media/{id}/repeat", put(put_repeat))
+        .route("/duel/round", get(duel_round))
+        .route("/duel/answers", post(duel_answers))
+        .route("/duel/apply", post(duel_apply))
         .route("/sync/pull", post(sync_pull))
         .route("/sync/pending-conflicts", get(sync_pending_conflicts))
         .route("/sync/resolve/{id}", post(sync_resolve))
@@ -376,6 +380,194 @@ async fn get_anchors(State(st): State<Shared>, Id(id): Id, q: Params) -> ApiResu
         Err(AnchorError::InvalidCriterion(c)) => Err(ApiError::new(400, format!("invalid criterion: '{c}'"))),
         Err(AnchorError::Db(e)) => Err(e.into()),
     }
+}
+
+// ------------------------------------------------------------ this or that ----
+// PRD 4.13. A round is picked here, answered in the page, then posted back
+// whole: answers are stored and turned into suggestions, and only the
+// changes you accept are written (through the normal rating upsert).
+
+fn duel_title(m: &Media) -> Value {
+    json!({
+        "id": m.id, "title": m.fields.title, "title_english": m.fields.title_english,
+        "cover_url": m.fields.cover_url, "year": m.fields.year, "format": m.fields.format,
+        "genres": m.fields.genres,
+    })
+}
+
+/// FR-87/FR-88: GET /duel/round?media_type=&scope=genre|all&size=
+async fn duel_round(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    let scope = q.get("scope").map(String::as_str).unwrap_or("genre");
+    if !matches!(scope, "genre" | "all") {
+        return Err(ApiError::new(400, "scope must be 'genre' or 'all'"));
+    }
+    let size = optional_int(&q, "size")?.unwrap_or(duel::DEFAULT_ROUND as i64);
+    if !(1..=duel::MAX_ROUND as i64).contains(&size) {
+        return Err(ApiError::new(422, format!("size must be between 1 and {}", duel::MAX_ROUND)));
+    }
+    let titles = st.db.duel_titles(media_type)?;
+    let since = (chrono::Utc::now() - chrono::Duration::days(duel::COOLDOWN_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+    let cooldown = st.db.duel_recent_pairs(media_type, &since)?;
+    let pairs = duel::pick_pairs(&titles, scope, &cooldown, size as usize);
+    let by_id: HashMap<i64, &Media> = titles.iter().map(|m| (m.id, m)).collect();
+    let pairs: Vec<Value> = pairs
+        .iter()
+        .map(|p| json!({"criterion": p.criterion, "a": duel_title(by_id[&p.a]), "b": duel_title(by_id[&p.b])}))
+        .collect();
+    ok(json!({"media_type": media_type, "scope": scope, "eligible": titles.len(), "pairs": pairs}))
+}
+
+#[derive(Deserialize)]
+struct DuelAnswerIn {
+    a_id: i64,
+    b_id: i64,
+    criterion: String,
+    result: String,
+}
+
+#[derive(Deserialize)]
+struct DuelAnswersIn {
+    media_type: String,
+    answers: Vec<DuelAnswerIn>,
+}
+
+/// FR-90/FR-91: POST /duel/answers. Stores the round and returns what it
+/// suggests changing. Scores are snapshotted here, so the suggestions and
+/// the stored answers both use the scores as they are now.
+async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>) -> ApiResult {
+    check_media_type(Some(&body.media_type), "media_type")?;
+    if body.answers.is_empty() || body.answers.len() > duel::MAX_ROUND {
+        return Err(ApiError::new(422, format!("answers must hold 1 to {} entries", duel::MAX_ROUND)));
+    }
+    let titles = st.db.duel_titles(&body.media_type)?;
+    let by_id: HashMap<i64, &Media> = titles.iter().map(|m| (m.id, m)).collect();
+    let criteria = db::criteria_for(&body.media_type);
+    let mut answers = Vec::new();
+    let mut rows = Vec::new();
+    for a in &body.answers {
+        let outcome = Outcome::parse(&a.result).ok_or_else(|| ApiError::new(422, "result must be 'a', 'b', 'tie' or 'skip'"))?;
+        if !criteria.contains(&a.criterion.as_str()) {
+            return Err(ApiError::new(422, format!("invalid criterion for {}: '{}'", body.media_type, a.criterion)));
+        }
+        let score = |id: i64| {
+            by_id.get(&id).and_then(|m| m.rating.as_ref()).and_then(|r| r.criterion(&a.criterion))
+        };
+        let (Some(sa), Some(sb)) = (score(a.a_id), score(a.b_id)) else {
+            return Err(ApiError::new(422, "both titles must be rated in this app and of this media type"));
+        };
+        if a.a_id == a.b_id {
+            return Err(ApiError::new(422, "a title can't be compared with itself"));
+        }
+        let ans = Answer { a: a.a_id, b: a.b_id, criterion: a.criterion.clone(), outcome };
+        rows.push((ans.clone(), sa, sb));
+        answers.push(ans);
+    }
+    let history = st.db.duel_wins(&body.media_type)?;
+    let suggestions = duel::suggest(&by_id, &history, &answers);
+    st.db.record_comparisons(&body.media_type, &rows)?;
+
+    let (mut agreed, mut total) = (0, 0);
+    for (ans, sa, sb) in &rows {
+        if let Some(ok) = duel::agrees(ans.outcome, *sa, *sb) {
+            total += 1;
+            agreed += ok as i64;
+        }
+    }
+    // Each suggestion with the title's overall before and after every
+    // suggestion for it is accepted, so the review can show both.
+    let out: Vec<Value> = suggestions
+        .iter()
+        .map(|s| {
+            let m = by_id[&s.media_id];
+            let r = m.rating.as_ref().expect("eligible titles are rated");
+            let mut scores = Scores { story: r.story, characters: r.characters, animation: r.animation.unwrap_or(0.0), audio: r.audio, enjoyment: r.enjoyment };
+            for x in suggestions.iter().filter(|x| x.media_id == s.media_id) {
+                scores.set(&x.criterion, x.to);
+            }
+            let mut v = to_json(s);
+            v["title"] = duel_title(m);
+            v["overall_from"] = json!(r.overall);
+            v["overall_to"] = json!(db::compute_overall(&m.fields.media_type, &scores));
+            v["reasons"] = Value::Array(
+                s.reasons
+                    .iter()
+                    .map(|reason| {
+                        let mut rv = to_json(reason);
+                        rv["other"] = by_id.get(&reason.other_id).map(|o| duel_title(o)).unwrap_or(Value::Null);
+                        rv
+                    })
+                    .collect(),
+            );
+            v
+        })
+        .collect();
+    ok(json!({"suggestions": out, "agreed": agreed, "total": total}))
+}
+
+#[derive(Deserialize)]
+struct DuelChangeIn {
+    media_id: i64,
+    criterion: String,
+    from: f64,
+    to: f64,
+}
+
+#[derive(Deserialize)]
+struct DuelApplyIn {
+    changes: Vec<DuelChangeIn>,
+}
+
+/// FR-92/FR-93: POST /duel/apply. Applies the accepted changes, title by
+/// title, through the same upsert as the rating stepper. A change whose
+/// `from` no longer matches (the title was re-rated since the round) is
+/// skipped, not forced. Only a title whose overall actually changed pushes
+/// to AniList, in the background.
+async fn duel_apply(State(st): State<Shared>, Body(body): Body<DuelApplyIn>) -> ApiResult {
+    let mut by_media: Vec<(i64, Vec<&DuelChangeIn>)> = Vec::new();
+    for c in &body.changes {
+        if !is_half_step_in_range(c.to) {
+            return Err(ApiError::new(422, "to must be between 1.0 and 10.0 in 0.5 increments"));
+        }
+        match by_media.iter_mut().find(|(id, _)| *id == c.media_id) {
+            Some((_, list)) => list.push(c),
+            None => by_media.push((c.media_id, vec![c])),
+        }
+    }
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+    for (id, changes) in by_media {
+        let Some(media) = st.db.get_media_by_id(id)? else {
+            skipped.push(json!({"media_id": id, "reason": "not found"}));
+            continue;
+        };
+        let Some(r) = media.rating.as_ref().filter(|r| r.source == "app") else {
+            skipped.push(json!({"media_id": id, "reason": "not rated in this app"}));
+            continue;
+        };
+        let mt = &media.fields.media_type;
+        let mut scores = Scores { story: r.story, characters: r.characters, animation: r.animation.unwrap_or(0.0), audio: r.audio, enjoyment: r.enjoyment };
+        let stale = changes.iter().any(|c| {
+            !db::criteria_for(mt).contains(&c.criterion.as_str()) || r.criterion(&c.criterion) != Some(c.from)
+        });
+        if stale {
+            skipped.push(json!({"media_id": id, "reason": "score changed since the round"}));
+            continue;
+        }
+        for c in &changes {
+            scores.set(&c.criterion, c.to);
+        }
+        validate_scores(mt, &scores)?;
+        let (overall, _) = st.db.upsert_rating(id, &scores)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+        if overall != r.overall {
+            sync::spawn_push_at(&st, id, Priority::Background);
+        }
+        let rating = st.db.get_media_by_id(id)?.and_then(|m| m.rating);
+        applied.push(json!({"media_id": id, "rating": rating, "pushed": overall != r.overall}));
+    }
+    ok(json!({"applied": applied, "skipped": skipped}))
 }
 
 #[derive(Deserialize)]
