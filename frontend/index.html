@@ -3207,15 +3207,19 @@ H.openDuel=()=>startDuel(state.mediaType,(state.duel&&state.duel.mt===state.medi
 H.duelScope=(el)=>{const d=state.duel;if(d&&d.idx===0&&el.dataset.arg!==d.scope)startDuel(d.mt,el.dataset.arg);};
 H.duelRetry=()=>{const d=state.duel;startDuel(d.mt,d.scope);};
 H.duelExit=()=>{state.duel=null;backTo('library');};
-function duelPick(side){
+// margin (FR-95): 'slightly' (a plain pick), 'clearly' or 'way'; only for a side.
+function duelPick(side,margin){
   const d=state.duel;if(!d||d.phase!=='pick')return;
   const p=d.pairs[d.idx],flip=d.flips[d.idx];
   const result=side==='left'?(flip?'b':'a'):side==='right'?(flip?'a':'b'):side;
-  d.answers.push({a_id:p.a.id,b_id:p.b.id,criterion:p.criterion,result});
+  const ans={a_id:p.a.id,b_id:p.b.id,criterion:p.criterion,result};
+  if(result==='a'||result==='b')ans.margin=margin||'slightly';
+  d.answers.push(ans);
   d.idx++;
   if(d.idx>=d.pairs.length)finishDuel();else render();
 }
 H.duelPick=(el)=>duelPick(el.dataset.arg);
+H.duelPickMargin=(el)=>{const [side,margin]=el.dataset.arg.split(':');duelPick(side,margin);};
 H.duelUndo=()=>{const d=state.duel;if(d&&d.phase==='pick'&&d.idx>0){d.answers.pop();d.idx--;render();}};
 H.duelFinish=()=>{const d=state.duel;if(d&&d.answers.length)finishDuel();};
 async function finishDuel(){
@@ -3255,9 +3259,16 @@ H.duelApply=async()=>{
 };
 document.addEventListener('keydown',(e)=>{
   const d=state.duel;
-  if(state.view!=='duel'||!d||d.phase!=='pick'||e.isComposing||e.ctrlKey||e.metaKey||e.altKey)return;
+  // Alt+Left/Right is the webview's Back/Forward (WebView2 on Windows): never
+  // let it through on this screen, in any phase, or a "way" pick navigates.
+  if(state.view==='duel'&&e.altKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight'))e.preventDefault();
+  if(state.view!=='duel'||!d||d.phase!=='pick'||e.isComposing||e.ctrlKey||e.metaKey)return;
   if(e.target&&/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
-  const map={ArrowLeft:'left',ArrowRight:'right',ArrowDown:'tie',s:'skip',S:'skip'};
+  // FR-95: an arrow alone is "slightly", Shift+arrow "clearly", Alt+arrow "way".
+  const side={ArrowLeft:'left',ArrowRight:'right'}[e.key];
+  if(side){e.preventDefault();duelPick(side,e.altKey?'way':e.shiftKey?'clearly':'slightly');return;}
+  if(e.altKey)return;
+  const map={ArrowDown:'tie',s:'skip',S:'skip'};
   if(map[e.key]){e.preventDefault();duelPick(map[e.key]);}
   else if(e.key==='Backspace'||e.key==='z'||e.key==='Z'){e.preventDefault();H.duelUndo();}
 });
@@ -3268,13 +3279,18 @@ function duelCard(t,side){
     <div style="position:relative;width:100%;aspect-ratio:2/3;border-radius:10px;overflow:hidden;background:${cover(t.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:28px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(t)))}</span>${povr(t.cover_url,displayTitle(t))}</div>
     <div style="margin-top:12px;font-size:15px;font-weight:700;line-height:1.3;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(displayTitle(t))}</div>
     <div style="margin-top:4px;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);">${esc(meta)}</div>
-    <div style="margin-top:10px;font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t4);letter-spacing:.5px;">${side==='left'?'&larr; LEFT':'RIGHT &rarr;'}</div>
+    <div style="margin-top:10px;display:flex;align-items:center;gap:6px;">
+      <span style="flex:1;font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t4);letter-spacing:.5px;">${side==='left'?'&larr; LEFT':'RIGHT &rarr;'}</span>
+      ${[['clearly','Clearly'],['way','Way']].map(([m,label])=>`<span data-act="duelPickMargin" data-arg="${side}:${m}" title="${label} better (${m==='way'?'Alt':'Shift'}+${side==='left'?'&larr;':'&rarr;'})" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:4px 9px;border-radius:7px;border:1px solid var(--line);font-size:11px;font-weight:700;color:var(--t3);">${label}</span>`).join('')}
+    </div>
   </div>`;
 }
 function duelReasonText(r){
   const other=`${esc(displayTitle(r.other||{title:'another title'}))} (${fmtScore(r.other_score)})`;
-  if(r.your_pick==='this')return `You picked it over ${other}`;
-  if(r.your_pick==='other')return `You picked ${other} over it`;
+  // FR-95: "slightly" reads as a plain pick.
+  const how=r.margin==='clearly'?'clearly ':r.margin==='way'?'way ':'';
+  if(r.your_pick==='this')return `You picked it ${how}over ${other}`;
+  if(r.your_pick==='other')return `You picked ${other} ${how}over it`;
   return `You called it about equal to ${other}`;
 }
 function duelView(){
@@ -3307,7 +3323,7 @@ function duelView(){
     const scopePill=(k,label)=>`<span data-act="duelScope" data-arg="${k}" style="padding:5px 11px;border-radius:7px;font-size:11.5px;font-weight:600;cursor:${d.idx===0?'pointer':'default'};${d.scope===k?'background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent);':'color:var(--t3);'}">${label}</span>`;
     return shell(`
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:22px;">
-        <div style="font-size:12.5px;color:var(--t4);">Pick the better one. Scores stay hidden until the round ends.</div>
+        <div style="font-size:12.5px;color:var(--t4);">Pick the better one: click it, or Clearly / Way if the gap is big. Scores stay hidden until the round ends.</div>
         <div title="${d.idx===0?'Which titles to pair':'Scope is fixed once the round starts'}" style="display:flex;gap:2px;background:var(--s1);border:1px solid var(--line);border-radius:9px;padding:3px;opacity:${d.idx===0?1:.55};">${scopePill('genre','Shared genre')}${scopePill('all','All '+mtLabel)}</div>
       </div>
       <div style="text-align:center;margin-bottom:18px;">
@@ -3322,7 +3338,7 @@ function duelView(){
         ${d.idx>0?btn('duelUndo','Undo last',false):''}
         ${d.answers.length?btn('duelFinish','Finish round now',false):''}
       </div>
-      <div style="text-align:center;margin-top:14px;font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">&larr; / &rarr; pick &middot; &darr; about equal &middot; S skip &middot; Backspace undo</div>`);
+      <div style="text-align:center;margin-top:14px;font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">&larr; / &rarr; pick (Shift clearly, Alt way) &middot; &darr; about equal &middot; S skip &middot; Backspace undo</div>`);
   }
   if(d.phase==='review'){
     const r=d.result,sug=r.suggestions;
@@ -3359,7 +3375,7 @@ function duelView(){
     const a=d.applied,pushed=a.applied.filter(x=>x.pushed).length;
     return shell(`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:20px;margin-top:14px;font-size:13.5px;color:var(--t2);line-height:1.6;">
       Updated ${a.applied.length} title${a.applied.length===1?'':'s'}.${pushed?` ${pushed} title${pushed===1?'':'s'} syncing to AniList in the background.`:''}
-      ${a.skipped.length?`<div style="color:var(--t4);margin-top:6px;">${a.skipped.length} skipped because the score changed since the round.</div>`:''}
+      ${a.skipped.map(x=>{const it=byId(x.media_id);return `<div style="color:var(--t4);margin-top:6px;">Skipped ${esc(it?displayTitle(it):'a title')}: ${esc(x.reason)}.</div>`;}).join('')}
     </div><div style="display:flex;gap:10px;margin-top:16px;">${btn('duelRetry','Another round',true)}${btn('duelExit','Done',false)}</div>`);
   }
   return shell('');

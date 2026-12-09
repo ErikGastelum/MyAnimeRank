@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS comparison (
     a_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
     b_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
     result TEXT NOT NULL CHECK (result IN ('a','b','tie','skip')),
+    margin TEXT CHECK (margin IN ('slightly','clearly','way')),
     a_score REAL NOT NULL,
     b_score REAL NOT NULL,
     created_at TEXT NOT NULL
@@ -518,6 +519,7 @@ impl Db {
         migrate_existing_media_columns(&conn)?;
         migrate_rating_source(&conn)?;
         migrate_friend_table(&conn)?;
+        migrate_comparison_margin(&conn)?;
         Ok(Db { conn: Mutex::new(conn) })
     }
 
@@ -1427,9 +1429,19 @@ impl Db {
         let now = now_iso();
         for (a, a_score, b_score) in rows {
             tx.execute(
-                "INSERT INTO comparison (media_type, criterion, a_id, b_id, result, a_score, b_score, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                params![media_type, a.criterion, a.a, a.b, a.outcome.as_str(), a_score, b_score, now],
+                "INSERT INTO comparison (media_type, criterion, a_id, b_id, result, margin, a_score, b_score, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    media_type,
+                    a.criterion,
+                    a.a,
+                    a.b,
+                    a.outcome.as_str(),
+                    matches!(a.outcome, crate::duel::Outcome::A | crate::duel::Outcome::B).then(|| a.margin.as_str()),
+                    a_score,
+                    b_score,
+                    now
+                ],
             )?;
         }
         tx.commit()
@@ -1439,12 +1451,16 @@ impl Db {
     /// at the time, per media type.
     pub fn duel_consistency(&self, media_type: &str) -> DbResult<Value> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT result, a_score, b_score FROM comparison WHERE media_type = ? AND result != 'skip'")?;
-        let rows = stmt.query_map([media_type], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)))?;
+        let mut stmt =
+            conn.prepare("SELECT result, a_score, b_score, margin FROM comparison WHERE media_type = ? AND result != 'skip'")?;
+        let rows = stmt.query_map([media_type], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, Option<String>>(3)?))
+        })?;
         let (mut agreed, mut total) = (0, 0);
         for row in rows {
-            let (result, a, b) = row?;
-            if let Some(ok) = crate::duel::Outcome::parse(&result).and_then(|o| crate::duel::agrees(o, a, b)) {
+            let (result, a, b, margin) = row?;
+            let margin = margin.as_deref().and_then(crate::duel::Margin::parse).unwrap_or_default();
+            if let Some(ok) = crate::duel::Outcome::parse(&result).and_then(|o| crate::duel::agrees(o, margin, a, b)) {
                 total += 1;
                 agreed += ok as i64;
             }
@@ -1539,6 +1555,17 @@ fn migrate_friend_table(conn: &Connection) -> DbResult<()> {
 /// by rule: all active criteria equal (how Pull seeds them) means 'anilist',
 /// anything else 'app'. A NULL animation never compares equal, so 'app'. Only
 /// the new column is written.
+/// FR-95: a `comparison` table from before margins gains the column. Older
+/// answers keep NULL, read as "slightly", which is what they meant.
+fn migrate_comparison_margin(conn: &Connection) -> DbResult<()> {
+    let has = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('comparison') WHERE name = 'margin'", [], |r| r.get::<_, bool>(0))?;
+    if !has {
+        conn.execute_batch("ALTER TABLE comparison ADD COLUMN margin TEXT CHECK (margin IN ('slightly','clearly','way'))")?;
+        log::info!("migrated: added comparison.margin");
+    }
+    Ok(())
+}
+
 fn migrate_rating_source(conn: &Connection) -> DbResult<()> {
     let has: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('rating') WHERE name = 'source'", [], |r| r.get(0))?;
     if has {

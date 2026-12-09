@@ -5070,7 +5070,7 @@ async fn community_relations_carry_the_full_start_date_format_and_media_type() {
 // PRD 4.13, FR-87 to FR-94.
 
 use myanimerank_lib::db::{Media, Rating};
-use myanimerank_lib::duel::{self, Answer, Outcome, Win};
+use myanimerank_lib::duel::{self, Answer, Margin, Outcome, Win};
 use std::collections::{HashMap as Map, HashSet as Set};
 
 /// An anime rated at `story` on Story and `rest` on every other criterion.
@@ -5105,7 +5105,7 @@ fn duel_media(id: i64, genres: &[&str], story: f64, rest: f64, rated_at: &str, s
 }
 
 fn ans(a: i64, b: i64, outcome: Outcome) -> Answer {
-    Answer { a, b, criterion: "story".into(), outcome }
+    Answer { a, b, criterion: "story".into(), outcome, margin: Margin::Slightly }
 }
 
 fn by_id(titles: &[Media]) -> Map<i64, &Media> {
@@ -5230,12 +5230,12 @@ fn duel_never_breaks_an_earlier_pick_and_moves_the_other_title_instead() {
 
 #[test]
 fn duel_agreement_rule() {
-    assert_eq!(duel::agrees(Outcome::A, 8.0, 7.5), Some(true));
-    assert_eq!(duel::agrees(Outcome::A, 7.5, 7.5), Some(false));
-    assert_eq!(duel::agrees(Outcome::B, 8.0, 7.5), Some(false));
-    assert_eq!(duel::agrees(Outcome::Tie, 8.0, 7.0), Some(true));
-    assert_eq!(duel::agrees(Outcome::Tie, 8.5, 7.0), Some(false));
-    assert_eq!(duel::agrees(Outcome::Skip, 8.0, 1.0), None);
+    assert_eq!(duel::agrees(Outcome::A, Margin::Slightly, 8.0, 7.5), Some(true));
+    assert_eq!(duel::agrees(Outcome::A, Margin::Slightly, 7.5, 7.5), Some(false));
+    assert_eq!(duel::agrees(Outcome::B, Margin::Slightly, 8.0, 7.5), Some(false));
+    assert_eq!(duel::agrees(Outcome::Tie, Margin::Slightly, 8.0, 7.0), Some(true));
+    assert_eq!(duel::agrees(Outcome::Tie, Margin::Slightly, 8.5, 7.0), Some(false));
+    assert_eq!(duel::agrees(Outcome::Skip, Margin::Slightly, 8.0, 1.0), None);
 }
 
 /// Three anime rated in order (so 101 is the stalest), all Action, story
@@ -5341,9 +5341,10 @@ async fn duel_round_answers_and_apply_end_to_end() {
     assert_eq!(saves.len(), 1);
     assert_eq!(saves[0]["score"], 7.3);
 
-    // Off-grid values are refused.
+    // An off-grid target is skipped and reported, not a failed request.
     let bad = json!({"changes": [{"media_id": a, "criterion": "story", "from": 8.5, "to": 8.3}]});
-    assert_eq!(call(&st, "POST", "/duel/apply", Some(bad)).await.0, 422);
+    let (status, res) = call(&st, "POST", "/duel/apply", Some(bad)).await;
+    assert_eq!((status, res["applied"].as_array().unwrap().len(), res["skipped"][0]["media_id"].as_i64()), (200, 0, Some(a)));
 }
 
 #[tokio::test]
@@ -5462,4 +5463,239 @@ async fn duel_change_that_keeps_the_overall_pushes_criteria_already_on_anilist()
     // Both sides agree on the new criteria, so a Pull won't take AniList's old ones back.
     let synced = st.db.get_criteria_synced(id).unwrap().unwrap();
     assert_eq!((synced.story, synced.characters), (7.5, 6.5));
+}
+
+// ------------------------------------------------- this or that: margins ----
+// FR-95.
+
+fn ans_by(a: i64, b: i64, outcome: Outcome, margin: Margin) -> Answer {
+    Answer { a, b, criterion: "story".into(), outcome, margin }
+}
+
+#[test]
+fn duel_margin_sets_the_gap_a_pick_should_show() {
+    assert_eq!((Margin::Slightly.gap(), Margin::Clearly.gap(), Margin::Way.gap()), (0.5, 1.0, 2.0));
+    // 8.0 vs 7.5: agrees with "slightly", not with "clearly" or "way".
+    assert_eq!(duel::agrees(Outcome::A, Margin::Slightly, 8.0, 7.5), Some(true));
+    assert_eq!(duel::agrees(Outcome::A, Margin::Clearly, 8.0, 7.5), Some(false));
+    assert_eq!(duel::agrees(Outcome::B, Margin::Clearly, 7.0, 8.0), Some(true));
+    assert_eq!(duel::agrees(Outcome::A, Margin::Way, 9.0, 7.0), Some(true));
+    assert_eq!(duel::agrees(Outcome::A, Margin::Way, 9.0, 7.5), Some(false));
+
+    let titles = vec![
+        duel_media(1, &["Action"], 8.0, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 7.5, 5.0, "2025-01-01", "app"),
+    ];
+    let t = by_id(&titles);
+    // Already ahead by 0.5: fine for slightly, widened for clearly and way,
+    // always on the older title (1), which moves up.
+    assert!(duel::suggest(&t, &[], &[ans_by(1, 2, Outcome::A, Margin::Slightly)]).is_empty());
+    let s = duel::suggest(&t, &[], &[ans_by(1, 2, Outcome::A, Margin::Clearly)]);
+    assert_eq!((s[0].media_id, s[0].from, s[0].to, s[0].reasons[0].margin), (1, 8.0, 8.5, Some("clearly")));
+    let s = duel::suggest(&t, &[], &[ans_by(1, 2, Outcome::A, Margin::Way)]);
+    assert_eq!((s[0].media_id, s[0].to), (1, 9.5));
+    // Picking the lower one "way better": the older title drops 2.0 below.
+    let s = duel::suggest(&t, &[], &[ans_by(1, 2, Outcome::B, Margin::Way)]);
+    assert_eq!((s[0].media_id, s[0].to, s[0].reasons[0].your_pick), (1, 5.5, "other"));
+}
+
+#[test]
+fn duel_margin_moves_the_other_title_when_the_scale_runs_out() {
+    let titles = vec![
+        duel_media(1, &["Action"], 9.5, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 9.0, 5.0, "2025-01-01", "app"),
+    ];
+    // 1 "way better" would need 11.0: so 2 drops to 7.5 instead.
+    let s = duel::suggest(&by_id(&titles), &[], &[ans_by(1, 2, Outcome::A, Margin::Way)]);
+    assert_eq!((s[0].media_id, s[0].from, s[0].to), (2, 9.0, 7.5));
+}
+
+#[tokio::test]
+async fn duel_answers_take_an_optional_margin_and_store_it() {
+    let st = offline_state().await;
+    login(&st);
+    let ids = seed_duel_library(&st); // story 7.5 (oldest), 8.0, 8.0
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    for (body, why) in [
+        (json!({"media_type": "anime", "answers": [{"a_id": a, "b_id": b, "criterion": "story", "result": "a", "margin": "huge"}]}), "unknown"),
+        (json!({"media_type": "anime", "answers": [{"a_id": a, "b_id": b, "criterion": "story", "result": "tie", "margin": "way"}]}), "with tie"),
+        (json!({"media_type": "anime", "answers": [{"a_id": a, "b_id": b, "criterion": "story", "result": "skip", "margin": "clearly"}]}), "with skip"),
+    ] {
+        assert_eq!(call(&st, "POST", "/duel/answers", Some(body)).await.0, 422, "{why}");
+    }
+    // b (8.0) "clearly" over a (7.5): only 0.5 apart, so a (older) drops to 7.0.
+    // c (8.0) over a on characters (7.0 each) with no margin: plain "slightly".
+    let body = json!({"media_type": "anime", "answers": [
+        {"a_id": b, "b_id": a, "criterion": "story", "result": "a", "margin": "clearly"},
+        {"a_id": c, "b_id": a, "criterion": "characters", "result": "a"},
+    ]});
+    let (status, out) = call(&st, "POST", "/duel/answers", Some(body)).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!((out["agreed"].as_i64(), out["total"].as_i64()), (Some(0), Some(2)));
+    let sugg = out["suggestions"].as_array().unwrap();
+    let story = sugg.iter().find(|s| s["criterion"] == "story").unwrap();
+    assert_eq!((story["media_id"].as_i64(), story["from"].as_f64(), story["to"].as_f64()), (Some(a), Some(7.5), Some(7.0)));
+    assert_eq!((story["reasons"][0]["your_pick"].as_str(), story["reasons"][0]["margin"].as_str()), (Some("other"), Some("clearly")));
+    let chars = sugg.iter().find(|s| s["criterion"] == "characters").unwrap();
+    assert_eq!(chars["reasons"][0]["margin"], "slightly");
+    let (_, insights) = call(&st, "GET", "/insights", None).await;
+    assert_eq!(insights["duel_consistency"]["anime"], json!({"agreed": 0, "total": 2}));
+}
+
+#[test]
+fn a_comparison_table_from_before_margins_gains_the_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    {
+        let db = Db::open(&path).unwrap();
+        let a = db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
+        let b = db.insert_or_update_media(&fields(2, "anime"), Some("completed")).unwrap();
+        drop(db);
+        // The table as the first release created it, with one answer in it.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE comparison;
+             CREATE TABLE comparison (id INTEGER PRIMARY KEY AUTOINCREMENT,
+               media_type TEXT NOT NULL CHECK (media_type IN ('anime','manga')), criterion TEXT NOT NULL,
+               a_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+               b_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+               result TEXT NOT NULL CHECK (result IN ('a','b','tie','skip')),
+               a_score REAL NOT NULL, b_score REAL NOT NULL, created_at TEXT NOT NULL);
+             INSERT INTO comparison (media_type, criterion, a_id, b_id, result, a_score, b_score, created_at)
+               VALUES ('anime', 'story', {a}, {b}, 'a', 8.0, 7.5, '2026-12-01T00:00:00+00:00');"
+        ))
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    // The old answer reads as "slightly": 8.0 over 7.5 agrees.
+    assert_eq!(db.duel_consistency("anime").unwrap(), json!({"agreed": 1, "total": 1}));
+    assert_eq!(db.duel_wins("anime").unwrap().len(), 1);
+    // And a second open finds the column already there.
+    drop(db);
+    Db::open(&path).unwrap();
+}
+
+// ------------------------------------------- this or that: decimal scores ----
+// AniList advanced scores carry one decimal (FR-91, FR-95).
+
+#[test]
+fn duel_compares_decimal_scores_in_tenths() {
+    // f64 says 8.2 - 7.2 = 0.9999999999999996: still exactly "clearly".
+    assert_eq!(duel::agrees(Outcome::A, Margin::Clearly, 8.2, 7.2), Some(true));
+    assert_eq!(duel::agrees(Outcome::A, Margin::Way, 9.7, 7.7), Some(true));
+    assert_eq!(duel::agrees(Outcome::B, Margin::Way, 7.7, 9.7), Some(true));
+    assert_eq!(duel::agrees(Outcome::Tie, Margin::Slightly, 8.6, 7.2), Some(true)); // 1.4 apart
+    assert_eq!(duel::agrees(Outcome::Tie, Margin::Slightly, 8.7, 7.2), Some(false)); // 1.5 apart
+    for (hi, lo, m) in [(8.2, 7.2, Margin::Clearly), (9.7, 7.7, Margin::Way), (3.1, 2.6, Margin::Slightly)] {
+        let titles = vec![
+            duel_media(1, &["Action"], hi, 5.0, "2022-01-01", "app"),
+            duel_media(2, &["Action"], lo, 5.0, "2025-01-01", "app"),
+        ];
+        let s = duel::suggest(&by_id(&titles), &[], &[ans_by(1, 2, Outcome::A, m)]);
+        assert!(s.is_empty(), "{hi} over {lo} ({m:?}) agrees, got {s:?}");
+    }
+}
+
+#[test]
+fn duel_targets_from_decimal_scores_land_on_the_half_step_grid() {
+    // Older 7.0 picked over 7.8: 7.8 + 0.5 = 8.3, snapped up to 8.5.
+    let titles = vec![
+        duel_media(1, &["Action"], 7.0, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 7.8, 5.0, "2025-01-01", "app"),
+    ];
+    let s = duel::suggest(&by_id(&titles), &[], &[ans_by(1, 2, Outcome::A, Margin::Slightly)]);
+    assert_eq!((s[0].media_id, s[0].from, s[0].to), (1, 7.0, 8.5));
+    // Older 7.8 passed over for 7.2: 7.2 - 0.5 = 6.7, snapped down to 6.5.
+    let titles = vec![
+        duel_media(1, &["Action"], 7.8, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 7.2, 5.0, "2025-01-01", "app"),
+    ];
+    let s = duel::suggest(&by_id(&titles), &[], &[ans_by(2, 1, Outcome::A, Margin::Slightly)]);
+    assert_eq!((s[0].media_id, s[0].from, s[0].to), (1, 7.8, 6.5));
+    // "About equal" from 3.3 down to 8.8: up to within 1.0, snapped up to 8.0.
+    let titles = vec![
+        duel_media(1, &["Action"], 3.3, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 8.8, 5.0, "2025-01-01", "app"),
+    ];
+    let s = duel::suggest(&by_id(&titles), &[], &[ans_by(1, 2, Outcome::Tie, Margin::Slightly)]);
+    assert_eq!((s[0].media_id, s[0].to), (1, 8.0));
+    for sug in &s {
+        assert_eq!((sug.to * 2.0).fract(), 0.0, "{sug:?}");
+    }
+}
+
+#[test]
+fn duel_way_pick_with_no_room_clamps_to_the_end_of_the_scale() {
+    // 2.0 "way better" than 9.0: 11.0 and 0.0 are both off the scale, so the
+    // older title (1) goes as far as it can, to 10.0.
+    let titles = vec![
+        duel_media(1, &["Action"], 2.0, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 9.0, 5.0, "2025-01-01", "app"),
+    ];
+    let s = duel::suggest(&by_id(&titles), &[], &[ans_by(1, 2, Outcome::A, Margin::Way)]);
+    assert_eq!((s[0].media_id, s[0].from, s[0].to), (1, 2.0, 10.0));
+    // Already at the top: the other title drops to the bottom instead.
+    let titles = vec![
+        duel_media(1, &["Action"], 10.0, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 9.5, 5.0, "2025-01-01", "app"),
+    ];
+    // Full fix for 2 is 8.0, which is on the scale, so no clamping needed.
+    let s = duel::suggest(&by_id(&titles), &[], &[ans_by(1, 2, Outcome::A, Margin::Way)]);
+    assert_eq!((s[0].media_id, s[0].to), (2, 8.0));
+    let titles = vec![
+        duel_media(1, &["Action"], 10.0, 5.0, "2022-01-01", "app"),
+        duel_media(2, &["Action"], 1.0, 5.0, "2025-01-01", "app"),
+    ];
+    // 1.0 "way better" than 10.0: neither full fix fits (12.0, -1.0), so the
+    // older title (1) drops as far as it can, to 1.0.
+    let s = duel::suggest(&by_id(&titles), &[], &[ans_by(2, 1, Outcome::A, Margin::Way)]);
+    assert_eq!((s[0].media_id, s[0].from, s[0].to), (1, 10.0, 1.0));
+}
+
+#[tokio::test]
+async fn duel_apply_keeps_decimal_scores_it_does_not_move_and_skips_only_the_bad_row() {
+    let st = offline_state().await;
+    login(&st);
+    // AniList advanced scores, one decimal, on every criterion.
+    let a = st.db.insert_or_update_media(&fields(201, "anime"), Some("completed")).unwrap();
+    st.db.upsert_rating(a, &Scores { story: 7.2, characters: 8.1, animation: 6.4, audio: 7.7, enjoyment: 8.3 }).unwrap();
+    let b = st.db.insert_or_update_media(&fields(202, "anime"), Some("completed")).unwrap();
+    st.db.upsert_rating(b, &scores(7.0)).unwrap();
+    let apply = json!({"changes": [
+        {"media_id": a, "criterion": "story", "from": 7.2, "to": 8.5},
+        {"media_id": b, "criterion": "story", "from": 7.0, "to": 7.3},
+    ]});
+    let (status, res) = call(&st, "POST", "/duel/apply", Some(apply)).await;
+    assert_eq!(status, 200, "{res}");
+    assert_eq!(res["applied"].as_array().unwrap().len(), 1);
+    assert_eq!(res["applied"][0]["media_id"].as_i64(), Some(a));
+    assert_eq!(res["skipped"][0]["media_id"].as_i64(), Some(b));
+    let r = st.db.get_media_by_id(a).unwrap().unwrap().rating.unwrap();
+    assert_eq!((r.story, r.characters, r.animation, r.audio, r.enjoyment), (8.5, 8.1, Some(6.4), 7.7, 8.3));
+    assert_eq!(st.db.get_media_by_id(b).unwrap().unwrap().rating.unwrap().story, 7.0);
+}
+
+#[tokio::test]
+async fn duel_round_with_decimal_scores_suggests_only_real_on_grid_moves() {
+    let st = offline_state().await;
+    login(&st);
+    let a = st.db.insert_or_update_media(&fields(301, "anime"), Some("completed")).unwrap();
+    st.db.upsert_rating(a, &Scores { story: 8.2, ..scores(7.0) }).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    let b = st.db.insert_or_update_media(&fields(302, "anime"), Some("completed")).unwrap();
+    st.db.upsert_rating(b, &Scores { story: 7.2, ..scores(7.8) }).unwrap();
+    let body = json!({"media_type": "anime", "answers": [
+        {"a_id": a, "b_id": b, "criterion": "story", "result": "a", "margin": "clearly"},
+        {"a_id": a, "b_id": b, "criterion": "characters", "result": "a"},
+    ]});
+    let (status, out) = call(&st, "POST", "/duel/answers", Some(body)).await;
+    assert_eq!(status, 200, "{out}");
+    // 8.2 clearly over 7.2 agrees; 7.0 over 7.8 doesn't, and a (older) goes to 8.5.
+    assert_eq!((out["agreed"].as_i64(), out["total"].as_i64()), (Some(1), Some(2)));
+    let sugg = out["suggestions"].as_array().unwrap();
+    assert_eq!(sugg.len(), 1, "{out}");
+    assert_eq!((sugg[0]["criterion"].as_str(), sugg[0]["from"].as_f64(), sugg[0]["to"].as_f64()), (Some("characters"), Some(7.0), Some(8.5)));
+    let apply = json!({"changes": [{"media_id": a, "criterion": "characters", "from": 7.0, "to": 8.5}]});
+    let (status, res) = call(&st, "POST", "/duel/apply", Some(apply)).await;
+    assert_eq!((status, res["applied"].as_array().unwrap().len()), (200, 1), "{res}");
 }

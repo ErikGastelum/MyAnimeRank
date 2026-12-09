@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
 use crate::db::{self, AnchorError, Auth, Media, MediaFields, Rating, Scores};
-use crate::duel::{self, Answer, Outcome};
+use crate::duel::{self, Answer, Margin, Outcome};
 use crate::limiter::Priority;
 use crate::sync::{self, SyncError};
 use crate::{oauth, Shared};
@@ -433,6 +433,9 @@ struct DuelAnswerIn {
     b_id: i64,
     criterion: String,
     result: String,
+    /// FR-95: "slightly" (default), "clearly" or "way"; only with "a" or "b".
+    #[serde(default)]
+    margin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -468,7 +471,14 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
         if a.a_id == a.b_id {
             return Err(ApiError::new(422, "a title can't be compared with itself"));
         }
-        let ans = Answer { a: a.a_id, b: a.b_id, criterion: a.criterion.clone(), outcome };
+        let margin = match (&a.margin, outcome) {
+            (None, _) => Margin::default(),
+            (Some(m), Outcome::A | Outcome::B) => {
+                Margin::parse(m).ok_or_else(|| ApiError::new(422, "margin must be 'slightly', 'clearly' or 'way'"))?
+            }
+            (Some(_), _) => return Err(ApiError::new(422, "margin only goes with a pick of 'a' or 'b'")),
+        };
+        let ans = Answer { a: a.a_id, b: a.b_id, criterion: a.criterion.clone(), outcome, margin };
         rows.push((ans.clone(), sa, sb));
         answers.push(ans);
     }
@@ -478,7 +488,7 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
 
     let (mut agreed, mut total) = (0, 0);
     for (ans, sa, sb) in &rows {
-        if let Some(ok) = duel::agrees(ans.outcome, *sa, *sb) {
+        if let Some(ok) = duel::agrees(ans.outcome, ans.margin, *sa, *sb) {
             total += 1;
             agreed += ok as i64;
         }
@@ -535,9 +545,6 @@ struct DuelApplyIn {
 async fn duel_apply(State(st): State<Shared>, Body(body): Body<DuelApplyIn>) -> ApiResult {
     let mut by_media: Vec<(i64, Vec<&DuelChangeIn>)> = Vec::new();
     for c in &body.changes {
-        if !is_half_step_in_range(c.to) {
-            return Err(ApiError::new(422, "to must be between 1.0 and 10.0 in 0.5 increments"));
-        }
         match by_media.iter_mut().find(|(id, _)| *id == c.media_id) {
             Some((_, list)) => list.push(c),
             None => by_media.push((c.media_id, vec![c])),
@@ -556,8 +563,15 @@ async fn duel_apply(State(st): State<Shared>, Body(body): Body<DuelApplyIn>) -> 
         };
         let mt = &media.fields.media_type;
         let mut scores = Scores { story: r.story, characters: r.characters, animation: r.animation.unwrap_or(0.0), audio: r.audio, enjoyment: r.enjoyment };
+        // One bad title is skipped and reported; the rest still apply.
+        if changes.iter().any(|c| !is_half_step_in_range(c.to)) {
+            skipped.push(json!({"media_id": id, "reason": "target score not on the 1.0-10.0 half-step scale"}));
+            continue;
+        }
+        let tenths = |x: f64| (x * 10.0).round() as i64;
         let stale = changes.iter().any(|c| {
-            !db::criteria_for(mt).contains(&c.criterion.as_str()) || r.criterion(&c.criterion) != Some(c.from)
+            !db::criteria_for(mt).contains(&c.criterion.as_str())
+                || r.criterion(&c.criterion).map(tenths) != Some(tenths(c.from))
         });
         if stale {
             skipped.push(json!({"media_id": id, "reason": "score changed since the round"}));
@@ -566,7 +580,10 @@ async fn duel_apply(State(st): State<Shared>, Body(body): Body<DuelApplyIn>) -> 
         for c in &changes {
             scores.set(&c.criterion, c.to);
         }
-        validate_scores(mt, &scores, Some(r))?;
+        if let Err(e) = validate_scores(mt, &scores, Some(r)) {
+            skipped.push(json!({"media_id": id, "reason": e.detail}));
+            continue;
+        }
         // AniList has this title's criteria as advanced scores once they've
         // been synced (criteria_synced): then a moved criterion is pushed even
         // when the overall stays, or a later Pull would read AniList's old

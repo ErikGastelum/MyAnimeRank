@@ -247,10 +247,11 @@ Anchors (FR-8) calibrate a title only when it is first rated, so older scores dr
 | FR-88 | Only titles rated in the app's stepper take part (rating.source = 'app'). An AniList-only rating (source = 'anilist') copies one number into every criterion, so a duel on it means nothing; it's left out of rounds, refused by POST /duel/answers, and skipped by POST /duel/apply. A pair answered on a criterion (in either order, skips included) isn't asked again on that criterion for 30 days. |
 | FR-89 | Blind duel: two covers side by side, title, year and format, with the criterion large above them and its description underneath. Scores stay hidden until the round ends. Which title shows on which side is random. Keys: Left / Right pick, Down is "about equal", S is "don't remember it well enough" (skip), Backspace undoes the last pick. Buttons do the same, plus "Finish round now" to end early with the picks so far. The scope switch can only change before the first pick. Leaving mid-round discards that round's picks. |
 | FR-90 | When a round ends, every answer is stored in `comparison` (§5) with both titles' scores at that moment, in one transaction, before any score changes. Stored answers drive the cooldown (FR-88), the history check (FR-91), and the consistency stat (FR-94). Deleting a title deletes its comparisons. |
-| FR-91 | A contradiction is picking the title with the lower or equal score, or "about equal" when the two are 1.5 or more apart. Each gets the smallest 0.5-step move that resolves it: a picked title moves to 0.5 above the other, a passed-over one to 0.5 below, and "about equal" closes the gap to 1.0. The title rated longer ago moves; the other moves only if that one can't (it would leave 1.0–10.0, or break an earlier pick that the scores currently agree with). If neither can, nothing is suggested for that pick. Picks are worked through in order, each seeing the moves before it, so a title moved twice in a round shows one suggestion with both reasons; a move that ends where it started is dropped. A pick the scores already agree with suggests nothing, and skips count for nothing. |
+| FR-91 | A contradiction is picking the title with the lower or equal score, or "about equal" when the two are 1.5 or more apart. Each gets the smallest 0.5-step move that resolves it: a picked title moves to 0.5 above the other, a passed-over one to 0.5 below, and "about equal" closes the gap to 1.0. The title rated longer ago moves; the other moves only if that one can't (it would leave 1.0–10.0, or break an earlier pick that the scores currently agree with). If neither full fix fits on 1.0–10.0, the move is clamped to the end of the scale (10.0 or 1.0), older title first, so a suggestion is still made as long as it moves the right way and breaks no earlier pick (manager decision, 2026-12-09); otherwise nothing is suggested for that pick. Scores may carry one decimal (AniList advanced scores), so every comparison is made in tenths (8.2 − 7.2 is exactly 1.0), and every target is snapped onto the 0.5 grid in the direction that satisfies the pick (7.8 + 0.5 → 8.5, 7.2 − 0.5 → 6.5). Picks are worked through in order, each seeing the moves before it, so a title moved twice in a round shows one suggestion with both reasons; a move that ends where it started is dropped. A pick the scores already agree with suggests nothing, and skips count for nothing. |
 | FR-92 | The end-of-round review (decided 2026-12-09: suggest and review, not apply instantly or wait for repeated evidence) opens with "N of M picks matched your scores", then lists each suggestion: cover, title, criterion, old → new score, the title's overall before and after the changes ticked for it, and why ("You picked it over X (8.5)", "You picked X (8.0) over it", "You called it about equal to X (6.0)"). All start ticked; clicking a row toggles it. "Apply N changes" writes the ticked ones; "Discard all" writes nothing. With no suggestions it says so and offers another round. |
-| FR-93 | Applying goes through the same upsert as the rating stepper (FR-9/FR-10): overall recomputed server-side, rating.updated_at and media.updated_at bumped, source stays 'app'. A change is skipped, not forced, when the title's score for that criterion is no longer the `from` the round saw (re-rated in the meantime). A title pushes to AniList when its overall actually changed, or when its criteria are already on AniList as advanced scores (it has a criteria_synced row, FR-25/FR-28), through the guarded push (FR-58) at background priority (FR-86), so a round's pushes never crowd out what you're doing. A title whose changes cancel out pushes nothing unless its criteria are on AniList; otherwise a later Pull would read AniList's old criteria as the unchanged side. |
+| FR-93 | Applying goes through the same upsert as the rating stepper (FR-9/FR-10): overall recomputed server-side, rating.updated_at and media.updated_at bumped, source stays 'app'. A change is skipped, not forced, when the title's score for that criterion is no longer the `from` the round saw (re-rated in the meantime), when a target is off the 1.0–10.0 half-step scale, or when the resulting rating wouldn't validate; a skipped title is reported with its reason and never fails the rest of the request. Criteria the round didn't move keep their exact values, decimals included. A title pushes to AniList when its overall actually changed, or when its criteria are already on AniList as advanced scores (it has a criteria_synced row, FR-25/FR-28), through the guarded push (FR-58) at background priority (FR-86), so a round's pushes never crowd out what you're doing. A title whose changes cancel out pushes nothing unless its criteria are on AniList; otherwise a later Pull would read AniList's old criteria as the unchanged side. |
 | FR-94 | A swap-arrows button in the Anime and Manga tabs' header (next to Sort) opens a round for that tab's media type, shown once there are 2 rated titles. It lights up when 10 or more titles have been rated or re-rated since the last finished round of that type. Insights adds "This or That? Consistency" per media type: the share of answered picks (skips excluded) that agreed with the scores at the time, as a percentage and "N of M picks matched your scores", or "No rounds yet". |
+| FR-95 | Margin ("how much better"): a pick of one title can say how much better it is. **Slightly** (the default: clicking a card, or the arrow key) means the picked title should lead by at least 0.5, **Clearly** (the card's Clearly button, or Shift+arrow) by 1.0, **Way** (the Way button, or Alt+arrow) by 2.0. A pick that leads by less than its margin is a contradiction (FR-91), and the fix moves the older title to exactly that gap: up to the other's score plus the gap if it was picked, down to the other's minus the gap if not; when that leaves 1.0–10.0, or breaks an earlier pick, the other title moves instead. "About equal" and skips take no margin. The margin is stored with the answer (§5); answers from before margins read as Slightly. Agreement (FR-94) uses the same rule, so a Clearly pick only counts as agreeing when the scores are at least 1.0 apart. The review names the margin: "You picked it clearly over X (7.5)". (Decided 2026-12-09; shipped in PR #3, 2026-12-09.) |
 
 # 5. Data Model
 
@@ -369,6 +370,7 @@ One row per answer in a This or That? round (FR-90). Created on open if missing 
 | criterion | TEXT | One of that media type's criteria (manga's Art is `animation`), NOT NULL |
 | a_id / b_id | INTEGER | The two titles as asked; References media.id, ON DELETE CASCADE, NOT NULL |
 | result | TEXT | 'a' \| 'b' (that one is better), 'tie' (about equal) or 'skip', NOT NULL, CHECK |
+| margin | TEXT | FR-95: 'slightly' \| 'clearly' \| 'way' for an 'a' or 'b' result, NULL otherwise (and on answers from before margins, read as 'slightly'), CHECK. Added on open to an older table. |
 | a_score / b_score | REAL | Both titles' scores on the criterion when the round ended, NOT NULL |
 | created_at | TEXT | ISO timestamp; the cooldown (FR-88) reads it |
 
@@ -794,14 +796,16 @@ Response: { "media_type": string, "scope": string, "eligible": number,
 
 ```
 Body: { "media_type": "anime"|"manga",
-  "answers": [ { a_id, b_id, criterion, result: "a"|"b"|"tie"|"skip" } ] }   // 1-30 answers
+  "answers": [ { a_id, b_id, criterion, result: "a"|"b"|"tie"|"skip",
+    margin?: "slightly"|"clearly"|"way" } ] }   // 1-30 answers; margin (FR-95) only with "a"/"b", default "slightly"
 Response: { "agreed": number, "total": number,
   "suggestions": [ { media_id, criterion, from, to, overall_from, overall_to,
     title: { ...as in a round },
-    reasons: [ { other_id, other_score, your_pick: "this"|"other"|"equal", other: { ...title } } ] } ] }
+    reasons: [ { other_id, other_score, your_pick: "this"|"other"|"equal",
+      margin: "slightly"|"clearly"|"way"|null, other: { ...title } } ] } ] }
 // FR-90/FR-91. Stores every answer, then returns the suggested moves; writes no score.
 // overall_to assumes every suggestion for that title is accepted.
-// 422 on an unknown result or criterion (manga has no audio), a title compared with itself,
+// 422 on an unknown result, margin or criterion (manga has no audio), a margin with "tie"/"skip", a title compared with itself,
 // or a title not rated in the app / not of this media_type; nothing is stored then.
 ```
 
@@ -811,9 +815,9 @@ Response: { "agreed": number, "total": number,
 Body: { "changes": [ { media_id, criterion, from, to } ] }    // to: 1.0-10.0 in 0.5 steps
 Response: { "applied": [ { media_id, rating: { ...as in GET /media/{id} }, pushed: boolean } ],
   "skipped": [ { media_id, reason } ] }
-// FR-92/FR-93. Per title, all or nothing: skipped when the title is gone, its rating came from AniList,
-// or any change's `from` no longer matches. pushed = the overall changed or the title's criteria are on AniList, so a background push was queued.
-// 422 when a `to` is off the 0.5 grid.
+// FR-92/FR-93. Per title, all or nothing: skipped (with a reason) when the title is gone, its rating came from AniList,
+// any change's `from` no longer matches (compared in tenths), a `to` is off the 0.5 grid, or the rating wouldn't validate.
+// One skipped title never fails the others. pushed = the overall changed or the title's criteria are on AniList, so a background push was queued.
 ```
 
 ## GET /debug/rate-limit
@@ -879,7 +883,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M9 | Studios & Users (4.11): /studios/search, /studios/{id}, /users/search, /users/{id}, and the Studios/Users categories in catalog Search — live pass-throughs to AniList, no schema changes. |
 | M10 | Friend Comparison (4.12): `friend` / `friend_entry` / `friend_sync` tables (additive, CREATE TABLE IF NOT EXISTS, plus the additive `friend` migration in §5), /friends endpoints, friends synced from your AniList following (FR-79), the background list queue (FR-80), the comparison view, and friends' scores on the detail view. |
 | M11 | Pick an anime (4.13): /pick/options, /pick, and the picker modal on the Anime tab — live AniList filtering, no schema changes; FR-85's prequel check reads relations live and the library's statuses. |
-| M12 | This or That? re-ranking (4.15): the additive `comparison` table, /duel/round, /duel/answers, /duel/apply, the duel and review screens from the Anime/Manga tabs, and the Insights consistency card. |
+| M12 | This or That? re-ranking (4.15), shipped 2026-12-09 (PR #2; margins, FR-95, PR #3): the additive `comparison` table, /duel/round, /duel/answers, /duel/apply, the duel and review screens from the Anime/Manga tabs, and the Insights consistency card. |
 | M13 | Advanced scores and Rate Series (shipped 2026-12-09): criteria push to AniList as advanced scores and pull back (FR-25, FR-28), with the additive `criteria_conflict` / `criteria_synced` tables and /sync/criteria-conflicts; Rate Series walks the whole franchise from GET /media/{id}/series (FR-44, FR-69). |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
