@@ -19,6 +19,23 @@ The API runs in-process (no local web server, no open port), SQLite holds the
 library, and the UI is the single-file `frontend/index.html`, shown in a
 frameless Tauri window.
 
+## Install
+
+Each [release](https://github.com/ErikGastelum/MyAnimeRank/releases) has three
+installers. The builds are unsigned, so each OS asks once on first launch.
+
+- **Windows 10/11:** `MyAnimeRank_<version>_windows-x64-setup.exe`. If
+  SmartScreen says "Windows protected your PC", click **More info**, then
+  **Run anyway**. It installs for your user only, no admin needed.
+- **macOS (Apple Silicon and Intel):** `MyAnimeRank_<version>_macos-universal.dmg`.
+  Drag MyAnimeRank to Applications. On first launch macOS blocks it: open
+  **System Settings → Privacy & Security** and click **Open Anyway**, or run
+  `xattr -dr com.apple.quarantine /Applications/MyAnimeRank.app`.
+- **Linux (any modern x86_64 distro):** `MyAnimeRank_<version>_linux-x86_64.AppImage`.
+  Make it executable (`chmod +x MyAnimeRank_*.AppImage`) and run it. If it
+  complains about FUSE, install `libfuse2` (Ubuntu 22.04+: `sudo apt install
+  libfuse2`, on 24.04 the package is `libfuse2t64`).
+
 ## Setup (Windows)
 
 1. Install Rust from <https://rustup.rs> (it sets up the MSVC build tools it
@@ -73,8 +90,11 @@ cargo run -- --serve 8420      # browser dev at http://127.0.0.1:8420 (uses ./li
 Opening a database may migrate its schema, so copy `library.db` somewhere safe
 before trying a new build against it.
 
-To build an installer (`.msi` / `.exe`): `cargo install tauri-cli --version "^2" --locked`,
-then `cargo tauri build` from `src-tauri/`.
+To build an installer: `cargo install tauri-cli --version "^2" --locked`,
+then `cargo tauri build` from `src-tauri/`. It makes the one installer for the
+platform you're on: a setup `.exe` on Windows, a `.dmg` on macOS (add
+`--target universal-apple-darwin` for one that runs on both Apple Silicon and
+Intel), or an `.AppImage` on Linux.
 
 ## Test
 
