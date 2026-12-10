@@ -1,7 +1,15 @@
 name: Release
 
-# Pushing a tag like v2.0.0 builds installers for every platform and attaches
+# Pushing a tag like v2.0.0 builds one installer per platform and attaches
 # them to a draft GitHub Release. Review the draft, then publish it.
+#
+# The release gets exactly three files:
+#   Windows 11  MyAnimeRank_<version>_windows-x64-setup.exe   (NSIS installer)
+#   macOS       MyAnimeRank_<version>_macos-universal.dmg     (Apple Silicon + Intel)
+#   Linux       MyAnimeRank_<version>_linux-x86_64.AppImage   (runs on any modern distro)
+#
+# tauri-action only builds here (no tagName/releaseId), so it uploads nothing
+# itself; each job uploads its single installer with the gh CLI.
 on:
   push:
     tags: ["v*"]
@@ -10,19 +18,46 @@ permissions:
   contents: write
 
 jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "MyAnimeRank $TAG" \
+              --notes "Unsigned builds. See the README for first-launch steps."
+          fi
+
   build:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            args: ""
+            label: windows-x64
+            args: "--bundles nsis"
+            bundle_dir: src-tauri/target/release/bundle/nsis
+            pattern: "*-setup.exe"
+            ext: "-setup.exe"
           - os: macos-latest
-            args: "--target aarch64-apple-darwin"
-          - os: macos-latest
-            args: "--target x86_64-apple-darwin"
+            label: macos-universal
+            args: "--target universal-apple-darwin --bundles dmg"
+            bundle_dir: src-tauri/target/universal-apple-darwin/release/bundle/dmg
+            pattern: "*.dmg"
+            ext: ".dmg"
           - os: ubuntu-22.04
-            args: ""
+            label: linux-x86_64
+            args: "--bundles appimage"
+            bundle_dir: src-tauri/target/release/bundle/appimage
+            pattern: "*.AppImage"
+            ext: ".AppImage"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -41,13 +76,25 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build installer
+        uses: tauri-apps/tauri-action@v0
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: MyAnimeRank ${{ github.ref_name }}
-          releaseBody: Unsigned builds. See the README for first-launch steps.
-          releaseDraft: true
-          prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Upload installer to the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          files=(${{ matrix.bundle_dir }}/${{ matrix.pattern }})
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "Expected exactly one installer in ${{ matrix.bundle_dir }}, found ${#files[@]}"
+            ls -la "${{ matrix.bundle_dir }}" || true
+            exit 1
+          fi
+          version="${TAG#v}"
+          out="MyAnimeRank_${version}_${{ matrix.label }}${{ matrix.ext }}"
+          cp "${files[0]}" "$out"
+          gh release upload "$TAG" "$out" --repo "$GITHUB_REPOSITORY" --clobber
