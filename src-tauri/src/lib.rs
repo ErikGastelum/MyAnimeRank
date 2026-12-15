@@ -7,6 +7,7 @@
 
 pub mod anilist;
 pub mod api;
+pub mod backup;
 pub mod cache;
 pub mod config;
 pub mod db;
@@ -146,6 +147,7 @@ pub fn run() {
                     return Ok(());
                 }
             };
+            db.backup_if_due(backup::Kind::Daily, chrono::Duration::hours(20));
             let config_dir = app.path().app_config_dir().ok();
             let config = config::Config::load(config_dir.as_deref());
             let state = AppState::new(db, anilist::AniList::default(), config);

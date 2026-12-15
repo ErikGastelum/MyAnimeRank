@@ -97,6 +97,9 @@ enum Pulled {
 /// first time it's compared.
 pub async fn pull(st: &Shared) -> SyncResult<Value> {
     let auth = auth(st)?;
+    // Backlog 38: every Pull can rewrite many rows at once, so the library
+    // is snapshotted first. A failed snapshot is logged and the Pull goes on.
+    st.db.backup_quietly(crate::backup::Kind::Pull);
     let (mut imported, mut updated) = (0, 0);
     let mut conflicts = Vec::new();
     let now = now_iso();

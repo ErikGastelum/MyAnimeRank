@@ -11,6 +11,7 @@
 
 use std::sync::Mutex;
 
+use tauri::Manager;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// The update found by the last check, kept until the user installs it.
@@ -50,6 +51,12 @@ pub async fn install_update(
     pending: tauri::State<'_, PendingUpdate>,
 ) -> Result<(), String> {
     let update = pending.0.lock().unwrap().take().ok_or("No update is waiting. Check for updates again.")?;
+    // The new build may migrate the library on its first launch; Db::open
+    // snapshots before that too, but this one is taken by the version the
+    // user is leaving, in case the new build can't start at all.
+    if let Some(state) = app.try_state::<crate::Shared>() {
+        state.db.backup_quietly(crate::backup::Kind::Update);
+    }
     log::info!("installing update {}", update.version);
     if let Err(e) = update.download_and_install(|_, _| {}, || {}).await {
         // Keep it so the user can retry without another check.

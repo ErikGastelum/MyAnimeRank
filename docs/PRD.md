@@ -265,6 +265,18 @@ Backlog idea 4. Every score change is recorded, so each title has a timeline ("S
 | FR-99 | "Undo last change" puts the rating back to the snapshot before the newest one; each older row has "Restore" to put back that snapshot. Either is a local edit: the values (source included, so a rating copied from AniList stays copied with AniList's exact overall) are written, media.updated_at moves, it pushes like any rating change (FR-24, through the guarded push), and the restore is itself recorded, so undoing twice redoes. Restoring the values the rating already has writes nothing. |
 | FR-100 | `GET /history/changes?from=&to=` reports how each title's overall moved in the window: the overall just before it, the latest inside it, the delta, and how many changes fell inside; biggest rise first, titles first rated inside the window last. Year in Review's risers are the rows with a positive delta. (Shipped in the score history PR, 2026-12.) |
 
+## 4.17 Local Backup & Restore
+
+Everything the app knows lives in one file, `library.db`, and the auto-updater can now install a build that migrates it with nobody watching. Backups make every risky moment undoable. (Backlog idea 38; shipped 2026-12-15.)
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-101 | Snapshots: a backup is a full, consistent copy of `library.db` (SQLite `VACUUM INTO`) in a `backups` folder next to it, named `library-YYYYMMDD-HHMMSS-mmm-<kind>.db` (UTC). The name alone carries the time and the reason, so there is no index file. |
+| FR-102 | Automatic backups: before every Pull (`pull`, only when logged in), before an app update installs (`update`, taken by the version being left), when an existing library is opened by a build with a newer schema (`migration`, before any migration runs; see §5), and once a day at launch (`daily`, when the newest daily is over 20 hours old). A failed `pull`, `update` or `daily` backup is logged and never blocks the Pull or update. A failed `migration` backup stops the app from opening the library, which is then left exactly as it was. |
+| FR-103 | Retention: each kind keeps its newest 10 files; older ones of that kind are deleted after each new one, so frequent Pulls can never push out a migration or manual backup. |
+| FR-104 | Settings: Account & Sync has a Backups & restore button that opens the list, newest first, each row with its reason, local time, title and rated counts, and size, plus Back up now (`manual`). The backups folder's path is shown under the list. |
+| FR-105 | Restore: a row's Restore asks for confirmation, then replaces the whole library with that backup. The backup is read and checked first (it must pass `quick_check` and have the media and rating tables); a bad file changes nothing. The current library is then backed up as `restore` ("Before restore"), so a restore can be undone from the same list. The copy goes into the open connection, an older backup is migrated up to the current schema, and queued pushes for the replaced library are dropped. Nothing is sent to AniList; the next Pull reconciles as usual. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -400,6 +412,10 @@ FR-96/FR-97. One snapshot per recorded change, oldest first by id. Created on op
 | repeat_count | INTEGER | media.repeat_count at that moment; an increase from the snapshot before means "after rewatch" |
 | restored_from | INTEGER | For 'undo': the snapshot it went back to; NULL otherwise |
 | changed_at | TEXT | ISO timestamp (UTC); a baseline carries the rating's own updated_at. Indexed for date windows |
+
+## Schema version
+
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 1). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -879,6 +895,28 @@ Response: { "changes": [ { media_id, title, title_english, media_type, cover_url
 // FR-100. Window is [from, to), compared as UTC ISO text, so bare dates work (from=2026-01-01&to=2027-01-01).
 // Baseline snapshots never count as changes. before/delta are null for a title first rated inside the window.
 // 422 without from or to; 400 on another media_type.
+
+## GET /backups
+
+```
+Response: { "folder": string | null,      // null for an in-memory library (tests): no backups
+            "keep_per_kind": 10,
+            "backups": [ { "name": string, "kind": "manual"|"daily"|"pull"|"update"|"migration"|"restore",
+                           "created_at": ISO, "bytes": number, "titles": number|null, "rated": number|null } ] }  // newest first
+// FR-104. titles/rated are null when a file can't be read.
+```
+
+## POST /backups
+
+```
+Response: same as GET /backups, after a new "manual" backup.   // 409 for an in-memory library
+```
+
+## POST /backups/{name}/restore
+
+```
+Response: same as GET /backups (now including the "restore" backup of the replaced library).
+// FR-105. 404 for any name that isn't one of the folder's backups; 500 (library unchanged) for a file that isn't a readable library.
 ```
 
 ## GET /debug/rate-limit
@@ -946,6 +984,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M11 | Pick an anime (4.13): /pick/options, /pick, and the picker modal on the Anime tab — live AniList filtering, no schema changes; FR-85's prequel check reads relations live and the library's statuses. |
 | M12 | This or That? re-ranking (4.15), shipped 2026-12-09 (PR #2; margins, FR-95, PR #3): the additive `comparison` table, /duel/round, /duel/answers, /duel/apply, the duel and review screens from the Anime/Manga tabs, and the Insights consistency card. |
 | M13 | Advanced scores and Rate Series (shipped 2026-12-09): criteria push to AniList as advanced scores and pull back (FR-25, FR-28), with the additive `criteria_conflict` / `criteria_synced` tables and /sync/criteria-conflicts; Rate Series walks the whole franchise from GET /media/{id}/series (FR-44, FR-69). |
+| M14 | Local backup and restore (4.17, FR-101 to FR-105), PR #8, 2026-12-15: automatic backups before Pull, app update and schema migration, plus daily and manual, with Restore in Account & Sync; `PRAGMA user_version` schema versioning. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

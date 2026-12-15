@@ -198,6 +198,9 @@ const api={
   getRatingHistory:(id)=>apiFetch(`/media/${id}/rating/history`),
   undoRating:(id)=>pushes(id,apiFetch(`/media/${id}/rating/undo`,{method:'POST'})),
   restoreRating:(id,historyId)=>pushes(id,apiFetch(`/media/${id}/rating/restore`,{method:'POST',body:JSON.stringify({history_id:historyId})})),
+  getBackups:()=>apiFetch('/backups'),
+  createBackup:()=>apiFetch('/backups',{method:'POST'}),
+  restoreBackup:(name)=>apiFetch(`/backups/${encodeURIComponent(name)}/restore`,{method:'POST'}),
 };
 let _communityCache={};
 // it.id is a real local media_id for in-library items, or a synthetic locally-
@@ -601,6 +604,9 @@ const state = {
   pickOpen:false, pickJustOpened:false, pickBusy:false, pickError:null, pickResult:null, pickTagQuery:'',
   pick:loadPickPrefs(),
   profileSettingsOpen:false, pulling:false, backendUnreachable:false,
+  // Backups (backlog 38), opened from Account & Sync. backups: the /backups
+  // payload once loaded; backupBusy: 'create' | a backup name being restored.
+  backupsOpen:false, backups:null, backupBusy:null, backupConfirm:null, backupError:null, backupNotice:null,
   // auto-update (desktop only): checked once at launch and from Account & Sync
   appVersion:null, update:null, updateHidden:false, updateBusy:false, updateError:null,
   updateCheck:null,          // Account & Sync's manual check: null|'checking'|'latest'|'error'
@@ -2001,7 +2007,7 @@ function render(){
 function view(){
   if(state.backendUnreachable)return backendDownView();
   if(state.booting)return bootView();
-  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + rewatchDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning() + updateBanner();
+  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + rewatchDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -2924,7 +2930,95 @@ function profileSettingsModal(){
       <div data-act="pull" data-hover="border-color:var(--accent)" style="padding:12px;border-radius:10px;text-align:center;cursor:${state.pulling?'default':'pointer'};font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">${pullLabel}</div>
       ${state.pendingConflicts&&state.pendingConflicts.length?`<div data-act="openConflicts" data-hover="border-color:#e0a24a" style="margin-top:10px;padding:10px 12px;border-radius:10px;cursor:pointer;background:color-mix(in srgb,#e0a24a 12%,transparent);border:1px solid color-mix(in srgb,#e0a24a 35%,transparent);color:#e0a24a;font-size:12px;font-weight:600;text-align:center;">${state.pendingConflicts.length} conflict(s) need review &rarr;</div>`:''}
       ${state.criteriaConflicts&&state.criteriaConflicts.length?`<div data-act="openCriteriaConflicts" data-hover="border-color:#e0a24a" style="margin-top:10px;padding:10px 12px;border-radius:10px;cursor:pointer;background:color-mix(in srgb,#e0a24a 12%,transparent);border:1px solid color-mix(in srgb,#e0a24a 35%,transparent);color:#e0a24a;font-size:12px;font-weight:600;text-align:center;">${state.criteriaConflicts.length} rating(s) differ from AniList &rarr;</div>`:''}
+      <div data-act="openBackups" data-hover="border-color:var(--accent)" style="margin-top:10px;padding:12px;border-radius:10px;text-align:center;cursor:pointer;font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">Backups &amp; restore</div>
       ${updateSettingsRow()}
+    </div>
+  </div>`;
+}
+
+/* ---- backups (backlog 38) ----
+   The backend snapshots library.db before every Pull, app update and schema
+   migration, once a day, and on demand (backup.rs). This lists them and
+   restores one; a restore snapshots the current library first, so it shows
+   up here as "Before restore" and can be undone the same way. */
+const BACKUP_KIND={manual:'Manual',daily:'Daily',pull:'Before Pull',update:'Before update',migration:'Before upgrade',restore:'Before restore'};
+function refreshBackups(){refreshModal('modal-backups',backupsModal);}
+async function loadBackups(){
+  try{ state.backups=await api.getBackups(); state.backupError=null; }
+  catch(e){ console.error('backups load failed:',e); state.backupError="Couldn't load backups."; }
+  refreshBackups();
+}
+H.openBackups = ()=>{
+  state.profileSettingsOpen=false;setMenuOpen('modal-profileSettings',false);
+  state.backupsOpen=true;state.backupConfirm=null;state.backupNotice=null;state.backupError=null;
+  refreshBackups();loadBackups();
+};
+H.closeBackups = ()=>{ if(state.backupBusy)return; state.backupsOpen=false;state.backupConfirm=null;setMenuOpen('modal-backups',false); };
+H.createBackup = async ()=>{
+  if(state.backupBusy)return;
+  state.backupBusy='create';state.backupError=null;state.backupNotice=null;refreshBackups();
+  try{ state.backups=await api.createBackup(); state.backupNotice='Backup saved.'; }
+  catch(e){ console.error('backup failed:',e); state.backupError=`Backup failed${e.detail?': '+e.detail:'.'}`; }
+  state.backupBusy=null;refreshBackups();
+};
+H.askRestore = (el)=>{ if(state.backupBusy)return; state.backupConfirm=el.dataset.arg;state.backupNotice=null;refreshBackups(); };
+H.cancelRestore = ()=>{ state.backupConfirm=null;refreshBackups(); };
+H.confirmRestore = async ()=>{
+  const name=state.backupConfirm;
+  if(!name||state.backupBusy)return;
+  state.backupBusy=name;state.backupError=null;refreshBackups();
+  try{
+    state.backups=await api.restoreBackup(name);
+    state.backupConfirm=null;
+    state.backupNotice='Library restored. Your previous library was saved as "Before restore".';
+    invalidateInsights();
+    await loadRealLibrary();
+  }catch(e){ console.error('restore failed:',e); state.backupError=`Restore failed${e.detail?': '+e.detail:'.'} Your library wasn't changed.`; }
+  state.backupBusy=null;render();
+};
+function fmtBytes(n){ return n>=1048576?`${(n/1048576).toFixed(1)} MB`:`${Math.max(1,Math.round(n/1024))} KB`; }
+function backupsModal(){
+  // Always rendered, like profileSettingsModal: open/closed is an
+  // opacity/pointer-events flip, and it's refreshed alone.
+  const open=state.backupsOpen, data=state.backups, busy=state.backupBusy;
+  const list=(data&&data.backups)||[];
+  const rows=list.map(b=>{
+    const when=new Date(b.created_at);
+    const counts=b.titles!=null?`${b.titles} title${b.titles===1?'':'s'} · ${b.rated} rated · `:'';
+    const confirming=state.backupConfirm===b.name, restoring=busy===b.name;
+    const action=restoring?`<span style="color:var(--t4);font-size:12px;flex:0 0 auto;">Restoring…</span>`
+      :confirming?''
+      :`<span data-act="askRestore" data-arg="${esc(b.name)}" style="color:${busy?'var(--t4)':'var(--accent)'};font-weight:700;font-size:12px;cursor:${busy?'default':'pointer'};flex:0 0 auto;">Restore</span>`;
+    const confirm=confirming&&!restoring?`<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,#e0a24a 12%,transparent);border:1px solid color-mix(in srgb,#e0a24a 35%,transparent);font-size:12px;color:var(--t2);line-height:1.5;">
+        Replace your whole library with this backup? Your current library is backed up first, so you can switch back. Nothing is sent to AniList.
+        <div style="display:flex;gap:8px;margin-top:10px;">
+          <div data-act="cancelRestore" style="flex:1;padding:8px;border-radius:8px;text-align:center;cursor:pointer;background:var(--s3);border:1px solid var(--line);color:var(--t2);font-weight:600;">Cancel</div>
+          <div data-act="confirmRestore" style="flex:1;padding:8px;border-radius:8px;text-align:center;cursor:pointer;background:#e0a24a;color:#1a1204;font-weight:700;">Restore</div>
+        </div></div>`:'';
+    return `<div style="padding:10px 12px;border-top:1px solid var(--line2);">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:13px;font-weight:600;">${esc(BACKUP_KIND[b.kind]||b.kind)} <span style="color:var(--t4);font-weight:400;">· ${esc(timeAgo(b.created_at))}</span></div>
+          <div style="font-size:11.5px;color:var(--t4);margin-top:2px;" title="${esc(b.name)}">${esc(when.toLocaleString())} · ${counts}${fmtBytes(b.bytes)}</div>
+        </div>
+        ${action}
+      </div>${confirm}</div>`;
+  }).join('');
+  const body=!data?`<div style="padding:18px;text-align:center;color:var(--t4);font-size:12.5px;">${state.backupError?'':'Loading…'}</div>`
+    :list.length?rows
+    :`<div style="padding:18px;text-align:center;color:var(--t4);font-size:12.5px;">No backups yet. One is made before every Pull and app update.</div>`;
+  return `<div id="modal-backups" data-act="closeBackups" style="position:fixed;inset:0;z-index:72;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(4,5,7,.78);backdrop-filter:blur(4px);opacity:${open?'1':'0'};pointer-events:${open?'auto':'none'};">
+    <div data-act="stop" style="width:460px;max-width:100%;max-height:calc(100vh - 40px);display:flex;flex-direction:column;background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 30px 80px rgba(0,0,0,.6);">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+        <span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:600;letter-spacing:.3px;color:var(--accent);">Backups</span>
+        <div data-act="closeBackups" data-hover="background:var(--s3);color:var(--t1)" style="width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
+      </div>
+      <p style="font-size:12px;color:var(--t3);line-height:1.5;margin-bottom:12px;">Your library is saved automatically before every Pull, app update and upgrade, and once a day. The newest ${data?data.keep_per_kind:10} of each kind are kept.</p>
+      <div data-act="createBackup" data-hover="border-color:var(--accent)" style="padding:11px;border-radius:10px;text-align:center;cursor:${busy?'default':'pointer'};font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);margin-bottom:10px;">${busy==='create'?'Backing up…':'Back up now'}</div>
+      ${state.backupNotice?`<div role="status" style="font-size:12px;color:#6bd08a;margin-bottom:8px;">${esc(state.backupNotice)}</div>`:''}
+      ${state.backupError?`<div role="alert" style="font-size:12px;color:#e57373;margin-bottom:8px;">${esc(state.backupError)}</div>`:''}
+      <div style="overflow-y:auto;min-height:0;background:var(--s2);border:1px solid var(--line2);border-radius:11px;">${body}</div>
+      ${data&&data.folder?`<div style="font-size:10.5px;color:var(--t4);margin-top:10px;word-break:break-all;font-family:'Overpass Mono',monospace;">${esc(data.folder)}</div>`:''}
     </div>
   </div>`;
 }
