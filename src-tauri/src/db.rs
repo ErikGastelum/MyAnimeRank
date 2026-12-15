@@ -136,6 +136,30 @@ CREATE TABLE IF NOT EXISTS criteria_synced (
     enjoyment REAL NOT NULL
 );
 
+-- Score history (backlog idea 4): one snapshot of the whole rating after
+-- every change that actually moved it, oldest first by id. `cause` says what
+-- wrote it (see HistoryCause); `repeat_count` is the title's rewatch count at
+-- that moment, so a timeline can say after rewatch. `restored_from` is the
+-- snapshot an undo or restore went back to. Ratings that existed before this
+-- table get one 'baseline' snapshot, dated by their own updated_at.
+CREATE TABLE IF NOT EXISTS rating_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    story REAL NOT NULL,
+    characters REAL NOT NULL,
+    animation REAL,
+    audio REAL NOT NULL DEFAULT 0.0,
+    enjoyment REAL NOT NULL,
+    overall REAL NOT NULL,
+    source TEXT NOT NULL,
+    cause TEXT NOT NULL,
+    repeat_count INTEGER NOT NULL DEFAULT 0,
+    restored_from INTEGER,
+    changed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rating_history_media ON rating_history (media_id, id);
+CREATE INDEX IF NOT EXISTS rating_history_changed ON rating_history (changed_at);
+
 CREATE TABLE IF NOT EXISTS comparison (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     media_type TEXT NOT NULL CHECK (media_type IN ('anime','manga')),
@@ -520,6 +544,7 @@ impl Db {
         migrate_rating_source(&conn)?;
         migrate_friend_table(&conn)?;
         migrate_comparison_margin(&conn)?;
+        seed_rating_history(&conn)?;
         Ok(Db { conn: Mutex::new(conn) })
     }
 
@@ -617,6 +642,11 @@ impl Db {
     /// FR-21: creates the rating row if one doesn't exist yet. Overall is
     /// always computed here from media_type; audio is forced to 0.0 for manga.
     pub fn upsert_rating(&self, media_id: i64, scores: &Scores) -> DbResult<Option<(f64, String)>> {
+        self.upsert_rating_as(media_id, scores, HistoryCause::Rating)
+    }
+
+    /// `upsert_rating`, recorded in the score history under `cause`.
+    pub fn upsert_rating_as(&self, media_id: i64, scores: &Scores, cause: HistoryCause) -> DbResult<Option<(f64, String)>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let media_type: Option<String> = tx
@@ -641,6 +671,7 @@ impl Db {
         // FR-23/FR-24: score changes bump the same media.updated_at that
         // status/progress changes bump, so they're pushable too.
         tx.execute("UPDATE media SET updated_at = ? WHERE id = ?", params![now, media_id])?;
+        record_history(&tx, media_id, cause, None, &now)?;
         tx.commit()?;
         Ok(Some((overall, media_type)))
     }
@@ -865,7 +896,7 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let media_id = Self::upsert_media(&tx, f, None)?;
-        Self::apply_remote(&tx, media_id, status, progress, repeat_count, score, criteria, ts)?;
+        Self::apply_remote(&tx, media_id, status, progress, repeat_count, score, criteria, ts, HistoryCause::Pull)?;
         Self::set_list_entry_id(&tx, media_id, list_entry_id)?;
         tx.commit()?;
         Ok(media_id)
@@ -890,9 +921,26 @@ impl Db {
         criteria: Option<&Scores>,
         ts: &str,
     ) -> DbResult<()> {
+        self.apply_remote_entry_as(media_id, status, progress, repeat_count, score, criteria, ts, HistoryCause::Pull)
+    }
+
+    /// `apply_remote_entry`, recorded in the score history under `cause`
+    /// (Conflict when the user picked AniList's side of a sync conflict).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_remote_entry_as(
+        &self,
+        media_id: i64,
+        status: &str,
+        progress: i64,
+        repeat_count: i64,
+        score: Option<f64>,
+        criteria: Option<&Scores>,
+        ts: &str,
+        cause: HistoryCause,
+    ) -> DbResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        Self::apply_remote(&tx, media_id, status, progress, repeat_count, score, criteria, ts)?;
+        Self::apply_remote(&tx, media_id, status, progress, repeat_count, score, criteria, ts, cause)?;
         tx.commit()
     }
 
@@ -906,13 +954,14 @@ impl Db {
         score: Option<f64>,
         criteria: Option<&Scores>,
         ts: &str,
+        cause: HistoryCause,
     ) -> DbResult<()> {
         tx.execute(
             "UPDATE media SET status = ?, progress = ?, repeat_count = ?, updated_at = ?, last_synced_at = ? WHERE id = ?",
             params![status, progress, repeat_count, ts, ts, media_id],
         )?;
         if let Some(c) = criteria {
-            return Self::write_anilist_criteria(tx, media_id, c, ts);
+            return Self::write_anilist_criteria(tx, media_id, c, ts, cause);
         }
         // AniList's 0 means "no score entered", not a real rating.
         if let Some(score) = score.filter(|s| *s != 0.0) {
@@ -937,6 +986,7 @@ impl Db {
                     params![media_id, seed, seed, seed, audio, seed, score, ts],
                 )?;
             }
+            record_history(tx, media_id, cause, None, ts)?;
         }
         Ok(())
     }
@@ -946,13 +996,19 @@ impl Db {
     /// media.updated_at alone: taking AniList's values is not a local edit,
     /// so it never triggers a push.
     pub fn set_criteria_from_anilist(&self, media_id: i64, criteria: &Scores) -> DbResult<()> {
+        self.set_criteria_from_anilist_as(media_id, criteria, HistoryCause::Pull)
+    }
+
+    /// `set_criteria_from_anilist`, recorded in the score history under
+    /// `cause` (Conflict when the user picked AniList's criteria).
+    pub fn set_criteria_from_anilist_as(&self, media_id: i64, criteria: &Scores, cause: HistoryCause) -> DbResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        Self::write_anilist_criteria(&tx, media_id, criteria, &now_iso())?;
+        Self::write_anilist_criteria(&tx, media_id, criteria, &now_iso(), cause)?;
         tx.commit()
     }
 
-    fn write_anilist_criteria(tx: &Connection, media_id: i64, c: &Scores, ts: &str) -> DbResult<()> {
+    fn write_anilist_criteria(tx: &Connection, media_id: i64, c: &Scores, ts: &str, cause: HistoryCause) -> DbResult<()> {
         let media_type: String = tx.query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))?;
         let overall = compute_overall(&media_type, c);
         let audio = if media_type == "anime" { c.audio } else { 0.0 };
@@ -963,6 +1019,7 @@ impl Db {
                 enjoyment = ?6, overall = ?7, updated_at = ?8, source = 'app'",
             params![media_id, c.story, c.characters, c.animation, audio, c.enjoyment, overall, ts],
         )?;
+        record_history(tx, media_id, cause, None, ts)?;
         // Both sides agree now: whatever was asked about this title is settled.
         tx.execute("DELETE FROM criteria_conflict WHERE media_id = ?", [media_id])?;
         Self::write_criteria_synced(tx, media_id, c)
@@ -1138,11 +1195,158 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM rating WHERE media_id = ?", [media_id])?;
+        tx.execute("DELETE FROM rating_history WHERE media_id = ?", [media_id])?;
         tx.execute("DELETE FROM criteria_conflict WHERE media_id = ?", [media_id])?;
         tx.execute("DELETE FROM criteria_synced WHERE media_id = ?", [media_id])?;
         let n = tx.execute("DELETE FROM media WHERE id = ?", [media_id])?;
         tx.commit()?;
         Ok(n > 0)
+    }
+
+    // ----------------------------------------------------- score history ----
+
+    /// Backlog idea 4: every snapshot of this title's rating, newest first,
+    /// each with what moved since the one before it. None when the title
+    /// isn't in the library; an empty list when it was never rated.
+    pub fn rating_history(&self, media_id: i64) -> DbResult<Option<Vec<HistoryEntry>>> {
+        let conn = self.conn();
+        let media_type: Option<String> = conn
+            .query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))
+            .optional()?;
+        let Some(media_type) = media_type else { return Ok(None) };
+        let mut stmt = conn.prepare("SELECT * FROM rating_history WHERE media_id = ? ORDER BY id")?;
+        let snaps = stmt.query_map([media_id], row_to_snapshot)?.collect::<DbResult<Vec<_>>>()?;
+        let mut out: Vec<HistoryEntry> = Vec::with_capacity(snaps.len());
+        let mut prev: Option<&Snapshot> = None;
+        for snap in &snaps {
+            out.push(snap.entry(&media_type, prev));
+            prev = Some(snap);
+        }
+        out.reverse();
+        Ok(Some(out))
+    }
+
+    /// Puts this title's rating back to snapshot `history_id` (one of its
+    /// own), as a local edit: media.updated_at moves so it pushes, and the
+    /// restore is itself recorded (cause 'undo', restored_from = the
+    /// snapshot), so it can be undone in turn.
+    pub fn restore_rating(&self, media_id: i64, history_id: i64) -> DbResult<RestoreOutcome> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let exists = tx.query_row("SELECT 1 FROM media WHERE id = ?", [media_id], |_| Ok(())).optional()?.is_some();
+        if !exists {
+            return Ok(RestoreOutcome::NoMedia);
+        }
+        let snap = tx
+            .query_row("SELECT * FROM rating_history WHERE id = ? AND media_id = ?", params![history_id, media_id], row_to_snapshot)
+            .optional()?;
+        let Some(snap) = snap else { return Ok(RestoreOutcome::NoSnapshot) };
+        let outcome = Self::write_snapshot(&tx, media_id, &snap)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Undoes this title's latest rating change: the rating goes back to the
+    /// snapshot before the newest one. Undoing twice in a row redoes.
+    pub fn undo_rating(&self, media_id: i64) -> DbResult<RestoreOutcome> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let exists = tx.query_row("SELECT 1 FROM media WHERE id = ?", [media_id], |_| Ok(())).optional()?.is_some();
+        if !exists {
+            return Ok(RestoreOutcome::NoMedia);
+        }
+        let snap = tx
+            .query_row(
+                "SELECT * FROM rating_history WHERE media_id = ? ORDER BY id DESC LIMIT 1 OFFSET 1",
+                [media_id],
+                row_to_snapshot,
+            )
+            .optional()?;
+        let Some(snap) = snap else { return Ok(RestoreOutcome::NoSnapshot) };
+        let outcome = Self::write_snapshot(&tx, media_id, &snap)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn write_snapshot(tx: &Connection, media_id: i64, snap: &Snapshot) -> DbResult<RestoreOutcome> {
+        if let Some(current) = Self::rating_for(tx, media_id)? {
+            if snap.same_as(&current) {
+                return Ok(RestoreOutcome::Unchanged(current));
+            }
+        }
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO rating (media_id, story, characters, animation, audio, enjoyment, overall, updated_at, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(media_id) DO UPDATE SET story = ?2, characters = ?3, animation = ?4, audio = ?5,
+                enjoyment = ?6, overall = ?7, updated_at = ?8, source = ?9",
+            params![media_id, snap.story, snap.characters, snap.animation, snap.audio, snap.enjoyment, snap.overall, now, snap.source],
+        )?;
+        tx.execute("UPDATE media SET updated_at = ? WHERE id = ?", params![now, media_id])?;
+        record_history(tx, media_id, HistoryCause::Undo, Some(snap.id), &now)?;
+        let rating = Self::rating_for(tx, media_id)?.expect("rating was just written");
+        Ok(RestoreOutcome::Restored(rating))
+    }
+
+    /// How each title's overall moved over [from, to): titles whose rating
+    /// changed at least once in the window (baseline snapshots don't count),
+    /// with the overall just before the window (None: first rated inside
+    /// it) and the latest one inside it. Sorted by the biggest rise first;
+    /// titles first rated in the window come last. `from`/`to` compare as
+    /// the stored UTC ISO-8601 text, so a bare date like "2026-01-01" works.
+    /// Year in Review's "biggest risers" is this with delta > 0.
+    pub fn score_changes(&self, from: &str, to: &str, media_type: Option<&str>) -> DbResult<Vec<ScoreChange>> {
+        let rows: Vec<(i64, f64, String, String)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT h.media_id, h.overall, h.cause, h.changed_at FROM rating_history h JOIN media m ON m.id = h.media_id
+                 WHERE h.changed_at < ?1 AND (?2 IS NULL OR m.media_type = ?2) ORDER BY h.media_id, h.id",
+            )?;
+            let rows = stmt.query_map(params![to, media_type], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect::<DbResult<_>>()?
+        };
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < rows.len() {
+            let media_id = rows[i].0;
+            let mut before: Option<f64> = None;
+            let mut after: Option<f64> = None;
+            let (mut changes, mut first_at, mut last_at) = (0i64, None::<String>, None::<String>);
+            while i < rows.len() && rows[i].0 == media_id {
+                let (_, overall, cause, at) = &rows[i];
+                if at.as_str() < from {
+                    before = Some(*overall);
+                } else if cause != HistoryCause::Baseline.as_str() {
+                    after = Some(*overall);
+                    changes += 1;
+                    first_at.get_or_insert_with(|| at.clone());
+                    last_at = Some(at.clone());
+                }
+                i += 1;
+            }
+            let (Some(after), Some(first_at), Some(last_at)) = (after, first_at, last_at) else { continue };
+            let Some(m) = self.get_media_by_id(media_id)? else { continue };
+            out.push(ScoreChange {
+                media_id,
+                title: m.fields.title,
+                title_english: m.fields.title_english,
+                media_type: m.fields.media_type,
+                cover_url: m.fields.cover_url,
+                before,
+                after,
+                delta: before.map(|b| ((after - b) * 10.0).round() / 10.0),
+                changes,
+                first_changed_at: first_at,
+                last_changed_at: last_at,
+            });
+        }
+        out.sort_by(|a, b| match (a.delta, b.delta) {
+            (Some(x), Some(y)) => y.total_cmp(&x).then(b.changes.cmp(&a.changes)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b.changes.cmp(&a.changes),
+        });
+        Ok(out)
     }
 
     // ----------------------------------------------------------- friends ----
@@ -1938,4 +2142,241 @@ fn insights_distribution(rated: &[Media], media_type: &str) -> Vec<Value> {
     (0..18)
         .map(|i| json!({"bucket": 1.0 + 0.5 * i as f64, "count": counts[i]}))
         .collect()
+}
+
+// --------------------------------------------------------- score history ----
+
+/// What wrote a score-history snapshot. Stored as `as_str()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryCause {
+    /// A rating that existed before score history did.
+    Baseline,
+    /// The rating stepper (also Rate Series).
+    Rating,
+    /// This or That's accepted suggestions.
+    Duel,
+    /// AniList's score or advanced scores, taken by a Pull or an import.
+    Pull,
+    /// The user picked AniList's side of a sync or criteria conflict.
+    Conflict,
+    /// Undo, or a restore to an earlier snapshot.
+    Undo,
+}
+
+impl HistoryCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HistoryCause::Baseline => "baseline",
+            HistoryCause::Rating => "rating",
+            HistoryCause::Duel => "duel",
+            HistoryCause::Pull => "pull",
+            HistoryCause::Conflict => "conflict",
+            HistoryCause::Undo => "undo",
+        }
+    }
+}
+
+/// One criterion that moved between two snapshots ("overall" included).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HistoryChange {
+    pub criterion: String,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// One snapshot of a title's rating, as GET /media/{id}/rating/history
+/// returns it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub story: f64,
+    pub characters: f64,
+    pub animation: Option<f64>,
+    pub audio: f64,
+    pub enjoyment: f64,
+    pub overall: f64,
+    /// The rating's source at that moment ('app' or 'anilist', see Rating).
+    pub source: String,
+    /// HistoryCause::as_str().
+    pub cause: String,
+    pub repeat_count: i64,
+    /// For an undo or restore: the snapshot it went back to.
+    pub restored_from: Option<i64>,
+    pub changed_at: String,
+    /// True for the title's first snapshot (nothing before it to compare).
+    pub first: bool,
+    /// What moved since the snapshot before this one, in criteria order with
+    /// overall last. Empty for the first snapshot.
+    pub changes: Vec<HistoryChange>,
+    /// The rewatch count went up since the snapshot before this one.
+    pub after_rewatch: bool,
+}
+
+/// A title's overall over a window (Db::score_changes).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ScoreChange {
+    pub media_id: i64,
+    pub title: Option<String>,
+    pub title_english: Option<String>,
+    pub media_type: String,
+    pub cover_url: Option<String>,
+    /// The overall just before the window; None if first rated inside it.
+    pub before: Option<f64>,
+    /// The latest overall inside the window.
+    pub after: f64,
+    /// after - before, to one decimal; None when `before` is.
+    pub delta: Option<f64>,
+    /// How many recorded changes fell inside the window.
+    pub changes: i64,
+    pub first_changed_at: String,
+    pub last_changed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RestoreOutcome {
+    NoMedia,
+    /// No such snapshot for this title, or (undo) nothing before the latest.
+    NoSnapshot,
+    /// The rating already has those values; nothing was written.
+    Unchanged(Rating),
+    Restored(Rating),
+}
+
+struct Snapshot {
+    id: i64,
+    story: f64,
+    characters: f64,
+    animation: Option<f64>,
+    audio: f64,
+    enjoyment: f64,
+    overall: f64,
+    source: String,
+    cause: String,
+    repeat_count: i64,
+    restored_from: Option<i64>,
+    changed_at: String,
+}
+
+fn row_to_snapshot(row: &Row) -> DbResult<Snapshot> {
+    Ok(Snapshot {
+        id: row.get("id")?,
+        story: row.get("story")?,
+        characters: row.get("characters")?,
+        animation: row.get("animation")?,
+        audio: row.get("audio")?,
+        enjoyment: row.get("enjoyment")?,
+        overall: row.get("overall")?,
+        source: row.get("source")?,
+        cause: row.get("cause")?,
+        repeat_count: row.get("repeat_count")?,
+        restored_from: row.get("restored_from")?,
+        changed_at: row.get("changed_at")?,
+    })
+}
+
+fn same_value(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+impl Snapshot {
+    fn value(&self, name: &str) -> Option<f64> {
+        match name {
+            "story" => Some(self.story),
+            "characters" => Some(self.characters),
+            "animation" => self.animation,
+            "audio" => Some(self.audio),
+            "enjoyment" => Some(self.enjoyment),
+            "overall" => Some(self.overall),
+            _ => None,
+        }
+    }
+
+    fn same_as(&self, r: &Rating) -> bool {
+        ["story", "characters", "animation", "audio", "enjoyment", "overall"].iter().all(|k| match (self.value(k), r.criterion(k)) {
+            (Some(a), Some(b)) => same_value(a, b),
+            (None, None) => true,
+            _ => false,
+        }) && self.source == r.source
+    }
+
+    fn entry(&self, media_type: &str, prev: Option<&Snapshot>) -> HistoryEntry {
+        let changes = prev
+            .map(|p| {
+                criteria_for(media_type)
+                    .iter()
+                    .chain(std::iter::once(&"overall"))
+                    .filter_map(|k| match (p.value(k), self.value(k)) {
+                        (Some(from), Some(to)) if !same_value(from, to) => Some(HistoryChange { criterion: k.to_string(), from, to }),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        HistoryEntry {
+            id: self.id,
+            story: self.story,
+            characters: self.characters,
+            animation: self.animation,
+            audio: self.audio,
+            enjoyment: self.enjoyment,
+            overall: self.overall,
+            source: self.source.clone(),
+            cause: self.cause.clone(),
+            repeat_count: self.repeat_count,
+            restored_from: self.restored_from,
+            changed_at: self.changed_at.clone(),
+            first: prev.is_none(),
+            changes,
+            after_rewatch: prev.is_some_and(|p| self.repeat_count > p.repeat_count),
+        }
+    }
+}
+
+/// Records the title's rating as it is now, unless it's the same as the
+/// latest snapshot (a Pull that rewrote the same values, say). Call it in
+/// the transaction that wrote the rating, after the write.
+fn record_history(conn: &Connection, media_id: i64, cause: HistoryCause, restored_from: Option<i64>, ts: &str) -> DbResult<bool> {
+    let Some(rating) = Db::rating_for(conn, media_id)? else { return Ok(false) };
+    let last = conn
+        .query_row("SELECT * FROM rating_history WHERE media_id = ? ORDER BY id DESC LIMIT 1", [media_id], row_to_snapshot)
+        .optional()?;
+    if last.is_some_and(|s| s.same_as(&rating)) {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, restored_from, changed_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, repeat_count, ?10, ?11 FROM media WHERE id = ?1",
+        params![
+            media_id,
+            rating.story,
+            rating.characters,
+            rating.animation,
+            rating.audio,
+            rating.enjoyment,
+            rating.overall,
+            rating.source,
+            cause.as_str(),
+            restored_from,
+            ts
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Every rating without any history gets one 'baseline' snapshot, dated by
+/// its own updated_at: on the first open after score history arrived, that
+/// is every rating there is. Later opens find nothing to do.
+fn seed_rating_history(conn: &Connection) -> DbResult<()> {
+    let n = conn.execute(
+        "INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, changed_at)
+         SELECT r.media_id, r.story, r.characters, r.animation, r.audio, r.enjoyment, r.overall, r.source, 'baseline', m.repeat_count, r.updated_at
+         FROM rating r JOIN media m ON m.id = r.media_id
+         WHERE NOT EXISTS (SELECT 1 FROM rating_history h WHERE h.media_id = r.media_id)
+         ORDER BY r.media_id",
+        [],
+    )?;
+    if n > 0 {
+        log::info!("score history: recorded a baseline for {n} existing ratings");
+    }
+    Ok(())
 }

@@ -195,6 +195,9 @@ const api={
   duelRound:(mediaType,scope)=>apiFetch(`/duel/round?media_type=${mediaType}&scope=${scope}`),
   duelAnswers:(body)=>apiFetch('/duel/answers',{method:'POST',body:JSON.stringify(body)}),
   duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
+  getRatingHistory:(id)=>apiFetch(`/media/${id}/rating/history`),
+  undoRating:(id)=>pushes(id,apiFetch(`/media/${id}/rating/undo`,{method:'POST'})),
+  restoreRating:(id,historyId)=>pushes(id,apiFetch(`/media/${id}/rating/restore`,{method:'POST',body:JSON.stringify({history_id:historyId})})),
 };
 let _communityCache={};
 // it.id is a real local media_id for in-library items, or a synthetic locally-
@@ -223,7 +226,8 @@ async function loadInsights(){
 }
 // Insights are computed from local ratings, so the cached copy goes stale on
 // every rating save or library reload; refetch at once if it's on screen.
-function invalidateInsights(){ _insights=null; if(state.view==='insights')loadInsights(); invalidateReview(); }
+// Score history goes stale the same way, so it's dropped here too.
+function invalidateInsights(){ _insights=null; _history={}; if(state.view==='insights')loadInsights(); invalidateReview(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -292,6 +296,80 @@ async function loadFriendScores(anilistId){
   try{ _friendScores[anilistId]=(await api.getFriendScores(anilistId)).scores; }
   catch(e){ console.error('friend scores fetch failed:',e); }
   render();
+}
+// Score history (backlog idea 4). _history[media_id]: undefined = not asked
+// yet, null = in flight, false = failed, array = the timeline, newest first.
+// Every rating write is recorded by the backend, so opening Detail always
+// asks again rather than tracking each write site here.
+let _history={};
+async function loadHistory(id){
+  _history[id]=null;
+  try{ _history[id]=(await api.getRatingHistory(id)).history; }
+  catch(e){ console.error('score history fetch failed:',e); _history[id]=false; }
+  if(state.view==='detail')render();
+}
+// Undo (no historyId) or restore one snapshot; either is a local edit that pushes.
+async function restoreHistory(id,historyId){
+  if(state.historyBusy)return;
+  state.historyBusy=id;state.historyError=null;render();
+  try{
+    const r=historyId==null?await api.undoRating(id):await api.restoreRating(id,historyId);
+    const it=byId(id);if(it){it.rating=r.rating;it.updated_at=new Date().toISOString();}
+    if(state.current&&state.current.item.id===id)state.current.item.rating=r.rating;
+    invalidateInsights();
+  }catch(e){
+    console.error('score history restore failed:',e);
+    state.historyError=e.status===409?'Nothing to undo.':"Couldn't change the score. Try again.";
+  }
+  state.historyBusy=null;
+  await loadHistory(id);
+}
+const HISTORY_CAUSE={baseline:'Before history',rating:'Rated',duel:'This or That',pull:'From AniList',conflict:"Took AniList's",undo:'Undo'};
+function historyDate(iso){
+  const d=new Date(iso);if(isNaN(d))return '';
+  return d.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'});
+}
+function historyLine(e,mt){
+  const label=k=>k==='overall'?'Overall':(crits(mt).find(c=>c.key===k)||{label:k}).label;
+  if(e.first)return e.cause==='baseline'?`Overall ${fmtScore(e.overall)}`:`First rated: Overall ${fmtScore(e.overall)}`;
+  if(!e.changes.length)return e.source==='app'?'Criteria now rated in the app':'Same scores';
+  return e.changes.map(c=>`<span style="display:inline-block;white-space:nowrap;margin-right:12px;">${esc(label(c.criterion))} <span style="color:var(--t4);">${fmtScore(c.from)}</span> → <span style="color:${c.to>c.from?'#6bd08a':'#e57373'};font-weight:700;">${fmtScore(c.to)}</span></span>`).join('');
+}
+function scoreHistoryHtml(it){
+  const h=_history[it.id];
+  if(h===undefined)loadHistory(it.id);
+  if(!Array.isArray(h)||!h.length){
+    if(h===false)return `<div style="margin-top:22px;font-size:12.5px;color:var(--t4);">Couldn't load the score history.</div>`;
+    return '';
+  }
+  const busy=state.historyBusy===it.id;
+  const all=state.historyAll===it.id;
+  const rows=all?h:h.slice(0,5);
+  // Restores can land on the same day as what they go back to, so this one says the time too.
+  const restoredLabel=e=>{const to=h.find(x=>x.id===e.restored_from);if(!to)return HISTORY_CAUSE.undo;
+    const d=new Date(to.changed_at);return `Restored to ${historyDate(to.changed_at)}${isNaN(d)?'':', '+d.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}`;};
+  const row=(e,i)=>`<div style="display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line2);">
+      <div style="flex:0 0 92px;font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);" title="${esc(e.changed_at)}">${esc(historyDate(e.changed_at))}</div>
+      <div style="min-width:0;flex:1;">
+        <div style="font-size:12.5px;color:var(--t2);line-height:1.5;">${historyLine(e,it.media_type)}</div>
+        <div style="display:flex;gap:6px;margin-top:3px;flex-wrap:wrap;">
+          <span style="font-family:'Overpass Mono',monospace;font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;color:var(--t3);background:var(--s3);border-radius:5px;padding:2px 7px;">${esc(e.cause==='undo'?restoredLabel(e):(HISTORY_CAUSE[e.cause]||e.cause))}</span>
+          ${e.after_rewatch?`<span style="font-family:'Overpass Mono',monospace;font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);border-radius:5px;padding:2px 7px;">After rewatch</span>`:''}
+        </div>
+      </div>
+      <div style="flex:0 0 auto;font-family:'Overpass Mono',monospace;font-size:15px;font-weight:700;color:${i===0?'var(--accent)':'var(--t3)'};">${fmtScore(e.overall)}</div>
+      ${i===0?`<div style="flex:0 0 62px;font-family:'Overpass Mono',monospace;font-size:9.5px;color:var(--t4);text-align:right;text-transform:uppercase;letter-spacing:.4px;">Current</div>`
+        :`<div data-act="${busy?'':'restoreHistory'}" data-arg="${e.id}" title="Put these scores back" data-hover="color:var(--t1)" style="flex:0 0 62px;text-align:right;font-size:12px;font-weight:600;color:var(--accent);cursor:${busy?'default':'pointer'};opacity:${busy?'.5':'1'};">Restore</div>`}
+    </div>`;
+  return `<div style="margin-top:26px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+      <div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:2px;color:var(--accent);text-transform:uppercase;">Score history</div>
+      ${h.length>1?actBtn(busy?'Working…':'Undo last change','undoHistory','',false,busy,'Go back to the scores before the latest change'):''}
+    </div>
+    ${state.historyError&&!busy?`<div style="font-size:12px;color:#e57373;margin:6px 0;">${esc(state.historyError)}</div>`:''}
+    <div>${rows.map(row).join('')}</div>
+    ${h.length>5?`<div data-act="toggleHistoryAll" data-hover="color:var(--t1)" style="margin-top:10px;font-size:12px;font-weight:600;color:var(--t3);cursor:pointer;">${all?'Show fewer':`Show all ${h.length} changes`}</div>`:''}
+  </div>`;
 }
 // _compare: undefined = loading, false = failed, object = the comparison for
 // state.compare. A response for a friend/media type no longer on screen is dropped.
@@ -1123,6 +1201,10 @@ H.addStatus = async (el)=>{const added=await addFromCatalog(state.current.item,e
 
 /* rating */
 H.editCurrent = ()=>{openRating([state.current.item.id]);};
+// Score history on Detail (scoreHistoryHtml).
+H.undoHistory=()=>{const it=state.current&&state.current.item;if(it)restoreHistory(it.id,null);};
+H.restoreHistory=(el)=>{const it=state.current&&state.current.item;if(it)restoreHistory(it.id,+el.dataset.arg);};
+H.toggleHistoryAll=()=>{const it=state.current&&state.current.item;if(!it)return;state.historyAll=state.historyAll===it.id?null:it.id;render();};
 // FR-44/FR-69: a title's franchise comes from GET /media/{id}/series. A complete
 // answer is the same from every entry in it, so it serves all of them for the
 // rest of the session. A partial one is never kept, so the next ask (Retry, or
@@ -1650,6 +1732,7 @@ function openDetail(cur){
   if(state.view==='compare'){const sc=document.getElementById('main-scroll');state.compareScroll=sc?sc.scrollTop:0;}
   if(state.view&&state.view!=='detail'){state.detailReturn=state.view;state.detailReturnTab=navTab();}
   state.current=cur;state.detailMenuOpen=false;state.editStatus=false;state.editProgress=false;state.rewatchConfirm=null;state.chainError=null;
+  state.historyError=null;state.historyAll=null;if(cur.item&&cur.source==='lib')delete _history[cur.item.id];
   if(_profileFavorites){
     cur.item._fav=_profileFavorites[cur.item.media_type].some(f=>f.anilist_id===cur.item.anilist_id);
   } else {
@@ -3175,6 +3258,7 @@ function detailView(){
       <div>
         ${rated?`<div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:2px;color:var(--accent);text-transform:uppercase;margin-bottom:14px;">Criteria breakdown</div>
         <div style="display:flex;flex-direction:column;gap:14px;">${cs.map(c=>{const v=it.rating[c.key]||0;return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:16px 18px;"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:9px;"><div><div style="font-weight:600;font-size:15px;">${c.label}</div><div style="font-size:11.5px;color:var(--t4);margin-top:2px;">${c.desc}</div></div><div style="font-family:'Overpass Mono',monospace;font-size:22px;font-weight:700;">${fmtScore(v)}<span style="font-size:13px;color:var(--t4);">/10</span></div></div><div style="height:7px;border-radius:4px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${pct(v,10)};background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 50%,#000),var(--accent));border-radius:4px;"></div></div></div>`;}).join('')}</div>`:inLib?`<div style="background:var(--s1);border:1px dashed var(--line);border-radius:14px;padding:28px;text-align:center;color:var(--t3);"><div style="font-size:14px;margin-bottom:12px;">Not rated yet.</div><div data-act="editCurrent" style="display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:10px;background:var(--accent);color:#04121d;font-weight:700;font-size:13px;cursor:pointer;">Rate this ${it.media_type}</div></div>`:`<div style="background:var(--s1);border:1px dashed var(--line);border-radius:14px;padding:28px;text-align:center;color:var(--t3);font-size:14px;line-height:1.6;">Add this ${it.media_type} to your library to rate and track it.</div>`}
+        ${inLib?scoreHistoryHtml(it):''}
         ${it.tags&&it.tags.length?`<div style="margin-top:22px;"><div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">Tags</div><div style="display:flex;flex-wrap:wrap;gap:7px;">${it.tags.map(t=>`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t3);background:var(--s2);border:1px solid var(--line2);border-radius:6px;padding:5px 10px;">${esc(t)}</span>`).join('')}</div></div>`:''}
       </div>
       <div style="display:flex;flex-direction:column;gap:16px;">
