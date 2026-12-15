@@ -19,6 +19,29 @@ The API runs in-process (no local web server, no open port), SQLite holds the
 library, and the UI is the single-file `frontend/index.html`, shown in a
 frameless Tauri window.
 
+## Install
+
+Each [release](https://github.com/ErikGastelum/MyAnimeRank/releases) has three
+installers. The builds are unsigned, so each OS asks once on first launch.
+
+- **Windows 10/11:** `MyAnimeRank_<version>_windows-x64-setup.exe`. If
+  SmartScreen says "Windows protected your PC", click **More info**, then
+  **Run anyway**. It installs for your user only, no admin needed.
+- **macOS (Apple Silicon and Intel):** `MyAnimeRank_<version>_macos-universal.dmg`.
+  Drag MyAnimeRank to Applications. On first launch macOS blocks it: open
+  **System Settings → Privacy & Security** and click **Open Anyway**, or run
+  `xattr -dr com.apple.quarantine /Applications/MyAnimeRank.app`.
+- **Linux (any modern x86_64 distro):** `MyAnimeRank_<version>_linux-x86_64.AppImage`.
+  Make it executable (`chmod +x MyAnimeRank_*.AppImage`) and run it. If it
+  complains about FUSE, install `libfuse2` (Ubuntu 22.04+: `sudo apt install
+  libfuse2`, on 24.04 the package is `libfuse2t64`).
+
+After that the app keeps itself up to date: at launch it checks the latest
+published release and, when there's a newer version, shows an **Update &
+restart** banner. Account & Sync shows your version and has a **Check for
+updates** button. Updates are signed, and the app refuses one whose signature
+doesn't match.
+
 ## Setup (Windows)
 
 1. Install Rust from <https://rustup.rs> (it sets up the MSVC build tools it
@@ -73,8 +96,26 @@ cargo run -- --serve 8420      # browser dev at http://127.0.0.1:8420 (uses ./li
 Opening a database may migrate its schema, so copy `library.db` somewhere safe
 before trying a new build against it.
 
-To build an installer (`.msi` / `.exe`): `cargo install tauri-cli --version "^2" --locked`,
-then `cargo tauri build` from `src-tauri/`.
+To build an installer: `cargo install tauri-cli --version "^2" --locked`,
+then `cargo tauri build` from `src-tauri/`. It makes the one installer for the
+platform you're on: a setup `.exe` on Windows, a `.dmg` on macOS (add
+`--target universal-apple-darwin` for one that runs on both Apple Silicon and
+Intel), or an `.AppImage` on Linux.
+
+## Release
+
+1. Bump `version` in `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`
+   (the release workflow refuses a tag that doesn't match).
+2. Tag and push: `git tag v2.1.0 && git push origin v2.1.0`.
+3. The workflow builds the three installers plus the updater files
+   (`latest.json` and the macOS `.app.tar.gz`) into a draft release.
+4. Publish the draft. Installed apps see the update on their next launch.
+
+Signing updates needs the `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` repository secrets. The matching public
+key is `plugins.updater.pubkey` in `tauri.conf.json`. Keep a backup of the
+private key: without it, no installed copy will accept a new update. Local
+`cargo tauri build` doesn't sign anything and doesn't need the key.
 
 ## Test
 

@@ -511,6 +511,9 @@ const state = {
   pickOpen:false, pickJustOpened:false, pickBusy:false, pickError:null, pickResult:null, pickTagQuery:'',
   pick:loadPickPrefs(),
   profileSettingsOpen:false, pulling:false, backendUnreachable:false,
+  // auto-update (desktop only): checked once at launch and from Account & Sync
+  appVersion:null, update:null, updateHidden:false, updateBusy:false, updateError:null,
+  updateCheck:null,          // Account & Sync's manual check: null|'checking'|'latest'|'error'
   loginError:null,           // shown on the login screen when start_login fails
   // detail
   current:null,             // {source:'lib'|'catalog', item}
@@ -605,6 +608,71 @@ async function showSkippedPush(row){
   refreshModal('modal-profileSettings',profileSettingsModal);
 }
 H.hideSyncWarning = ()=>{state.syncWarningHidden=true;refreshModal('sync-warning',syncWarning);};
+
+/* ---- auto-update ----
+   The desktop app asks the updater (Rust: updater.rs) whether the latest
+   published GitHub release is newer than this build. A found update shows a
+   banner; installing downloads it, checks its signature, and restarts into the
+   new version. Browser dev mode has no updater. */
+function refreshUpdateUI(){
+  refreshModal('update-banner',updateBanner);
+  refreshModal('modal-profileSettings',profileSettingsModal);
+}
+async function checkForUpdate(manual){
+  if(!TAURI)return;
+  if(manual){state.updateCheck='checking';refreshUpdateUI();}
+  try{
+    const info=await TAURI.core.invoke('check_update');
+    if(info){state.update=info;state.updateHidden=false;state.updateError=null;state.updateCheck=null;}
+    else{state.update=null;if(manual)state.updateCheck='latest';}
+  }catch(e){
+    // A launch check that fails (offline, no release yet) stays quiet.
+    console.warn('update check failed:',e);
+    if(manual)state.updateCheck='error';
+  }
+  refreshUpdateUI();
+}
+H.checkUpdate = ()=>{ if(state.updateCheck!=='checking'&&!state.updateBusy)checkForUpdate(true); };
+H.hideUpdate = ()=>{state.updateHidden=true;refreshModal('update-banner',updateBanner);};
+H.installUpdate = async ()=>{
+  if(!TAURI||state.updateBusy||!state.update)return;
+  state.updateBusy=true;state.updateError=null;state.updateHidden=false;refreshUpdateUI();
+  try{ await TAURI.core.invoke('install_update'); } // restarts the app on success
+  catch(e){ console.error('update failed:',e); state.updateError=String(e); }
+  state.updateBusy=false;refreshUpdateUI();
+};
+// Fixed over every screen like the sync warning, and refreshed alone.
+function updateBanner(){
+  const u=state.update;
+  if(!u||state.updateHidden)return `<div id="update-banner" style="display:none;"></div>`;
+  const busy=state.updateBusy, err=state.updateError;
+  const msg=busy?`Downloading MyAnimeRank ${esc(u.version)}… the app will restart`
+    :err?`Update to ${esc(u.version)} failed`
+    :`MyAnimeRank ${esc(u.version)} is available`;
+  return `<div id="update-banner" role="status" title="${err?esc(err):''}" style="position:fixed;right:16px;top:52px;z-index:86;display:flex;align-items:center;gap:12px;max-width:calc(100vw - 32px);padding:10px 12px 10px 14px;border-radius:11px;background:var(--s1);border:1px solid color-mix(in srgb,var(--accent) 55%,transparent);box-shadow:0 12px 40px rgba(0,0,0,.5);font-size:12.5px;color:var(--t2);">
+    <span style="color:${err?'#e57373':'var(--accent)'};font-weight:700;flex:0 0 auto;">${err?'Update failed':'Update'}</span>
+    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${msg}</span>
+    ${busy?'':`<span data-act="installUpdate" style="flex:0 0 auto;color:var(--accent);font-weight:700;cursor:pointer;">${err?'Retry':'Update &amp; restart'}</span>
+    <span data-act="hideUpdate" aria-label="Later" title="Later" style="flex:0 0 auto;color:var(--t4);cursor:pointer;padding:0 2px;">&times;</span>`}
+  </div>`;
+}
+function updateSettingsRow(){
+  if(!TAURI)return '';
+  const u=state.update, c=state.updateCheck;
+  const status=state.updateBusy?'Installing update…'
+    :u?`Version ${esc(u.version)} is available`
+    :c==='checking'?'Checking for updates…'
+    :c==='latest'?'You have the latest version'
+    :c==='error'?'Couldn\'t check for updates'
+    :'';
+  const action=state.updateBusy||c==='checking'?''
+    :u?`<span data-act="installUpdate" style="color:var(--accent);font-weight:700;cursor:pointer;flex:0 0 auto;">Update &amp; restart</span>`
+    :`<span data-act="checkUpdate" style="color:var(--t2);font-weight:600;cursor:pointer;flex:0 0 auto;">Check for updates</span>`;
+  return `<div style="display:flex;align-items:center;gap:10px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;">
+      <div style="flex:1;min-width:0;"><div style="color:var(--t3);">MyAnimeRank ${esc(state.appVersion||'')}</div>${status?`<div style="color:${c==='error'?'#e57373':u?'var(--accent)':'var(--t4)'};margin-top:2px;">${status}</div>`:''}</div>
+      ${action}
+    </div>`;
+}
 // Fixed over every screen, stepper included, and refreshed alone: a render()
 // would rebuild whatever the user is in the middle of.
 function syncWarning(){
@@ -1826,7 +1894,7 @@ function render(){
 function view(){
   if(state.backendUnreachable)return backendDownView();
   if(state.booting)return bootView();
-  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + rewatchDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning();
+  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + rewatchDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -2743,6 +2811,7 @@ function profileSettingsModal(){
       <div data-act="pull" data-hover="border-color:var(--accent)" style="padding:12px;border-radius:10px;text-align:center;cursor:${state.pulling?'default':'pointer'};font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">${pullLabel}</div>
       ${state.pendingConflicts&&state.pendingConflicts.length?`<div data-act="openConflicts" data-hover="border-color:#e0a24a" style="margin-top:10px;padding:10px 12px;border-radius:10px;cursor:pointer;background:color-mix(in srgb,#e0a24a 12%,transparent);border:1px solid color-mix(in srgb,#e0a24a 35%,transparent);color:#e0a24a;font-size:12px;font-weight:600;text-align:center;">${state.pendingConflicts.length} conflict(s) need review &rarr;</div>`:''}
       ${state.criteriaConflicts&&state.criteriaConflicts.length?`<div data-act="openCriteriaConflicts" data-hover="border-color:#e0a24a" style="margin-top:10px;padding:10px 12px;border-radius:10px;cursor:pointer;background:color-mix(in srgb,#e0a24a 12%,transparent);border:1px solid color-mix(in srgb,#e0a24a 35%,transparent);color:#e0a24a;font-size:12px;font-weight:600;text-align:center;">${state.criteriaConflicts.length} rating(s) differ from AniList &rarr;</div>`:''}
+      ${updateSettingsRow()}
     </div>
   </div>`;
 }
@@ -3789,6 +3858,10 @@ async function pullThenLoadLibrary(){
 
 (async function boot(){
   render(); // bootView() splash instead of a blank window
+  if(TAURI){
+    TAURI.app.getVersion().then(v=>{state.appVersion=v;}).catch(()=>{});
+    checkForUpdate(false); // in the background; the banner appears when it answers
+  }
   let status;
   try{ status=await api.authStatus(); }
   catch(e){ console.error('backend unreachable:',e); state.booting=false; state.backendUnreachable=true; render(); return; }
