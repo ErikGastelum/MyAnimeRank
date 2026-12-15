@@ -30,7 +30,7 @@ Comparison, M11 Pick an anime).
 | DB | SQLite via rusqlite (bundled), same schema as the Python app |
 | Frontend | single vanilla HTML/JS file, no build step |
 | Login | AniList implicit grant, built-in client ID, no secret |
-| Tests / lint | `cargo test` (184), `cargo clippy --all-targets` (clean) |
+| Tests / lint | `cargo test` (193), `cargo clippy --all-targets` (clean) |
 
 Platforms: Windows (WebView2), macOS (WebKit), Linux (WebKitGTK).
 
@@ -58,6 +58,7 @@ src-tauri/src/main.rs     entry point; `--serve <port>` = browser dev mode
 src-tauri/src/lib.rs      app state, Tauri setup, `api` and `start_login` commands
 src-tauri/src/api.rs      every route (same paths/JSON/status codes as PRD §7), auth gate
 src-tauri/src/db.rs       schema, migration of older DBs, rating math, queries
+src-tauri/src/review.rs   Year in Review: the yearly recap built from stored ratings
 src-tauri/src/duel.rs     This or That? (PRD 4.15): pair picking and suggested 0.5-step fixes
 src-tauri/src/anilist.rs  all GraphQL through one graphql() (errors/404/429 handling)
 src-tauri/src/limiter.rs  the shared AniList budget: 27 per rolling 60 s, by priority (FR-86)

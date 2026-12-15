@@ -1482,6 +1482,32 @@ async fn library_rankings_and_insights_return_prd_shapes() {
 }
 
 #[tokio::test]
+async fn year_review_defaults_to_this_year_and_validates_the_year() {
+    let st = offline_state().await;
+    login(&st);
+    let a = st.db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
+    let m = st.db.insert_or_update_media(&fields(2, "manga"), Some("completed")).unwrap();
+    st.db.upsert_rating(a, &scores(8.0)).unwrap();
+    st.db.upsert_rating(m, &scores(6.0)).unwrap();
+    let this_year = chrono::Datelike::year(&chrono::Local::now());
+
+    let (s, r) = call(&st, "GET", "/year-review", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(r["year"], this_year);
+    assert_eq!(r["years"], json!([this_year]));
+    assert_eq!(r["total"], 2);
+    assert_eq!(r["anime"]["top"][0]["media_id"], a);
+    assert_eq!(r["manga"]["top"][0]["your_score"], 6.0);
+    assert_eq!(r["anime"]["genres"][0]["genre"], "Action");
+    assert_eq!(r["risers"], Value::Null);
+
+    let (s, r) = call(&st, "GET", &format!("/year-review?year={}", this_year - 1), None).await;
+    assert_eq!((s, r["total"].as_i64()), (200, Some(0)));
+    assert_eq!(call(&st, "GET", "/year-review?year=abc", None).await.0, 422);
+    assert_eq!(call(&st, "GET", "/year-review?year=99999", None).await.0, 422);
+}
+
+#[tokio::test]
 async fn profile_stats_carry_the_viewers_avatar_and_banner_or_null() {
     let cases = [
         (json!({"large": "https://img/avatar.png"}), json!("https://img/banner.jpg"), json!("https://img/avatar.png"), json!("https://img/banner.jpg")),

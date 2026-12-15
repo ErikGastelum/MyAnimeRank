@@ -13,6 +13,7 @@ pub mod db;
 pub mod duel;
 pub mod limiter;
 pub mod oauth;
+pub mod review;
 pub mod scoring;
 pub mod sync;
 pub mod updater;

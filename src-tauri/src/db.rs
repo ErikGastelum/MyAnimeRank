@@ -1470,6 +1470,19 @@ impl Db {
 
     /// FR-60 through FR-63, computed from local rated titles only, plus
     /// FR-94's duel consistency.
+    /// Year in Review (backlog idea 13) for one calendar year.
+    pub fn get_year_review(&self, year: i32, current_year: i32) -> DbResult<Value> {
+        let rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
+        Ok(crate::review::build(&rated, year, current_year, self.year_review_risers(year)?))
+    }
+
+    /// The review's "biggest risers": titles whose overall climbed most during
+    /// the year. Needs score history (backlog idea 4); until it exists this
+    /// is `None` and the page leaves the section out.
+    fn year_review_risers(&self, _year: i32) -> DbResult<Option<Vec<Value>>> {
+        Ok(None)
+    }
+
     pub fn get_insights(&self) -> DbResult<Value> {
         let rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
         Ok(json!({
