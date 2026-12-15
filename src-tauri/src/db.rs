@@ -1681,10 +1681,28 @@ impl Db {
     }
 
     /// The review's "biggest risers": titles whose overall climbed most during
-    /// the year. Needs score history (backlog idea 4); until it exists this
-    /// is `None` and the page leaves the section out.
-    fn year_review_risers(&self, _year: i32) -> DbResult<Option<Vec<Value>>> {
-        Ok(None)
+    /// the year, from score history. The year runs from local midnight on
+    /// January 1 to the next one, as UTC text like `changed_at`. Titles first
+    /// rated during the year have no "before" and so never count as risers.
+    fn year_review_risers(&self, year: i32) -> DbResult<Option<Vec<Value>>> {
+        let (Some(from), Some(to)) = (crate::review::local_year_start_utc(year), crate::review::local_year_start_utc(year + 1))
+        else {
+            return Ok(Some(Vec::new()));
+        };
+        let risers = self
+            .score_changes(&from, &to, None)?
+            .into_iter()
+            .filter(|c| c.delta.is_some_and(|d| d > 0.0))
+            .take(crate::review::RISERS_N)
+            .map(|c| {
+                json!({
+                    "media_id": c.media_id, "media_type": c.media_type, "title": c.title,
+                    "title_english": c.title_english, "cover_url": c.cover_url,
+                    "before": c.before, "your_score": c.after, "delta": c.delta,
+                })
+            })
+            .collect();
+        Ok(Some(risers))
     }
 
     pub fn get_insights(&self) -> DbResult<Value> {

@@ -3347,7 +3347,8 @@ function insightsView(){
 
 /* ---- year in review (backlog idea 13) ---- */
 // A recap of one calendar year from the titles rated in this app that year.
-// "Biggest risers" shows only once score history supplies it (risers != null).
+// "Biggest risers" comes from score history: titles whose overall went up
+// during the year (risers null = no history to read, section hidden).
 function reviewView(){
   const key=state.reviewYear||'now';
   const R=_review[key];
@@ -3390,7 +3391,8 @@ function reviewView(){
   const months=['J','F','M','A','M','J','J','A','S','O','N','D'];
   const mmax=Math.max(1,...R.by_month);
   const monthChart=`<div style="${card}"><div style="display:flex;align-items:flex-end;gap:6px;height:120px;">${R.by_month.map((c,i)=>`<div style="flex:1;height:100%;display:flex;align-items:flex-end;" title="${c} rated"><div style="width:100%;border-radius:3px 3px 0 0;background:${c?'linear-gradient(180deg,var(--accent),color-mix(in srgb,var(--accent) 40%,#000))':'var(--s3)'};height:${Math.max(3,c/mmax*100)}%;"></div></div>`).join('')}</div><div style="display:flex;gap:6px;margin-top:6px;">${months.map(m=>`<span style="flex:1;text-align:center;font-family:'Overpass Mono',monospace;font-size:9px;color:var(--t4);">${m}</span>`).join('')}</div></div>`;
-  const risers=Array.isArray(R.risers)?`${label('Biggest Risers')}<div style="${card}margin-bottom:28px;">${R.risers.length?R.risers.map(takeRow).join(''):none('No score went up this year.')}</div>`:'';
+  const riserRow=(e)=>`<div data-act="openDetail" data-arg="${e.media_id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 6px;border-radius:8px;cursor:pointer;"><span style="font-size:13px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(e))}</span><span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t4);flex:0 0 auto;">${fmtScore(e.before)} &rarr; ${fmtScore(e.your_score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:#6bd08a;flex:0 0 48px;text-align:right;">+${e.delta.toFixed(1)}</span></div>`;
+  const risers=Array.isArray(R.risers)?`${label('Biggest Risers')}<div style="${card}margin-bottom:28px;">${R.risers.length?R.risers.map(riserRow).join(''):none('No score went up this year.')}</div>`:'';
   return wrap(`${header}
     <div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-bottom:28px;">${stats.join('')}</div>
 

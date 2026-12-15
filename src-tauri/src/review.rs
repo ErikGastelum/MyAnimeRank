@@ -7,14 +7,13 @@
 //! overall score (source 'anilist', FR-82) are left out: their timestamp is
 //! when a Pull imported them, not when they were rated.
 //!
-//! "Biggest risers" needs score history (backlog idea 4). Until that table
-//! exists, `risers` is passed in as `None` and the response says so with a
-//! `null`; the page hides the section. When history lands, it fills the
-//! `risers` argument and nothing else here changes.
+//! "Biggest risers" comes from score history (backlog idea 4), through
+//! `Db::year_review_risers`, and is passed in as the `risers` argument. A
+//! `null` there means no history to read; the page then hides the section.
 
 use std::collections::{BTreeSet, HashMap};
 
-use chrono::{DateTime, Datelike, Local};
+use chrono::{DateTime, Datelike, Local, SecondsFormat, TimeZone, Utc};
 use serde_json::{json, Value};
 
 use crate::db::{criteria_for, Media};
@@ -22,12 +21,23 @@ use crate::db::{criteria_for, Media};
 /// How many titles each list shows.
 const TOP_N: usize = 5;
 const TAKES_N: usize = 3;
+/// How many risers the review shows.
+pub const RISERS_N: usize = 5;
 /// A "hot take" is at least this far from the community average (0-10 scale).
 const HOT_TAKE_MIN_DELTA: f64 = 1.0;
 
 /// The local calendar year an RFC 3339 timestamp falls in.
 pub fn local_year(ts: &str) -> Option<i32> {
     DateTime::parse_from_rfc3339(ts).ok().map(|t| t.with_timezone(&Local).year())
+}
+
+/// Local midnight on January 1 of `year`, as UTC text in `now_iso`'s format,
+/// so it compares as text against stored timestamps.
+pub fn local_year_start_utc(year: i32) -> Option<String> {
+    Local
+        .with_ymd_and_hms(year, 1, 1, 0, 0, 0)
+        .earliest()
+        .map(|t| t.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Micros, false))
 }
 
 fn local_month(ts: &str) -> Option<u32> {
@@ -304,10 +314,19 @@ mod tests {
     }
 
     #[test]
-    fn risers_stay_null_until_score_history_supplies_them() {
+    fn risers_pass_through_from_score_history() {
         let r = build(&[], 2026, 2026, None);
         assert_eq!(r["risers"], Value::Null);
         let r = build(&[], 2026, 2026, Some(vec![json!({"media_id": 1})]));
         assert_eq!(r["risers"], json!([{"media_id": 1}]));
+    }
+
+    #[test]
+    fn a_year_starts_at_local_midnight_written_as_utc() {
+        let start = local_year_start_utc(2026).unwrap();
+        assert!(start.ends_with("+00:00"), "{start}");
+        let back = DateTime::parse_from_rfc3339(&start).unwrap().with_timezone(&Local);
+        assert_eq!((back.year(), back.month(), back.day()), (2026, 1, 1));
+        assert_eq!(back.format("%H:%M:%S").to_string(), "00:00:00");
     }
 }

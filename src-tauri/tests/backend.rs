@@ -1499,12 +1499,43 @@ async fn year_review_defaults_to_this_year_and_validates_the_year() {
     assert_eq!(r["anime"]["top"][0]["media_id"], a);
     assert_eq!(r["manga"]["top"][0]["your_score"], 6.0);
     assert_eq!(r["anime"]["genres"][0]["genre"], "Action");
-    assert_eq!(r["risers"], Value::Null);
+    assert_eq!(r["risers"], json!([]));
 
     let (s, r) = call(&st, "GET", &format!("/year-review?year={}", this_year - 1), None).await;
     assert_eq!((s, r["total"].as_i64()), (200, Some(0)));
     assert_eq!(call(&st, "GET", "/year-review?year=abc", None).await.0, 422);
     assert_eq!(call(&st, "GET", "/year-review?year=99999", None).await.0, 422);
+}
+
+#[tokio::test]
+async fn year_review_risers_are_the_titles_whose_score_rose_that_year() {
+    let st = offline_state().await;
+    login(&st);
+    let rated = |n: i64| {
+        let id = st.db.insert_or_update_media(&fields(n, "anime"), Some("completed")).unwrap();
+        st.db.apply_remote_entry(id, "completed", 1, 0, Some(6.0), None, "2025-06-01T12:00:00+00:00").unwrap();
+        id
+    };
+    let (small, big, faller) = (rated(1), rated(2), rated(3));
+    st.db.apply_remote_entry(small, "completed", 1, 0, Some(6.5), None, "2026-03-01T12:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(big, "completed", 1, 0, Some(9.0), None, "2026-06-01T12:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(faller, "completed", 1, 0, Some(4.0), None, "2026-06-01T12:00:00+00:00").unwrap();
+    // First rated in 2026: nothing to rise from.
+    let new = st.db.insert_or_update_media(&fields(4, "anime"), Some("completed")).unwrap();
+    st.db.apply_remote_entry(new, "completed", 1, 0, Some(9.5), None, "2026-07-01T12:00:00+00:00").unwrap();
+
+    let (s, r) = call(&st, "GET", "/year-review?year=2026", None).await;
+    assert_eq!(s, 200, "{r}");
+    let risers = r["risers"].as_array().unwrap();
+    let got: Vec<(i64, f64, f64, f64)> = risers
+        .iter()
+        .map(|x| (x["media_id"].as_i64().unwrap(), x["before"].as_f64().unwrap(), x["your_score"].as_f64().unwrap(), x["delta"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(got, vec![(big, 6.0, 9.0, 3.0), (small, 6.0, 6.5, 0.5)]);
+    assert_eq!(risers[0]["title"], "Title 2");
+
+    let (_, r) = call(&st, "GET", "/year-review?year=2025", None).await;
+    assert_eq!(r["risers"], json!([]));
 }
 
 #[tokio::test]
