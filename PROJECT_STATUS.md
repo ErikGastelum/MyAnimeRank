@@ -59,6 +59,7 @@ src-tauri/src/lib.rs      app state, Tauri setup, `api` and `start_login` comman
 src-tauri/src/api.rs      every route (same paths/JSON/status codes as PRD §7), auth gate
 src-tauri/src/db.rs       schema, migration of older DBs, rating math, queries
 src-tauri/src/review.rs   Year in Review: the yearly recap built from stored ratings
+src-tauri/src/insights.rs Insights batch (ideas 19-23): taste profile, studios, tags, drops, bias trends
 src-tauri/src/duel.rs     This or That? (PRD 4.15): pair picking and suggested 0.5-step fixes
 src-tauri/src/anilist.rs  all GraphQL through one graphql() (errors/404/429 handling)
 src-tauri/src/limiter.rs  the shared AniList budget: 27 per rolling 60 s, by priority (FR-86)
@@ -93,7 +94,7 @@ database.
   fixture database and sent the same requests, including writes and error
   cases. Responses and final database state were identical (46/46 in the first
   run, 80 requests in a later review), apart from error-detail wording.
-- **Tests:** 216 Rust tests (204 in `tests/backend.rs`, 2 in `backup.rs`, 1 in `config.rs`, and the rest in the lib unit tests; 13 of them cover backup and restore, PRD 4.17);
+- **Tests:** 221 Rust tests (209 in `tests/backend.rs`, 2 in `backup.rs`, 1 in `config.rs`, and the rest in the lib unit tests; 13 of them cover backup and restore, PRD 4.17, and 5 the Insights batch, FR-116 to FR-120);
   the shared limiter's 13 (FR-86) are listed under its own heading below.
   Pick an anime's 28 run against a fake AniList that pages like the real
   one (5000-entry limit included) and, for the prequel check (FR-85), has

@@ -106,6 +106,18 @@ The app runs entirely on your machine: a Rust backend running in-process inside 
 | FR-62 | Community divergence: for every rated title, compare your overall (FR-9) against avg_score captured at import (FR-2). Show an aggregate average divergence, plus the top 5 titles you rated highest ABOVE the community and the top 5 you rated LOWEST below it — not just a single number, since the interesting cases are the outliers, not the mean. |
 | FR-63 | Score distribution: count of your overall ratings falling into each 0.5-point bucket from 1.0 to 10.0, split by media type (an anime-heavy vs. manga-heavy distribution shading differently is meaningful, per the same reasoning as FR-60). |
 
+### Insights batch (backlog ideas 19 to 23)
+
+Five more cards on the Insights page, below Score Distribution. Each one reads data the library already stores, so none needs a schema change or an AniList call. The math is in `src-tauri/src/insights.rs`.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-116 | Taste profile (idea 19), per media type: how closely each criterion moves with the rest of your scores, as Pearson's r between the criterion and the average of the *other* criteria (so a criterion's own share of the overall can't make it look predictive). The strongest one is the headline ("You're a Characters person"); every criterion is listed with its r. Only ratings with real criteria (source 'app') count, and it needs at least 5; a criterion with no spread has no r and sorts last. |
+| FR-117 | Studio affinity (idea 20), anime only: your average overall per studio (AniList's main studios, stored as `media.producers`), for studios with at least 2 rated titles, and how far each sits from your anime average. The card lists up to 6 you rate higher and 4 you rate lower; a difference under 0.05 counts as neither. Director, composer and voice actor are not stored, so they are left for later (they need a new AniList read and a column). |
+| FR-118 | Tag-level insights (idea 21), per media type: the same comparison by AniList tag (`media.tags`), for tags with at least 3 rated titles; up to 8 higher and 5 lower. A tag repeated on one title counts that title once. |
+| FR-119 | Drop analysis (idea 22), per media type, over every title in the library (rated or not): drop rate = dropped ÷ (dropped + finished, where finished is completed, rewatching or rereading); the median episode (anime) or chapter (manga) you drop at, and how far through that is when the total is known; a histogram of where drops happen (anime 0, 1, 2–3, 4–6, 7–12, 13–24, 25+; manga 0, 1–5, 6–20, 21–50, 51–100, 101+); and the 5 genres with the highest drop rate, for genres with at least one drop and at least 3 dropped-or-finished titles. Watching, paused and planning titles count for neither side. Changing a status or progress, importing or deleting refreshes Insights. |
+| FR-120 | Bias trends (idea 23), per media type. "Do you rate older shows higher?": your average per release decade, and the trend line's change per decade of release year (needs 5 titles with a year; under ±0.25 reads as "barely moves"). "Are you getting harsher?": your average per quarter in which you first rated each title, from its oldest score history snapshot (FR-96), falling back to rating.updated_at, so re-rating a title doesn't move it; and the trend line's change per year. Only real ratings (source 'app') count for the time trend, it needs at least 5 spread over at least 60 days, and under ±0.25 a year reads as "held steady". The card shows the last 8 quarters. |
+
 ## 4.5 Library (Status Tracking)
 
 Rankings (4.3) sorts by anchored score. Library is a separate view: it organizes titles by watch/read status, the way AniList's own list page does — this is the part of the app that makes it function as an AniList replacement rather than just a scoring tool.
@@ -602,8 +614,16 @@ Response: {
   top_criterion: { anime: { criterion, avg_score } | null, manga: { criterion, avg_score } | null },
   community_divergence: { avg_divergence, most_above: [ { media_id, title, your_score, avg_score, delta } ], most_below: [ ... ] },
   distribution: { anime: [ { bucket, count } ], manga: [ { bucket, count } ] },
-  duel_consistency: { anime: { agreed, total }, manga: { agreed, total } }
+  duel_consistency: { anime: { agreed, total }, manga: { agreed, total } },
+  taste_profile: { anime: { count, top: string | null, criteria: [ { criterion, correlation: number | null, avg_score } ] }, manga: { ... } },
+  studio_affinity: { baseline: number | null, count, rows: [ { studio, avg_overall, count, delta } ] },
+  tag_insights: { anime: { baseline, count, rows: [ { tag, avg_overall, count, delta } ] }, manga: { ... } },
+  drop_analysis: { anime: { dropped, finished, drop_rate: number | null, median_progress: number | null, median_percent: number | null,
+                            buckets: [ { label, count } ], genres: [ { genre, dropped, finished, drop_rate } ] }, manga: { ... } },
+  bias_trends: { anime: { by_decade: [ { decade, avg_overall, count } ], release_slope_per_decade: number | null, release_count,
+                          by_quarter: [ { period: "2026 Q3", avg_overall, count } ], time_slope_per_year: number | null, time_count }, manga: { ... } }
 }
+// taste_profile through bias_trends are FR-116 to FR-120. top is null under 5 real ratings; rows are sorted by delta, highest first.
 // duel_consistency is FR-94: answered This or That? picks (skips excluded) that agreed with the scores at the time.
 // FR-60 through FR-63. Computed from local rating data (community_divergence uses avg_score already captured at import, no live AniList call needed).
 ```
@@ -985,6 +1005,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M12 | This or That? re-ranking (4.15), shipped 2026-12-09 (PR #2; margins, FR-95, PR #3): the additive `comparison` table, /duel/round, /duel/answers, /duel/apply, the duel and review screens from the Anime/Manga tabs, and the Insights consistency card. |
 | M13 | Advanced scores and Rate Series (shipped 2026-12-09): criteria push to AniList as advanced scores and pull back (FR-25, FR-28), with the additive `criteria_conflict` / `criteria_synced` tables and /sync/criteria-conflicts; Rate Series walks the whole franchise from GET /media/{id}/series (FR-44, FR-69). |
 | M14 | Local backup and restore (4.17, FR-101 to FR-105), PR #8, 2026-12-15: automatic backups before Pull, app update and schema migration, plus daily and manual, with Restore in Account & Sync; `PRAGMA user_version` schema versioning. |
+| M15 | Insights batch (FR-116 to FR-120, backlog ideas 19 to 23): taste profile, studio affinity, tag-level insights, drop analysis and bias trends on the Insights page; new fields on GET /insights, no schema changes. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
