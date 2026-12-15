@@ -41,7 +41,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUwMjNGM0E3NjBBNTBDRkUKUldUK0RLVmdwL01qNE51THBKZ25qOXdTYy9tdFlKSlIzdThZOVU1Z2d4cXJ6dUEyYnFaMWNYVWsK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENFOTU5NzdEMUE5QTM1NDAKUldSQU5ab2FmWmVWemtXdXhRK0R1YkZRdXlyc1czVExvN1l6REV6dy9VY3pZODl1UUVlcEliMzIK",
       "endpoints": [
         "https://github.com/ErikGastelum/MyAnimeRank/releases/latest/download/latest.json"
       ],
