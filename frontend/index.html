@@ -182,6 +182,7 @@ const api={
   pickOptions:()=>apiFetch('/pick/options'),
   pick:(body)=>apiFetch('/pick',{method:'POST',body:JSON.stringify(body)}),
   getInsights:()=>apiFetch('/insights'),
+  getYearReview:(year)=>apiFetch(year?`/year-review?year=${year}`:'/year-review'),
   getFriends:()=>apiFetch('/friends'),
   syncFriends:()=>apiFetch('/friends/sync',{method:'POST'}),
   setFriendSettings:(mutualOnly)=>apiFetch('/friends/settings',{method:'PUT',body:JSON.stringify({mutual_only:mutualOnly})}),
@@ -194,6 +195,12 @@ const api={
   duelRound:(mediaType,scope)=>apiFetch(`/duel/round?media_type=${mediaType}&scope=${scope}`),
   duelAnswers:(body)=>apiFetch('/duel/answers',{method:'POST',body:JSON.stringify(body)}),
   duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
+  getRatingHistory:(id)=>apiFetch(`/media/${id}/rating/history`),
+  undoRating:(id)=>pushes(id,apiFetch(`/media/${id}/rating/undo`,{method:'POST'})),
+  restoreRating:(id,historyId)=>pushes(id,apiFetch(`/media/${id}/rating/restore`,{method:'POST',body:JSON.stringify({history_id:historyId})})),
+  getBackups:()=>apiFetch('/backups'),
+  createBackup:()=>apiFetch('/backups',{method:'POST'}),
+  restoreBackup:(name)=>apiFetch(`/backups/${encodeURIComponent(name)}/restore`,{method:'POST'}),
 };
 let _communityCache={};
 // it.id is a real local media_id for in-library items, or a synthetic locally-
@@ -223,7 +230,19 @@ async function loadInsights(){
 // Insights are computed from the local library, so the cached copy goes stale
 // on every rating save, status or progress edit, import, delete or library
 // reload; refetch at once if it's on screen.
-function invalidateInsights(){ _insights=null; if(state.view==='insights')loadInsights(); }
+// Score history goes stale the same way, so it's dropped here too.
+function invalidateInsights(){ _insights=null; _history={}; if(state.view==='insights')loadInsights(); invalidateReview(); }
+// Year in Review: _review[year] is undefined while loading, false when the
+// last fetch failed, or the recap. state.reviewYear null = the current year.
+let _review={};
+async function loadReview(year){
+  const key=year||'now';
+  delete _review[key];
+  try{ const r=await api.getYearReview(year); _review[key]=r; _review[r.year]=r; }
+  catch(e){ console.error('year review fetch failed:',e); _review[key]=false; }
+  render();
+}
+function invalidateReview(){ _review={}; if(state.view==='review')loadReview(state.reviewYear); }
 function timeAgo(iso){
   if(!iso)return '';
   const diffMs=Date.now()-new Date(iso).getTime();
@@ -281,6 +300,80 @@ async function loadFriendScores(anilistId){
   try{ _friendScores[anilistId]=(await api.getFriendScores(anilistId)).scores; }
   catch(e){ console.error('friend scores fetch failed:',e); }
   render();
+}
+// Score history (backlog idea 4). _history[media_id]: undefined = not asked
+// yet, null = in flight, false = failed, array = the timeline, newest first.
+// Every rating write is recorded by the backend, so opening Detail always
+// asks again rather than tracking each write site here.
+let _history={};
+async function loadHistory(id){
+  _history[id]=null;
+  try{ _history[id]=(await api.getRatingHistory(id)).history; }
+  catch(e){ console.error('score history fetch failed:',e); _history[id]=false; }
+  if(state.view==='detail')render();
+}
+// Undo (no historyId) or restore one snapshot; either is a local edit that pushes.
+async function restoreHistory(id,historyId){
+  if(state.historyBusy)return;
+  state.historyBusy=id;state.historyError=null;render();
+  try{
+    const r=historyId==null?await api.undoRating(id):await api.restoreRating(id,historyId);
+    const it=byId(id);if(it){it.rating=r.rating;it.updated_at=new Date().toISOString();}
+    if(state.current&&state.current.item.id===id)state.current.item.rating=r.rating;
+    invalidateInsights();
+  }catch(e){
+    console.error('score history restore failed:',e);
+    state.historyError=e.status===409?'Nothing to undo.':"Couldn't change the score. Try again.";
+  }
+  state.historyBusy=null;
+  await loadHistory(id);
+}
+const HISTORY_CAUSE={baseline:'Before history',rating:'Rated',duel:'This or That',pull:'From AniList',conflict:"Took AniList's",undo:'Undo'};
+function historyDate(iso){
+  const d=new Date(iso);if(isNaN(d))return '';
+  return d.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'});
+}
+function historyLine(e,mt){
+  const label=k=>k==='overall'?'Overall':(crits(mt).find(c=>c.key===k)||{label:k}).label;
+  if(e.first)return e.cause==='baseline'?`Overall ${fmtScore(e.overall)}`:`First rated: Overall ${fmtScore(e.overall)}`;
+  if(!e.changes.length)return e.source==='app'?'Criteria now rated in the app':'Same scores';
+  return e.changes.map(c=>`<span style="display:inline-block;white-space:nowrap;margin-right:12px;">${esc(label(c.criterion))} <span style="color:var(--t4);">${fmtScore(c.from)}</span> → <span style="color:${c.to>c.from?'#6bd08a':'#e57373'};font-weight:700;">${fmtScore(c.to)}</span></span>`).join('');
+}
+function scoreHistoryHtml(it){
+  const h=_history[it.id];
+  if(h===undefined)loadHistory(it.id);
+  if(!Array.isArray(h)||!h.length){
+    if(h===false)return `<div style="margin-top:22px;font-size:12.5px;color:var(--t4);">Couldn't load the score history.</div>`;
+    return '';
+  }
+  const busy=state.historyBusy===it.id;
+  const all=state.historyAll===it.id;
+  const rows=all?h:h.slice(0,5);
+  // Restores can land on the same day as what they go back to, so this one says the time too.
+  const restoredLabel=e=>{const to=h.find(x=>x.id===e.restored_from);if(!to)return HISTORY_CAUSE.undo;
+    const d=new Date(to.changed_at);return `Restored to ${historyDate(to.changed_at)}${isNaN(d)?'':', '+d.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}`;};
+  const row=(e,i)=>`<div style="display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line2);">
+      <div style="flex:0 0 92px;font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);" title="${esc(e.changed_at)}">${esc(historyDate(e.changed_at))}</div>
+      <div style="min-width:0;flex:1;">
+        <div style="font-size:12.5px;color:var(--t2);line-height:1.5;">${historyLine(e,it.media_type)}</div>
+        <div style="display:flex;gap:6px;margin-top:3px;flex-wrap:wrap;">
+          <span style="font-family:'Overpass Mono',monospace;font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;color:var(--t3);background:var(--s3);border-radius:5px;padding:2px 7px;">${esc(e.cause==='undo'?restoredLabel(e):(HISTORY_CAUSE[e.cause]||e.cause))}</span>
+          ${e.after_rewatch?`<span style="font-family:'Overpass Mono',monospace;font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);border-radius:5px;padding:2px 7px;">After rewatch</span>`:''}
+        </div>
+      </div>
+      <div style="flex:0 0 auto;font-family:'Overpass Mono',monospace;font-size:15px;font-weight:700;color:${i===0?'var(--accent)':'var(--t3)'};">${fmtScore(e.overall)}</div>
+      ${i===0?`<div style="flex:0 0 62px;font-family:'Overpass Mono',monospace;font-size:9.5px;color:var(--t4);text-align:right;text-transform:uppercase;letter-spacing:.4px;">Current</div>`
+        :`<div data-act="${busy?'':'restoreHistory'}" data-arg="${e.id}" title="Put these scores back" data-hover="color:var(--t1)" style="flex:0 0 62px;text-align:right;font-size:12px;font-weight:600;color:var(--accent);cursor:${busy?'default':'pointer'};opacity:${busy?'.5':'1'};">Restore</div>`}
+    </div>`;
+  return `<div style="margin-top:26px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+      <div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:2px;color:var(--accent);text-transform:uppercase;">Score history</div>
+      ${h.length>1?actBtn(busy?'Working…':'Undo last change','undoHistory','',false,busy,'Go back to the scores before the latest change'):''}
+    </div>
+    ${state.historyError&&!busy?`<div style="font-size:12px;color:#e57373;margin:6px 0;">${esc(state.historyError)}</div>`:''}
+    <div>${rows.map(row).join('')}</div>
+    ${h.length>5?`<div data-act="toggleHistoryAll" data-hover="color:var(--t1)" style="margin-top:10px;font-size:12px;font-weight:600;color:var(--t3);cursor:pointer;">${all?'Show fewer':`Show all ${h.length} changes`}</div>`:''}
+  </div>`;
 }
 // _compare: undefined = loading, false = failed, object = the comparison for
 // state.compare. A response for a friend/media type no longer on screen is dropped.
@@ -512,6 +605,9 @@ const state = {
   pickOpen:false, pickJustOpened:false, pickBusy:false, pickError:null, pickResult:null, pickTagQuery:'',
   pick:loadPickPrefs(),
   profileSettingsOpen:false, pulling:false, backendUnreachable:false,
+  // Backups (backlog 38), opened from Account & Sync. backups: the /backups
+  // payload once loaded; backupBusy: 'create' | a backup name being restored.
+  backupsOpen:false, backups:null, backupBusy:null, backupConfirm:null, backupError:null, backupNotice:null,
   // auto-update (desktop only): checked once at launch and from Account & Sync
   appVersion:null, update:null, updateHidden:false, updateBusy:false, updateError:null,
   updateCheck:null,          // Account & Sync's manual check: null|'checking'|'latest'|'error'
@@ -1034,6 +1130,18 @@ H.openInsights = ()=>{
   go('insights');
 };
 H.backInsights = ()=>go('profile');
+H.openReview = ()=>{
+  state.profileSettingsOpen=false;
+  state.reviewYear=null;
+  if(_review.now===undefined||_review.now===false)loadReview(null);
+  go('review');
+};
+H.reviewYear = (el)=>{
+  const y=+el.dataset.arg;
+  state.reviewYear=y;
+  if(_review[y]===undefined||_review[y]===false)loadReview(y);
+  render();
+};
 
 /* detail */
 H.backView = ()=>{
@@ -1102,6 +1210,10 @@ H.addStatus = async (el)=>{const added=await addFromCatalog(state.current.item,e
 
 /* rating */
 H.editCurrent = ()=>{openRating([state.current.item.id]);};
+// Score history on Detail (scoreHistoryHtml).
+H.undoHistory=()=>{const it=state.current&&state.current.item;if(it)restoreHistory(it.id,null);};
+H.restoreHistory=(el)=>{const it=state.current&&state.current.item;if(it)restoreHistory(it.id,+el.dataset.arg);};
+H.toggleHistoryAll=()=>{const it=state.current&&state.current.item;if(!it)return;state.historyAll=state.historyAll===it.id?null:it.id;render();};
 // FR-44/FR-69: a title's franchise comes from GET /media/{id}/series. A complete
 // answer is the same from every entry in it, so it serves all of them for the
 // rest of the session. A partial one is never kept, so the next ask (Retry, or
@@ -1629,6 +1741,7 @@ function openDetail(cur){
   if(state.view==='compare'){const sc=document.getElementById('main-scroll');state.compareScroll=sc?sc.scrollTop:0;}
   if(state.view&&state.view!=='detail'){state.detailReturn=state.view;state.detailReturnTab=navTab();}
   state.current=cur;state.detailMenuOpen=false;state.editStatus=false;state.editProgress=false;state.rewatchConfirm=null;state.chainError=null;
+  state.historyError=null;state.historyAll=null;if(cur.item&&cur.source==='lib')delete _history[cur.item.id];
   if(_profileFavorites){
     cur.item._fav=_profileFavorites[cur.item.media_type].some(f=>f.anilist_id===cur.item.anilist_id);
   } else {
@@ -1897,7 +2010,7 @@ function render(){
 function view(){
   if(state.backendUnreachable)return backendDownView();
   if(state.booting)return bootView();
-  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + rewatchDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning() + updateBanner();
+  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + rewatchDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -2050,6 +2163,7 @@ function shell(){
     case 'rating': body=state.rating&&state.rating.done?queueSummaryView():(state.rating&&typeof state.rating.ids[state.rating.idx]==='object')?pendingImportView():ratingView(); break;
     case 'detail': body=detailView(); break;
     case 'insights': body=insightsView(); break;
+    case 'review': body=reviewView(); break;
     case 'person': body=personView(); break;
     case 'studio': body=studioView(); break;
     case 'user': body=userView(); break;
@@ -2789,6 +2903,11 @@ function profileView(){
       <span style="font-weight:600;font-size:14px;flex:1;">Personal Insights</span>
       <svg width="16" height="16" viewBox="0 0 24 24" style="color:var(--t3);"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>
+    <div data-act="openReview" data-hover="border-color:var(--accent)" style="display:flex;align-items:center;gap:10px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:-18px 0 30px;cursor:pointer;">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+      <span style="font-weight:600;font-size:14px;flex:1;">${new Date().getFullYear()} in Review</span>
+      <svg width="16" height="16" viewBox="0 0 24 24" style="color:var(--t3);"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </div>
     ${friendsSection()}
     ${shelves}
   </div>`;
@@ -2814,7 +2933,95 @@ function profileSettingsModal(){
       <div data-act="pull" data-hover="border-color:var(--accent)" style="padding:12px;border-radius:10px;text-align:center;cursor:${state.pulling?'default':'pointer'};font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">${pullLabel}</div>
       ${state.pendingConflicts&&state.pendingConflicts.length?`<div data-act="openConflicts" data-hover="border-color:#e0a24a" style="margin-top:10px;padding:10px 12px;border-radius:10px;cursor:pointer;background:color-mix(in srgb,#e0a24a 12%,transparent);border:1px solid color-mix(in srgb,#e0a24a 35%,transparent);color:#e0a24a;font-size:12px;font-weight:600;text-align:center;">${state.pendingConflicts.length} conflict(s) need review &rarr;</div>`:''}
       ${state.criteriaConflicts&&state.criteriaConflicts.length?`<div data-act="openCriteriaConflicts" data-hover="border-color:#e0a24a" style="margin-top:10px;padding:10px 12px;border-radius:10px;cursor:pointer;background:color-mix(in srgb,#e0a24a 12%,transparent);border:1px solid color-mix(in srgb,#e0a24a 35%,transparent);color:#e0a24a;font-size:12px;font-weight:600;text-align:center;">${state.criteriaConflicts.length} rating(s) differ from AniList &rarr;</div>`:''}
+      <div data-act="openBackups" data-hover="border-color:var(--accent)" style="margin-top:10px;padding:12px;border-radius:10px;text-align:center;cursor:pointer;font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">Backups &amp; restore</div>
       ${updateSettingsRow()}
+    </div>
+  </div>`;
+}
+
+/* ---- backups (backlog 38) ----
+   The backend snapshots library.db before every Pull, app update and schema
+   migration, once a day, and on demand (backup.rs). This lists them and
+   restores one; a restore snapshots the current library first, so it shows
+   up here as "Before restore" and can be undone the same way. */
+const BACKUP_KIND={manual:'Manual',daily:'Daily',pull:'Before Pull',update:'Before update',migration:'Before upgrade',restore:'Before restore'};
+function refreshBackups(){refreshModal('modal-backups',backupsModal);}
+async function loadBackups(){
+  try{ state.backups=await api.getBackups(); state.backupError=null; }
+  catch(e){ console.error('backups load failed:',e); state.backupError="Couldn't load backups."; }
+  refreshBackups();
+}
+H.openBackups = ()=>{
+  state.profileSettingsOpen=false;setMenuOpen('modal-profileSettings',false);
+  state.backupsOpen=true;state.backupConfirm=null;state.backupNotice=null;state.backupError=null;
+  refreshBackups();loadBackups();
+};
+H.closeBackups = ()=>{ if(state.backupBusy)return; state.backupsOpen=false;state.backupConfirm=null;setMenuOpen('modal-backups',false); };
+H.createBackup = async ()=>{
+  if(state.backupBusy)return;
+  state.backupBusy='create';state.backupError=null;state.backupNotice=null;refreshBackups();
+  try{ state.backups=await api.createBackup(); state.backupNotice='Backup saved.'; }
+  catch(e){ console.error('backup failed:',e); state.backupError=`Backup failed${e.detail?': '+e.detail:'.'}`; }
+  state.backupBusy=null;refreshBackups();
+};
+H.askRestore = (el)=>{ if(state.backupBusy)return; state.backupConfirm=el.dataset.arg;state.backupNotice=null;refreshBackups(); };
+H.cancelRestore = ()=>{ state.backupConfirm=null;refreshBackups(); };
+H.confirmRestore = async ()=>{
+  const name=state.backupConfirm;
+  if(!name||state.backupBusy)return;
+  state.backupBusy=name;state.backupError=null;refreshBackups();
+  try{
+    state.backups=await api.restoreBackup(name);
+    state.backupConfirm=null;
+    state.backupNotice='Library restored. Your previous library was saved as "Before restore".';
+    invalidateInsights();
+    await loadRealLibrary();
+  }catch(e){ console.error('restore failed:',e); state.backupError=`Restore failed${e.detail?': '+e.detail:'.'} Your library wasn't changed.`; }
+  state.backupBusy=null;render();
+};
+function fmtBytes(n){ return n>=1048576?`${(n/1048576).toFixed(1)} MB`:`${Math.max(1,Math.round(n/1024))} KB`; }
+function backupsModal(){
+  // Always rendered, like profileSettingsModal: open/closed is an
+  // opacity/pointer-events flip, and it's refreshed alone.
+  const open=state.backupsOpen, data=state.backups, busy=state.backupBusy;
+  const list=(data&&data.backups)||[];
+  const rows=list.map(b=>{
+    const when=new Date(b.created_at);
+    const counts=b.titles!=null?`${b.titles} title${b.titles===1?'':'s'} · ${b.rated} rated · `:'';
+    const confirming=state.backupConfirm===b.name, restoring=busy===b.name;
+    const action=restoring?`<span style="color:var(--t4);font-size:12px;flex:0 0 auto;">Restoring…</span>`
+      :confirming?''
+      :`<span data-act="askRestore" data-arg="${esc(b.name)}" style="color:${busy?'var(--t4)':'var(--accent)'};font-weight:700;font-size:12px;cursor:${busy?'default':'pointer'};flex:0 0 auto;">Restore</span>`;
+    const confirm=confirming&&!restoring?`<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,#e0a24a 12%,transparent);border:1px solid color-mix(in srgb,#e0a24a 35%,transparent);font-size:12px;color:var(--t2);line-height:1.5;">
+        Replace your whole library with this backup? Your current library is backed up first, so you can switch back. Nothing is sent to AniList.
+        <div style="display:flex;gap:8px;margin-top:10px;">
+          <div data-act="cancelRestore" style="flex:1;padding:8px;border-radius:8px;text-align:center;cursor:pointer;background:var(--s3);border:1px solid var(--line);color:var(--t2);font-weight:600;">Cancel</div>
+          <div data-act="confirmRestore" style="flex:1;padding:8px;border-radius:8px;text-align:center;cursor:pointer;background:#e0a24a;color:#1a1204;font-weight:700;">Restore</div>
+        </div></div>`:'';
+    return `<div style="padding:10px 12px;border-top:1px solid var(--line2);">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:13px;font-weight:600;">${esc(BACKUP_KIND[b.kind]||b.kind)} <span style="color:var(--t4);font-weight:400;">· ${esc(timeAgo(b.created_at))}</span></div>
+          <div style="font-size:11.5px;color:var(--t4);margin-top:2px;" title="${esc(b.name)}">${esc(when.toLocaleString())} · ${counts}${fmtBytes(b.bytes)}</div>
+        </div>
+        ${action}
+      </div>${confirm}</div>`;
+  }).join('');
+  const body=!data?`<div style="padding:18px;text-align:center;color:var(--t4);font-size:12.5px;">${state.backupError?'':'Loading…'}</div>`
+    :list.length?rows
+    :`<div style="padding:18px;text-align:center;color:var(--t4);font-size:12.5px;">No backups yet. One is made before every Pull and app update.</div>`;
+  return `<div id="modal-backups" data-act="closeBackups" style="position:fixed;inset:0;z-index:72;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(4,5,7,.78);backdrop-filter:blur(4px);opacity:${open?'1':'0'};pointer-events:${open?'auto':'none'};">
+    <div data-act="stop" style="width:460px;max-width:100%;max-height:calc(100vh - 40px);display:flex;flex-direction:column;background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 30px 80px rgba(0,0,0,.6);">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+        <span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:600;letter-spacing:.3px;color:var(--accent);">Backups</span>
+        <div data-act="closeBackups" data-hover="background:var(--s3);color:var(--t1)" style="width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
+      </div>
+      <p style="font-size:12px;color:var(--t3);line-height:1.5;margin-bottom:12px;">Your library is saved automatically before every Pull, app update and upgrade, and once a day. The newest ${data?data.keep_per_kind:10} of each kind are kept.</p>
+      <div data-act="createBackup" data-hover="border-color:var(--accent)" style="padding:11px;border-radius:10px;text-align:center;cursor:${busy?'default':'pointer'};font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);margin-bottom:10px;">${busy==='create'?'Backing up…':'Back up now'}</div>
+      ${state.backupNotice?`<div role="status" style="font-size:12px;color:#6bd08a;margin-bottom:8px;">${esc(state.backupNotice)}</div>`:''}
+      ${state.backupError?`<div role="alert" style="font-size:12px;color:#e57373;margin-bottom:8px;">${esc(state.backupError)}</div>`:''}
+      <div style="overflow-y:auto;min-height:0;background:var(--s2);border:1px solid var(--line2);border-radius:11px;">${body}</div>
+      ${data&&data.folder?`<div style="font-size:10.5px;color:var(--t4);margin-top:10px;word-break:break-all;font-family:'Overpass Mono',monospace;">${esc(data.folder)}</div>`:''}
     </div>
   </div>`;
 }
@@ -3148,6 +3355,7 @@ function detailView(){
       <div>
         ${rated?`<div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:2px;color:var(--accent);text-transform:uppercase;margin-bottom:14px;">Criteria breakdown</div>
         <div style="display:flex;flex-direction:column;gap:14px;">${cs.map(c=>{const v=it.rating[c.key]||0;return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:16px 18px;"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:9px;"><div><div style="font-weight:600;font-size:15px;">${c.label}</div><div style="font-size:11.5px;color:var(--t4);margin-top:2px;">${c.desc}</div></div><div style="font-family:'Overpass Mono',monospace;font-size:22px;font-weight:700;">${fmtScore(v)}<span style="font-size:13px;color:var(--t4);">/10</span></div></div><div style="height:7px;border-radius:4px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${pct(v,10)};background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 50%,#000),var(--accent));border-radius:4px;"></div></div></div>`;}).join('')}</div>`:inLib?`<div style="background:var(--s1);border:1px dashed var(--line);border-radius:14px;padding:28px;text-align:center;color:var(--t3);"><div style="font-size:14px;margin-bottom:12px;">Not rated yet.</div><div data-act="editCurrent" style="display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:10px;background:var(--accent);color:#04121d;font-weight:700;font-size:13px;cursor:pointer;">Rate this ${it.media_type}</div></div>`:`<div style="background:var(--s1);border:1px dashed var(--line);border-radius:14px;padding:28px;text-align:center;color:var(--t3);font-size:14px;line-height:1.6;">Add this ${it.media_type} to your library to rate and track it.</div>`}
+        ${inLib?scoreHistoryHtml(it):''}
         ${it.tags&&it.tags.length?`<div style="margin-top:22px;"><div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">Tags</div><div style="display:flex;flex-wrap:wrap;gap:7px;">${it.tags.map(t=>`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t3);background:var(--s2);border:1px solid var(--line2);border-radius:6px;padding:5px 10px;">${esc(t)}</span>`).join('')}</div></div>`:''}
       </div>
       <div style="display:flex;flex-direction:column;gap:16px;">
@@ -3342,6 +3550,80 @@ function insightsView(){
     </div>
     ${batchSections?`<div style="height:28px;"></div>${batchSections}`:''}
   </div>`;
+}
+
+/* ---- year in review (backlog idea 13) ---- */
+// A recap of one calendar year from the titles rated in this app that year.
+// "Biggest risers" comes from score history: titles whose overall went up
+// during the year (risers null = no history to read, section hidden).
+function reviewView(){
+  const key=state.reviewYear||'now';
+  const R=_review[key];
+  const back=`<div style="display:flex;align-items:center;margin-bottom:24px;"><div data-act="backInsights" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>`;
+  const wrap=(inner)=>`<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${back}${inner}</div>`;
+  const yearLabel=state.reviewYear||new Date().getFullYear();
+  if(!R){
+    const msg=R===false?"Couldn't load your year in review -- open this page again to retry.":'Loading your year…';
+    return wrap(`<h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;margin-bottom:16px;">${yearLabel} in Review</h1><div style="font-size:13px;color:var(--t4);">${msg}</div>`);
+  }
+  const label=(t)=>`<div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">${t}</div>`;
+  const card='background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;';
+  const none=(t)=>`<div style="font-size:12.5px;color:var(--t4);">${t}</div>`;
+  const chips=R.years.length>1?`<div style="display:flex;gap:8px;flex-wrap:wrap;">${R.years.map(y=>`<div data-act="reviewYear" data-arg="${y}" data-hover="border-color:var(--accent)" style="padding:6px 12px;border-radius:999px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11.5px;border:1px solid ${y===R.year?'var(--accent)':'var(--line)'};color:${y===R.year?'var(--accent)':'var(--t3)'};background:${y===R.year?'color-mix(in srgb,var(--accent) 12%,transparent)':'var(--s1)'};">${y}</div>`).join('')}</div>`:'';
+  const header=`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:26px;"><div><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">${R.year} in Review</h1><div style="font-size:12.5px;color:var(--t4);margin-top:6px;">Titles you rated in MyAnimeRank during ${R.year}.</div></div>${chips}</div>`;
+  if(!R.total){
+    return wrap(header+`<div style="${card}">${none(`Nothing rated in ${R.year} yet. Titles you rate here show up in this recap.`)}</div>`);
+  }
+  const A=R.anime,M=R.manga;
+  const stat=(value,lbl)=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:16px 10px;text-align:center;"><div style="font-family:'Overpass Mono',monospace;font-size:22px;font-weight:700;">${esc(value)}</div><div style="font-family:'Overpass Mono',monospace;font-size:8.5px;letter-spacing:.5px;color:var(--t4);text-transform:uppercase;margin-top:6px;">${esc(lbl)}</div></div>`;
+  const stats=[
+    stat(A.count,'Anime rated'),stat(M.count,'Manga rated'),
+    stat(A.progress,'Episodes'),stat(A.hours==null?'—':A.hours,'Hours'),
+    stat(M.progress,'Chapters'),
+  ];
+  const row=(e,i)=>`<div data-act="openDetail" data-arg="${e.media_id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:8px 6px;border-radius:10px;cursor:pointer;">
+      <span style="flex:0 0 18px;font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t4);text-align:right;">${i+1}</span>
+      <div style="flex:0 0 34px;height:48px;border-radius:5px;position:relative;overflow:hidden;background:${cover(e.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:11px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(e)))}</span>${povr(e.cover_url,displayTitle(e))}</div>
+      <span style="flex:1;min-width:0;font-size:13.5px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(e))}</span>
+      <span style="font-family:'Overpass Mono',monospace;font-size:13px;font-weight:700;color:var(--accent);">${fmtScore(e.your_score)}</span>
+    </div>`;
+  const topCard=(S,t)=>`<div style="${card}"><div style="font-size:12px;color:var(--t4);margin-bottom:10px;">${t}${S.avg_overall!=null?` &middot; ${fmtScore(S.avg_overall)} avg`:''}</div>${S.top.length?S.top.map(row).join(''):none('Nothing rated.')}</div>`;
+  const takeRow=(e)=>`<div data-act="openDetail" data-arg="${e.media_id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 6px;border-radius:8px;cursor:pointer;"><span style="font-size:13px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(e))}</span><span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t4);flex:0 0 auto;">${fmtScore(e.your_score)} vs ${fmtScore(e.avg_score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:${e.delta>=0?'#6bd08a':'#e57373'};flex:0 0 48px;text-align:right;">${e.delta>=0?'+':''}${e.delta.toFixed(1)}</span></div>`;
+  const T=R.hot_takes;
+  const genreCard=(S,t)=>{
+    const max=Math.max(1,...S.genres.map(g=>g.count));
+    return `<div style="${card}"><div style="font-size:12px;color:var(--t4);margin-bottom:16px;">${t}</div><div style="display:flex;flex-direction:column;gap:13px;">${S.genres.length?S.genres.map(g=>`<div><div style="display:flex;justify-content:space-between;margin-bottom:6px;"><span style="font-size:13px;color:var(--t2);font-weight:500;">${esc(g.genre)}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t3);">${g.count} &middot; ${fmtScore(g.avg_overall)}</span></div><div style="height:8px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${(g.count/max*100).toFixed(0)}%;background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 45%,#000),var(--accent));border-radius:5px;"></div></div></div>`).join(''):none('Nothing rated.')}</div></div>`;
+  };
+  const critCard=(S,t)=>{const c=S.favorite_criterion;return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;flex:1;"><div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;margin-bottom:10px;">${t}</div>${c?`<div style="font-size:20px;font-weight:700;text-transform:capitalize;">${esc(duelCritLabel(t.toLowerCase(),c.criterion))}</div><div style="font-family:'Overpass Mono',monospace;font-size:12px;color:var(--accent);margin-top:4px;">${fmtScore(c.avg_score)} avg</div>`:none('Nothing rated.')}</div>`;};
+  const months=['J','F','M','A','M','J','J','A','S','O','N','D'];
+  const mmax=Math.max(1,...R.by_month);
+  const monthChart=`<div style="${card}"><div style="display:flex;align-items:flex-end;gap:6px;height:120px;">${R.by_month.map((c,i)=>`<div style="flex:1;height:100%;display:flex;align-items:flex-end;" title="${c} rated"><div style="width:100%;border-radius:3px 3px 0 0;background:${c?'linear-gradient(180deg,var(--accent),color-mix(in srgb,var(--accent) 40%,#000))':'var(--s3)'};height:${Math.max(3,c/mmax*100)}%;"></div></div>`).join('')}</div><div style="display:flex;gap:6px;margin-top:6px;">${months.map(m=>`<span style="flex:1;text-align:center;font-family:'Overpass Mono',monospace;font-size:9px;color:var(--t4);">${m}</span>`).join('')}</div></div>`;
+  const riserRow=(e)=>`<div data-act="openDetail" data-arg="${e.media_id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 6px;border-radius:8px;cursor:pointer;"><span style="font-size:13px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(e))}</span><span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t4);flex:0 0 auto;">${fmtScore(e.before)} &rarr; ${fmtScore(e.your_score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:#6bd08a;flex:0 0 48px;text-align:right;">+${e.delta.toFixed(1)}</span></div>`;
+  const risers=Array.isArray(R.risers)?`${label('Biggest Risers')}<div style="${card}margin-bottom:28px;">${R.risers.length?R.risers.map(riserRow).join(''):none('No score went up this year.')}</div>`:'';
+  return wrap(`${header}
+    <div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-bottom:28px;">${stats.join('')}</div>
+
+    ${label('Top Titles')}
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${topCard(A,'Anime')}${topCard(M,'Manga')}</div>
+
+    ${label('Hottest Takes')}
+    <div style="${card}margin-bottom:28px;">
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;">
+        <div><div style="font-size:11px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin-bottom:8px;">You liked it more</div>${T.above.length?T.above.map(takeRow).join(''):none('No big disagreements.')}</div>
+        <div><div style="font-size:11px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin-bottom:8px;">You liked it less</div>${T.below.length?T.below.map(takeRow).join(''):none('No big disagreements.')}</div>
+      </div>
+    </div>
+
+    ${risers}
+
+    ${label('Most-Watched Genres')}
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${genreCard(A,'Anime')}${genreCard(M,'Manga')}</div>
+
+    ${label('Favorite Criterion')}
+    <div style="display:flex;gap:18px;margin-bottom:28px;">${critCard(A,'Anime')}${critCard(M,'Manga')}</div>
+
+    ${label('Ratings by Month')}
+    ${monthChart}`);
 }
 
 

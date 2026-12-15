@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use serde_json::{json, Value};
 
 use crate::anilist::{AlError, AniList, FriendLookup, ListEntry};
-use crate::db::{detect_conflict, now_iso, Media, Scores, SyncOutcome};
+use crate::db::{detect_conflict, now_iso, HistoryCause, Media, Scores, SyncOutcome};
 use crate::limiter::{Lane, Priority};
 use crate::scoring::{self, ListOptions};
 use crate::Shared;
@@ -97,6 +97,9 @@ enum Pulled {
 /// first time it's compared.
 pub async fn pull(st: &Shared) -> SyncResult<Value> {
     let auth = auth(st)?;
+    // Backlog 38: every Pull can rewrite many rows at once, so the library
+    // is snapshotted first. A failed snapshot is logged and the Pull goes on.
+    st.db.backup_quietly(crate::backup::Kind::Pull);
     let (mut imported, mut updated) = (0, 0);
     let mut conflicts = Vec::new();
     let now = now_iso();
@@ -277,7 +280,7 @@ pub async fn resolve_criteria(st: &Shared, media_id: i64, winner: &str) -> SyncR
         .get_criteria_conflict(media_id)?
         .ok_or_else(|| SyncError::NotFound("no criteria conflict for this title".into()))?;
     if winner == "anilist" {
-        st.db.set_criteria_from_anilist(media_id, &anilist)?;
+        st.db.set_criteria_from_anilist_as(media_id, &anilist, HistoryCause::Conflict)?;
         return Ok(json!({"pushed": false}));
     }
     st.db.keep_local_criteria(media_id)?;
@@ -304,7 +307,16 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
             .ok_or_else(|| SyncError::NotFound("remote entry not found".into()))?;
         let score = remote_score(&local, remote.score, auth.score_format.as_deref());
         // The user chose AniList's side, its criteria included.
-        st.db.apply_remote_entry(media_id, &remote.status, remote.progress, remote.repeat_count, score, remote.criteria.as_ref(), &now)?;
+        st.db.apply_remote_entry_as(
+            media_id,
+            &remote.status,
+            remote.progress,
+            remote.repeat_count,
+            score,
+            remote.criteria.as_ref(),
+            &now,
+            HistoryCause::Conflict,
+        )?;
         st.db.set_pending_conflict(media_id, false)?;
         return Ok(json!({"status": remote.status, "progress": remote.progress}));
     }

@@ -243,8 +243,9 @@ fn fractional_year(ts: &str) -> Option<(f64, NaiveDate)> {
 /// the trend line's change per year (negative: you're getting harsher). Only
 /// ratings with real criteria count, since copied AniList scores are all
 /// dated by the Pull that copied them. `first_rated` maps a media id to the
-/// first time it was rated, from the score history where there is one; a
-/// title missing from it falls back to its rating's `updated_at`.
+/// first time it was rated, from the score history; a title missing from it
+/// falls back to its rating's `updated_at`. Re-rating a title later doesn't
+/// move it to a later quarter.
 pub fn bias_trends(rated: &[Media], media_type: &str, first_rated: &HashMap<i64, String>) -> Value {
     let subset: Vec<&Media> = rated.iter().filter(|m| m.fields.media_type == media_type && m.rating.is_some()).collect();
 

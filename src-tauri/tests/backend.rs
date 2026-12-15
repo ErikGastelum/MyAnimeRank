@@ -1482,6 +1482,63 @@ async fn library_rankings_and_insights_return_prd_shapes() {
 }
 
 #[tokio::test]
+async fn year_review_defaults_to_this_year_and_validates_the_year() {
+    let st = offline_state().await;
+    login(&st);
+    let a = st.db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
+    let m = st.db.insert_or_update_media(&fields(2, "manga"), Some("completed")).unwrap();
+    st.db.upsert_rating(a, &scores(8.0)).unwrap();
+    st.db.upsert_rating(m, &scores(6.0)).unwrap();
+    let this_year = chrono::Datelike::year(&chrono::Local::now());
+
+    let (s, r) = call(&st, "GET", "/year-review", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(r["year"], this_year);
+    assert_eq!(r["years"], json!([this_year]));
+    assert_eq!(r["total"], 2);
+    assert_eq!(r["anime"]["top"][0]["media_id"], a);
+    assert_eq!(r["manga"]["top"][0]["your_score"], 6.0);
+    assert_eq!(r["anime"]["genres"][0]["genre"], "Action");
+    assert_eq!(r["risers"], json!([]));
+
+    let (s, r) = call(&st, "GET", &format!("/year-review?year={}", this_year - 1), None).await;
+    assert_eq!((s, r["total"].as_i64()), (200, Some(0)));
+    assert_eq!(call(&st, "GET", "/year-review?year=abc", None).await.0, 422);
+    assert_eq!(call(&st, "GET", "/year-review?year=99999", None).await.0, 422);
+}
+
+#[tokio::test]
+async fn year_review_risers_are_the_titles_whose_score_rose_that_year() {
+    let st = offline_state().await;
+    login(&st);
+    let rated = |n: i64| {
+        let id = st.db.insert_or_update_media(&fields(n, "anime"), Some("completed")).unwrap();
+        st.db.apply_remote_entry(id, "completed", 1, 0, Some(6.0), None, "2025-06-01T12:00:00+00:00").unwrap();
+        id
+    };
+    let (small, big, faller) = (rated(1), rated(2), rated(3));
+    st.db.apply_remote_entry(small, "completed", 1, 0, Some(6.5), None, "2026-03-01T12:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(big, "completed", 1, 0, Some(9.0), None, "2026-06-01T12:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(faller, "completed", 1, 0, Some(4.0), None, "2026-06-01T12:00:00+00:00").unwrap();
+    // First rated in 2026: nothing to rise from.
+    let new = st.db.insert_or_update_media(&fields(4, "anime"), Some("completed")).unwrap();
+    st.db.apply_remote_entry(new, "completed", 1, 0, Some(9.5), None, "2026-07-01T12:00:00+00:00").unwrap();
+
+    let (s, r) = call(&st, "GET", "/year-review?year=2026", None).await;
+    assert_eq!(s, 200, "{r}");
+    let risers = r["risers"].as_array().unwrap();
+    let got: Vec<(i64, f64, f64, f64)> = risers
+        .iter()
+        .map(|x| (x["media_id"].as_i64().unwrap(), x["before"].as_f64().unwrap(), x["your_score"].as_f64().unwrap(), x["delta"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(got, vec![(big, 6.0, 9.0, 3.0), (small, 6.0, 6.5, 0.5)]);
+    assert_eq!(risers[0]["title"], "Title 2");
+
+    let (_, r) = call(&st, "GET", "/year-review?year=2025", None).await;
+    assert_eq!(r["risers"], json!([]));
+}
+
+#[tokio::test]
 async fn profile_stats_carry_the_viewers_avatar_and_banner_or_null() {
     let cases = [
         (json!({"large": "https://img/avatar.png"}), json!("https://img/banner.jpg"), json!("https://img/avatar.png"), json!("https://img/banner.jpg")),
@@ -4484,6 +4541,12 @@ async fn backfill_replaces_copied_criteria_and_asks_about_real_ones_that_differ(
     assert_eq!((s, b), (200, json!({"pushed": false})));
     assert_eq!(criteria_of(&st, 3), (vec![9.0, 8.0, 8.0, 7.0, 7.5], 7.9, "app".into()));
     assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+    // Score history: the import and the backfill were AniList's (Pull); the
+    // pick was the user's (Conflict), and nothing was recorded while asking.
+    let one = st.db.get_media_by_anilist_id(1).unwrap().unwrap().id;
+    assert_eq!(history_causes(&st, one), ["pull", "pull"]);
+    assert_eq!(history_causes(&st, three), ["rating", "conflict"]);
+    assert_eq!(history_causes(&st, four), ["rating"]);
 
     // Keep mine: pushed to AniList as advanced scores.
     let (s, b) = call(&st, "POST", &format!("/sync/criteria-conflicts/{four}"), Some(json!({"winner": "local"}))).await;
@@ -5334,6 +5397,9 @@ async fn duel_round_answers_and_apply_end_to_end() {
     let r = m.rating.unwrap();
     assert_eq!((r.story, r.characters, r.overall, r.source.as_str()), (8.5, 7.0, 7.3, "app"));
     assert_eq!(st.db.get_media_by_id(c).unwrap().unwrap().rating.unwrap().story, 8.0);
+    // Score history: the applied change is recorded as This or That's.
+    assert_eq!(history_causes(&st, a).last().map(String::as_str), Some("duel"));
+    assert_eq!(history_causes(&st, c).last().map(String::as_str), Some("rating"));
 
     // The changed overall reaches AniList through the normal guarded push.
     wait_for(|| !fake.calls_containing("SaveMediaListEntry").is_empty()).await;
@@ -5866,12 +5932,15 @@ async fn bias_trends_read_release_decades_and_when_you_first_rated() {
     // Older titles rated higher, and each later rating harsher.
     let rows = [(1995, 9.0, "2025-01-10"), (2003, 8.5, "2025-04-10"), (2008, 8.0, "2025-07-10"), (2015, 7.0, "2025-10-10"), (2022, 6.0, "2026-01-10")];
     let side = rusqlite::Connection::open(&path).unwrap();
+    let mut ids = Vec::new();
     for (n, (year, score, date)) in rows.iter().enumerate() {
         let mut f = fields(n as i64 + 1, "anime");
         f.year = Some(*year);
         let id = st.db.insert_or_update_media(&f, Some("completed")).unwrap();
+        ids.push(id);
         st.db.upsert_rating(id, &scores(*score)).unwrap();
-        side.execute("UPDATE rating SET updated_at = ? WHERE media_id = ?", rusqlite::params![format!("{date}T12:00:00.000000+00:00"), id])
+        // First rated on `date`: the score history dates it.
+        side.execute("UPDATE rating_history SET changed_at = ? WHERE media_id = ?", rusqlite::params![format!("{date}T12:00:00.000000+00:00"), id])
             .unwrap();
     }
 
@@ -5887,10 +5956,469 @@ async fn bias_trends_read_release_decades_and_when_you_first_rated() {
     assert!(b["time_slope_per_year"].as_f64().unwrap() < -2.0, "{b}");
     assert_eq!(b["time_count"], 5);
 
-    // All rated the same evening: no time trend, though release still has one.
-    side.execute("UPDATE rating SET updated_at = '2025-01-10T12:00:00.000000+00:00'", []).unwrap();
+    // Re-rating the 1995 title today keeps it in 2025 Q1.
+    st.db.upsert_rating(ids[0], &scores(9.5)).unwrap();
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    assert_eq!(i["bias_trends"]["anime"]["by_quarter"][0]["count"], 1);
+
+    // All first rated the same evening: no time trend, though release still has one.
+    side.execute("UPDATE rating_history SET changed_at = '2025-01-10T12:00:00.000000+00:00'", []).unwrap();
     let (_, i) = call(&st, "GET", "/insights", None).await;
     assert_eq!(i["bias_trends"]["anime"]["time_slope_per_year"], Value::Null);
     assert!(i["bias_trends"]["anime"]["release_slope_per_decade"].is_number());
     assert_eq!(i["bias_trends"]["manga"]["by_decade"], json!([]));
+}
+
+// ------------------------------------------------------------ score history ----
+// Backlog idea 4: every rating write is recorded, each title has a timeline,
+// and a change can be undone.
+
+/// The causes of a title's history, oldest first.
+fn history_causes(st: &Shared, id: i64) -> Vec<String> {
+    let mut h = st.db.rating_history(id).unwrap().unwrap();
+    h.reverse();
+    h.into_iter().map(|e| e.cause).collect()
+}
+
+#[test]
+fn every_rating_change_is_recorded_once_with_what_moved() {
+    let st_db = Db::open_in_memory().unwrap();
+    let id = st_db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
+    assert_eq!(st_db.rating_history(id).unwrap(), Some(vec![]));
+    assert_eq!(st_db.rating_history(999).unwrap(), None);
+
+    st_db.upsert_rating(id, &Scores { story: 7.5, ..scores(8.0) }).unwrap();
+    // Saving the same values again is not a change.
+    st_db.upsert_rating(id, &Scores { story: 7.5, ..scores(8.0) }).unwrap();
+    st_db.upsert_rating(id, &Scores { story: 8.5, ..scores(8.0) }).unwrap();
+
+    let h = st_db.rating_history(id).unwrap().unwrap();
+    assert_eq!(h.len(), 2);
+    // Newest first.
+    assert_eq!((h[0].cause.as_str(), h[0].story, h[0].first), ("rating", 8.5, false));
+    assert_eq!(
+        h[0].changes,
+        vec![
+            db::HistoryChange { criterion: "story".into(), from: 7.5, to: 8.5 },
+            db::HistoryChange { criterion: "overall".into(), from: 7.9, to: 8.1 },
+        ]
+    );
+    assert!(h[1].first && h[1].changes.is_empty());
+    assert!(h[0].changed_at >= h[1].changed_at);
+}
+
+#[test]
+fn manga_history_never_lists_audio_and_pull_overall_changes_are_recorded() {
+    let st_db = Db::open_in_memory().unwrap();
+    let id = st_db.insert_or_update_media(&fields(2, "manga"), Some("completed")).unwrap();
+    st_db.apply_remote_entry(id, "completed", 10, 0, Some(7.0), None, "2026-01-01T00:00:00+00:00").unwrap();
+    // A pull that finds the same score writes nothing new.
+    st_db.apply_remote_entry(id, "completed", 10, 0, Some(7.0), None, "2026-01-02T00:00:00+00:00").unwrap();
+    // An empty score isn't a rating.
+    st_db.apply_remote_entry(id, "completed", 10, 0, None, None, "2026-01-03T00:00:00+00:00").unwrap();
+    st_db.apply_remote_entry(id, "completed", 10, 0, Some(8.2), None, "2026-01-04T00:00:00+00:00").unwrap();
+    let h = st_db.rating_history(id).unwrap().unwrap();
+    assert_eq!(h.len(), 2);
+    assert_eq!((h[1].source.as_str(), h[1].cause.as_str()), ("anilist", "pull"));
+    assert_eq!(h[0].changes, vec![db::HistoryChange { criterion: "overall".into(), from: 7.0, to: 8.2 }]);
+    assert_eq!(h[0].changed_at, "2026-01-04T00:00:00+00:00");
+
+    st_db.upsert_rating(id, &Scores { story: 9.0, audio: 0.0, ..scores(8.0) }).unwrap();
+    let h = st_db.rating_history(id).unwrap().unwrap();
+    assert!(h[0].changes.iter().all(|c| c.criterion != "audio"), "{:?}", h[0].changes);
+    assert_eq!(h[0].source, "app");
+}
+
+#[test]
+fn a_rewatch_between_two_changes_is_flagged() {
+    let st_db = Db::open_in_memory().unwrap();
+    let id = st_db.insert_or_update_media(&fields(3, "anime"), Some("completed")).unwrap();
+    st_db.upsert_rating(id, &scores(7.5)).unwrap();
+    st_db.update_repeat_count(id, 1).unwrap();
+    st_db.upsert_rating(id, &Scores { story: 8.5, ..scores(7.5) }).unwrap();
+    st_db.upsert_rating(id, &Scores { story: 9.0, ..scores(7.5) }).unwrap();
+    let h = st_db.rating_history(id).unwrap().unwrap();
+    assert_eq!(h.iter().map(|e| e.after_rewatch).collect::<Vec<_>>(), [false, true, false]);
+    assert_eq!(h[1].repeat_count, 1);
+}
+
+#[test]
+fn ratings_from_before_score_history_get_one_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let id = {
+        let d = Db::open(&path).unwrap();
+        let id = d.insert_or_update_media(&fields(4, "anime"), Some("completed")).unwrap();
+        d.upsert_rating(id, &scores(6.5)).unwrap();
+        id
+    };
+    // As a library.db from before this feature: ratings, no history.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE rating_history; UPDATE rating SET updated_at = '2025-03-01T00:00:00+00:00'").unwrap();
+    drop(conn);
+
+    let d = Db::open(&path).unwrap();
+    let h = d.rating_history(id).unwrap().unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!((h[0].cause.as_str(), h[0].overall, h[0].changed_at.as_str()), ("baseline", 6.5, "2025-03-01T00:00:00+00:00"));
+    // Opening again adds nothing.
+    drop(d);
+    assert_eq!(Db::open(&path).unwrap().rating_history(id).unwrap().unwrap().len(), 1);
+}
+
+#[test]
+fn deleting_a_title_deletes_its_history() {
+    let st_db = Db::open_in_memory().unwrap();
+    let id = st_db.insert_or_update_media(&fields(5, "anime"), Some("completed")).unwrap();
+    st_db.upsert_rating(id, &scores(7.0)).unwrap();
+    assert!(st_db.delete_media(id).unwrap());
+    let again = st_db.insert_or_update_media(&fields(5, "anime"), Some("completed")).unwrap();
+    assert_eq!(st_db.rating_history(again).unwrap(), Some(vec![]));
+    assert!(st_db.score_changes("2000-01-01", "2100-01-01", None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn undo_and_restore_through_the_api_and_push() {
+    let fake = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = st.db.insert_or_update_media(&fields(6, "anime"), Some("completed")).unwrap();
+    st.db.set_anilist_list_entry_id(id, 1009).unwrap();
+    st.db.set_last_synced(id, "2026-01-01T00:00:00+00:00").unwrap();
+
+    assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/undo"), None).await.0, 409);
+    let (s, _) = call(&st, "PUT", &format!("/media/{id}/rating"), Some(json!({"story": 7.0, "characters": 7.0, "animation": 7.0, "audio": 7.0, "enjoyment": 7.0}))).await;
+    assert_eq!(s, 200);
+    // One snapshot: nothing before it to go back to.
+    assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/undo"), None).await.0, 409);
+    call(&st, "PUT", &format!("/media/{id}/rating"), Some(json!({"story": 9.0, "characters": 7.0, "animation": 7.0, "audio": 7.0, "enjoyment": 7.0}))).await;
+    wait_for(|| fake.calls_containing("SaveMediaListEntry").len() >= 2).await;
+    let pushes_before = fake.calls_containing("SaveMediaListEntry").len();
+
+    let (s, b) = call(&st, "GET", &format!("/media/{id}/rating/history"), None).await;
+    assert_eq!(s, 200);
+    let hist = b["history"].as_array().unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0]["changes"], json!([{"criterion": "story", "from": 7.0, "to": 9.0}, {"criterion": "overall", "from": 7.0, "to": 7.4}]));
+    let first_id = hist[1]["id"].as_i64().unwrap();
+
+    // Undo: back to 7.0, recorded, and pushed like any rating change.
+    let (s, b) = call(&st, "POST", &format!("/media/{id}/rating/undo"), None).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!((b["changed"].as_bool(), b["rating"]["story"].as_f64(), b["rating"]["overall"].as_f64()), (Some(true), Some(7.0), Some(7.0)));
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap().story, 7.0);
+    let h = st.db.rating_history(id).unwrap().unwrap();
+    assert_eq!((h[0].cause.as_str(), h[0].restored_from), ("undo", Some(first_id)));
+    wait_for(|| fake.calls_containing("SaveMediaListEntry").len() > pushes_before).await;
+    assert_eq!(fake.calls_containing("SaveMediaListEntry").last().unwrap()["score"], 7.0);
+
+    // Undo again: redoes.
+    let (_, b) = call(&st, "POST", &format!("/media/{id}/rating/undo"), None).await;
+    assert_eq!(b["rating"]["story"], 9.0);
+
+    // Restore any snapshot; restoring the current values writes nothing.
+    let (s, b) = call(&st, "POST", &format!("/media/{id}/rating/restore"), Some(json!({"history_id": first_id}))).await;
+    assert_eq!((s, b["changed"].as_bool(), b["rating"]["story"].as_f64()), (200, Some(true), Some(7.0)));
+    let n = st.db.rating_history(id).unwrap().unwrap().len();
+    let (s, b) = call(&st, "POST", &format!("/media/{id}/rating/restore"), Some(json!({"history_id": first_id}))).await;
+    assert_eq!((s, b["changed"].as_bool()), (200, Some(false)));
+    assert_eq!(st.db.rating_history(id).unwrap().unwrap().len(), n);
+
+    // Another title's snapshot, or a missing title, is refused.
+    let other = st.db.insert_or_update_media(&fields(7, "anime"), Some("completed")).unwrap();
+    st.db.upsert_rating(other, &scores(5.0)).unwrap();
+    let other_snap = st.db.rating_history(other).unwrap().unwrap()[0].id;
+    assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/restore"), Some(json!({"history_id": other_snap}))).await.0, 409);
+    assert_eq!(call(&st, "POST", "/media/999/rating/undo", None).await.0, 404);
+    assert_eq!(call(&st, "GET", "/media/999/rating/history", None).await.0, 404);
+}
+
+#[tokio::test]
+async fn undo_restores_a_rating_copied_from_anilist_as_copied() {
+    let st = offline_state().await;
+    login(&st);
+    let id = st.db.insert_or_update_media(&fields(8, "anime"), Some("completed")).unwrap();
+    st.db.apply_remote_entry(id, "completed", 12, 0, Some(7.8), None, "2026-01-01T00:00:00+00:00").unwrap();
+    st.db.upsert_rating(id, &scores(9.0)).unwrap();
+    let (s, b) = call(&st, "POST", &format!("/media/{id}/rating/undo"), None).await;
+    assert_eq!(s, 200, "{b}");
+    let r = st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap();
+    // AniList's exact overall, criteria still marked as copied.
+    assert_eq!((r.overall, r.story, r.source.as_str()), (7.8, 8.0, "anilist"));
+}
+
+#[tokio::test]
+async fn score_changes_over_a_window_rank_the_biggest_risers_first() {
+    let st = offline_state().await;
+    login(&st);
+    let rated = |n: i64, mt: &str| {
+        let id = st.db.insert_or_update_media(&fields(n, mt), Some("completed")).unwrap();
+        st.db.apply_remote_entry(id, "completed", 1, 0, Some(6.0), None, "2025-06-01T00:00:00+00:00").unwrap();
+        id
+    };
+    let (riser, faller, steady) = (rated(10, "anime"), rated(11, "anime"), rated(12, "anime"));
+    let manga = rated(13, "manga");
+    st.db.apply_remote_entry(riser, "completed", 1, 0, Some(7.0), None, "2026-02-01T00:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(riser, "completed", 1, 0, Some(8.5), None, "2026-03-01T00:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(faller, "completed", 1, 0, Some(5.0), None, "2026-04-01T00:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(manga, "completed", 1, 0, Some(9.0), None, "2026-05-01T00:00:00+00:00").unwrap();
+    // Changed after the window: doesn't count.
+    st.db.apply_remote_entry(steady, "completed", 1, 0, Some(9.0), None, "2027-01-05T00:00:00+00:00").unwrap();
+    let new = st.db.insert_or_update_media(&fields(14, "anime"), Some("completed")).unwrap();
+    st.db.apply_remote_entry(new, "completed", 1, 0, Some(8.0), None, "2026-07-01T00:00:00+00:00").unwrap();
+
+    let (s, b) = call(&st, "GET", "/history/changes?from=2026-01-01&to=2027-01-01&media_type=anime", None).await;
+    assert_eq!(s, 200, "{b}");
+    let rows = b["changes"].as_array().unwrap();
+    type Row = (i64, Option<f64>, f64, Option<f64>, i64);
+    let got: Vec<Row> = rows
+        .iter()
+        .map(|r| (r["media_id"].as_i64().unwrap(), r["before"].as_f64(), r["after"].as_f64().unwrap(), r["delta"].as_f64(), r["changes"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(got, vec![(riser, Some(6.0), 8.5, Some(2.5), 2), (faller, Some(6.0), 5.0, Some(-1.0), 1), (new, None, 8.0, None, 1)]);
+    assert_eq!(rows[0]["title"], "Title 10");
+    assert_eq!(rows[0]["first_changed_at"], "2026-02-01T00:00:00+00:00");
+
+    let (_, both) = call(&st, "GET", "/history/changes?from=2026-01-01&to=2027-01-01", None).await;
+    assert_eq!(both["changes"].as_array().unwrap().len(), 4);
+    assert_eq!(call(&st, "GET", "/history/changes?from=2026-01-01", None).await.0, 422);
+    assert_eq!(call(&st, "GET", "/history/changes?from=2026-01-01&to=2027-01-01&media_type=both", None).await.0, 400);
+}
+
+// ------------------------------------------------------------ backups (38) ----
+
+use myanimerank_lib::backup::{self, Kind};
+
+fn state_at(fake: &Fake, path: &std::path::Path) -> Shared {
+    AppState::new(Db::open(path).unwrap(), AniList::with_url(&fake.url), Config { client_id: "1".into() })
+}
+
+fn user_version(path: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+}
+
+fn has_column(path: &std::path::Path, table: &str, col: &str) -> bool {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?"), [col], |r| r.get(0))
+        .unwrap()
+}
+
+/// A library as an older build left it: one title, version 0, and a
+/// migration still to run (comparison.margin missing).
+fn legacy_library(path: &std::path::Path) {
+    let db = Db::open(path).unwrap();
+    db.insert_or_update_media(&fields(1, "anime"), Some("watching")).unwrap();
+    drop(db);
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch("ALTER TABLE comparison DROP COLUMN margin; PRAGMA user_version = 0;").unwrap();
+    // Opening it the first time made a migration backup of its own; start clean.
+    let _ = std::fs::remove_dir_all(backup::folder_for(path));
+}
+
+fn kinds(list: &[backup::Backup]) -> Vec<Kind> {
+    list.iter().map(|b| b.kind).collect()
+}
+
+#[test]
+fn a_new_library_gets_the_schema_version_and_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version(&path), db::SCHEMA_VERSION);
+    assert!(db.list_backups().unwrap().is_empty());
+}
+
+#[test]
+fn an_older_library_is_backed_up_before_it_is_migrated_and_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    legacy_library(&path);
+
+    let db = Db::open(&path).unwrap();
+    let list = db.list_backups().unwrap();
+    assert_eq!(kinds(&list), vec![Kind::Migration]);
+    assert_eq!((list[0].titles, list[0].rated), (Some(1), Some(0)));
+    // The snapshot is the library as it was before migrating.
+    let snap = backup::folder_for(&path).join(&list[0].name);
+    assert_eq!(user_version(&snap), 0);
+    assert!(!has_column(&snap, "comparison", "margin"));
+    // The library itself is migrated and versioned.
+    assert_eq!(user_version(&path), db::SCHEMA_VERSION);
+    assert!(has_column(&path, "comparison", "margin"));
+    drop(db);
+
+    // Up to date now: reopening takes no further backup.
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.list_backups().unwrap().len(), 1);
+}
+
+#[test]
+fn a_migration_never_runs_if_its_backup_cannot_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    legacy_library(&path);
+    // A file where the backups folder should be: the snapshot can't be written.
+    std::fs::write(backup::folder_for(&path), b"in the way").unwrap();
+
+    let err = Db::open(&path).err().expect("open must fail").to_string();
+    assert!(err.contains("Could not back up the library"), "{err}");
+    assert_eq!(user_version(&path), 0);
+    assert!(!has_column(&path, "comparison", "margin"));
+}
+
+#[tokio::test]
+async fn every_pull_is_preceded_by_a_backup() {
+    let fake = fake_anilist(|q, v| {
+        match (q.contains("MediaListCollection"), v["type"].as_str()) {
+            (true, Some("ANIME")) => (200, collection(vec![list_node(1, "ANIME", 1_700_000_000, 8.5)]), None),
+            (true, Some("MANGA")) => (200, collection(vec![]), None),
+            _ => (500, json!({}), None),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_at(&fake, &dir.path().join("library.db"));
+    login(&st);
+
+    sync::pull(&st).await.unwrap();
+    let list = st.db.list_backups().unwrap();
+    assert_eq!(kinds(&list), vec![Kind::Pull]);
+    // Taken before the Pull imported anything.
+    assert_eq!(list[0].titles, Some(0));
+    sync::pull(&st).await.unwrap();
+    assert_eq!(kinds(&st.db.list_backups().unwrap()), vec![Kind::Pull, Kind::Pull]);
+}
+
+#[tokio::test]
+async fn a_pull_while_logged_out_takes_no_backup() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_at(&fake, &dir.path().join("library.db"));
+    assert!(sync::pull(&st).await.is_err());
+    assert!(st.db.list_backups().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn back_up_now_and_restore_round_trip_through_the_api() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let st = state_at(&fake, &path);
+    login(&st);
+    let kept = st.db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
+    st.db.upsert_rating(kept, &scores(8.0)).unwrap();
+
+    let (s, b) = call(&st, "POST", "/backups", None).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["folder"].as_str().unwrap(), backup::folder_for(&path).display().to_string());
+    let snap = b["backups"][0].clone();
+    assert_eq!((snap["kind"].as_str(), snap["titles"].as_i64(), snap["rated"].as_i64()), (Some("manual"), Some(1), Some(1)));
+
+    // Change the library after the snapshot.
+    st.db.delete_media(kept).unwrap();
+    let added = st.db.insert_or_update_media(&fields(2, "manga"), Some("reading")).unwrap();
+    st.push_queue.lock().unwrap().insert(added);
+
+    let name = snap["name"].as_str().unwrap();
+    let (s, b) = call(&st, "POST", &format!("/backups/{name}/restore"), None).await;
+    assert_eq!(s, 200, "{b}");
+    // The library is the snapshot again, on the same open connection.
+    let back = st.db.get_media_by_anilist_id(1).unwrap().expect("restored title");
+    assert_eq!(back.rating.unwrap().overall, 8.0);
+    assert!(st.db.get_media_by_anilist_id(2).unwrap().is_none());
+    assert!(st.db.is_connected());
+    // Pushes queued for the replaced library are dropped.
+    assert!(st.push_queue.lock().unwrap().is_empty());
+    // The replaced library was saved first, so the restore can be undone.
+    let listed: Vec<&str> = b["backups"].as_array().unwrap().iter().map(|x| x["kind"].as_str().unwrap()).collect();
+    assert_eq!(listed, vec!["restore", "manual"]);
+    let undo = b["backups"][0]["name"].as_str().unwrap().to_string();
+    assert_eq!(b["backups"][0]["titles"].as_i64(), Some(1));
+    let (s, _) = call(&st, "POST", &format!("/backups/{undo}/restore"), None).await;
+    assert_eq!(s, 200);
+    assert!(st.db.get_media_by_anilist_id(2).unwrap().is_some());
+    assert!(st.db.get_media_by_anilist_id(1).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn restoring_an_older_backup_migrates_it() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    legacy_library(&path);
+    let st = state_at(&fake, &path);
+    login(&st);
+    let name = st.db.list_backups().unwrap()[0].name.clone();
+
+    let (s, _) = call(&st, "POST", &format!("/backups/{name}/restore"), None).await;
+    assert_eq!(s, 200);
+    assert!(has_column(&path, "comparison", "margin"));
+    assert_eq!(user_version(&path), db::SCHEMA_VERSION);
+    assert!(st.db.get_media_by_anilist_id(1).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn restore_only_accepts_this_folders_backups() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let st = state_at(&fake, &path);
+    login(&st);
+    st.db.insert_or_update_media(&fields(1, "anime"), Some("watching")).unwrap();
+
+    for name in ["library.db", "..%2Flibrary.db", "library-20260101-000000-000-manual.db", "library-20260101-000000-000-bogus.db"] {
+        let (s, _) = call(&st, "POST", &format!("/backups/{name}/restore"), None).await;
+        assert_eq!(s, 404, "{name}");
+    }
+    // A file with a backup's name that isn't a library is refused, and
+    // nothing changes (no "before restore" snapshot either).
+    let folder = backup::folder_for(&path);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("library-20260101-000000-000-manual.db"), b"not sqlite").unwrap();
+    let (s, _) = call(&st, "POST", "/backups/library-20260101-000000-000-manual.db/restore", None).await;
+    assert_eq!(s, 500);
+    assert!(st.db.get_media_by_anilist_id(1).unwrap().is_some());
+    assert!(!st.db.list_backups().unwrap().iter().any(|b| b.kind == Kind::Restore));
+}
+
+#[test]
+fn each_kind_keeps_only_its_newest_backups() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("library.db")).unwrap();
+    db.backup(Kind::Update).unwrap();
+    let mut made = Vec::new();
+    for _ in 0..backup::KEEP_PER_KIND + 3 {
+        made.push(db.backup(Kind::Pull).unwrap());
+    }
+    let list = db.list_backups().unwrap();
+    assert_eq!(list.iter().filter(|b| b.kind == Kind::Pull).count(), backup::KEEP_PER_KIND);
+    // The Pull flood didn't push out the other kind.
+    assert_eq!(list.iter().filter(|b| b.kind == Kind::Update).count(), 1);
+    // The oldest three went; the newest is first in the list.
+    assert!(made[..3].iter().all(|p| !p.exists()));
+    assert!(made[3..].iter().all(|p| p.exists()));
+    assert_eq!(list[0].name, made.last().unwrap().file_name().unwrap().to_str().unwrap());
+}
+
+#[test]
+fn the_daily_backup_is_taken_once_a_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("library.db")).unwrap();
+    db.backup_if_due(Kind::Daily, chrono::Duration::hours(20));
+    db.backup_if_due(Kind::Daily, chrono::Duration::hours(20));
+    assert_eq!(kinds(&db.list_backups().unwrap()), vec![Kind::Daily]);
+    // Once the newest is older than the interval, another is taken.
+    db.backup_if_due(Kind::Daily, chrono::Duration::zero());
+    assert_eq!(db.list_backups().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_in_memory_library_has_no_backups() {
+    let st = offline_state().await;
+    login(&st);
+    assert_eq!(call(&st, "GET", "/backups", None).await, (200, json!({"folder": null, "keep_per_kind": backup::KEEP_PER_KIND, "backups": []})));
+    assert_eq!(call(&st, "POST", "/backups", None).await.0, 409);
+    // The automatic kinds are a quiet no-op there.
+    st.db.backup_quietly(Kind::Pull);
 }

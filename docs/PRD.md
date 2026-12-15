@@ -106,6 +106,18 @@ The app runs entirely on your machine: a Rust backend running in-process inside 
 | FR-62 | Community divergence: for every rated title, compare your overall (FR-9) against avg_score captured at import (FR-2). Show an aggregate average divergence, plus the top 5 titles you rated highest ABOVE the community and the top 5 you rated LOWEST below it — not just a single number, since the interesting cases are the outliers, not the mean. |
 | FR-63 | Score distribution: count of your overall ratings falling into each 0.5-point bucket from 1.0 to 10.0, split by media type (an anime-heavy vs. manga-heavy distribution shading differently is meaningful, per the same reasoning as FR-60). |
 
+### Insights batch (backlog ideas 19 to 23)
+
+Five more cards on the Insights page, below Score Distribution. Each one reads data the library already stores, so none needs a schema change or an AniList call. The math is in `src-tauri/src/insights.rs`.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-116 | Taste profile (idea 19), per media type: how closely each criterion moves with the rest of your scores, as Pearson's r between the criterion and the average of the *other* criteria (so a criterion's own share of the overall can't make it look predictive). The strongest one is the headline ("You're a Characters person"); every criterion is listed with its r. Only ratings with real criteria (source 'app') count, and it needs at least 5; a criterion with no spread has no r and sorts last. |
+| FR-117 | Studio affinity (idea 20), anime only: your average overall per studio (AniList's main studios, stored as `media.producers`), for studios with at least 2 rated titles, and how far each sits from your anime average. The card lists up to 6 you rate higher and 4 you rate lower; a difference under 0.05 counts as neither. Director, composer and voice actor are not stored, so they are left for later (they need a new AniList read and a column). |
+| FR-118 | Tag-level insights (idea 21), per media type: the same comparison by AniList tag (`media.tags`), for tags with at least 3 rated titles; up to 8 higher and 5 lower. A tag repeated on one title counts that title once. |
+| FR-119 | Drop analysis (idea 22), per media type, over every title in the library (rated or not): drop rate = dropped ÷ (dropped + finished, where finished is completed, rewatching or rereading); the median episode (anime) or chapter (manga) you drop at, and how far through that is when the total is known; a histogram of where drops happen (anime 0, 1, 2–3, 4–6, 7–12, 13–24, 25+; manga 0, 1–5, 6–20, 21–50, 51–100, 101+); and the 5 genres with the highest drop rate, for genres with at least one drop and at least 3 dropped-or-finished titles. Watching, paused and planning titles count for neither side. Changing a status or progress, importing or deleting refreshes Insights. |
+| FR-120 | Bias trends (idea 23), per media type. "Do you rate older shows higher?": your average per release decade, and the trend line's change per decade of release year (needs 5 titles with a year; under ±0.25 reads as "barely moves"). "Are you getting harsher?": your average per quarter in which you first rated each title, from its oldest score history snapshot (FR-96), falling back to rating.updated_at, so re-rating a title doesn't move it; and the trend line's change per year. Only real ratings (source 'app') count for the time trend, it needs at least 5 spread over at least 60 days, and under ±0.25 a year reads as "held steady". The card shows the last 8 quarters. |
+
 ## 4.5 Library (Status Tracking)
 
 Rankings (4.3) sorts by anchored score. Library is a separate view: it organizes titles by watch/read status, the way AniList's own list page does — this is the part of the app that makes it function as an AniList replacement rather than just a scoring tool.
@@ -253,6 +265,30 @@ Anchors (FR-8) calibrate a title only when it is first rated, so older scores dr
 | FR-94 | A swap-arrows button in the Anime and Manga tabs' header (next to Sort) opens a round for that tab's media type, shown once there are 2 rated titles. It lights up when 10 or more titles have been rated or re-rated since the last finished round of that type. Insights adds "This or That? Consistency" per media type: the share of answered picks (skips excluded) that agreed with the scores at the time, as a percentage and "N of M picks matched your scores", or "No rounds yet". |
 | FR-95 | Margin ("how much better"): a pick of one title can say how much better it is. **Slightly** (the default: clicking a card, or the arrow key) means the picked title should lead by at least 0.5, **Clearly** (the card's Clearly button, or Shift+arrow) by 1.0, **Way** (the Way button, or Alt+arrow) by 2.0. A pick that leads by less than its margin is a contradiction (FR-91), and the fix moves the older title to exactly that gap: up to the other's score plus the gap if it was picked, down to the other's minus the gap if not; when that leaves 1.0–10.0, or breaks an earlier pick, the other title moves instead. "About equal" and skips take no margin. The margin is stored with the answer (§5); answers from before margins read as Slightly. Agreement (FR-94) uses the same rule, so a Clearly pick only counts as agreeing when the scores are at least 1.0 apart. The review names the margin: "You picked it clearly over X (7.5)". (Decided 2026-12-09; shipped in PR #3, 2026-12-09.) |
 
+## 4.16 Score History
+
+Backlog idea 4. Every score change is recorded, so each title has a timeline ("Story 7.5 → 8.5, after rewatch") and any change can be undone. Year in Review's biggest risers, the seasonal tracker and bias trends read the same history.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-96 | Every write to a title's rating records a snapshot of the whole rating (every criterion, overall, source) in `rating_history` (§5), in the same transaction as the write: the rating stepper and Rate Series (cause `rating`), This or That's applied suggestions (`duel`), a Pull or import taking AniList's score or advanced scores (`pull`), picking AniList's side of a sync or criteria conflict (`conflict`), and undo/restore (`undo`). A write that leaves every value and the source as the latest snapshot has them records nothing, so a Pull that finds no change adds no row. |
+| FR-97 | Ratings that existed before score history get one `baseline` snapshot on the first open, dated by the rating's own updated_at, so their first real change has a "before". Deleting a title deletes its history. |
+| FR-98 | The title's Detail page shows "Score history" under the criteria breakdown, newest first: the date, what moved since the snapshot before (each criterion and the overall, old → new, green up / red down), what wrote it (Rated, This or That, From AniList, Took AniList's, Restored to <date and time>, Before history), and "After rewatch" when the rewatch count went up since the snapshot before. Five rows show; "Show all N changes" expands. |
+| FR-99 | "Undo last change" puts the rating back to the snapshot before the newest one; each older row has "Restore" to put back that snapshot. Either is a local edit: the values (source included, so a rating copied from AniList stays copied with AniList's exact overall) are written, media.updated_at moves, it pushes like any rating change (FR-24, through the guarded push), and the restore is itself recorded, so undoing twice redoes. Restoring the values the rating already has writes nothing. |
+| FR-100 | `GET /history/changes?from=&to=` reports how each title's overall moved in the window: the overall just before it, the latest inside it, the delta, and how many changes fell inside; biggest rise first, titles first rated inside the window last. Year in Review's risers are the rows with a positive delta. (Shipped in the score history PR, 2026-12.) |
+
+## 4.17 Local Backup & Restore
+
+Everything the app knows lives in one file, `library.db`, and the auto-updater can now install a build that migrates it with nobody watching. Backups make every risky moment undoable. (Backlog idea 38; shipped 2026-12-15.)
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-101 | Snapshots: a backup is a full, consistent copy of `library.db` (SQLite `VACUUM INTO`) in a `backups` folder next to it, named `library-YYYYMMDD-HHMMSS-mmm-<kind>.db` (UTC). The name alone carries the time and the reason, so there is no index file. |
+| FR-102 | Automatic backups: before every Pull (`pull`, only when logged in), before an app update installs (`update`, taken by the version being left), when an existing library is opened by a build with a newer schema (`migration`, before any migration runs; see §5), and once a day at launch (`daily`, when the newest daily is over 20 hours old). A failed `pull`, `update` or `daily` backup is logged and never blocks the Pull or update. A failed `migration` backup stops the app from opening the library, which is then left exactly as it was. |
+| FR-103 | Retention: each kind keeps its newest 10 files; older ones of that kind are deleted after each new one, so frequent Pulls can never push out a migration or manual backup. |
+| FR-104 | Settings: Account & Sync has a Backups & restore button that opens the list, newest first, each row with its reason, local time, title and rated counts, and size, plus Back up now (`manual`). The backups folder's path is shown under the list. |
+| FR-105 | Restore: a row's Restore asks for confirmation, then replaces the whole library with that backup. The backup is read and checked first (it must pass `quick_check` and have the media and rating tables); a bad file changes nothing. The current library is then backed up as `restore` ("Before restore"), so a restore can be undone from the same list. The copy goes into the open connection, an older backup is migrated up to the current schema, and queued pushes for the replaced library are dropped. Nothing is sent to AniList; the next Pull reconciles as usual. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -373,6 +409,25 @@ One row per answer in a This or That? round (FR-90). Created on open if missing 
 | margin | TEXT | FR-95: 'slightly' \| 'clearly' \| 'way' for an 'a' or 'b' result, NULL otherwise (and on answers from before margins, read as 'slightly'), CHECK. Added on open to an older table. |
 | a_score / b_score | REAL | Both titles' scores on the criterion when the round ended, NOT NULL |
 | created_at | TEXT | ISO timestamp; the cooldown (FR-88) reads it |
+
+## rating_history
+
+FR-96/FR-97. One snapshot per recorded change, oldest first by id. Created on open if missing, and every rating without history gets a baseline then, so older databases need no migration.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| id | INTEGER PK | Autoincrement; snapshot order |
+| media_id | INTEGER | References media.id, ON DELETE CASCADE (delete_media also deletes the rows), NOT NULL |
+| story / characters / animation / audio / enjoyment / overall | REAL | The whole rating at that moment, as in `rating` (animation may be NULL on legacy rows) |
+| source | TEXT | The rating's source at that moment: 'app' \| 'anilist' |
+| cause | TEXT | 'baseline' \| 'rating' \| 'duel' \| 'pull' \| 'conflict' \| 'undo' (FR-96) |
+| repeat_count | INTEGER | media.repeat_count at that moment; an increase from the snapshot before means "after rewatch" |
+| restored_from | INTEGER | For 'undo': the snapshot it went back to; NULL otherwise |
+| changed_at | TEXT | ISO timestamp (UTC); a baseline carries the rating's own updated_at. Indexed for date windows |
+
+## Schema version
+
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 1). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -559,8 +614,16 @@ Response: {
   top_criterion: { anime: { criterion, avg_score } | null, manga: { criterion, avg_score } | null },
   community_divergence: { avg_divergence, most_above: [ { media_id, title, your_score, avg_score, delta } ], most_below: [ ... ] },
   distribution: { anime: [ { bucket, count } ], manga: [ { bucket, count } ] },
-  duel_consistency: { anime: { agreed, total }, manga: { agreed, total } }
+  duel_consistency: { anime: { agreed, total }, manga: { agreed, total } },
+  taste_profile: { anime: { count, top: string | null, criteria: [ { criterion, correlation: number | null, avg_score } ] }, manga: { ... } },
+  studio_affinity: { baseline: number | null, count, rows: [ { studio, avg_overall, count, delta } ] },
+  tag_insights: { anime: { baseline, count, rows: [ { tag, avg_overall, count, delta } ] }, manga: { ... } },
+  drop_analysis: { anime: { dropped, finished, drop_rate: number | null, median_progress: number | null, median_percent: number | null,
+                            buckets: [ { label, count } ], genres: [ { genre, dropped, finished, drop_rate } ] }, manga: { ... } },
+  bias_trends: { anime: { by_decade: [ { decade, avg_overall, count } ], release_slope_per_decade: number | null, release_count,
+                          by_quarter: [ { period: "2026 Q3", avg_overall, count } ], time_slope_per_year: number | null, time_count }, manga: { ... } }
 }
+// taste_profile through bias_trends are FR-116 to FR-120. top is null under 5 real ratings; rows are sorted by delta, highest first.
 // duel_consistency is FR-94: answered This or That? picks (skips excluded) that agreed with the scores at the time.
 // FR-60 through FR-63. Computed from local rating data (community_divergence uses avg_score already captured at import, no live AniList call needed).
 ```
@@ -820,6 +883,62 @@ Response: { "applied": [ { media_id, rating: { ...as in GET /media/{id} }, pushe
 // One skipped title never fails the others. pushed = the overall changed or the title's criteria are on AniList, so a background push was queued.
 ```
 
+## GET /media/{id}/rating/history
+
+```
+Response: { "history": [ { id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count,
+    restored_from, changed_at, first: boolean, changes: [ { criterion, from, to } ], after_rewatch: boolean } ] }
+// FR-98. Newest first. changes: what moved since the snapshot before, in criteria order with "overall" last
+// (manga never lists audio); empty for the first snapshot. 404 when the title isn't in the library; [] when never rated.
+```
+
+## POST /media/{id}/rating/undo
+
+```
+Response: { "rating": { ...as in GET /media/{id} }, "changed": boolean }
+// FR-99. Back to the snapshot before the newest one; pushes when changed. 409 when there is nothing before it.
+```
+
+## POST /media/{id}/rating/restore
+
+```
+Body: { "history_id": number }
+Response: { "rating": { ... }, "changed": boolean }
+// FR-99. changed=false (nothing written) when the rating already has those values. 409 when the snapshot isn't this title's.
+```
+
+## GET /history/changes?from=&to=&media_type=anime|manga
+
+```
+Response: { "changes": [ { media_id, title, title_english, media_type, cover_url,
+    before: number|null, after: number, delta: number|null, changes: number, first_changed_at, last_changed_at } ] }
+// FR-100. Window is [from, to), compared as UTC ISO text, so bare dates work (from=2026-01-01&to=2027-01-01).
+// Baseline snapshots never count as changes. before/delta are null for a title first rated inside the window.
+// 422 without from or to; 400 on another media_type.
+
+## GET /backups
+
+```
+Response: { "folder": string | null,      // null for an in-memory library (tests): no backups
+            "keep_per_kind": 10,
+            "backups": [ { "name": string, "kind": "manual"|"daily"|"pull"|"update"|"migration"|"restore",
+                           "created_at": ISO, "bytes": number, "titles": number|null, "rated": number|null } ] }  // newest first
+// FR-104. titles/rated are null when a file can't be read.
+```
+
+## POST /backups
+
+```
+Response: same as GET /backups, after a new "manual" backup.   // 409 for an in-memory library
+```
+
+## POST /backups/{name}/restore
+
+```
+Response: same as GET /backups (now including the "restore" backup of the replaced library).
+// FR-105. 404 for any name that isn't one of the folder's backups; 500 (library unchanged) for a file that isn't a readable library.
+```
+
 ## GET /debug/rate-limit
 
 ```
@@ -885,6 +1004,8 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M11 | Pick an anime (4.13): /pick/options, /pick, and the picker modal on the Anime tab — live AniList filtering, no schema changes; FR-85's prequel check reads relations live and the library's statuses. |
 | M12 | This or That? re-ranking (4.15), shipped 2026-12-09 (PR #2; margins, FR-95, PR #3): the additive `comparison` table, /duel/round, /duel/answers, /duel/apply, the duel and review screens from the Anime/Manga tabs, and the Insights consistency card. |
 | M13 | Advanced scores and Rate Series (shipped 2026-12-09): criteria push to AniList as advanced scores and pull back (FR-25, FR-28), with the additive `criteria_conflict` / `criteria_synced` tables and /sync/criteria-conflicts; Rate Series walks the whole franchise from GET /media/{id}/series (FR-44, FR-69). |
+| M14 | Local backup and restore (4.17, FR-101 to FR-105), PR #8, 2026-12-15: automatic backups before Pull, app update and schema migration, plus daily and manual, with Restore in Account & Sync; `PRAGMA user_version` schema versioning. |
+| M15 | Insights batch (FR-116 to FR-120, backlog ideas 19 to 23): taste profile, studio affinity, tag-level insights, drop analysis and bias trends on the Insights page; new fields on GET /insights, no schema changes. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

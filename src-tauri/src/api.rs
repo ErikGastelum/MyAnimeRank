@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
-use crate::db::{self, AnchorError, Auth, Media, MediaFields, Rating, Scores};
+use crate::db::{self, AnchorError, Auth, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
 use crate::duel::{self, Answer, Margin, Outcome};
 use crate::limiter::Priority;
 use crate::sync::{self, SyncError};
@@ -201,6 +201,10 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}", get(get_media).delete(delete_media))
         .route("/media/by-anilist/{id}", get(get_media_by_anilist))
         .route("/media/{id}/rating", put(put_rating))
+        .route("/media/{id}/rating/history", get(get_rating_history))
+        .route("/media/{id}/rating/undo", post(undo_rating))
+        .route("/media/{id}/rating/restore", post(restore_rating))
+        .route("/history/changes", get(get_score_changes))
         .route("/media/{id}/anchors", get(get_anchors))
         .route("/media/{id}/status", put(put_status))
         .route("/media/{id}/progress", put(put_progress))
@@ -231,6 +235,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/series", get(media_series))
         .route("/library", get(get_library))
         .route("/insights", get(get_insights))
+        .route("/year-review", get(get_year_review))
         .route("/rankings", get(get_rankings))
         .route("/profile/stats", get(profile_stats))
         .route("/friends", get(friends_list).post(friends_add))
@@ -243,6 +248,8 @@ pub fn router(st: Shared) -> Router {
         .route("/media/by-anilist/{id}/friend-scores", get(media_friend_scores))
         .route("/pick/options", get(pick_options))
         .route("/pick", post(pick))
+        .route("/backups", get(backups_list).post(backups_create))
+        .route("/backups/{name}/restore", post(backups_restore))
         .route("/debug/rate-limit", get(debug_rate_limit))
         // FR-47: nothing below is usable without a stored token.
         .route_layer(middleware::from_fn_with_state(st.clone(), require_auth));
@@ -373,6 +380,55 @@ async fn put_rating(State(st): State<Shared>, Id(id): Id, Body(scores): Body<Sco
     // FR-24/FR-25: local changes push automatically in the background.
     sync::spawn_push(&st, id);
     ok(json!({"overall": overall, "media_type": media_type}))
+}
+
+// ----------------------------------------------------------- score history ----
+// Backlog idea 4. Every rating write records a snapshot (db::record_history);
+// these read the timeline, and put an earlier snapshot back as a local edit
+// that pushes like any other rating change.
+
+async fn get_rating_history(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    let history = st.db.rating_history(id)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+    ok(json!({"history": history}))
+}
+
+fn restored(st: &Shared, id: i64, outcome: RestoreOutcome, none: &str) -> ApiResult {
+    match outcome {
+        RestoreOutcome::NoMedia => Err(ApiError::new(404, "media not found")),
+        RestoreOutcome::NoSnapshot => Err(ApiError::new(409, none.to_string())),
+        RestoreOutcome::Unchanged(rating) => ok(json!({"rating": rating, "changed": false})),
+        RestoreOutcome::Restored(rating) => {
+            sync::spawn_push(st, id);
+            ok(json!({"rating": rating, "changed": true}))
+        }
+    }
+}
+
+/// POST /media/{id}/rating/undo: back to the snapshot before the latest.
+async fn undo_rating(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    let outcome = st.db.undo_rating(id)?;
+    restored(&st, id, outcome, "nothing to undo")
+}
+
+#[derive(Deserialize)]
+struct RestoreIn {
+    history_id: i64,
+}
+
+/// POST /media/{id}/rating/restore {history_id}: back to any snapshot.
+async fn restore_rating(State(st): State<Shared>, Id(id): Id, Body(body): Body<RestoreIn>) -> ApiResult {
+    let outcome = st.db.restore_rating(id, body.history_id)?;
+    restored(&st, id, outcome, "no such snapshot for this title")
+}
+
+/// GET /history/changes?from=&to=[&media_type=]: how overalls moved in
+/// [from, to) (db::Db::score_changes). Year in Review reads its risers here.
+async fn get_score_changes(State(st): State<Shared>, q: Params) -> ApiResult {
+    let from = required(&q, "from")?;
+    let to = required(&q, "to")?;
+    let media_type = q.get("media_type").map(String::as_str);
+    check_media_type(media_type, "media_type")?;
+    ok(json!({"changes": st.db.score_changes(from, to, media_type)?}))
 }
 
 async fn get_anchors(State(st): State<Shared>, Id(id): Id, q: Params) -> ApiResult {
@@ -589,7 +645,8 @@ async fn duel_apply(State(st): State<Shared>, Body(body): Body<DuelApplyIn>) -> 
         // when the overall stays, or a later Pull would read AniList's old
         // values as the only side unchanged and the two would never meet.
         let criteria_on_anilist = st.db.get_criteria_synced(id)?.is_some();
-        let (overall, _) = st.db.upsert_rating(id, &scores)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+        let (overall, _) =
+            st.db.upsert_rating_as(id, &scores, HistoryCause::Duel)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
         let push = overall != r.overall || criteria_on_anilist;
         if push {
             sync::spawn_push_at(&st, id, Priority::Background);
@@ -846,6 +903,17 @@ async fn delete_media(State(st): State<Shared>, Id(id): Id) -> ApiResult {
 
 async fn get_insights(State(st): State<Shared>) -> ApiResult {
     ok(st.db.get_insights()?)
+}
+
+/// Year in Review: `year` defaults to the current local year.
+async fn get_year_review(State(st): State<Shared>, q: Params) -> ApiResult {
+    let current = chrono::Datelike::year(&chrono::Local::now());
+    let year = match optional_int(&q, "year")? {
+        None => current,
+        Some(y) if (1900..=9999).contains(&y) => y as i32,
+        Some(_) => return Err(ApiError::new(422, "query parameter 'year' is out of range")),
+    };
+    ok(st.db.get_year_review(year, current)?)
 }
 
 async fn get_rankings(State(st): State<Shared>, q: Params) -> ApiResult {
@@ -1119,4 +1187,45 @@ async fn pick(State(st): State<Shared>, Body(body): Body<PickIn>) -> Result<Resp
 /// The shared AniList limiter's state, for testing. Read-only.
 async fn debug_rate_limit(State(st): State<Shared>) -> ApiResult {
     ok(st.anilist.limiter().snapshot())
+}
+
+// ------------------------------------------------------ backups (idea 38) ----
+
+impl From<crate::backup::BackupError> for ApiError {
+    fn from(e: crate::backup::BackupError) -> Self {
+        use crate::backup::BackupError;
+        match e {
+            BackupError::NotFound => ApiError::new(404, "no such backup"),
+            BackupError::NoFolder => ApiError::new(409, e.to_string()),
+            other => {
+                log::error!("backup error: {other}");
+                ApiError::new(500, other.to_string())
+            }
+        }
+    }
+}
+
+fn backups_payload(st: &Shared) -> ApiResult {
+    let folder = st.db.backups_folder().map(|p| p.display().to_string());
+    let backups = if folder.is_some() { st.db.list_backups()? } else { Vec::new() };
+    ok(json!({ "folder": folder, "keep_per_kind": crate::backup::KEEP_PER_KIND, "backups": to_json(&backups) }))
+}
+
+async fn backups_list(State(st): State<Shared>) -> ApiResult {
+    backups_payload(&st)
+}
+
+/// "Back up now". Answers with the refreshed list.
+async fn backups_create(State(st): State<Shared>) -> ApiResult {
+    st.db.backup(crate::backup::Kind::Manual)?;
+    backups_payload(&st)
+}
+
+/// Replaces the library with a snapshot (the current one is snapshotted
+/// first). Pushes still queued belong to the library being replaced, so
+/// they're dropped rather than sent from under the restored one.
+async fn backups_restore(State(st): State<Shared>, Path(name): Path<String>) -> ApiResult {
+    st.db.restore_backup(&name)?;
+    st.push_queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    backups_payload(&st)
 }
