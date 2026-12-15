@@ -12,7 +12,7 @@
 //! tables are simply created on open if they're missing.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -21,6 +21,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub type DbResult<T> = rusqlite::Result<T>;
+
+/// `PRAGMA user_version` once every migration below has run. Bump it with
+/// every new migration: an existing library opened with a lower version gets
+/// a `migration` backup before anything is changed (`Db::open`). Libraries
+/// from before versioning read 0, so the first launch of this build backs
+/// them up once.
+pub const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -496,31 +503,117 @@ fn row_to_rating(row: &Row) -> DbResult<Rating> {
 
 pub struct Db {
     conn: Mutex<Connection>,
+    /// The file this library lives in; None in memory (tests).
+    path: Option<PathBuf>,
 }
 
 impl Db {
     /// Creates the file's folder first if it's missing (say, %TEMP% was
     /// cleaned out). The error type is wider than DbResult so a folder that
     /// can't be created reports the OS's reason.
+    ///
+    /// An existing library whose schema is older than this build's is
+    /// snapshotted before any migration touches it. If that snapshot can't be
+    /// written, the library is left as it is and opening fails: migrations
+    /// run unattended after an auto-update, so they never run without one.
     pub fn open(path: &Path) -> Result<Db, Box<dyn std::error::Error>> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        Ok(Self::init(Connection::open(path)?)?)
+        let existing = std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
+        let conn = Connection::open(path)?;
+        if existing {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version < SCHEMA_VERSION {
+                log::info!("library schema {version} is older than {SCHEMA_VERSION}: backing up before migrating");
+                crate::backup::snapshot(&conn, &crate::backup::folder_for(path), crate::backup::Kind::Migration)
+                    .map_err(|e| format!("Could not back up the library before updating it, so it was left unchanged.\n\n{e}"))?;
+            } else if version > SCHEMA_VERSION {
+                log::warn!("library schema {version} is newer than this build's {SCHEMA_VERSION}");
+            }
+        }
+        Ok(Self::init(conn, Some(path.to_path_buf()))?)
     }
 
     pub fn open_in_memory() -> DbResult<Db> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(conn: Connection) -> DbResult<Db> {
+    fn init(conn: Connection, path: Option<PathBuf>) -> DbResult<Db> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        conn.execute_batch(SCHEMA)?;
-        migrate_existing_media_columns(&conn)?;
-        migrate_rating_source(&conn)?;
-        migrate_friend_table(&conn)?;
-        migrate_comparison_margin(&conn)?;
-        Ok(Db { conn: Mutex::new(conn) })
+        migrate(&conn)?;
+        Ok(Db { conn: Mutex::new(conn), path })
+    }
+
+    // ---------------------------------------------------------- backups ----
+
+    /// The folder this library's backups go in; None in memory.
+    pub fn backups_folder(&self) -> Option<PathBuf> {
+        self.path.as_deref().map(crate::backup::folder_for)
+    }
+
+    fn require_folder(&self) -> crate::backup::BackupResult<PathBuf> {
+        self.backups_folder().ok_or(crate::backup::BackupError::NoFolder)
+    }
+
+    /// Snapshots the library now. In memory there's nothing to snapshot.
+    pub fn backup(&self, kind: crate::backup::Kind) -> crate::backup::BackupResult<PathBuf> {
+        let folder = self.require_folder()?;
+        crate::backup::snapshot(&self.conn(), &folder, kind)
+    }
+
+    /// `backup`, for the automatic kinds: a failure is logged, never fatal,
+    /// so a full disk can't block a Pull or an update.
+    pub fn backup_quietly(&self, kind: crate::backup::Kind) {
+        match self.backup(kind) {
+            Ok(_) | Err(crate::backup::BackupError::NoFolder) => {}
+            Err(e) => log::warn!("{} backup failed: {e}", kind.as_str()),
+        }
+    }
+
+    /// A `daily` snapshot if the newest is older than `every` (or there is none).
+    pub fn backup_if_due(&self, kind: crate::backup::Kind, every: Duration) {
+        let Some(folder) = self.backups_folder() else { return };
+        if crate::backup::newest(&folder, kind).is_some_and(|at| Utc::now() - at < every) {
+            return;
+        }
+        self.backup_quietly(kind);
+    }
+
+    pub fn list_backups(&self) -> crate::backup::BackupResult<Vec<crate::backup::Backup>> {
+        crate::backup::list(&self.require_folder()?)
+    }
+
+    /// Replaces the whole library with the snapshot called `name`.
+    ///
+    /// The snapshot is read into memory and checked first (it must be a
+    /// readable MyAnimeRank library), then the current library is itself
+    /// snapshotted (`restore`), so this can be undone from the same list.
+    /// The copy goes through SQLite's backup API into the open connection,
+    /// so nothing else has to reopen the file, and an older snapshot is
+    /// migrated up to this build's schema straight after.
+    pub fn restore_backup(&self, name: &str) -> crate::backup::BackupResult<()> {
+        use crate::backup::{BackupError, Kind};
+        let folder = self.require_folder()?;
+        let src = crate::backup::resolve(&folder, name)?;
+        let mut staged = Connection::open_in_memory()?;
+        staged.restore(rusqlite::MAIN_DB, &src, None::<fn(rusqlite::backup::Progress)>)?;
+        let ok: String = staged.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        let tables: i64 = staged.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('media', 'rating')",
+            [],
+            |r| r.get(0),
+        )?;
+        if ok != "ok" || tables != 2 {
+            return Err(BackupError::Io(std::io::Error::other("that backup isn't a readable MyAnimeRank library")));
+        }
+
+        let mut conn = self.conn();
+        crate::backup::snapshot(&conn, &folder, Kind::Restore)?;
+        rusqlite::backup::Backup::new(&staged, &mut conn)?.run_to_completion(256, std::time::Duration::ZERO, None)?;
+        migrate(&conn)?;
+        log::info!("library restored from {}", src.display());
+        Ok(())
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -1501,6 +1594,21 @@ impl From<rusqlite::Error> for AnchorError {
     fn from(e: rusqlite::Error) -> Self {
         AnchorError::Db(e)
     }
+}
+
+/// Brings any library (new, old, or just restored from an older backup) up
+/// to `SCHEMA_VERSION`. Every step is idempotent.
+fn migrate(conn: &Connection) -> DbResult<()> {
+    conn.execute_batch(SCHEMA)?;
+    migrate_existing_media_columns(conn)?;
+    migrate_rating_source(conn)?;
+    migrate_friend_table(conn)?;
+    migrate_comparison_margin(conn)?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < SCHEMA_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+    }
+    Ok(())
 }
 
 /// CREATE TABLE IF NOT EXISTS is a no-op on an existing table, so an older

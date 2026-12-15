@@ -5699,3 +5699,241 @@ async fn duel_round_with_decimal_scores_suggests_only_real_on_grid_moves() {
     let (status, res) = call(&st, "POST", "/duel/apply", Some(apply)).await;
     assert_eq!((status, res["applied"].as_array().unwrap().len()), (200, 1), "{res}");
 }
+
+// ------------------------------------------------------------ backups (38) ----
+
+use myanimerank_lib::backup::{self, Kind};
+
+fn state_at(fake: &Fake, path: &std::path::Path) -> Shared {
+    AppState::new(Db::open(path).unwrap(), AniList::with_url(&fake.url), Config { client_id: "1".into() })
+}
+
+fn user_version(path: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+}
+
+fn has_column(path: &std::path::Path, table: &str, col: &str) -> bool {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?"), [col], |r| r.get(0))
+        .unwrap()
+}
+
+/// A library as an older build left it: one title, version 0, and a
+/// migration still to run (comparison.margin missing).
+fn legacy_library(path: &std::path::Path) {
+    let db = Db::open(path).unwrap();
+    db.insert_or_update_media(&fields(1, "anime"), Some("watching")).unwrap();
+    drop(db);
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch("ALTER TABLE comparison DROP COLUMN margin; PRAGMA user_version = 0;").unwrap();
+    // Opening it the first time made a migration backup of its own; start clean.
+    let _ = std::fs::remove_dir_all(backup::folder_for(path));
+}
+
+fn kinds(list: &[backup::Backup]) -> Vec<Kind> {
+    list.iter().map(|b| b.kind).collect()
+}
+
+#[test]
+fn a_new_library_gets_the_schema_version_and_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version(&path), db::SCHEMA_VERSION);
+    assert!(db.list_backups().unwrap().is_empty());
+}
+
+#[test]
+fn an_older_library_is_backed_up_before_it_is_migrated_and_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    legacy_library(&path);
+
+    let db = Db::open(&path).unwrap();
+    let list = db.list_backups().unwrap();
+    assert_eq!(kinds(&list), vec![Kind::Migration]);
+    assert_eq!((list[0].titles, list[0].rated), (Some(1), Some(0)));
+    // The snapshot is the library as it was before migrating.
+    let snap = backup::folder_for(&path).join(&list[0].name);
+    assert_eq!(user_version(&snap), 0);
+    assert!(!has_column(&snap, "comparison", "margin"));
+    // The library itself is migrated and versioned.
+    assert_eq!(user_version(&path), db::SCHEMA_VERSION);
+    assert!(has_column(&path, "comparison", "margin"));
+    drop(db);
+
+    // Up to date now: reopening takes no further backup.
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.list_backups().unwrap().len(), 1);
+}
+
+#[test]
+fn a_migration_never_runs_if_its_backup_cannot_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    legacy_library(&path);
+    // A file where the backups folder should be: the snapshot can't be written.
+    std::fs::write(backup::folder_for(&path), b"in the way").unwrap();
+
+    let err = Db::open(&path).err().expect("open must fail").to_string();
+    assert!(err.contains("Could not back up the library"), "{err}");
+    assert_eq!(user_version(&path), 0);
+    assert!(!has_column(&path, "comparison", "margin"));
+}
+
+#[tokio::test]
+async fn every_pull_is_preceded_by_a_backup() {
+    let fake = fake_anilist(|q, v| {
+        match (q.contains("MediaListCollection"), v["type"].as_str()) {
+            (true, Some("ANIME")) => (200, collection(vec![list_node(1, "ANIME", 1_700_000_000, 8.5)]), None),
+            (true, Some("MANGA")) => (200, collection(vec![]), None),
+            _ => (500, json!({}), None),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_at(&fake, &dir.path().join("library.db"));
+    login(&st);
+
+    sync::pull(&st).await.unwrap();
+    let list = st.db.list_backups().unwrap();
+    assert_eq!(kinds(&list), vec![Kind::Pull]);
+    // Taken before the Pull imported anything.
+    assert_eq!(list[0].titles, Some(0));
+    sync::pull(&st).await.unwrap();
+    assert_eq!(kinds(&st.db.list_backups().unwrap()), vec![Kind::Pull, Kind::Pull]);
+}
+
+#[tokio::test]
+async fn a_pull_while_logged_out_takes_no_backup() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_at(&fake, &dir.path().join("library.db"));
+    assert!(sync::pull(&st).await.is_err());
+    assert!(st.db.list_backups().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn back_up_now_and_restore_round_trip_through_the_api() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let st = state_at(&fake, &path);
+    login(&st);
+    let kept = st.db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
+    st.db.upsert_rating(kept, &scores(8.0)).unwrap();
+
+    let (s, b) = call(&st, "POST", "/backups", None).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["folder"].as_str().unwrap(), backup::folder_for(&path).display().to_string());
+    let snap = b["backups"][0].clone();
+    assert_eq!((snap["kind"].as_str(), snap["titles"].as_i64(), snap["rated"].as_i64()), (Some("manual"), Some(1), Some(1)));
+
+    // Change the library after the snapshot.
+    st.db.delete_media(kept).unwrap();
+    let added = st.db.insert_or_update_media(&fields(2, "manga"), Some("reading")).unwrap();
+    st.push_queue.lock().unwrap().insert(added);
+
+    let name = snap["name"].as_str().unwrap();
+    let (s, b) = call(&st, "POST", &format!("/backups/{name}/restore"), None).await;
+    assert_eq!(s, 200, "{b}");
+    // The library is the snapshot again, on the same open connection.
+    let back = st.db.get_media_by_anilist_id(1).unwrap().expect("restored title");
+    assert_eq!(back.rating.unwrap().overall, 8.0);
+    assert!(st.db.get_media_by_anilist_id(2).unwrap().is_none());
+    assert!(st.db.is_connected());
+    // Pushes queued for the replaced library are dropped.
+    assert!(st.push_queue.lock().unwrap().is_empty());
+    // The replaced library was saved first, so the restore can be undone.
+    let listed: Vec<&str> = b["backups"].as_array().unwrap().iter().map(|x| x["kind"].as_str().unwrap()).collect();
+    assert_eq!(listed, vec!["restore", "manual"]);
+    let undo = b["backups"][0]["name"].as_str().unwrap().to_string();
+    assert_eq!(b["backups"][0]["titles"].as_i64(), Some(1));
+    let (s, _) = call(&st, "POST", &format!("/backups/{undo}/restore"), None).await;
+    assert_eq!(s, 200);
+    assert!(st.db.get_media_by_anilist_id(2).unwrap().is_some());
+    assert!(st.db.get_media_by_anilist_id(1).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn restoring_an_older_backup_migrates_it() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    legacy_library(&path);
+    let st = state_at(&fake, &path);
+    login(&st);
+    let name = st.db.list_backups().unwrap()[0].name.clone();
+
+    let (s, _) = call(&st, "POST", &format!("/backups/{name}/restore"), None).await;
+    assert_eq!(s, 200);
+    assert!(has_column(&path, "comparison", "margin"));
+    assert_eq!(user_version(&path), db::SCHEMA_VERSION);
+    assert!(st.db.get_media_by_anilist_id(1).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn restore_only_accepts_this_folders_backups() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let st = state_at(&fake, &path);
+    login(&st);
+    st.db.insert_or_update_media(&fields(1, "anime"), Some("watching")).unwrap();
+
+    for name in ["library.db", "..%2Flibrary.db", "library-20260101-000000-000-manual.db", "library-20260101-000000-000-bogus.db"] {
+        let (s, _) = call(&st, "POST", &format!("/backups/{name}/restore"), None).await;
+        assert_eq!(s, 404, "{name}");
+    }
+    // A file with a backup's name that isn't a library is refused, and
+    // nothing changes (no "before restore" snapshot either).
+    let folder = backup::folder_for(&path);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("library-20260101-000000-000-manual.db"), b"not sqlite").unwrap();
+    let (s, _) = call(&st, "POST", "/backups/library-20260101-000000-000-manual.db/restore", None).await;
+    assert_eq!(s, 500);
+    assert!(st.db.get_media_by_anilist_id(1).unwrap().is_some());
+    assert!(!st.db.list_backups().unwrap().iter().any(|b| b.kind == Kind::Restore));
+}
+
+#[test]
+fn each_kind_keeps_only_its_newest_backups() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("library.db")).unwrap();
+    db.backup(Kind::Update).unwrap();
+    let mut made = Vec::new();
+    for _ in 0..backup::KEEP_PER_KIND + 3 {
+        made.push(db.backup(Kind::Pull).unwrap());
+    }
+    let list = db.list_backups().unwrap();
+    assert_eq!(list.iter().filter(|b| b.kind == Kind::Pull).count(), backup::KEEP_PER_KIND);
+    // The Pull flood didn't push out the other kind.
+    assert_eq!(list.iter().filter(|b| b.kind == Kind::Update).count(), 1);
+    // The oldest three went; the newest is first in the list.
+    assert!(made[..3].iter().all(|p| !p.exists()));
+    assert!(made[3..].iter().all(|p| p.exists()));
+    assert_eq!(list[0].name, made.last().unwrap().file_name().unwrap().to_str().unwrap());
+}
+
+#[test]
+fn the_daily_backup_is_taken_once_a_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("library.db")).unwrap();
+    db.backup_if_due(Kind::Daily, chrono::Duration::hours(20));
+    db.backup_if_due(Kind::Daily, chrono::Duration::hours(20));
+    assert_eq!(kinds(&db.list_backups().unwrap()), vec![Kind::Daily]);
+    // Once the newest is older than the interval, another is taken.
+    db.backup_if_due(Kind::Daily, chrono::Duration::zero());
+    assert_eq!(db.list_backups().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_in_memory_library_has_no_backups() {
+    let st = offline_state().await;
+    login(&st);
+    assert_eq!(call(&st, "GET", "/backups", None).await, (200, json!({"folder": null, "keep_per_kind": backup::KEEP_PER_KIND, "backups": []})));
+    assert_eq!(call(&st, "POST", "/backups", None).await.0, 409);
+    // The automatic kinds are a quiet no-op there.
+    st.db.backup_quietly(Kind::Pull);
+}

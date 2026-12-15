@@ -243,6 +243,8 @@ pub fn router(st: Shared) -> Router {
         .route("/media/by-anilist/{id}/friend-scores", get(media_friend_scores))
         .route("/pick/options", get(pick_options))
         .route("/pick", post(pick))
+        .route("/backups", get(backups_list).post(backups_create))
+        .route("/backups/{name}/restore", post(backups_restore))
         .route("/debug/rate-limit", get(debug_rate_limit))
         // FR-47: nothing below is usable without a stored token.
         .route_layer(middleware::from_fn_with_state(st.clone(), require_auth));
@@ -1119,4 +1121,45 @@ async fn pick(State(st): State<Shared>, Body(body): Body<PickIn>) -> Result<Resp
 /// The shared AniList limiter's state, for testing. Read-only.
 async fn debug_rate_limit(State(st): State<Shared>) -> ApiResult {
     ok(st.anilist.limiter().snapshot())
+}
+
+// ------------------------------------------------------ backups (idea 38) ----
+
+impl From<crate::backup::BackupError> for ApiError {
+    fn from(e: crate::backup::BackupError) -> Self {
+        use crate::backup::BackupError;
+        match e {
+            BackupError::NotFound => ApiError::new(404, "no such backup"),
+            BackupError::NoFolder => ApiError::new(409, e.to_string()),
+            other => {
+                log::error!("backup error: {other}");
+                ApiError::new(500, other.to_string())
+            }
+        }
+    }
+}
+
+fn backups_payload(st: &Shared) -> ApiResult {
+    let folder = st.db.backups_folder().map(|p| p.display().to_string());
+    let backups = if folder.is_some() { st.db.list_backups()? } else { Vec::new() };
+    ok(json!({ "folder": folder, "keep_per_kind": crate::backup::KEEP_PER_KIND, "backups": to_json(&backups) }))
+}
+
+async fn backups_list(State(st): State<Shared>) -> ApiResult {
+    backups_payload(&st)
+}
+
+/// "Back up now". Answers with the refreshed list.
+async fn backups_create(State(st): State<Shared>) -> ApiResult {
+    st.db.backup(crate::backup::Kind::Manual)?;
+    backups_payload(&st)
+}
+
+/// Replaces the library with a snapshot (the current one is snapshotted
+/// first). Pushes still queued belong to the library being replaced, so
+/// they're dropped rather than sent from under the restored one.
+async fn backups_restore(State(st): State<Shared>, Path(name): Path<String>) -> ApiResult {
+    st.db.restore_backup(&name)?;
+    st.push_queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    backups_payload(&st)
 }

@@ -253,6 +253,18 @@ Anchors (FR-8) calibrate a title only when it is first rated, so older scores dr
 | FR-94 | A swap-arrows button in the Anime and Manga tabs' header (next to Sort) opens a round for that tab's media type, shown once there are 2 rated titles. It lights up when 10 or more titles have been rated or re-rated since the last finished round of that type. Insights adds "This or That? Consistency" per media type: the share of answered picks (skips excluded) that agreed with the scores at the time, as a percentage and "N of M picks matched your scores", or "No rounds yet". |
 | FR-95 | Margin ("how much better"): a pick of one title can say how much better it is. **Slightly** (the default: clicking a card, or the arrow key) means the picked title should lead by at least 0.5, **Clearly** (the card's Clearly button, or Shift+arrow) by 1.0, **Way** (the Way button, or Alt+arrow) by 2.0. A pick that leads by less than its margin is a contradiction (FR-91), and the fix moves the older title to exactly that gap: up to the other's score plus the gap if it was picked, down to the other's minus the gap if not; when that leaves 1.0–10.0, or breaks an earlier pick, the other title moves instead. "About equal" and skips take no margin. The margin is stored with the answer (§5); answers from before margins read as Slightly. Agreement (FR-94) uses the same rule, so a Clearly pick only counts as agreeing when the scores are at least 1.0 apart. The review names the margin: "You picked it clearly over X (7.5)". (Decided 2026-12-09; shipped in PR #3, 2026-12-09.) |
 
+## 4.16 Local Backup & Restore
+
+Everything the app knows lives in one file, `library.db`, and the auto-updater can now install a build that migrates it with nobody watching. Backups make every risky moment undoable. (Backlog idea 38; shipped 2026-12-15.)
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-96 | Snapshots: a backup is a full, consistent copy of `library.db` (SQLite `VACUUM INTO`) in a `backups` folder next to it, named `library-YYYYMMDD-HHMMSS-mmm-<kind>.db` (UTC). The name alone carries the time and the reason, so there is no index file. |
+| FR-97 | Automatic backups: before every Pull (`pull`, only when logged in), before an app update installs (`update`, taken by the version being left), when an existing library is opened by a build with a newer schema (`migration`, before any migration runs; see §5), and once a day at launch (`daily`, when the newest daily is over 20 hours old). A failed `pull`, `update` or `daily` backup is logged and never blocks the Pull or update. A failed `migration` backup stops the app from opening the library, which is then left exactly as it was. |
+| FR-98 | Retention: each kind keeps its newest 10 files; older ones of that kind are deleted after each new one, so frequent Pulls can never push out a migration or manual backup. |
+| FR-99 | Settings: Account & Sync has a Backups & restore button that opens the list, newest first, each row with its reason, local time, title and rated counts, and size, plus Back up now (`manual`). The backups folder's path is shown under the list. |
+| FR-100 | Restore: a row's Restore asks for confirmation, then replaces the whole library with that backup. The backup is read and checked first (it must pass `quick_check` and have the media and rating tables); a bad file changes nothing. The current library is then backed up as `restore` ("Before restore"), so a restore can be undone from the same list. The copy goes into the open connection, an older backup is migrated up to the current schema, and queued pushes for the replaced library are dropped. Nothing is sent to AniList; the next Pull reconciles as usual. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -373,6 +385,10 @@ One row per answer in a This or That? round (FR-90). Created on open if missing 
 | margin | TEXT | FR-95: 'slightly' \| 'clearly' \| 'way' for an 'a' or 'b' result, NULL otherwise (and on answers from before margins, read as 'slightly'), CHECK. Added on open to an older table. |
 | a_score / b_score | REAL | Both titles' scores on the criterion when the round ended, NOT NULL |
 | created_at | TEXT | ISO timestamp; the cooldown (FR-88) reads it |
+
+## Schema version
+
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 1). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-97) before any migration runs; libraries from before versioning read 0, so they are backed up once on first launch of 2.0.1+. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -820,6 +836,29 @@ Response: { "applied": [ { media_id, rating: { ...as in GET /media/{id} }, pushe
 // One skipped title never fails the others. pushed = the overall changed or the title's criteria are on AniList, so a background push was queued.
 ```
 
+## GET /backups
+
+```
+Response: { "folder": string | null,      // null for an in-memory library (tests): no backups
+            "keep_per_kind": 10,
+            "backups": [ { "name": string, "kind": "manual"|"daily"|"pull"|"update"|"migration"|"restore",
+                           "created_at": ISO, "bytes": number, "titles": number|null, "rated": number|null } ] }  // newest first
+// FR-99. titles/rated are null when a file can't be read.
+```
+
+## POST /backups
+
+```
+Response: same as GET /backups, after a new "manual" backup.   // 409 for an in-memory library
+```
+
+## POST /backups/{name}/restore
+
+```
+Response: same as GET /backups (now including the "restore" backup of the replaced library).
+// FR-100. 404 for any name that isn't one of the folder's backups; 500 (library unchanged) for a file that isn't a readable library.
+```
+
 ## GET /debug/rate-limit
 
 ```
@@ -885,6 +924,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M11 | Pick an anime (4.13): /pick/options, /pick, and the picker modal on the Anime tab — live AniList filtering, no schema changes; FR-85's prequel check reads relations live and the library's statuses. |
 | M12 | This or That? re-ranking (4.15), shipped 2026-12-09 (PR #2; margins, FR-95, PR #3): the additive `comparison` table, /duel/round, /duel/answers, /duel/apply, the duel and review screens from the Anime/Manga tabs, and the Insights consistency card. |
 | M13 | Advanced scores and Rate Series (shipped 2026-12-09): criteria push to AniList as advanced scores and pull back (FR-25, FR-28), with the additive `criteria_conflict` / `criteria_synced` tables and /sync/criteria-conflicts; Rate Series walks the whole franchise from GET /media/{id}/series (FR-44, FR-69). |
+| M14 | Local backup and restore (4.16, FR-96 to FR-100), shipped 2026-12-15: automatic backups before Pull, app update and schema migration, plus daily and manual, with Restore in Account & Sync; `PRAGMA user_version` schema versioning. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
