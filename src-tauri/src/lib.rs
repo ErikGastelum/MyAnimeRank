@@ -11,6 +11,7 @@ pub mod cache;
 pub mod config;
 pub mod db;
 pub mod duel;
+pub mod insights;
 pub mod limiter;
 pub mod oauth;
 pub mod scoring;

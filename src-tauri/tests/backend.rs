@@ -5699,3 +5699,198 @@ async fn duel_round_with_decimal_scores_suggests_only_real_on_grid_moves() {
     let (status, res) = call(&st, "POST", "/duel/apply", Some(apply)).await;
     assert_eq!((status, res["applied"].as_array().unwrap().len()), (200, 1), "{res}");
 }
+
+// ------------------------------------------------- insights batch (19-23) ----
+
+/// One anime per row of (story, characters, animation, audio, enjoyment).
+fn rate_anime(st: &Shared, first_id: i64, rows: &[[f64; 5]]) -> Vec<i64> {
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let id = st.db.insert_or_update_media(&fields(first_id + i as i64, "anime"), Some("completed")).unwrap();
+            st.db.upsert_rating(id, &Scores { story: r[0], characters: r[1], animation: r[2], audio: r[3], enjoyment: r[4] }).unwrap();
+            id
+        })
+        .collect()
+}
+
+#[test]
+fn pearson_and_slope_handle_flat_and_short_inputs() {
+    use myanimerank_lib::insights::{pearson, slope};
+    assert_eq!(pearson(&[1.0, 2.0, 3.0], &[2.0, 4.0, 6.0]).map(|r| (r * 1e9).round()), Some(1e9));
+    assert_eq!(pearson(&[1.0, 2.0, 3.0], &[6.0, 4.0, 2.0]).map(|r| (r * 1e9).round()), Some(-1e9));
+    assert_eq!(pearson(&[5.0, 5.0, 5.0], &[1.0, 2.0, 3.0]), None);
+    assert_eq!(pearson(&[1.0], &[1.0]), None);
+    assert_eq!(slope(&[2000.0, 2010.0, 2020.0], &[9.0, 8.0, 7.0]).map(|s| (s * 1e9).round() / 1e9), Some(-0.1));
+    assert_eq!(slope(&[2020.0, 2020.0], &[1.0, 9.0]), None);
+}
+
+#[tokio::test]
+async fn taste_profile_names_the_criterion_that_tracks_the_rest_and_needs_five_real_ratings() {
+    let st = offline_state().await;
+    login(&st);
+    // Characters rises with every other real signal; story is flat, and
+    // animation and audio zig-zag at random.
+    let rows = [
+        [6.0, 4.0, 5.0, 7.0, 4.5],
+        [6.0, 5.0, 8.0, 6.0, 5.0],
+        [6.0, 6.0, 5.0, 7.0, 6.5],
+        [6.0, 7.0, 8.0, 6.0, 7.0],
+        [6.0, 8.0, 5.0, 7.0, 8.5],
+    ];
+    rate_anime(&st, 1, &rows[..4]);
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    assert_eq!(i["taste_profile"]["anime"]["top"], Value::Null, "four titles are too few");
+    assert_eq!(i["taste_profile"]["anime"]["count"], 4);
+
+    rate_anime(&st, 5, &rows[4..]);
+    // A score copied from AniList (every criterion equal) doesn't count.
+    let copied = st.db.insert_or_update_media(&fields(99, "anime"), None).unwrap();
+    st.db.apply_remote_entry(copied, "completed", 12, 0, Some(9.0), None, &db::now_iso()).unwrap();
+
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    let tp = &i["taste_profile"]["anime"];
+    assert_eq!(tp["count"], 5, "{tp}");
+    let crits = tp["criteria"].as_array().unwrap();
+    assert_eq!(crits.len(), 5);
+    let names: Vec<&str> = crits.iter().map(|c| c["criterion"].as_str().unwrap()).collect();
+    assert_eq!(tp["top"], names[0]);
+    assert!(["characters", "enjoyment"].contains(&names[0]), "{tp}");
+    // Flat story predicts nothing and sorts last.
+    assert_eq!(names[4], "story");
+    assert_eq!(crits[4]["correlation"], Value::Null);
+    assert_eq!(i["taste_profile"]["manga"]["top"], Value::Null);
+}
+
+#[tokio::test]
+async fn studio_and_tag_averages_skip_thin_groups_and_compare_with_your_average() {
+    let st = offline_state().await;
+    login(&st);
+    let titles = [
+        (1, 9.0, vec!["Bones"], vec!["Found Family", "Time Travel"]),
+        (2, 8.0, vec!["Bones"], vec!["Found Family"]),
+        (3, 5.0, vec!["Madhouse"], vec!["Found Family", "Time Travel"]),
+        (4, 6.0, vec!["Madhouse", "Bones"], vec!["Time Travel"]),
+        (5, 7.0, vec!["Trigger"], vec!["Time Travel", "Time Travel"]),
+    ];
+    for (al, score, studios, tags) in &titles {
+        let mut f = fields(*al, "anime");
+        f.producers = studios.iter().map(|s| s.to_string()).collect();
+        f.tags = tags.iter().map(|s| s.to_string()).collect();
+        let id = st.db.insert_or_update_media(&f, Some("completed")).unwrap();
+        st.db.upsert_rating(id, &scores(*score)).unwrap();
+    }
+    // Unrated titles never count.
+    let mut unrated = fields(6, "anime");
+    unrated.producers = vec!["Trigger".into()];
+    st.db.insert_or_update_media(&unrated, None).unwrap();
+
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    let sa = &i["studio_affinity"];
+    assert_eq!(sa["baseline"], 7.0);
+    assert_eq!(sa["count"], 5);
+    let studios: Vec<(&str, f64, i64)> = sa["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["studio"].as_str().unwrap(), r["avg_overall"].as_f64().unwrap(), r["count"].as_i64().unwrap()))
+        .collect();
+    // Trigger has one rated title, under the minimum of two.
+    assert_eq!(studios, vec![("Bones", 23.0 / 3.0, 3), ("Madhouse", 5.5, 2)]);
+    assert!((sa["rows"][0]["delta"].as_f64().unwrap() - (23.0 / 3.0 - 7.0)).abs() < 1e-9);
+
+    let tags = i["tag_insights"]["anime"]["rows"].as_array().unwrap();
+    let got: Vec<(&str, i64)> = tags.iter().map(|r| (r["tag"].as_str().unwrap(), r["count"].as_i64().unwrap())).collect();
+    // A tag repeated on one title counts that title once.
+    assert_eq!(got, vec![("Found Family", 3), ("Time Travel", 4)]);
+    assert_eq!(tags[1]["avg_overall"], 6.75);
+    assert_eq!(i["tag_insights"]["manga"]["rows"], json!([]));
+    assert_eq!(i["tag_insights"]["manga"]["baseline"], Value::Null);
+}
+
+#[tokio::test]
+async fn drop_analysis_buckets_where_you_drop_and_ranks_genres_by_drop_rate() {
+    let st = offline_state().await;
+    login(&st);
+    let add = |al: i64, status: &str, progress: i64, genres: &[&str], episodes: Option<i64>| {
+        let mut f = fields(al, "anime");
+        f.genres = genres.iter().map(|g| g.to_string()).collect();
+        f.episodes = episodes;
+        let id = st.db.insert_or_update_media(&f, Some(status)).unwrap();
+        if progress > 0 {
+            st.db.update_progress(id, progress).unwrap();
+        }
+    };
+    add(1, "dropped", 2, &["Action"], Some(12));
+    add(2, "dropped", 3, &["Action", "Romance"], Some(24));
+    add(3, "dropped", 0, &["Romance"], None);
+    add(4, "dropped", 30, &["Action"], None);
+    add(5, "completed", 12, &["Action"], Some(12));
+    add(6, "completed", 12, &["Romance", "Comedy"], Some(12));
+    add(7, "rewatching", 1, &["Comedy"], Some(12));
+    add(8, "watching", 5, &["Action"], Some(12));
+    add(9, "planning", 0, &["Action"], Some(12));
+
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    let d = &i["drop_analysis"]["anime"];
+    assert_eq!((d["dropped"].as_i64(), d["finished"].as_i64()), (Some(4), Some(3)), "{d}");
+    assert!((d["drop_rate"].as_f64().unwrap() - 4.0 / 7.0).abs() < 1e-9);
+    assert_eq!(d["median_progress"], 2.5);
+    // 2 of 12 and 3 of 24; titles with no known total are left out.
+    assert!((d["median_percent"].as_f64().unwrap() - (2.0 / 12.0 + 3.0 / 24.0) / 2.0).abs() < 1e-9);
+    let buckets: Vec<(&str, i64)> =
+        d["buckets"].as_array().unwrap().iter().map(|b| (b["label"].as_str().unwrap(), b["count"].as_i64().unwrap())).collect();
+    assert_eq!(buckets, vec![("0", 1), ("1", 0), ("2-3", 2), ("4-6", 0), ("7-12", 0), ("13-24", 0), ("25+", 1)]);
+    let genres: Vec<(&str, i64, i64)> = d["genres"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["genre"].as_str().unwrap(), g["dropped"].as_i64().unwrap(), g["finished"].as_i64().unwrap()))
+        .collect();
+    // Action 3 of 4, Romance 2 of 3; Comedy was never dropped. Watching and
+    // planning titles count for neither side.
+    assert_eq!(genres, vec![("Action", 3, 1), ("Romance", 2, 1)]);
+
+    let m = &i["drop_analysis"]["manga"];
+    assert_eq!((m["dropped"].as_i64(), m["drop_rate"].clone()), (Some(0), Value::Null));
+    assert_eq!(m["buckets"][1]["label"], "1-5");
+}
+
+#[tokio::test]
+async fn bias_trends_read_release_decades_and_when_you_first_rated() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let st = AppState::new(Db::open(&path).unwrap(), AniList::with_url(&fake.url), Config { client_id: "1".into() });
+    login(&st);
+    // Older titles rated higher, and each later rating harsher.
+    let rows = [(1995, 9.0, "2025-01-10"), (2003, 8.5, "2025-04-10"), (2008, 8.0, "2025-07-10"), (2015, 7.0, "2025-10-10"), (2022, 6.0, "2026-01-10")];
+    let side = rusqlite::Connection::open(&path).unwrap();
+    for (n, (year, score, date)) in rows.iter().enumerate() {
+        let mut f = fields(n as i64 + 1, "anime");
+        f.year = Some(*year);
+        let id = st.db.insert_or_update_media(&f, Some("completed")).unwrap();
+        st.db.upsert_rating(id, &scores(*score)).unwrap();
+        side.execute("UPDATE rating SET updated_at = ? WHERE media_id = ?", rusqlite::params![format!("{date}T12:00:00.000000+00:00"), id])
+            .unwrap();
+    }
+
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    let b = &i["bias_trends"]["anime"];
+    let decades: Vec<(i64, i64)> =
+        b["by_decade"].as_array().unwrap().iter().map(|d| (d["decade"].as_i64().unwrap(), d["count"].as_i64().unwrap())).collect();
+    assert_eq!(decades, vec![(1990, 1), (2000, 2), (2010, 1), (2020, 1)]);
+    assert_eq!(b["by_decade"][1]["avg_overall"], 8.25);
+    assert!(b["release_slope_per_decade"].as_f64().unwrap() < -1.0, "{b}");
+    let quarters: Vec<&str> = b["by_quarter"].as_array().unwrap().iter().map(|q| q["period"].as_str().unwrap()).collect();
+    assert_eq!(quarters, vec!["2025 Q1", "2025 Q2", "2025 Q3", "2025 Q4", "2026 Q1"]);
+    assert!(b["time_slope_per_year"].as_f64().unwrap() < -2.0, "{b}");
+    assert_eq!(b["time_count"], 5);
+
+    // All rated the same evening: no time trend, though release still has one.
+    side.execute("UPDATE rating SET updated_at = '2025-01-10T12:00:00.000000+00:00'", []).unwrap();
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    assert_eq!(i["bias_trends"]["anime"]["time_slope_per_year"], Value::Null);
+    assert!(i["bias_trends"]["anime"]["release_slope_per_decade"].is_number());
+    assert_eq!(i["bias_trends"]["manga"]["by_decade"], json!([]));
+}

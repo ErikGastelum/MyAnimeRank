@@ -1469,9 +1469,12 @@ impl Db {
     }
 
     /// FR-60 through FR-63, computed from local rated titles only, plus
-    /// FR-94's duel consistency.
+    /// FR-94's duel consistency and the Insights batch (ideas 19-23; drop
+    /// analysis also reads unrated titles).
     pub fn get_insights(&self) -> DbResult<Value> {
         let rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
+        let all = self.select_media("SELECT * FROM media", &[])?;
+        let first_rated = self.first_rated_dates()?;
         Ok(json!({
             "by_genre": insights_by_genre(&rated),
             "top_criterion": {
@@ -1487,7 +1490,40 @@ impl Db {
                 "anime": self.duel_consistency("anime")?,
                 "manga": self.duel_consistency("manga")?,
             },
+            // The Insights batch (backlog ideas 19-23), in crate::insights.
+            "taste_profile": {
+                "anime": crate::insights::taste_profile(&rated, "anime"),
+                "manga": crate::insights::taste_profile(&rated, "manga"),
+            },
+            "studio_affinity": crate::insights::studio_affinity(&rated),
+            "tag_insights": {
+                "anime": crate::insights::tag_insights(&rated, "anime"),
+                "manga": crate::insights::tag_insights(&rated, "manga"),
+            },
+            "drop_analysis": {
+                "anime": crate::insights::drop_analysis(&all, "anime"),
+                "manga": crate::insights::drop_analysis(&all, "manga"),
+            },
+            "bias_trends": {
+                "anime": crate::insights::bias_trends(&rated, "anime", &first_rated),
+                "manga": crate::insights::bias_trends(&rated, "manga", &first_rated),
+            },
         }))
+    }
+
+    /// Idea 23: when each title was first rated, from the score history
+    /// (backlog idea 4) when this database has one. Empty without it, and
+    /// bias_trends then dates each rating by its own updated_at.
+    fn first_rated_dates(&self) -> DbResult<HashMap<i64, String>> {
+        let conn = self.conn();
+        let has_history: bool =
+            conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'rating_history'", [], |r| r.get(0))?;
+        if !has_history {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = conn.prepare("SELECT media_id, MIN(changed_at) FROM rating_history GROUP BY media_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect()
     }
 }
 
