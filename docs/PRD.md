@@ -924,7 +924,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M11 | Pick an anime (4.13): /pick/options, /pick, and the picker modal on the Anime tab — live AniList filtering, no schema changes; FR-85's prequel check reads relations live and the library's statuses. |
 | M12 | This or That? re-ranking (4.15), shipped 2026-12-09 (PR #2; margins, FR-95, PR #3): the additive `comparison` table, /duel/round, /duel/answers, /duel/apply, the duel and review screens from the Anime/Manga tabs, and the Insights consistency card. |
 | M13 | Advanced scores and Rate Series (shipped 2026-12-09): criteria push to AniList as advanced scores and pull back (FR-25, FR-28), with the additive `criteria_conflict` / `criteria_synced` tables and /sync/criteria-conflicts; Rate Series walks the whole franchise from GET /media/{id}/series (FR-44, FR-69). |
-| M14 | Local backup and restore (4.16, FR-101 to FR-105), shipped 2026-12-15: automatic backups before Pull, app update and schema migration, plus daily and manual, with Restore in Account & Sync; `PRAGMA user_version` schema versioning. |
+| M14 | Local backup and restore (4.16, FR-101 to FR-105), PR #8, 2026-12-15: automatic backups before Pull, app update and schema migration, plus daily and manual, with Restore in Account & Sync; `PRAGMA user_version` schema versioning. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
