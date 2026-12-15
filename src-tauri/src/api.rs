@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
-use crate::db::{self, AnchorError, Auth, Media, MediaFields, Rating, Scores};
+use crate::db::{self, AnchorError, Auth, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
 use crate::duel::{self, Answer, Margin, Outcome};
 use crate::limiter::Priority;
 use crate::sync::{self, SyncError};
@@ -201,6 +201,10 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}", get(get_media).delete(delete_media))
         .route("/media/by-anilist/{id}", get(get_media_by_anilist))
         .route("/media/{id}/rating", put(put_rating))
+        .route("/media/{id}/rating/history", get(get_rating_history))
+        .route("/media/{id}/rating/undo", post(undo_rating))
+        .route("/media/{id}/rating/restore", post(restore_rating))
+        .route("/history/changes", get(get_score_changes))
         .route("/media/{id}/anchors", get(get_anchors))
         .route("/media/{id}/status", put(put_status))
         .route("/media/{id}/progress", put(put_progress))
@@ -373,6 +377,55 @@ async fn put_rating(State(st): State<Shared>, Id(id): Id, Body(scores): Body<Sco
     // FR-24/FR-25: local changes push automatically in the background.
     sync::spawn_push(&st, id);
     ok(json!({"overall": overall, "media_type": media_type}))
+}
+
+// ----------------------------------------------------------- score history ----
+// Backlog idea 4. Every rating write records a snapshot (db::record_history);
+// these read the timeline, and put an earlier snapshot back as a local edit
+// that pushes like any other rating change.
+
+async fn get_rating_history(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    let history = st.db.rating_history(id)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+    ok(json!({"history": history}))
+}
+
+fn restored(st: &Shared, id: i64, outcome: RestoreOutcome, none: &str) -> ApiResult {
+    match outcome {
+        RestoreOutcome::NoMedia => Err(ApiError::new(404, "media not found")),
+        RestoreOutcome::NoSnapshot => Err(ApiError::new(409, none.to_string())),
+        RestoreOutcome::Unchanged(rating) => ok(json!({"rating": rating, "changed": false})),
+        RestoreOutcome::Restored(rating) => {
+            sync::spawn_push(st, id);
+            ok(json!({"rating": rating, "changed": true}))
+        }
+    }
+}
+
+/// POST /media/{id}/rating/undo: back to the snapshot before the latest.
+async fn undo_rating(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    let outcome = st.db.undo_rating(id)?;
+    restored(&st, id, outcome, "nothing to undo")
+}
+
+#[derive(Deserialize)]
+struct RestoreIn {
+    history_id: i64,
+}
+
+/// POST /media/{id}/rating/restore {history_id}: back to any snapshot.
+async fn restore_rating(State(st): State<Shared>, Id(id): Id, Body(body): Body<RestoreIn>) -> ApiResult {
+    let outcome = st.db.restore_rating(id, body.history_id)?;
+    restored(&st, id, outcome, "no such snapshot for this title")
+}
+
+/// GET /history/changes?from=&to=[&media_type=]: how overalls moved in
+/// [from, to) (db::Db::score_changes). Year in Review reads its risers here.
+async fn get_score_changes(State(st): State<Shared>, q: Params) -> ApiResult {
+    let from = required(&q, "from")?;
+    let to = required(&q, "to")?;
+    let media_type = q.get("media_type").map(String::as_str);
+    check_media_type(media_type, "media_type")?;
+    ok(json!({"changes": st.db.score_changes(from, to, media_type)?}))
 }
 
 async fn get_anchors(State(st): State<Shared>, Id(id): Id, q: Params) -> ApiResult {
@@ -589,7 +642,8 @@ async fn duel_apply(State(st): State<Shared>, Body(body): Body<DuelApplyIn>) -> 
         // when the overall stays, or a later Pull would read AniList's old
         // values as the only side unchanged and the two would never meet.
         let criteria_on_anilist = st.db.get_criteria_synced(id)?.is_some();
-        let (overall, _) = st.db.upsert_rating(id, &scores)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+        let (overall, _) =
+            st.db.upsert_rating_as(id, &scores, HistoryCause::Duel)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
         let push = overall != r.overall || criteria_on_anilist;
         if push {
             sync::spawn_push_at(&st, id, Priority::Background);
