@@ -253,6 +253,18 @@ Anchors (FR-8) calibrate a title only when it is first rated, so older scores dr
 | FR-94 | A swap-arrows button in the Anime and Manga tabs' header (next to Sort) opens a round for that tab's media type, shown once there are 2 rated titles. It lights up when 10 or more titles have been rated or re-rated since the last finished round of that type. Insights adds "This or That? Consistency" per media type: the share of answered picks (skips excluded) that agreed with the scores at the time, as a percentage and "N of M picks matched your scores", or "No rounds yet". |
 | FR-95 | Margin ("how much better"): a pick of one title can say how much better it is. **Slightly** (the default: clicking a card, or the arrow key) means the picked title should lead by at least 0.5, **Clearly** (the card's Clearly button, or Shift+arrow) by 1.0, **Way** (the Way button, or Alt+arrow) by 2.0. A pick that leads by less than its margin is a contradiction (FR-91), and the fix moves the older title to exactly that gap: up to the other's score plus the gap if it was picked, down to the other's minus the gap if not; when that leaves 1.0–10.0, or breaks an earlier pick, the other title moves instead. "About equal" and skips take no margin. The margin is stored with the answer (§5); answers from before margins read as Slightly. Agreement (FR-94) uses the same rule, so a Clearly pick only counts as agreeing when the scores are at least 1.0 apart. The review names the margin: "You picked it clearly over X (7.5)". (Decided 2026-12-09; shipped in PR #3, 2026-12-09.) |
 
+## 4.16 Score History
+
+Backlog idea 4. Every score change is recorded, so each title has a timeline ("Story 7.5 → 8.5, after rewatch") and any change can be undone. Year in Review's biggest risers, the seasonal tracker and bias trends read the same history.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-96 | Every write to a title's rating records a snapshot of the whole rating (every criterion, overall, source) in `rating_history` (§5), in the same transaction as the write: the rating stepper and Rate Series (cause `rating`), This or That's applied suggestions (`duel`), a Pull or import taking AniList's score or advanced scores (`pull`), picking AniList's side of a sync or criteria conflict (`conflict`), and undo/restore (`undo`). A write that leaves every value and the source as the latest snapshot has them records nothing, so a Pull that finds no change adds no row. |
+| FR-97 | Ratings that existed before score history get one `baseline` snapshot on the first open, dated by the rating's own updated_at, so their first real change has a "before". Deleting a title deletes its history. |
+| FR-98 | The title's Detail page shows "Score history" under the criteria breakdown, newest first: the date, what moved since the snapshot before (each criterion and the overall, old → new, green up / red down), what wrote it (Rated, This or That, From AniList, Took AniList's, Restored to <date and time>, Before history), and "After rewatch" when the rewatch count went up since the snapshot before. Five rows show; "Show all N changes" expands. |
+| FR-99 | "Undo last change" puts the rating back to the snapshot before the newest one; each older row has "Restore" to put back that snapshot. Either is a local edit: the values (source included, so a rating copied from AniList stays copied with AniList's exact overall) are written, media.updated_at moves, it pushes like any rating change (FR-24, through the guarded push), and the restore is itself recorded, so undoing twice redoes. Restoring the values the rating already has writes nothing. |
+| FR-100 | `GET /history/changes?from=&to=` reports how each title's overall moved in the window: the overall just before it, the latest inside it, the delta, and how many changes fell inside; biggest rise first, titles first rated inside the window last. Year in Review's risers are the rows with a positive delta. (Shipped in the score history PR, 2026-12.) |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -373,6 +385,21 @@ One row per answer in a This or That? round (FR-90). Created on open if missing 
 | margin | TEXT | FR-95: 'slightly' \| 'clearly' \| 'way' for an 'a' or 'b' result, NULL otherwise (and on answers from before margins, read as 'slightly'), CHECK. Added on open to an older table. |
 | a_score / b_score | REAL | Both titles' scores on the criterion when the round ended, NOT NULL |
 | created_at | TEXT | ISO timestamp; the cooldown (FR-88) reads it |
+
+## rating_history
+
+FR-96/FR-97. One snapshot per recorded change, oldest first by id. Created on open if missing, and every rating without history gets a baseline then, so older databases need no migration.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| id | INTEGER PK | Autoincrement; snapshot order |
+| media_id | INTEGER | References media.id, ON DELETE CASCADE (delete_media also deletes the rows), NOT NULL |
+| story / characters / animation / audio / enjoyment / overall | REAL | The whole rating at that moment, as in `rating` (animation may be NULL on legacy rows) |
+| source | TEXT | The rating's source at that moment: 'app' \| 'anilist' |
+| cause | TEXT | 'baseline' \| 'rating' \| 'duel' \| 'pull' \| 'conflict' \| 'undo' (FR-96) |
+| repeat_count | INTEGER | media.repeat_count at that moment; an increase from the snapshot before means "after rewatch" |
+| restored_from | INTEGER | For 'undo': the snapshot it went back to; NULL otherwise |
+| changed_at | TEXT | ISO timestamp (UTC); a baseline carries the rating's own updated_at. Indexed for date windows |
 
 # 6. Technical Architecture
 
@@ -818,6 +845,40 @@ Response: { "applied": [ { media_id, rating: { ...as in GET /media/{id} }, pushe
 // FR-92/FR-93. Per title, all or nothing: skipped (with a reason) when the title is gone, its rating came from AniList,
 // any change's `from` no longer matches (compared in tenths), a `to` is off the 0.5 grid, or the rating wouldn't validate.
 // One skipped title never fails the others. pushed = the overall changed or the title's criteria are on AniList, so a background push was queued.
+```
+
+## GET /media/{id}/rating/history
+
+```
+Response: { "history": [ { id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count,
+    restored_from, changed_at, first: boolean, changes: [ { criterion, from, to } ], after_rewatch: boolean } ] }
+// FR-98. Newest first. changes: what moved since the snapshot before, in criteria order with "overall" last
+// (manga never lists audio); empty for the first snapshot. 404 when the title isn't in the library; [] when never rated.
+```
+
+## POST /media/{id}/rating/undo
+
+```
+Response: { "rating": { ...as in GET /media/{id} }, "changed": boolean }
+// FR-99. Back to the snapshot before the newest one; pushes when changed. 409 when there is nothing before it.
+```
+
+## POST /media/{id}/rating/restore
+
+```
+Body: { "history_id": number }
+Response: { "rating": { ... }, "changed": boolean }
+// FR-99. changed=false (nothing written) when the rating already has those values. 409 when the snapshot isn't this title's.
+```
+
+## GET /history/changes?from=&to=&media_type=anime|manga
+
+```
+Response: { "changes": [ { media_id, title, title_english, media_type, cover_url,
+    before: number|null, after: number, delta: number|null, changes: number, first_changed_at, last_changed_at } ] }
+// FR-100. Window is [from, to), compared as UTC ISO text, so bare dates work (from=2026-01-01&to=2027-01-01).
+// Baseline snapshots never count as changes. before/delta are null for a title first rated inside the window.
+// 422 without from or to; 400 on another media_type.
 ```
 
 ## GET /debug/rate-limit
