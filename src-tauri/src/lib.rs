@@ -15,6 +15,7 @@ pub mod limiter;
 pub mod oauth;
 pub mod scoring;
 pub mod sync;
+pub mod updater;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -131,6 +132,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updater::PendingUpdate::default())
         .setup(|app| {
             let db_path = database_path(app)?;
             log::info!("library database: {}", db_path.display());
@@ -151,7 +154,7 @@ pub fn run() {
             tauri::async_runtime::spawn(sync::friend_queue_loop(state, sync::FRIEND_QUEUE_SPACING));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api, start_login])
+        .invoke_handler(tauri::generate_handler![api, start_login, updater::check_update, updater::install_update])
         .run(tauri::generate_context!())
         .expect("error while running MyAnimeRank");
 }

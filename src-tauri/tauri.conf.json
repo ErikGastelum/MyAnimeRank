@@ -26,7 +26,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "dmg", "appimage"],
+    "targets": [
+      "nsis",
+      "dmg",
+      "appimage"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -34,5 +38,16 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUwMjNGM0E3NjBBNTBDRkUKUldUK0RLVmdwL01qNE51THBKZ25qOXdTYy9tdFlKSlIzdThZOVU1Z2d4cXJ6dUEyYnFaMWNYVWsK",
+      "endpoints": [
+        "https://github.com/ErikGastelum/MyAnimeRank/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }
