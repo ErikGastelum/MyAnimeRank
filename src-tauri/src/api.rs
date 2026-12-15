@@ -235,6 +235,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/series", get(media_series))
         .route("/library", get(get_library))
         .route("/insights", get(get_insights))
+        .route("/year-review", get(get_year_review))
         .route("/rankings", get(get_rankings))
         .route("/profile/stats", get(profile_stats))
         .route("/friends", get(friends_list).post(friends_add))
@@ -900,6 +901,17 @@ async fn delete_media(State(st): State<Shared>, Id(id): Id) -> ApiResult {
 
 async fn get_insights(State(st): State<Shared>) -> ApiResult {
     ok(st.db.get_insights()?)
+}
+
+/// Year in Review: `year` defaults to the current local year.
+async fn get_year_review(State(st): State<Shared>, q: Params) -> ApiResult {
+    let current = chrono::Datelike::year(&chrono::Local::now());
+    let year = match optional_int(&q, "year")? {
+        None => current,
+        Some(y) if (1900..=9999).contains(&y) => y as i32,
+        Some(_) => return Err(ApiError::new(422, "query parameter 'year' is out of range")),
+    };
+    ok(st.db.get_year_review(year, current)?)
 }
 
 async fn get_rankings(State(st): State<Shared>, q: Params) -> ApiResult {
