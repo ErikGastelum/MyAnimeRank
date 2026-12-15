@@ -1766,6 +1766,37 @@ impl Db {
 
     /// FR-60 through FR-63, computed from local rated titles only, plus
     /// FR-94's duel consistency.
+    /// Year in Review (backlog idea 13) for one calendar year.
+    pub fn get_year_review(&self, year: i32, current_year: i32) -> DbResult<Value> {
+        let rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
+        Ok(crate::review::build(&rated, year, current_year, self.year_review_risers(year)?))
+    }
+
+    /// The review's "biggest risers": titles whose overall climbed most during
+    /// the year, from score history. The year runs from local midnight on
+    /// January 1 to the next one, as UTC text like `changed_at`. Titles first
+    /// rated during the year have no "before" and so never count as risers.
+    fn year_review_risers(&self, year: i32) -> DbResult<Option<Vec<Value>>> {
+        let (Some(from), Some(to)) = (crate::review::local_year_start_utc(year), crate::review::local_year_start_utc(year + 1))
+        else {
+            return Ok(Some(Vec::new()));
+        };
+        let risers = self
+            .score_changes(&from, &to, None)?
+            .into_iter()
+            .filter(|c| c.delta.is_some_and(|d| d > 0.0))
+            .take(crate::review::RISERS_N)
+            .map(|c| {
+                json!({
+                    "media_id": c.media_id, "media_type": c.media_type, "title": c.title,
+                    "title_english": c.title_english, "cover_url": c.cover_url,
+                    "before": c.before, "your_score": c.after, "delta": c.delta,
+                })
+            })
+            .collect();
+        Ok(Some(risers))
+    }
+
     pub fn get_insights(&self) -> DbResult<Value> {
         let rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
         Ok(json!({

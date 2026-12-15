@@ -182,6 +182,7 @@ const api={
   pickOptions:()=>apiFetch('/pick/options'),
   pick:(body)=>apiFetch('/pick',{method:'POST',body:JSON.stringify(body)}),
   getInsights:()=>apiFetch('/insights'),
+  getYearReview:(year)=>apiFetch(year?`/year-review?year=${year}`:'/year-review'),
   getFriends:()=>apiFetch('/friends'),
   syncFriends:()=>apiFetch('/friends/sync',{method:'POST'}),
   setFriendSettings:(mutualOnly)=>apiFetch('/friends/settings',{method:'PUT',body:JSON.stringify({mutual_only:mutualOnly})}),
@@ -229,7 +230,18 @@ async function loadInsights(){
 // Insights are computed from local ratings, so the cached copy goes stale on
 // every rating save or library reload; refetch at once if it's on screen.
 // Score history goes stale the same way, so it's dropped here too.
-function invalidateInsights(){ _insights=null; _history={}; if(state.view==='insights')loadInsights(); }
+function invalidateInsights(){ _insights=null; _history={}; if(state.view==='insights')loadInsights(); invalidateReview(); }
+// Year in Review: _review[year] is undefined while loading, false when the
+// last fetch failed, or the recap. state.reviewYear null = the current year.
+let _review={};
+async function loadReview(year){
+  const key=year||'now';
+  delete _review[key];
+  try{ const r=await api.getYearReview(year); _review[key]=r; _review[r.year]=r; }
+  catch(e){ console.error('year review fetch failed:',e); _review[key]=false; }
+  render();
+}
+function invalidateReview(){ _review={}; if(state.view==='review')loadReview(state.reviewYear); }
 function timeAgo(iso){
   if(!iso)return '';
   const diffMs=Date.now()-new Date(iso).getTime();
@@ -1115,6 +1127,18 @@ H.openInsights = ()=>{
   go('insights');
 };
 H.backInsights = ()=>go('profile');
+H.openReview = ()=>{
+  state.profileSettingsOpen=false;
+  state.reviewYear=null;
+  if(_review.now===undefined||_review.now===false)loadReview(null);
+  go('review');
+};
+H.reviewYear = (el)=>{
+  const y=+el.dataset.arg;
+  state.reviewYear=y;
+  if(_review[y]===undefined||_review[y]===false)loadReview(y);
+  render();
+};
 
 /* detail */
 H.backView = ()=>{
@@ -2136,6 +2160,7 @@ function shell(){
     case 'rating': body=state.rating&&state.rating.done?queueSummaryView():(state.rating&&typeof state.rating.ids[state.rating.idx]==='object')?pendingImportView():ratingView(); break;
     case 'detail': body=detailView(); break;
     case 'insights': body=insightsView(); break;
+    case 'review': body=reviewView(); break;
     case 'person': body=personView(); break;
     case 'studio': body=studioView(); break;
     case 'user': body=userView(); break;
@@ -2875,6 +2900,11 @@ function profileView(){
       <span style="font-weight:600;font-size:14px;flex:1;">Personal Insights</span>
       <svg width="16" height="16" viewBox="0 0 24 24" style="color:var(--t3);"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>
+    <div data-act="openReview" data-hover="border-color:var(--accent)" style="display:flex;align-items:center;gap:10px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:-18px 0 30px;cursor:pointer;">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+      <span style="font-weight:600;font-size:14px;flex:1;">${new Date().getFullYear()} in Review</span>
+      <svg width="16" height="16" viewBox="0 0 24 24" style="color:var(--t3);"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </div>
     ${friendsSection()}
     ${shelves}
   </div>`;
@@ -3407,6 +3437,80 @@ function insightsView(){
       <div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;"><div style="font-size:12px;color:var(--t4);margin-bottom:6px;">Manga</div>${distChart('manga')}</div>
     </div>
   </div>`;
+}
+
+/* ---- year in review (backlog idea 13) ---- */
+// A recap of one calendar year from the titles rated in this app that year.
+// "Biggest risers" comes from score history: titles whose overall went up
+// during the year (risers null = no history to read, section hidden).
+function reviewView(){
+  const key=state.reviewYear||'now';
+  const R=_review[key];
+  const back=`<div style="display:flex;align-items:center;margin-bottom:24px;"><div data-act="backInsights" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>`;
+  const wrap=(inner)=>`<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${back}${inner}</div>`;
+  const yearLabel=state.reviewYear||new Date().getFullYear();
+  if(!R){
+    const msg=R===false?"Couldn't load your year in review -- open this page again to retry.":'Loading your year…';
+    return wrap(`<h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;margin-bottom:16px;">${yearLabel} in Review</h1><div style="font-size:13px;color:var(--t4);">${msg}</div>`);
+  }
+  const label=(t)=>`<div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">${t}</div>`;
+  const card='background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;';
+  const none=(t)=>`<div style="font-size:12.5px;color:var(--t4);">${t}</div>`;
+  const chips=R.years.length>1?`<div style="display:flex;gap:8px;flex-wrap:wrap;">${R.years.map(y=>`<div data-act="reviewYear" data-arg="${y}" data-hover="border-color:var(--accent)" style="padding:6px 12px;border-radius:999px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11.5px;border:1px solid ${y===R.year?'var(--accent)':'var(--line)'};color:${y===R.year?'var(--accent)':'var(--t3)'};background:${y===R.year?'color-mix(in srgb,var(--accent) 12%,transparent)':'var(--s1)'};">${y}</div>`).join('')}</div>`:'';
+  const header=`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:26px;"><div><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">${R.year} in Review</h1><div style="font-size:12.5px;color:var(--t4);margin-top:6px;">Titles you rated in MyAnimeRank during ${R.year}.</div></div>${chips}</div>`;
+  if(!R.total){
+    return wrap(header+`<div style="${card}">${none(`Nothing rated in ${R.year} yet. Titles you rate here show up in this recap.`)}</div>`);
+  }
+  const A=R.anime,M=R.manga;
+  const stat=(value,lbl)=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:16px 10px;text-align:center;"><div style="font-family:'Overpass Mono',monospace;font-size:22px;font-weight:700;">${esc(value)}</div><div style="font-family:'Overpass Mono',monospace;font-size:8.5px;letter-spacing:.5px;color:var(--t4);text-transform:uppercase;margin-top:6px;">${esc(lbl)}</div></div>`;
+  const stats=[
+    stat(A.count,'Anime rated'),stat(M.count,'Manga rated'),
+    stat(A.progress,'Episodes'),stat(A.hours==null?'—':A.hours,'Hours'),
+    stat(M.progress,'Chapters'),
+  ];
+  const row=(e,i)=>`<div data-act="openDetail" data-arg="${e.media_id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:8px 6px;border-radius:10px;cursor:pointer;">
+      <span style="flex:0 0 18px;font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t4);text-align:right;">${i+1}</span>
+      <div style="flex:0 0 34px;height:48px;border-radius:5px;position:relative;overflow:hidden;background:${cover(e.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:11px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(e)))}</span>${povr(e.cover_url,displayTitle(e))}</div>
+      <span style="flex:1;min-width:0;font-size:13.5px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(e))}</span>
+      <span style="font-family:'Overpass Mono',monospace;font-size:13px;font-weight:700;color:var(--accent);">${fmtScore(e.your_score)}</span>
+    </div>`;
+  const topCard=(S,t)=>`<div style="${card}"><div style="font-size:12px;color:var(--t4);margin-bottom:10px;">${t}${S.avg_overall!=null?` &middot; ${fmtScore(S.avg_overall)} avg`:''}</div>${S.top.length?S.top.map(row).join(''):none('Nothing rated.')}</div>`;
+  const takeRow=(e)=>`<div data-act="openDetail" data-arg="${e.media_id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 6px;border-radius:8px;cursor:pointer;"><span style="font-size:13px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(e))}</span><span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t4);flex:0 0 auto;">${fmtScore(e.your_score)} vs ${fmtScore(e.avg_score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:${e.delta>=0?'#6bd08a':'#e57373'};flex:0 0 48px;text-align:right;">${e.delta>=0?'+':''}${e.delta.toFixed(1)}</span></div>`;
+  const T=R.hot_takes;
+  const genreCard=(S,t)=>{
+    const max=Math.max(1,...S.genres.map(g=>g.count));
+    return `<div style="${card}"><div style="font-size:12px;color:var(--t4);margin-bottom:16px;">${t}</div><div style="display:flex;flex-direction:column;gap:13px;">${S.genres.length?S.genres.map(g=>`<div><div style="display:flex;justify-content:space-between;margin-bottom:6px;"><span style="font-size:13px;color:var(--t2);font-weight:500;">${esc(g.genre)}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t3);">${g.count} &middot; ${fmtScore(g.avg_overall)}</span></div><div style="height:8px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${(g.count/max*100).toFixed(0)}%;background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 45%,#000),var(--accent));border-radius:5px;"></div></div></div>`).join(''):none('Nothing rated.')}</div></div>`;
+  };
+  const critCard=(S,t)=>{const c=S.favorite_criterion;return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;flex:1;"><div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;margin-bottom:10px;">${t}</div>${c?`<div style="font-size:20px;font-weight:700;text-transform:capitalize;">${esc(duelCritLabel(t.toLowerCase(),c.criterion))}</div><div style="font-family:'Overpass Mono',monospace;font-size:12px;color:var(--accent);margin-top:4px;">${fmtScore(c.avg_score)} avg</div>`:none('Nothing rated.')}</div>`;};
+  const months=['J','F','M','A','M','J','J','A','S','O','N','D'];
+  const mmax=Math.max(1,...R.by_month);
+  const monthChart=`<div style="${card}"><div style="display:flex;align-items:flex-end;gap:6px;height:120px;">${R.by_month.map((c,i)=>`<div style="flex:1;height:100%;display:flex;align-items:flex-end;" title="${c} rated"><div style="width:100%;border-radius:3px 3px 0 0;background:${c?'linear-gradient(180deg,var(--accent),color-mix(in srgb,var(--accent) 40%,#000))':'var(--s3)'};height:${Math.max(3,c/mmax*100)}%;"></div></div>`).join('')}</div><div style="display:flex;gap:6px;margin-top:6px;">${months.map(m=>`<span style="flex:1;text-align:center;font-family:'Overpass Mono',monospace;font-size:9px;color:var(--t4);">${m}</span>`).join('')}</div></div>`;
+  const riserRow=(e)=>`<div data-act="openDetail" data-arg="${e.media_id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 6px;border-radius:8px;cursor:pointer;"><span style="font-size:13px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(e))}</span><span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t4);flex:0 0 auto;">${fmtScore(e.before)} &rarr; ${fmtScore(e.your_score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:#6bd08a;flex:0 0 48px;text-align:right;">+${e.delta.toFixed(1)}</span></div>`;
+  const risers=Array.isArray(R.risers)?`${label('Biggest Risers')}<div style="${card}margin-bottom:28px;">${R.risers.length?R.risers.map(riserRow).join(''):none('No score went up this year.')}</div>`:'';
+  return wrap(`${header}
+    <div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-bottom:28px;">${stats.join('')}</div>
+
+    ${label('Top Titles')}
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${topCard(A,'Anime')}${topCard(M,'Manga')}</div>
+
+    ${label('Hottest Takes')}
+    <div style="${card}margin-bottom:28px;">
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;">
+        <div><div style="font-size:11px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin-bottom:8px;">You liked it more</div>${T.above.length?T.above.map(takeRow).join(''):none('No big disagreements.')}</div>
+        <div><div style="font-size:11px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin-bottom:8px;">You liked it less</div>${T.below.length?T.below.map(takeRow).join(''):none('No big disagreements.')}</div>
+      </div>
+    </div>
+
+    ${risers}
+
+    ${label('Most-Watched Genres')}
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${genreCard(A,'Anime')}${genreCard(M,'Manga')}</div>
+
+    ${label('Favorite Criterion')}
+    <div style="display:flex;gap:18px;margin-bottom:28px;">${critCard(A,'Anime')}${critCard(M,'Manga')}</div>
+
+    ${label('Ratings by Month')}
+    ${monthChart}`);
 }
 
 
