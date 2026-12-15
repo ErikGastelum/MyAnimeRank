@@ -388,7 +388,7 @@ One row per answer in a This or That? round (FR-90). Created on open if missing 
 
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 1). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-97) before any migration runs; libraries from before versioning read 0, so they are backed up once on first launch of 2.0.1+. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 1). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-97) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
