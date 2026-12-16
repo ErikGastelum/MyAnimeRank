@@ -430,7 +430,15 @@ fn opening_a_database_in_a_missing_folder_creates_the_folder() {
 
 /// Reachable before login by design (FR-47): the page itself, the login flow,
 /// the status check the page polls, and logout (which only clears the token).
-const PUBLIC: [(&str, &str); 4] = [("GET", "/"), ("GET", "/auth/anilist/login"), ("GET", "/auth/status"), ("POST", "/auth/logout")];
+const PUBLIC: [(&str, &str); 6] = [
+    ("GET", "/"),
+    ("GET", "/auth/anilist/login"),
+    ("GET", "/auth/status"),
+    ("POST", "/auth/logout"),
+    // Idea 41: a failed login is worth a bug report too.
+    ("GET", "/logs"),
+    ("GET", "/logs/bundle"),
+];
 
 /// Every (method, path) api.rs declares, read from its source, so a route
 /// added later is covered without editing a list here.
@@ -7417,4 +7425,170 @@ async fn pick_top_of_backlog_offers_only_the_best_ranked_planning_anime() {
     // Only with Planning.
     let bad = json!({"source": "not_planning", "roll": 0.5, "backlog_top": true});
     assert_eq!(call(&st, "POST", "/pick", Some(bad)).await.0, 422);
+}
+
+// ------------------------------------------------- export and logs (39, 41) ----
+
+/// A route's raw answer: status, Content-Type, Content-Disposition, body.
+async fn call_raw(st: &Shared, path: &str) -> (u16, String, String, Vec<u8>) {
+    let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+    let resp = api::router(st.clone()).oneshot(req).await.unwrap();
+    let header = |name: &str| resp.headers().get(name).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+    let (status, ctype, disposition) = (resp.status().as_u16(), header("content-type"), header("content-disposition"));
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, ctype, disposition, bytes)
+}
+
+/// Two rated anime, one rated manga, one unrated anime.
+fn seed_export(st: &Shared) -> (i64, i64, i64) {
+    let a = st.db.insert_or_update_media(&fields(11, "anime"), None).unwrap();
+    st.db.upsert_rating(a, &scores(7.0)).unwrap();
+    let mut f = fields(12, "anime");
+    f.title = Some("Hello, \"World\"".into());
+    f.title_english = Some("=cmd()".into());
+    let b = st.db.insert_or_update_media(&f, None).unwrap();
+    st.db.upsert_rating(b, &Scores { story: 9.0, characters: 8.5, animation: 9.0, audio: 8.0, enjoyment: 9.5 }).unwrap();
+    let m = st.db.insert_or_update_media(&fields(21, "manga"), None).unwrap();
+    st.db.upsert_rating(m, &scores(6.0)).unwrap();
+    st.db.insert_or_update_media(&fields(13, "anime"), None).unwrap();
+    (a, b, m)
+}
+
+#[tokio::test]
+async fn export_csv_has_every_criterion_and_ranks_within_each_media_type() {
+    let st = offline_state().await;
+    login(&st);
+    seed_export(&st);
+    let (status, ctype, disposition, bytes) = call_raw(&st, "/export/rankings?format=csv").await;
+    assert_eq!(status, 200);
+    assert_eq!(ctype, "text/csv; charset=utf-8");
+    assert!(disposition.starts_with("attachment; filename=\"myanimerank-all-rankings-") && disposition.ends_with(".csv\""), "{disposition}");
+    let text = String::from_utf8(bytes).unwrap();
+    let text = text.strip_prefix('\u{feff}').expect("UTF-8 BOM for Excel");
+    let lines: Vec<&str> = text.split("\r\n").filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        lines[0],
+        "rank,anilist_id,media_type,title,title_english,status,progress,length,story,characters,animation,audio,enjoyment,overall,rewatches,scored_from,rated_at"
+    );
+    // Unrated titles aren't ranked, so they aren't exported.
+    assert_eq!(lines.len(), 4, "{text}");
+    // Highest overall first; anime and manga each start at rank 1.
+    assert!(lines[1].starts_with("1,12,anime,\"Hello, \"\"World\"\"\",'=cmd(),"), "{}", lines[1]);
+    assert!(lines[1].contains(",9,8.5,9,8,9.5,8.8,0,app,"), "{}", lines[1]);
+    assert!(lines[2].starts_with("2,11,anime,Title 11,,"), "{}", lines[2]);
+    assert!(lines[3].starts_with("1,21,manga,Title 21,,"), "{}", lines[3]);
+    // Manga: audio is stored as 0 and the length is chapters.
+    assert!(lines[3].contains(",100,6,6,6,0,6,6,"), "{}", lines[3]);
+}
+
+#[tokio::test]
+async fn export_json_filters_by_media_type_and_rejects_bad_input() {
+    let st = offline_state().await;
+    login(&st);
+    seed_export(&st);
+    let (status, ctype, disposition, bytes) = call_raw(&st, "/export/rankings?format=json&media_type=anime").await;
+    assert_eq!((status, ctype.as_str()), (200, "application/json"));
+    assert!(disposition.contains("myanimerank-anime-rankings-") && disposition.ends_with(".json\""), "{disposition}");
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["media_type"], "anime");
+    assert_eq!(body["count"], 2);
+    let first = &body["rankings"][0];
+    assert_eq!(first["rank"], 1);
+    assert_eq!(first["anilist_id"], 12);
+    assert_eq!(first["status"], "planning");
+    assert_eq!(first["progress"], 0);
+    assert_eq!(first["length"], 12);
+    assert_eq!(first["scores"], json!({"story": 9.0, "characters": 8.5, "animation": 9.0, "audio": 8.0, "enjoyment": 9.5, "overall": 8.8}));
+    assert_eq!(first["scored_from"], "app");
+    assert!(body["rankings"].as_array().unwrap().iter().all(|r| r["media_type"] == "anime"));
+
+    assert_eq!(call(&st, "GET", "/export/rankings?format=xml", None).await.0, 400);
+    assert_eq!(call(&st, "GET", "/export/rankings?media_type=movies", None).await.0, 400);
+    // An empty library exports just the header.
+    let empty = offline_state().await;
+    login(&empty);
+    let (_, _, _, bytes) = call_raw(&empty, "/export/rankings").await;
+    assert_eq!(String::from_utf8(bytes).unwrap().matches("\r\n").count(), 1);
+}
+
+#[tokio::test]
+async fn logs_route_lists_recent_records_by_level() {
+    myanimerank_lib::applog::init();
+    let st = offline_state().await;
+    log::info!("idea41-info-marker");
+    log::warn!("idea41-warn-marker");
+    let (status, all) = call(&st, "GET", "/logs", None).await;
+    assert_eq!(status, 200, "readable signed out");
+    let messages = |v: &Value| v["entries"].as_array().unwrap().iter().map(|e| e["message"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let m = messages(&all);
+    assert!(m.contains(&"idea41-info-marker".to_string()) && m.contains(&"idea41-warn-marker".to_string()));
+    let warn = all["entries"].as_array().unwrap().iter().find(|e| e["message"] == "idea41-warn-marker").unwrap();
+    assert_eq!(warn["level"], "WARN");
+    assert!(warn["at"].as_str().unwrap().ends_with('Z'));
+    let (_, warns) = call(&st, "GET", "/logs?level=warn", None).await;
+    let m = messages(&warns);
+    assert!(m.contains(&"idea41-warn-marker".to_string()) && !m.contains(&"idea41-info-marker".to_string()));
+    assert_eq!(call(&st, "GET", "/logs?level=loud", None).await.0, 400);
+}
+
+/// Every file in a stored (uncompressed) zip: (name, text).
+fn unzip_stored(bytes: &[u8]) -> Vec<(String, String)> {
+    let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]) as usize;
+    let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+    let eocd = bytes.len() - 22;
+    assert_eq!(u32_at(eocd), 0x0605_4b50, "end of central directory");
+    let (count, mut at) = (u16_at(eocd + 10), u32_at(eocd + 16));
+    let mut files = Vec::new();
+    for _ in 0..count {
+        assert_eq!(u32_at(at), 0x0201_4b50);
+        let (size, name_len, offset) = (u32_at(at + 24), u16_at(at + 28), u32_at(at + 42));
+        let name = String::from_utf8(bytes[at + 46..at + 46 + name_len].to_vec()).unwrap();
+        assert_eq!(u32_at(offset), 0x0403_4b50);
+        let data_at = offset + 30 + u16_at(offset + 26) + u16_at(offset + 28);
+        files.push((name, String::from_utf8(bytes[data_at..data_at + size].to_vec()).unwrap()));
+        at += 46 + name_len;
+    }
+    files
+}
+
+#[tokio::test]
+async fn bug_report_zip_holds_logs_and_version_but_never_the_token() {
+    myanimerank_lib::applog::init();
+    let st = offline_state().await;
+    let token = "idea41-secret-token-0123456789abcdef";
+    st.db.save_auth(token, None, 1, "tester", Some("POINT_10_DECIMAL")).unwrap();
+    // Every way the token could end up in a log line.
+    log::error!("request failed for {token}");
+    log::warn!("Authorization: Bearer {token}");
+    log::info!("callback ?access_token={token}&token_type=Bearer");
+    let jwt = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJhdWQiOiI5OTk5In0.c2lnbmF0dXJlLWlkZWE0MQ";
+    log::info!("idea41-unregistered {jwt}");
+
+    let (_, logs) = call(&st, "GET", "/logs", None).await;
+    let text = logs.to_string();
+    assert!(!text.contains(token) && !text.contains(jwt), "{text}");
+    assert!(text.contains("request failed for [redacted]"));
+    assert!(text.contains("Bearer [redacted]\"") && text.contains("access_token=[redacted]&token_type"), "{text}");
+    assert!(text.contains("idea41-unregistered [redacted]"));
+
+    let (status, ctype, disposition, bytes) = call_raw(&st, "/logs/bundle").await;
+    assert_eq!((status, ctype.as_str()), (200, "application/zip"));
+    assert!(disposition.contains("myanimerank-bug-report-") && disposition.ends_with(".zip\""), "{disposition}");
+    assert!(!String::from_utf8_lossy(&bytes).contains(token));
+    let files = unzip_stored(&bytes);
+    let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, vec!["about.txt", "recent.log"], "no database, no config");
+    let about = &files[0].1;
+    assert!(about.contains(&format!("MyAnimeRank {}", env!("CARGO_PKG_VERSION"))), "{about}");
+    assert!(about.contains(std::env::consts::OS));
+    let recent = &files[1].1;
+    assert!(recent.contains("ERROR") && recent.contains("request failed for [redacted]"), "{recent}");
+    assert!(!recent.contains(token) && !recent.contains(jwt));
+}
+
+#[tokio::test]
+async fn export_is_signed_in_only() {
+    let st = offline_state().await;
+    let (status, _, _, _) = call_raw(&st, "/export/rankings").await;
+    assert_eq!(status, 401);
 }
