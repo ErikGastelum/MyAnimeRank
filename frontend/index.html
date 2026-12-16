@@ -192,6 +192,7 @@ const api={
   unhideFriend:(id)=>apiFetch(`/friends/${id}/unhide`,{method:'POST'}),
   compareFriend:(id,mediaType)=>apiFetch(`/friends/${id}/compare?media_type=${mediaType}`),
   getFriendScores:(anilistId)=>apiFetch(`/media/by-anilist/${anilistId}/friend-scores`),
+  groupConsensus:(ids,mediaType)=>apiFetch(`/friends/group?ids=${ids.join(',')}&media_type=${mediaType}`),
   duelRound:(mediaType,scope)=>apiFetch(`/duel/round?media_type=${mediaType}&scope=${scope}`),
   duelAnswers:(body)=>apiFetch('/duel/answers',{method:'POST',body:JSON.stringify(body)}),
   duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
@@ -628,9 +629,11 @@ const state = {
   workListSearch:'', workListOnMyList:false, charListSearch:'', charListOnMyList:false,
   // friends: friendBusy is what's fetching from AniList ('add', 'user' or a
   // friend's id), friendError {id, message} is shown next to whatever failed.
-  friendInput:'', friendBusy:null, friendError:null,
+  friendInput:'', friendBusy:null, friendError:null, groupError:null,
   hiddenOpen:false, hiddenNote:null,  // the collapsed Hidden list, and what the last Unhide did
   compare:null,              // {friendId, mediaType}
+  group:null,                // PRD 4.18: {ids, mediaType}, ids in the order picked
+  groupShowAll:false,
   compareSort:{key:'your_score',dir:-1}, compareReturn:null,
   // FR-77: which completed lists show everything, and where the page was
   // scrolled when a title was opened, so Back finds it as it was left.
@@ -1074,8 +1077,8 @@ H.disconnect = async ()=>{
   try{await api.authLogout();}catch(e){}
   state.connected=false;state.profileSettingsOpen=false;
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
-  _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;clearTimeout(_friendsPoll);
-  state.compare=null;state.friendError=null;state.friendInput='';
+  _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;clearTimeout(_friendsPoll);
+  state.compare=null;state.group=null;state.friendError=null;state.friendInput='';
   render();
 };
 H.pull = async ()=>{
@@ -1683,6 +1686,41 @@ H.retryCompare = ()=>{loadCompare();render();};
 // FR-76: a new column sorts high to low; the same column again flips it.
 H.sortCompare = (el)=>{const k=el.dataset.arg,s=state.compareSort;state.compareSort={key:k,dir:s.key===k?-s.dir:-1};render();};
 
+/* group consensus (PRD 4.18) */
+// _group: undefined = nothing picked or loading, false = failed, object = the
+// answer for state.group. A response for a group no longer on screen is dropped.
+let _group,_groupSeq=0;
+const GROUP_MAX=8;
+function loadGroupPick(){try{const v=JSON.parse(localStorage.getItem('mar_group')||'[]');return Array.isArray(v)?v.filter(Number.isInteger):[];}catch(e){return [];}}
+function saveGroupPick(ids){try{localStorage.setItem('mar_group',JSON.stringify(ids));}catch(e){}}
+async function loadGroup(keep){
+  const g=state.group,seq=++_groupSeq;
+  if(!g||!g.ids.length){_group=undefined;return;}
+  if(!keep)_group=undefined;
+  try{ const r=await api.groupConsensus(g.ids,g.mediaType); if(seq===_groupSeq)_group=r; }
+  catch(e){ if(seq===_groupSeq){console.error('group consensus failed:',e);_group=false;state.groupError=[400,403,404].includes(e.status)&&e.detail?e.detail:'Could not reach AniList, try again shortly.';} }
+  if(seq===_groupSeq)render();
+}
+H.openGroup = async ()=>{
+  if(_friends===null)await loadFriends();
+  const known=new Set(Array.isArray(_friends)?_friends.map(f=>f.anilist_user_id):[]);
+  // The last group you picked, minus anyone who isn't a friend any more.
+  state.group={ids:loadGroupPick().filter(id=>known.has(id)).slice(0,GROUP_MAX),mediaType:state.mediaType==='manga'?'manga':'anime'};
+  state.groupShowAll=false;state.groupError=null;
+  loadGroup();go('group');
+};
+H.backGroup = ()=>{state.group=null;_group=undefined;_groupSeq++;backTo('profile','profile');loadFriends();};
+H.toggleGroupMember = (el)=>{
+  const id=+el.dataset.arg,g=state.group;if(!g)return;
+  const ids=g.ids.includes(id)?g.ids.filter(x=>x!==id):g.ids.length<GROUP_MAX?[...g.ids,id]:g.ids;
+  if(ids===g.ids)return;
+  state.group={...g,ids};state.groupShowAll=false;state.groupError=null;saveGroupPick(ids);
+  loadGroup(true);render();
+};
+H.setGroupType = (el)=>{state.group={...state.group,mediaType:el.dataset.arg};state.groupShowAll=false;loadGroup();render();};
+H.toggleGroupAll = ()=>{state.groupShowAll=!state.groupShowAll;render();};
+H.retryGroup = ()=>{state.groupError=null;loadGroup();render();};
+
 /* ============================================================= data ops */
 function byId(id){return library.find(x=>x.id===id);}
 function totalCount(it){return it.media_type==='anime'?it.episodes:it.chapters;}
@@ -1979,6 +2017,7 @@ function screenKey(){
     person:state.person&&state.person.favType+state.person.anilist_id,studio:state.studio&&state.studio.anilist_id,
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
     compare:state.compare&&state.compare.friendId+state.compare.mediaType,
+    group:state.group&&state.group.mediaType,
     duel:state.duel&&state.duel.phase+state.duel.idx}[v];
   return `${state.connected}:${v}:${sub}`;
 }
@@ -2168,6 +2207,7 @@ function shell(){
     case 'studio': body=studioView(); break;
     case 'user': body=userView(); break;
     case 'compare': body=compareView(); break;
+    case 'group': body=groupView(); break;
     case 'duel': body=duelView(); break;
     default: body=libraryView();
   }
@@ -2186,7 +2226,7 @@ function navTab(){
   const v=state.view;
   if(v==='library')return state.navTab=state.mediaType;
   if(v==='discover'||v==='feed'||v==='profile')return state.navTab=v;
-  if(v==='compare')return state.navTab='profile';
+  if(v==='compare'||v==='group')return state.navTab='profile';
   return state.navTab;
 }
 function backTo(view,tab){if(tab)state.navTab=tab;go(view);}
@@ -4010,6 +4050,7 @@ function friendsSection(){
       <div style="display:flex;align-items:center;gap:10px;">
         <span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">${syncing?'Syncing…':sy&&sy.synced_at?`Synced ${esc(timeAgo(sy.synced_at))}`:'Not synced yet'}</span>
         ${actBtn(syncing?'Syncing…':'Sync from AniList','syncFriends','',false,syncing)}
+        ${Array.isArray(fr)&&fr.length?actBtn('Group consensus','openGroup','',true,false,'Pick a few friends: one combined ranking, and what none of you has seen yet that would suit the group.'):''}
       </div>
     </div>
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;">
@@ -4188,6 +4229,83 @@ function compareView(){
     ${genres}
     ${h2('Every title you both rated',`${n} ${mt}. Click a column to sort, or a title to see your category scores.`)}
     ${table}`);
+}
+
+// PRD 4.18: you and up to 8 friends, one media type at a time.
+const GROUP_CONSENSUS_HELP='Group score = the average of everyone who scored it, minus half a point for each point of disagreement (standard deviation). A title you all gave 8 beats one that got a 10 and a 6. A title needs scores from at least 2 of you, or half the group if that is more.';
+const GROUP_FIT_HELP="Fit = what your other friends (the ones not in this group) scored it, pulled toward this group's own average, then nudged up or down by how the group usually rates its genres. A title only on someone's Planning list uses AniList's community score instead.";
+const GROUP_HARMONY_HELP='The average taste match over every pair in the group. Taste match is 100 × (1 − average gap ÷ 9) over the titles a pair both rated, and a pair needs 5 shared titles to count.';
+function groupView(){
+  const g=state.group;if(!g)return profileView();
+  const G=_group,mt=g.mediaType,fr=Array.isArray(_friends)?_friends:[];
+  const seg=(t,lbl)=>{const on=mt===t;return `<div data-act="setGroupType" data-arg="${t}" style="padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;background:${on?'var(--accent)':'transparent'};color:${on?'#04121d':'var(--t3)'};transition:all .14s;">${lbl}</div>`;};
+  const chip=(f)=>{const on=g.ids.includes(f.anilist_user_id),noList=f.list_status==='private'&&!f.fetched_at,full=!on&&g.ids.length>=GROUP_MAX,off=noList||full;
+    return `<div data-act="${off?'':'toggleGroupMember'}" data-arg="${f.anilist_user_id}" ${noList?`title="Their list is private on AniList." `:full?`title="A group holds up to ${GROUP_MAX} friends." `:''}${off?'':`data-hover="border-color:var(--friend)"`} style="display:flex;align-items:center;gap:7px;background:${on?'color-mix(in srgb,var(--friend) 16%,var(--s1))':'var(--s1)'};border:1px solid ${on?'var(--friend)':'var(--line)'};border-radius:999px;padding:3px 12px 3px 3px;cursor:${off?'default':'pointer'};${off?'opacity:.45;':''}">${avatarBox(f.avatar_url,f.name,24,'50%')}<span style="font-size:12.5px;font-weight:600;color:${on?'var(--t1)':'var(--t2)'};">${esc(f.name)}</span>${on?`<span style="font-size:12px;color:var(--friend);">✓</span>`:''}</div>`;};
+  const head=`<div style="display:flex;align-items:center;margin-bottom:24px;"><div data-act="backGroup" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
+      <div style="min-width:0;"><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">Group consensus</h1>
+      <div style="font-size:12.5px;color:var(--t4);margin-top:4px;">You plus up to ${GROUP_MAX} friends. Pick who's watching.</div></div>
+      <div style="display:flex;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:4px;gap:4px;">${seg('anime','Anime')}${seg('manga','Manga')}</div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:18px;">${fr.length?fr.map(chip).join(''):`<div style="font-size:12.5px;color:var(--t4);">No friends yet. Add some on Profile first.</div>`}</div>`;
+  const page=(body)=>`<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${head}<div style="margin-top:24px;">${body}</div></div>`;
+  const note=(msg)=>`<div style="font-size:13px;color:var(--t4);line-height:1.6;">${msg}</div>`;
+  if(!g.ids.length)return page(note('Pick at least one friend above to see the group ranking.'));
+  if(G===undefined)return page(note('Working out the group…'));
+  if(G===false)return page(`<div style="display:flex;align-items:center;gap:12px;">${note(state.groupError?esc(state.groupError):"Couldn't load the group.")}${actBtn('Retry','retryGroup','',false)}</div>`);
+
+  const members=G.members;
+  const h2=(t,sub)=>`<h2 style="font-size:16px;font-weight:700;margin:32px 0 ${sub?4:12}px;">${t}</h2>${sub?`<div style="font-size:12px;color:var(--t4);margin-bottom:12px;line-height:1.5;">${sub}</div>`:''}`;
+  const empty=(msg)=>`<div style="font-size:12.5px;color:var(--t4);padding:10px;">${msg}</div>`;
+  const info=`<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01" stroke-linecap="round"/></svg>`;
+  const stat=(label,value,sub,help,color)=>`<div ${help?`title="${esc(help)}" `:''}style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;${help?'cursor:help;':''}">
+    <div style="font-size:12px;color:var(--t4);display:flex;align-items:center;gap:6px;">${label}${help?info:''}</div>
+    <div style="font-family:'Overpass Mono',monospace;font-size:28px;font-weight:700;margin-top:8px;color:${color||'var(--t1)'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${value}</div>
+    <div style="font-size:12px;color:var(--t3);margin-top:4px;line-height:1.45;">${sub}</div></div>`;
+  const H_=G.harmony,pair=(p)=>p?`${esc(p.a)} &amp; ${esc(p.b)}`:'—';
+  const stats=`<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;">
+    ${stat('Group harmony',H_.score!=null?H_.score+'%':'—',H_.score!=null?`Average taste match across ${members.length} of you`:'Each pair needs 5 shared rated titles',GROUP_HARMONY_HELP,H_.score!=null?'var(--accent)':null)}
+    ${stat('Most in sync',H_.closest?H_.closest.match+'%':'—',pair(H_.closest))}
+    ${stat('Furthest apart',H_.furthest?H_.furthest.match+'%':'—',pair(H_.furthest))}
+  </div>`;
+
+  // Each member's column: you in the accent colour, friends in theirs (FR-83).
+  const colColor=(i)=>members[i].is_you?'var(--accent)':'var(--friend)';
+  const mhead=members.map((m,i)=>`<div title="${esc(m.name)}" style="flex:0 0 46px;display:flex;justify-content:center;">${m.is_you?`<span style="font-family:'Overpass Mono',monospace;font-size:11px;color:${colColor(i)};">You</span>`:avatarBox(m.avatar_url,m.name,22,'50%')}</div>`).join('');
+  const cells=(r)=>r.scores.map((v,i)=>`<div style="flex:0 0 46px;text-align:center;font-family:'Overpass Mono',monospace;font-size:12px;font-weight:600;color:${v==null?'var(--t4)':colColor(i)};">${v==null?'·':fmtScore(v)}</div>`).join('');
+  const rankRow=(r,i)=>`<div data-act="openRelation" data-arg="${r.anilist_id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:6px 8px;border-radius:9px;cursor:pointer;">
+    <div style="flex:0 0 24px;text-align:right;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);">${i+1}</div>${titleThumb(r,28,40)}
+    <div style="flex:1;min-width:0;"><div style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(r))}</div>
+    <div style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);margin-top:3px;">avg ${fmtScore(r.mean)} · spread ${fmtScore(r.spread)}</div></div>
+    ${cells(r)}<div style="flex:0 0 60px;text-align:right;font-family:'Overpass Mono',monospace;font-size:15px;font-weight:700;color:var(--t1);">${fmtScore(r.consensus)}</div></div>`;
+  const all=state.groupShowAll,shown=all?G.ranking:G.ranking.slice(0,25);
+  const more=G.ranking.length>25?`<div data-act="toggleGroupAll" data-hover="color:var(--t1)" style="display:inline-block;margin:10px 8px 4px;cursor:pointer;font-size:12.5px;font-weight:600;color:var(--accent);">${all?'Show less':`Show all (${G.ranking.length})`}</div>`:'';
+  const table=`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:10px 10px 6px;overflow-x:auto;">
+    <div style="display:flex;align-items:center;gap:12px;padding:4px 8px 10px;border-bottom:1px solid var(--line2);margin-bottom:4px;"><div style="flex:0 0 24px;"></div><div style="flex:0 0 28px;"></div><div style="flex:1;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);">Title</div>${mhead}<div title="${esc(GROUP_CONSENSUS_HELP)}" style="flex:0 0 60px;text-align:right;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t3);cursor:help;">Group</div></div>
+    ${shown.length?shown.map(rankRow).join(''):empty(`Nothing has scores from ${G.min_raters} of you yet.`)}${more}
+  </div>`;
+
+  const split=G.divisive.length?`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:6px;">${G.divisive.map(r=>`<div data-act="openRelation" data-arg="${r.anilist_id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:8px;border-radius:10px;cursor:pointer;">
+      ${titleThumb(r,34,48)}<div style="flex:1;min-width:0;"><div style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(r))}</div>
+      <div style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);margin-top:4px;">${r.scores.map((v,i)=>v==null?'':`${esc(members[i].name)} <span style="color:${colColor(i)};">${fmtScore(v)}</span>`).filter(Boolean).join(' · ')}</div></div>
+      <span title="Highest minus lowest score" style="font-family:'Overpass Mono',monospace;font-size:14px;font-weight:700;color:#e57373;flex:0 0 auto;">${fmtScore(r.spread)}</span></div>`).join('')}</div>`:empty('Nothing two of you scored differently yet.');
+
+  const plan=(w)=>w.planned_by.length?`Planned: ${w.planned_by.map(esc).join(', ')}`:`Rated by ${w.supporters} friend${w.supporters===1?'':'s'}`;
+  const watch=G.watch_together.length?`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:16px 14px;">
+    ${G.watch_together.map(w=>`<div data-act="openRelation" data-arg="${w.anilist_id}" title="${esc(GROUP_FIT_HELP)}" style="min-width:0;cursor:pointer;">
+      <div style="aspect-ratio:2/3;border-radius:12px;position:relative;overflow:hidden;background:${cover(w.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:24px;color:rgba(255,255,255,.78);">${esc(initials(displayTitle(w)))}</span>${povr(w.cover_url,displayTitle(w))}
+        <div style="position:absolute;bottom:8px;right:8px;background:rgba(6,7,9,.72);border-radius:6px;padding:3px 7px;font-family:'Overpass Mono',monospace;font-size:11px;font-weight:700;color:var(--accent);">${fmtScore(w.fit)}</div></div>
+      <div style="font-weight:600;font-size:12.5px;margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(w))}</div>
+      <div style="font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t4);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${plan(w)}</div>
+    </div>`).join('')}</div>`:empty(`Nothing to suggest yet. Picks come from friends outside this group and from your Planning lists.`);
+
+  return page(`${stats}
+    ${h2('Group ranking',`Every ${mt} at least ${G.min_raters} of you scored. Hover Group for how it's worked out.`)}
+    ${table}
+    ${h2('Splits the group','The titles you disagree on most.')}
+    ${split}
+    ${h2('Watch together',`None of you has seen these. The number is how well each should suit the group. Hover for how it's worked out.`)}
+    ${watch}`);
 }
 
 /* ============================================================= events */

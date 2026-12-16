@@ -213,7 +213,7 @@ Same live pass-through model as 4.9: nothing here is stored in the local databas
 
 ## 4.12 Friend Comparison
 
-Compare your list against a friend's. Your friends are the AniList users you follow, read from your following list (FR-79: without the token, except one read for mutual follows), plus anyone you add by username. A friend is a local record, not an AniList follow: adding, hiding or removing one changes nothing on AniList, and nothing here follows or unfollows anyone. Unlike 4.8–4.11, a friend's list IS stored locally (`friend`, `friend_entry`), because a comparison needs the whole list and refetching it on every view would burn AniList's rate limit; lists are fetched by a slow background queue (FR-80), when a comparison needs one (FR-81), or on Refresh. Friend data is read-only and isolated: it never feeds rankings, anchors, Insights, or sync, and is never pushed anywhere.
+Compare your list against a friend's. Your friends are the AniList users you follow, read from your following list (FR-79: without the token, except one read for mutual follows), plus anyone you add by username. A friend is a local record, not an AniList follow: adding, hiding or removing one changes nothing on AniList, and nothing here follows or unfollows anyone. Unlike 4.8–4.11, a friend's list IS stored locally (`friend`, `friend_entry`), because a comparison needs the whole list and refetching it on every view would burn AniList's rate limit; lists are fetched by a slow background queue (FR-80), when a comparison needs one (FR-81), or on Refresh. Friend data is read-only and isolated: it never feeds rankings, anchors, Insights, or sync, and is never pushed anywhere Group consensus (4.18) reads it on its own page under the same rules.
 
 | **ID** | **Requirement** |
 | --- | --- |
@@ -288,6 +288,18 @@ Everything the app knows lives in one file, `library.db`, and the auto-updater c
 | FR-103 | Retention: each kind keeps its newest 10 files; older ones of that kind are deleted after each new one, so frequent Pulls can never push out a migration or manual backup. |
 | FR-104 | Settings: Account & Sync has a Backups & restore button that opens the list, newest first, each row with its reason, local time, title and rated counts, and size, plus Back up now (`manual`). The backups folder's path is shown under the list. |
 | FR-105 | Restore: a row's Restore asks for confirmation, then replaces the whole library with that backup. The backup is read and checked first (it must pass `quick_check` and have the media and rating tables); a bad file changes nothing. The current library is then backed up as `restore` ("Before restore"), so a restore can be undone from the same list. The copy goes into the open connection, an older backup is migrated up to the current schema, and queued pushes for the replaced library are dropped. Nothing is sent to AniList; the next Pull reconciles as usual. |
+
+## 4.18 Group Consensus
+
+Backlog idea 31. Pick a few friends, and the app ranks what you've all seen together, shows what splits the group, and suggests what none of you has seen yet that would suit everyone. It builds on Friend Comparison (4.12) and reads only its stored lists, your library, and nothing else: it never writes anything, and its own numbers are never stored or pushed.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-106 | Profile's Friends section has a "Group consensus" button (shown once you have a friend) that opens the Group consensus page. The group is you plus 1 to 8 friends, picked by toggling chips of your friends; a private friend with no stored list can't be picked, and a ninth can't be added. The pick is remembered on this device for next time (friends you no longer have are dropped from it). One media type at a time (Anime/Manga toggle), never mixed. As FR-81, each picked friend's list is fetched first, all at once at interactive priority, if it's never been fetched or is older than 24 hours and they aren't marked private; a failed fetch falls back to the stored copy, and a friend with nothing stored fails the page with that fetch's error. Back returns to Profile; a title opened from the page comes back to it. |
+| FR-107 | Group ranking: every title of that media type scored by at least 2 of the group, or half the group rounded up when that's more. Scores are FR-72's (your local overall; friends' normalized scores). Each title's group score = the average of the scores it has minus 0.5 × their standard deviation (population), so agreement beats a split ("everyone gave it 8" outranks "10 and 6"). Ordered by group score, then more scores behind it, then the plain average, then AniList id. Each row shows rank, cover, title, average and spread (highest minus lowest), each member's score (· when they haven't scored it), and the group score; the top 25 show, with "Show all (N)". A tooltip on the Group column explains the formula. |
+| FR-108 | Splits the group: up to 5 titles scored by at least 2 members with the largest spread, ties to the higher average, then AniList id; a title everyone scored the same is never listed. Group harmony: FR-74's taste match for every pair in the group (you included) with at least 5 shared rated titles, averaged and rounded to a whole percent; "—" when no pair qualifies. Next to it, the most and least in-sync pairs (the least only when 2 or more pairs qualify; ties go to the pair listed first: you, then friends in the order picked). |
+| FR-109 | Watch together: titles nobody in the group has on their list with any status other than Planning. Candidates are the titles friends outside the group (every other visible friend) have scored, and titles on any member's Planning list. Fit = the outside friends' average score, pulled toward the group's own average score as if that were one more score; for a title no outside friend scored, AniList's community average (only known for titles in your library), and a title with neither isn't listed. Fit then moves by the group's genre lean, clamped to ±1.5: for each member, their average in a genre (with at least 2 rated titles) minus their own overall average, averaged over the members who have one, then averaged over the title's genres. Fit is clamped to 1.0–10.0. Ordered by fit, then on more members' Planning lists, then more outside scores, then AniList popularity (unknown least), then id; the top 30 show as covers with the fit, and "Planned: …" or "Rated by N friends" underneath. A tooltip explains fit. |
+| FR-110 | `GET /friends/group?ids=&media_type=` (§7) serves the whole page in one response. Group consensus reads friends' data but stays isolated like the rest of 4.12: it never feeds rankings, anchors, Insights or sync. (Shipped in the group consensus PR, 2026-12.) |
 
 # 5. Data Model
 
@@ -791,6 +803,24 @@ Criteria = { story, characters, animation, audio, enjoyment }   // anime; manga 
 // FR-72–FR-78, computed from the stored lists. FR-81: first fetches the friend's lists (two requests) if they've never been fetched or are older than 24 hours, unless the friend is marked private; if that fetch fails, the stored copy is used.
 // 404 if not a friend (or hidden); 403 "X's list is private on AniList" for a private friend with no stored list; when the FR-81 fetch fails and nothing is stored, its error: 404 "No AniList user named X" if AniList no longer has them, 502 if AniList can't be reached. taste_match is null when overlap < 5; skew is null when overlap is 0.
 // shared is ordered by your_score descending; the frontend re-sorts it (FR-76). genres is ordered by your_count + their_count descending.
+```
+
+## GET /friends/group?ids=42,43&media_type=anime|manga
+
+```
+Response: {
+  media_type, min_raters: number,
+  members: [ { anilist_user_id: number | null, name, avatar_url, is_you: boolean, fetched_at, rated: number } ],   // you first ("You", id null), then friends in the order of ids
+  ranking: [ Row & { scores: [ number | null ], raters, mean, spread, consensus } ],   // scores in members order
+  divisive: [ same as ranking ],
+  harmony: { score: number | null, pairs: [ { a, b, shared, match: number | null } ], closest: Pair | null, furthest: Pair | null },
+  watch_together: [ Row & { fit, base, lean, supporters: number, planned_by: [ name ] } ]
+}
+Row = { anilist_id, media_id: number | null, media_type, title, title_english, cover_url }
+Pair = { a, b, match }
+// PRD 4.18 (FR-106 to FR-110). ids: 1 to 8 friend ids, comma-separated; repeats count once. 400 outside 1 to 8 or for a bad media_type, 422 for a non-integer id, 404 if one isn't a (visible) friend.
+// FR-81 per friend, all fetches at once: 403 "X's list is private on AniList" for a private friend with nothing stored, or that fetch's error.
+// media_id is set when the title is in your library. Everything is rounded to one decimal; sorting uses the unrounded values.
 ```
 
 ## GET /media/by-anilist/{anilist_id}/friend-scores
