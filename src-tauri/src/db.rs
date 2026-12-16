@@ -181,6 +181,15 @@ CREATE TABLE IF NOT EXISTS prediction (
     made_at TEXT NOT NULL
 );
 
+-- FR-26 retry queue (backlog idea 46): titles whose push failed on a
+-- network error and is retried in the background. Kept here, not in memory,
+-- so edits made offline still reach AniList after the app is closed and
+-- reopened. A deleted title takes its queued push with it.
+CREATE TABLE IF NOT EXISTS push_queue (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    queued_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS comparison (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     media_type TEXT NOT NULL CHECK (media_type IN ('anime','manga')),
@@ -663,6 +672,10 @@ impl Db {
         crate::backup::snapshot(&conn, &folder, Kind::Restore)?;
         rusqlite::backup::Backup::new(&staged, &mut conn)?.run_to_completion(256, std::time::Duration::ZERO, None)?;
         migrate(&conn)?;
+        // Pushes queued in the snapshot (or in the library it replaced)
+        // belong to another moment of the library, so none survive a
+        // restore: nothing is sent to AniList on its behalf.
+        conn.execute("DELETE FROM push_queue", [])?;
         log::info!("library restored from {}", src.display());
         Ok(())
     }
@@ -974,6 +987,37 @@ impl Db {
              anilist_user_id=NULL, anilist_username=NULL, score_format=NULL WHERE id = 1",
             [],
         )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------- push queue ----
+
+    /// FR-26: queues a title's push for retry. Queuing it again keeps its
+    /// place (the first time it was queued).
+    pub fn queue_push(&self, media_id: i64) -> DbResult<()> {
+        self.conn().execute(
+            "INSERT OR IGNORE INTO push_queue (media_id, queued_at)
+             SELECT id, ? FROM media WHERE id = ?",
+            params![now_iso(), media_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn unqueue_push(&self, media_id: i64) -> DbResult<()> {
+        self.conn().execute("DELETE FROM push_queue WHERE media_id = ?", [media_id])?;
+        Ok(())
+    }
+
+    /// Every queued title, in media id order.
+    pub fn queued_pushes(&self) -> DbResult<Vec<i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT media_id FROM push_queue ORDER BY media_id")?;
+        let ids = stmt.query_map([], |r| r.get(0))?.collect();
+        ids
+    }
+
+    pub fn clear_push_queue(&self) -> DbResult<()> {
+        self.conn().execute("DELETE FROM push_queue", [])?;
         Ok(())
     }
 
