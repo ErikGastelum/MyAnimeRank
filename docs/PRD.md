@@ -359,6 +359,16 @@ Backlog idea 5. Finishing a rewatch (or reread) of a rated title offers to re-ra
 | FR-151 | Re-rate opens the rating stepper on the current scores, with a "Re-rating after rewatch #N" banner. Each criterion shows "Before rewatch: X" with how far it has moved (green up, red down, or "unchanged"), and the old value is marked with a diamond on the score slider. Under Live Overall, "Before rewatch: X" shows the old overall and the change. For a rating that only copied AniList's overall (FR-82) there are no real criteria before, so only the existing "Previous" overall shows. Finishing saves like any rating (cause `rating`); the Score history row then says "After rewatch" (FR-108). Finishing with every score unchanged counts as keeping them. Back saves nothing and leaves the title due. |
 | FR-152 | `GET /rerate` (§7) lists the titles due, most recently updated first. |
 
+## 4.26 Taste Leaderboard and Friend Recommendations
+
+Backlog ideas 30 and 26. One page ranks every friend by how close their taste is to yours, and merges what each of them finished and loved that you haven't seen into one list, where a closer taste counts for more. The math lives in `src-tauri/src/circle.rs` and reads only your library and friends' stored lists (4.12): it fetches no list and makes no AniList request, and nothing it computes is written or pushed. It's about you and all your friends; Group consensus (4.20) stays the tool for a group you pick for one watch.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-161 | Profile's Friends section has a "Taste & recs" button (shown once you have a friend) that opens the page, one media type at a time (Anime/Manga toggle, never mixed). **Taste leaderboard:** every visible friend whose list has been fetched, with FR-74's overlap, taste match and skew against you, ranked by taste match, then more shared titles, then name. Each row shows rank, avatar, name, shared count, how much harsher or kinder they score than you (skew; "scores like you" under 0.05), a bar and the match; clicking it opens the comparison (FR-74) for that media type, and Back from there returns to this page. A friend under 5 shared rated titles has no match and is left off the board, listed in one line under it with their shared count; friends whose lists haven't been fetched yet are counted in the same line. Hidden friends never appear. The leaderboard heading's tooltip repeats FR-74's formula. |
+| FR-162 | **Recommended by friends:** the union of every visible friend's FR-77 "They've completed, you haven't" list for that media type: titles they have Completed or Rewatching/Rereading with a score of 8.0 or higher that aren't in your library or are only on your Planning list. Each title appears once, with every friend who put it there. |
+| FR-163 | Each recommendation's fit = (Σ weight × score + 0.5 × your average) ÷ (Σ weight + 0.5) over its friends. A friend's weight is their taste match squared ((match ÷ 100)², so 90% counts about twice 65%), or 0.25 (as a 50% match) when their match isn't known yet. A friend with a known match has their score read on your scale (score + skew, clamped to 1.0–10.0); otherwise their score as given. Your average is your mean overall of that media type (7.0 when you've rated none) and counts as half a vote, so one friend alone can't top the list. Ordered by fit, then more friends, then the more popular title (unknown least), then AniList id; rounded to 0.1. Shown as covers with the fit, up to 3 friends' avatars, their names ("Mika, Jonas +1"), and "On your Planning" where it applies; the first 24 show, with "Show all (N)". A title's tooltip lists each friend's own score and match, and clicking it opens its detail view (Back returns to the page). `GET /friends/taste?media_type=` (§7) serves the page. Friend data stays isolated as in 4.12. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -931,6 +941,22 @@ Pair = { a, b, match }
 // media_id is set when the title is in your library. Everything is rounded to one decimal; sorting uses the unrounded values.
 ```
 
+## GET /friends/taste?media_type=anime|manga
+
+```
+Response: {
+  media_type, min_overlap: 5, your_rated: number, your_average: number | null,
+  leaderboard: [ Friend & { rank } ],          // closest taste first
+  below_threshold: [ Friend ],                 // fetched, under 5 shared rated titles: taste_match null
+  not_fetched: number,                         // visible friends whose list was never fetched
+  recs: [ { anilist_id, media_id: number | null, media_type, title, title_english, cover_url, fit, planned: boolean,
+            recommenders: [ { anilist_user_id, name, avatar_url, score, taste_match: number | null } ] } ]
+}
+Friend = { anilist_user_id, name, avatar_url, fetched_at, overlap, taste_match: number | null, skew: number | null, rated }
+// PRD 4.26 (FR-161 to FR-163). Stored lists only: never calls AniList, never fetches a friend's list. Hidden friends never count.
+// 400 for a bad media_type, 422 without one. media_id is set when the title is on your Planning list. recommenders: highest weight first.
+```
+
 ## GET /media/by-anilist/{anilist_id}/friend-scores
 
 ```
@@ -1210,6 +1236,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M18 | Calibration health and cross-genre anchors (4.21, FR-137 to FR-140, backlog ideas 11 and 12): the Insights card, the stepper's marked other-genre anchors, and `value` on the anchors route; no schema change. |
 | M19 | Rank your backlog (4.22, FR-143 to FR-148, backlog idea 25): This or That over the Planning list, the backlog page and ranks on Planning rows, and Pick an anime's "Only the top of my backlog"; the additive `backlog_comparison` table (schema version 4) and the /backlog routes. |
 | M20 | Rewatch re-rate (4.23, FR-149 to FR-152, backlog idea 5): the dialog when a rewatch finishes, the Detail banner, the stepper's before-rewatch marks, and GET /rerate; no schema change. |
+| M22 | Taste leaderboard and friend recommendations (4.26, FR-161 to FR-163, backlog ideas 30 and 26): the "Taste & recs" page and GET /friends/taste; no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

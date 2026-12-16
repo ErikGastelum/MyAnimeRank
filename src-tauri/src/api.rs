@@ -254,6 +254,7 @@ pub fn router(st: Shared) -> Router {
         .route("/friends/sync", post(friends_sync))
         .route("/friends/settings", put(friends_settings))
         .route("/friends/group", get(friends_group))
+        .route("/friends/taste", get(friends_taste))
         .route("/friends/{id}", delete(friends_delete))
         .route("/friends/{id}/refresh", post(friends_refresh))
         .route("/friends/{id}/unhide", post(friends_unhide))
@@ -1591,4 +1592,13 @@ async fn backups_restore(State(st): State<Shared>, Path(name): Path<String>) -> 
     // The restore itself empties the saved retry queue (FR-26).
     st.db.restore_backup(&name)?;
     backups_payload(&st)
+}
+
+/// PRD 4.26: every visible friend ranked by taste match, and what they've
+/// finished and loved that you haven't. Reads the stored lists only: no
+/// friend's list is fetched for it, so a list not fetched yet is just counted.
+async fn friends_taste(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    ok(st.db.friend_circle(media_type)?)
 }
