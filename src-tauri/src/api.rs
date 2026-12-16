@@ -497,11 +497,32 @@ async fn get_anchors(State(st): State<Shared>, Id(id): Id, q: Params) -> ApiResu
     if !matches!(scope, "genre" | "all") {
         return Err(ApiError::new(400, "scope must be 'genre' or 'all'"));
     }
-    match st.db.get_anchors(id, criterion, scope) {
-        Ok(Some(anchors)) => ok(json!({"anchors": anchors})),
-        Ok(None) => Err(ApiError::new(404, "media not found")),
-        Err(AnchorError::InvalidCriterion(c)) => Err(ApiError::new(400, format!("invalid criterion: '{c}'"))),
-        Err(AnchorError::Db(e)) => Err(e.into()),
+    // FR-140: with `value` (the score being placed), the genre scope gets the
+    // cross-genre fallback (FR-139). Without it the route is as it always was.
+    let value = match q.get("value") {
+        None => None,
+        Some(v) => match v.parse::<f64>() {
+            Ok(x) if x.is_finite() && (1.0..=10.0).contains(&x) => Some(x),
+            _ => return Err(ApiError::new(400, "value must be a number from 1.0 to 10.0")),
+        },
+    };
+    let anchors = match st.db.get_anchors(id, criterion, scope) {
+        Ok(Some(anchors)) => anchors,
+        Ok(None) => return Err(ApiError::new(404, "media not found")),
+        Err(AnchorError::InvalidCriterion(c)) => return Err(ApiError::new(400, format!("invalid criterion: '{c}'"))),
+        Err(AnchorError::Db(e)) => return Err(e.into()),
+    };
+    match value {
+        Some(value) if scope == "genre" => {
+            let all = match st.db.get_anchors(id, criterion, "all") {
+                Ok(all) => all.unwrap_or_default(),
+                Err(AnchorError::InvalidCriterion(c)) => return Err(ApiError::new(400, format!("invalid criterion: '{c}'"))),
+                Err(AnchorError::Db(e)) => return Err(e.into()),
+            };
+            let (anchors, added) = crate::calibration::anchor_fallback(anchors, all, value);
+            ok(json!({"anchors": anchors, "fallback": added}))
+        }
+        _ => ok(json!({"anchors": anchors})),
     }
 }
 

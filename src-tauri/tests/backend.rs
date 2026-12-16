@@ -7039,3 +7039,101 @@ async fn too_few_ratings_says_why_and_titles_outside_the_library_are_looked_up()
     let (code, _) = call(&st, "GET", "/media/by-anilist/12345/prediction", None).await;
     assert_eq!(code, 404);
 }
+
+// ------------------------------------------------- calibration (ideas 11, 12) ----
+
+#[tokio::test]
+async fn calibration_health_blends_this_or_that_agreement_with_score_drift() {
+    let st = offline_state().await;
+    login(&st);
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    let h = &i["calibration_health"]["anime"];
+    assert_eq!((h["score"].clone(), h["reason"].clone()), (Value::Null, json!("not_enough_data")), "{h}");
+
+    let ids: Vec<i64> = (0..4).map(|n| st.db.insert_or_update_media(&fields(200 + n, "anime"), Some("completed")).unwrap()).collect();
+    for (id, v) in ids.iter().zip([5.0, 6.0, 7.0, 8.0]) {
+        st.db.upsert_rating(*id, &scores(v)).unwrap();
+    }
+    // Re-scored: 5 -> 6, 6 -> 6.5, 7 -> 7.5; the 8.0 is never revisited and
+    // a save that changes nothing records nothing.
+    for (id, v) in [(ids[0], 6.0), (ids[1], 6.5), (ids[2], 7.5), (ids[3], 8.0)] {
+        st.db.upsert_rating(id, &scores(v)).unwrap();
+    }
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    let h = &i["calibration_health"]["anime"];
+    assert_eq!(h["drift"]["rated"], 4, "{h}");
+    assert_eq!(h["drift"]["rescored"], 3, "{h}");
+    assert_eq!(h["drift"]["moved"], 1, "{h}");
+    assert_eq!(h["drift"]["avg_change"], 0.67, "{h}");
+    // Drift alone: 1 - 0.667 / 2 = 0.667 -> 67.
+    assert_eq!(h["score"], 67, "{h}");
+    assert_eq!(h["label"], "Some drift");
+    assert_eq!(h["drift"]["biggest"][0]["media_id"].as_i64(), Some(ids[0]));
+    assert_eq!(i["calibration_health"]["manga"]["score"], Value::Null);
+
+    // Five answered picks, four agreeing (8.0 over 6.0 and 6.5; 7.5 over 6.0
+    // and 6.5) and one not (6.0 over 8.0 on characters); the skip doesn't count.
+    let ans = |a: i64, b: i64, c: &str, r: &str| json!({"a_id": a, "b_id": b, "criterion": c, "result": r});
+    let body = json!({"media_type": "anime", "answers": [
+        ans(ids[3], ids[0], "story", "a"), ans(ids[3], ids[1], "story", "a"),
+        ans(ids[2], ids[0], "story", "a"), ans(ids[2], ids[1], "story", "a"),
+        ans(ids[0], ids[3], "characters", "a"), ans(ids[1], ids[2], "characters", "skip"),
+    ]});
+    let (s, out) = call(&st, "POST", "/duel/answers", Some(body)).await;
+    assert_eq!(s, 200, "{out}");
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    let h = &i["calibration_health"]["anime"];
+    assert_eq!(h["agreement"]["agreed"], 4, "{h}");
+    assert_eq!(h["agreement"]["total"], 5, "{h}");
+    // 0.6 * 0.8 + 0.4 * 0.667 = 0.747 -> 75.
+    assert_eq!(h["score"], 75, "{h}");
+    assert_eq!(h["label"], "Mostly consistent");
+}
+
+#[tokio::test]
+async fn anchors_fall_back_to_other_genres_only_when_asked_with_a_value_and_too_few_are_near() {
+    let st = offline_state().await;
+    login(&st);
+    let mut subject = fields(300, "anime");
+    subject.genres = vec!["Action".into()];
+    let subject = st.db.insert_or_update_media(&subject, None).unwrap();
+    let add = |anilist_id: i64, media_type: &str, genre: &str, v: f64| {
+        let mut f = fields(anilist_id, media_type);
+        f.genres = vec![genre.into()];
+        let id = st.db.insert_or_update_media(&f, Some("completed")).unwrap();
+        st.db.upsert_rating(id, &if media_type == "manga" { Scores { audio: 0.0, ..scores(v) } } else { scores(v) }).unwrap();
+        id
+    };
+    let action = add(301, "anime", "Action", 7.5);
+    let romance_close = add(302, "anime", "Romance", 7.0);
+    let comedy_near = add(303, "anime", "Comedy", 6.0);
+    let drama_close = add(304, "anime", "Drama", 7.0);
+    let _far = add(305, "anime", "Romance", 2.0);
+    let _manga = add(306, "manga", "Action", 7.0);
+
+    let ids = |b: &Value| -> Vec<i64> { b["anchors"].as_array().unwrap().iter().map(|a| a["id"].as_i64().unwrap()).collect() };
+    // Without value: strict, as before.
+    let (s, b) = call(&st, "GET", &format!("/media/{subject}/anchors?criterion=story"), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(ids(&b), vec![action]);
+    assert!(b.get("fallback").is_none());
+
+    // At 7.0 only one Action title is near, so the two closest others join, marked.
+    let (s, b) = call(&st, "GET", &format!("/media/{subject}/anchors?criterion=story&value=7.0"), None).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["fallback"], 2);
+    assert_eq!(ids(&b), vec![action, romance_close, drama_close]);
+    assert_eq!(b["anchors"][1]["cross_genre"], true);
+    assert!(b["anchors"][0].get("cross_genre").is_none());
+    assert!(!ids(&b).contains(&comedy_near), "a 1.0 move loses to two exact matches");
+
+    // scope=all never falls back (it has no genre filter to relax).
+    let (_, b) = call(&st, "GET", &format!("/media/{subject}/anchors?criterion=story&scope=all&value=7.0"), None).await;
+    assert!(b.get("fallback").is_none());
+    assert_eq!(ids(&b).len(), 5);
+
+    for bad in ["abc", "0.5", "10.5", "NaN"] {
+        let (s, _) = call(&st, "GET", &format!("/media/{subject}/anchors?criterion=story&value={bad}"), None).await;
+        assert_eq!(s, 400, "{bad}");
+    }
+}

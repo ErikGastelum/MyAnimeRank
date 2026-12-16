@@ -1916,6 +1916,39 @@ impl Db {
         tx.commit()
     }
 
+    /// FR-137: every rated title of this media type, with its overall when
+    /// first scored (oldest score history snapshot, FR-96) and now.
+    pub fn calibration_drift(&self, media_type: &str) -> DbResult<Vec<crate::calibration::Drift>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.title, m.title_english, m.cover_url, r.overall,
+                    (SELECT h.overall FROM rating_history h WHERE h.media_id = m.id ORDER BY h.id LIMIT 1),
+                    (SELECT COUNT(*) FROM rating_history h WHERE h.media_id = m.id)
+             FROM media m JOIN rating r ON r.media_id = m.id
+             WHERE m.media_type = ? ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map([media_type], |r| {
+            let current: f64 = r.get(4)?;
+            Ok(crate::calibration::Drift {
+                media_id: r.get(0)?,
+                title: r.get(1)?,
+                title_english: r.get(2)?,
+                cover_url: r.get(3)?,
+                first: r.get::<_, Option<f64>>(5)?.unwrap_or(current),
+                current,
+                snapshots: r.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// FR-137: calibration health for one media type.
+    pub fn calibration_health(&self, media_type: &str) -> DbResult<Value> {
+        let c = self.duel_consistency(media_type)?;
+        let (agreed, total) = (c["agreed"].as_i64().unwrap_or(0), c["total"].as_i64().unwrap_or(0));
+        Ok(crate::calibration::health(agreed, total, &self.calibration_drift(media_type)?))
+    }
+
     /// FR-94: how many answered (not skipped) duels agreed with the scores
     /// at the time, per media type.
     pub fn duel_consistency(&self, media_type: &str) -> DbResult<Value> {
@@ -1989,6 +2022,10 @@ impl Db {
             "duel_consistency": {
                 "anime": self.duel_consistency("anime")?,
                 "manga": self.duel_consistency("manga")?,
+            },
+            "calibration_health": {
+                "anime": self.calibration_health("anime")?,
+                "manga": self.calibration_health("manga")?,
             },
             // The Insights batch (backlog ideas 19-23), in crate::insights.
             "taste_profile": {
