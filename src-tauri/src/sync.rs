@@ -333,8 +333,19 @@ fn local_after(st: &Shared, media_id: i64) -> SyncResult<Media> {
     local(st, media_id)
 }
 
-fn queue(st: &Shared) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<i64>> {
-    st.push_queue.lock().unwrap_or_else(|e| e.into_inner())
+/// FR-26: the retry queue is saved in the library (backlog idea 46), so a
+/// push that failed offline is still retried after the app restarts. A
+/// failed queue write is logged and never hides the push's own error.
+fn enqueue(st: &Shared, media_id: i64) {
+    if let Err(e) = st.db.queue_push(media_id) {
+        log::error!("could not queue the push for media_id={media_id} for retry: {e}");
+    }
+}
+
+fn dequeue(st: &Shared, media_id: i64) {
+    if let Err(e) = st.db.unqueue_push(media_id) {
+        log::error!("could not take media_id={media_id} off the retry queue: {e}");
+    }
 }
 
 /// What a push needs to know about the account and the entry on AniList,
@@ -369,7 +380,7 @@ pub async fn push_now(st: &Shared, media_id: i64, lookup: Option<PushLookup>, pr
     match push_inner(st, &st.anilist.at(priority), &auth, &local, lookup).await {
         Err(SyncError::AniList(e)) if e.is_network() => {
             log::warn!("push failed for media_id={media_id} (network), queued for retry");
-            queue(st).insert(media_id);
+            enqueue(st, media_id);
             Err(SyncError::AniList(e))
         }
         other => other,
@@ -419,7 +430,7 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
     if local.anilist_list_entry_id.is_none() {
         st.db.set_anilist_list_entry_id(local.id, entry_id)?;
     }
-    queue(st).remove(&local.id);
+    dequeue(st, local.id);
     Ok(json!({"synced_at": now, "score_format_drift": false}))
 }
 
@@ -451,7 +462,7 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
         Ok(r) => r,
         Err(e) if e.is_network() => {
             log::warn!("pre-push lookup failed for media_id={media_id} (network), queued for retry");
-            queue(st).insert(media_id);
+            enqueue(st, media_id);
             return Err(e.into());
         }
         Err(e) => return Err(e.into()),
@@ -460,7 +471,7 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
         // Not on the list: AniList nulled Viewer too, so fetch it alone.
         let options = st.anilist.at(priority).get_viewer(&auth.access_token).await.map_err(|e| {
             if e.is_network() {
-                queue(st).insert(media_id);
+                enqueue(st, media_id);
             }
             SyncError::from(e)
         })?;
@@ -471,7 +482,7 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
     {
         st.db.set_pending_conflict(media_id, true)?;
         // Only an explicit POST /sync/resolve can settle a conflict.
-        queue(st).remove(&media_id);
+        dequeue(st, media_id);
         log::warn!("automatic push skipped for media_id={media_id}: conflict with remote change");
         return Ok(json!({"synced_at": null, "score_format_drift": false, "conflict": true}));
     }
@@ -496,8 +507,15 @@ pub fn spawn_push_at(st: &Shared, media_id: i64, priority: Priority) {
     });
 }
 
-/// FR-26: runs for the app's lifetime. The queue is in memory, same as before.
+/// FR-26: runs for the app's lifetime. The queue is saved in the library, so
+/// pushes left from the last run are logged at startup and retried in the
+/// first round, 30 seconds in.
 pub async fn retry_loop(st: Shared) {
+    match st.db.queued_pushes() {
+        Ok(ids) if !ids.is_empty() => log::info!("{} push(es) left from the last run will be retried", ids.len()),
+        Ok(_) => {}
+        Err(e) => log::error!("could not read the saved push queue: {e}"),
+    }
     loop {
         tokio::time::sleep(PUSH_RETRY_INTERVAL).await;
         if st.db.is_connected() {
@@ -511,14 +529,21 @@ pub async fn retry_loop(st: Shared) {
 /// work can't go (no spare budget, or a 429 paused requests). Returns how
 /// many titles it tried.
 pub async fn retry_pushes(st: &Shared, spacing: Duration) -> usize {
-    let ids: Vec<i64> = queue(st).iter().copied().collect();
+    let ids = match st.db.queued_pushes() {
+        Ok(ids) => ids,
+        Err(e) => {
+            log::error!("could not read the push queue: {e}");
+            return 0;
+        }
+    };
     let mut tried = 0;
     for media_id in ids {
         if tried > 0 {
             tokio::time::sleep(spacing).await;
         }
         if !st.anilist.is_quiet() {
-            log::info!("push retries wait for spare AniList budget; {} still queued", queue(st).len());
+            let left = st.db.queued_pushes().map(|q| q.len()).unwrap_or(0);
+            log::info!("push retries wait for spare AniList budget; {left} still queued");
             break;
         }
         tried += 1;
