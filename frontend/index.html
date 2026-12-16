@@ -1025,7 +1025,7 @@ async function runPick(){
   pickCooldown();
 }
 function pickLibItem(r){return r?library.find(x=>x.anilist_id===r.anilist_id):null;}
-// FR-145: "Top of my backlog" applies only on Planning, once something is ranked.
+// FR-147: "Top of my backlog" applies only on Planning, once something is ranked.
 const PICK_BACKLOG_TOP=10;
 function pickRankedCount(){return Object.keys(backlogRanks('anime')).length;}
 function pickBacklogTop(){return state.pick.source==='planning'&&state.pick.backlogTop&&pickRankedCount()>0;}

@@ -15,20 +15,20 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
-/// FR-141: how many pairs a round asks for by default, and the most it may.
+/// FR-143: how many pairs a round asks for by default, and the most it may.
 pub const DEFAULT_ROUND: usize = 10;
 pub const MAX_ROUND: usize = 30;
-/// FR-142: a pair answered (skips included) isn't asked again for this long.
+/// FR-144: a pair answered (skips included) isn't asked again for this long.
 pub const COOLDOWN_DAYS: i64 = 14;
 /// A title shows up at most this often in one round.
 const MAX_APPEARANCES: usize = 2;
-/// FR-143: everyone starts here; each answer moves the two titles by up to K.
+/// FR-145: everyone starts here; each answer moves the two titles by up to K.
 pub const START: f64 = 1500.0;
 const K: f64 = 32.0;
-/// FR-142: Elo gaps are compared in buckets this wide, so two pairs about as
+/// FR-144: Elo gaps are compared in buckets this wide, so two pairs about as
 /// close count as equally close and the less-compared one goes first.
 const GAP_BUCKET: f64 = 25.0;
-/// FR-145: Pick an anime's "Top of my backlog" draws from this many titles.
+/// FR-147: Pick an anime's "Top of my backlog" draws from this many titles.
 pub const PICK_TOP: usize = 10;
 
 /// One stored answer: the titles as shown and what you picked.
@@ -93,7 +93,7 @@ impl Standing {
     }
 }
 
-/// FR-143: every title's Elo after replaying `answers` in order. Titles that
+/// FR-145: every title's Elo after replaying `answers` in order. Titles that
 /// have left Planning still take part in the replay (their answers moved
 /// their opponents), they just aren't listed.
 pub fn standings(answers: &[Answer]) -> HashMap<i64, Standing> {
@@ -131,7 +131,7 @@ pub fn standings(answers: &[Answer]) -> HashMap<i64, Standing> {
     out
 }
 
-/// FR-144: `planning` (media ids, in the order they were added) split into
+/// FR-146: `planning` (media ids, in the order they were added) split into
 /// the ranked order, best first, and the titles not compared yet. Ranked
 /// means at least one answer that counted. Equal Elo goes to more wins, then
 /// the title added first.
@@ -153,7 +153,7 @@ pub fn pair_key(a: i64, b: i64) -> (i64, i64) {
     (a.min(b), a.max(b))
 }
 
-/// FR-142: up to `count` pairs from `planning` (media ids of one media type,
+/// FR-144: up to `count` pairs from `planning` (media ids of one media type,
 /// in the order they were added). Titles compared least come first, then
 /// the closest Elo, so new titles find their place quickly and close calls
 /// get settled; the title added first breaks a tie. Pairs on cooldown are

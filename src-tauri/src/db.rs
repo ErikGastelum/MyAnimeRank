@@ -29,7 +29,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -1976,12 +1976,12 @@ impl Db {
 
     // ------------------------------------------------- rank your backlog ----
 
-    /// FR-141: this media type's Planning titles, in the order they were added.
+    /// FR-143: this media type's Planning titles, in the order they were added.
     pub fn backlog_titles(&self, media_type: &str) -> DbResult<Vec<Media>> {
         self.select_media("SELECT * FROM media WHERE media_type = ? AND status = 'planning' ORDER BY id", &[&media_type])
     }
 
-    /// FR-143: every backlog answer of this media type, oldest first.
+    /// FR-145: every backlog answer of this media type, oldest first.
     pub fn backlog_answers(&self, media_type: &str) -> DbResult<Vec<crate::backlog::Answer>> {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT a_id, b_id, result FROM backlog_comparison WHERE media_type = ? ORDER BY id")?;
@@ -1992,7 +1992,7 @@ impl Db {
         rows.collect()
     }
 
-    /// FR-142: pairs (either way round) answered since `since`, skips included.
+    /// FR-144: pairs (either way round) answered since `since`, skips included.
     pub fn backlog_recent_pairs(&self, media_type: &str, since: &str) -> DbResult<HashSet<(i64, i64)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT a_id, b_id FROM backlog_comparison WHERE media_type = ? AND created_at >= ?")?;
@@ -2000,7 +2000,7 @@ impl Db {
         rows.collect()
     }
 
-    /// FR-143: one round's answers, in one transaction.
+    /// FR-145: one round's answers, in one transaction.
     pub fn record_backlog_answers(&self, media_type: &str, answers: &[crate::backlog::Answer]) -> DbResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -2014,7 +2014,7 @@ impl Db {
         tx.commit()
     }
 
-    /// FR-146: forgets this media type's backlog answers (Start over).
+    /// FR-148: forgets this media type's backlog answers (Start over).
     pub fn clear_backlog(&self, media_type: &str) -> DbResult<usize> {
         self.conn().execute("DELETE FROM backlog_comparison WHERE media_type = ?", [media_type])
     }

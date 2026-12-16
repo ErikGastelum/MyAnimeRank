@@ -670,7 +670,7 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
 // it builds is this app's own, and nothing here writes a score or a status
 // or calls AniList.
 
-/// FR-144: the backlog of one media type, ranked first, then the titles not
+/// FR-146: the backlog of one media type, ranked first, then the titles not
 /// compared yet. Each ranked row carries its rank (from 1) and record.
 fn backlog_payload(st: &Shared, media_type: &str) -> Result<Value, ApiError> {
     let titles = st.db.backlog_titles(media_type)?;
@@ -699,12 +699,12 @@ fn backlog_media_type(q: &Params) -> Result<&str, ApiError> {
     Ok(media_type)
 }
 
-/// FR-144: GET /backlog?media_type=
+/// FR-146: GET /backlog?media_type=
 async fn backlog_get(State(st): State<Shared>, q: Params) -> ApiResult {
     ok(backlog_payload(&st, backlog_media_type(&q)?)?)
 }
 
-/// FR-146: DELETE /backlog?media_type= forgets every answer of that media
+/// FR-148: DELETE /backlog?media_type= forgets every answer of that media
 /// type, so the order starts over. Titles stay on Planning.
 async fn backlog_clear(State(st): State<Shared>, q: Params) -> ApiResult {
     let media_type = backlog_media_type(&q)?;
@@ -714,7 +714,7 @@ async fn backlog_clear(State(st): State<Shared>, q: Params) -> ApiResult {
     ok(out)
 }
 
-/// FR-141/FR-142: GET /backlog/round?media_type=&size=
+/// FR-143/FR-144: GET /backlog/round?media_type=&size=
 async fn backlog_round(State(st): State<Shared>, q: Params) -> ApiResult {
     let media_type = backlog_media_type(&q)?;
     let size = optional_int(&q, "size")?.unwrap_or(backlog::DEFAULT_ROUND as i64);
@@ -748,7 +748,7 @@ struct BacklogAnswersIn {
     answers: Vec<BacklogAnswerIn>,
 }
 
-/// FR-143: POST /backlog/answers. Stores the round, all or nothing, and
+/// FR-145: POST /backlog/answers. Stores the round, all or nothing, and
 /// answers with the new order plus each ranked title's rank before it.
 async fn backlog_answers(State(st): State<Shared>, Body(body): Body<BacklogAnswersIn>) -> ApiResult {
     check_media_type(Some(&body.media_type), "media_type")?;
@@ -1424,7 +1424,7 @@ struct PickIn {
     filters: PickFilters,
     /// The previous response's `size` for this source and filters.
     size: Option<SizeHint>,
-    /// FR-145: with source "planning", only the top of your ranked backlog.
+    /// FR-147: with source "planning", only the top of your ranked backlog.
     #[serde(default)]
     backlog_top: bool,
 }
@@ -1492,7 +1492,7 @@ async fn pick(State(st): State<Shared>, Body(body): Body<PickIn>) -> Result<Resp
     let pool = if body.source == "planning" {
         let mut planning: Vec<i64> = library.iter().filter(|m| m.status == "planning").map(|m| m.fields.anilist_id).collect();
         if body.backlog_top {
-            // FR-145: the PICK_TOP best-ranked Planning anime, by AniList id.
+            // FR-147: the PICK_TOP best-ranked Planning anime, by AniList id.
             let ids: Vec<i64> = st.db.backlog_titles("anime")?.iter().map(|m| m.id).collect();
             let (ranked, _) = backlog::order(&ids, &backlog::standings(&st.db.backlog_answers("anime")?));
             let anilist: HashMap<i64, i64> = library.iter().map(|m| (m.id, m.fields.anilist_id)).collect();
