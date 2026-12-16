@@ -7137,3 +7137,89 @@ async fn anchors_fall_back_to_other_genres_only_when_asked_with_a_value_and_too_
         assert_eq!(s, 400, "{bad}");
     }
 }
+
+// ---------------------------------------------------------- rewatch re-rate ----
+// Backlog idea 5: a title rewatched since its rating last changed is due for
+// a re-rate, which the app offers with the old scores in view.
+
+fn due_ids(d: &Db) -> Vec<i64> {
+    d.rerate_due().unwrap().into_iter().map(|r| r.id).collect()
+}
+
+#[test]
+fn finishing_a_rewatch_makes_a_rated_title_due_until_its_rating_changes() {
+    let d = Db::open_in_memory().unwrap();
+    let rated = d.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
+    let unrated = d.insert_or_update_media(&fields(2, "anime"), Some("completed")).unwrap();
+    d.upsert_rating(rated, &scores(7.5)).unwrap();
+    assert!(due_ids(&d).is_empty());
+
+    for id in [rated, unrated] {
+        d.update_status(id, "rewatching").unwrap();
+        d.update_progress(id, 0).unwrap();
+        d.update_progress(id, 6).unwrap();
+    }
+    // Mid-rewatch: not yet.
+    assert!(due_ids(&d).is_empty());
+    for id in [rated, unrated] {
+        d.update_progress(id, 12).unwrap(); // FR-53: completed, rewatch counted
+    }
+    // Unrated titles have nothing to re-rate.
+    assert_eq!(
+        d.rerate_due().unwrap(),
+        vec![db::RerateDue { id: rated, repeat_count: 1, rated_repeat_count: 0 }]
+    );
+
+    // Saving the same scores changes nothing, so it's still due.
+    d.upsert_rating(rated, &scores(7.5)).unwrap();
+    assert_eq!(due_ids(&d), [rated]);
+    // A real re-rate settles it, and the history says it came after the rewatch.
+    d.upsert_rating(rated, &Scores { story: 9.0, ..scores(7.5) }).unwrap();
+    assert!(due_ids(&d).is_empty());
+    assert!(d.rating_history(rated).unwrap().unwrap()[0].after_rewatch);
+}
+
+#[test]
+fn rereads_and_pulled_rewatch_counts_are_due_too() {
+    let d = Db::open_in_memory().unwrap();
+    let manga = d.insert_or_update_media(&fields(3, "manga"), Some("rereading")).unwrap();
+    d.upsert_rating(manga, &Scores { audio: 0.0, ..scores(8.0) }).unwrap();
+    d.update_progress(manga, 100).unwrap();
+    assert_eq!(due_ids(&d), [manga]);
+
+    // A rewatch logged on AniList arrives through a Pull with the same score.
+    let anime = d.insert_or_update_media(&fields(4, "anime"), Some("completed")).unwrap();
+    d.apply_remote_entry(anime, "completed", 12, 0, Some(7.0), None, "2026-01-01T00:00:00+00:00").unwrap();
+    d.apply_remote_entry(anime, "completed", 12, 1, Some(7.0), None, "2026-02-01T00:00:00+00:00").unwrap();
+    assert!(due_ids(&d).contains(&anime));
+    // A Pull that brings a new score along with the rewatch is already the re-rate.
+    let other = d.insert_or_update_media(&fields(5, "anime"), Some("completed")).unwrap();
+    d.apply_remote_entry(other, "completed", 12, 0, Some(7.0), None, "2026-01-01T00:00:00+00:00").unwrap();
+    d.apply_remote_entry(other, "completed", 12, 1, Some(8.0), None, "2026-02-01T00:00:00+00:00").unwrap();
+    assert!(!due_ids(&d).contains(&other));
+
+    // Lowering the count by hand isn't a rewatch.
+    d.update_repeat_count(manga, 0).unwrap();
+    assert!(!due_ids(&d).contains(&manga));
+}
+
+#[tokio::test]
+async fn rerate_route_lists_titles_due_after_a_rewatch_finishes() {
+    let st = offline_state().await;
+    login(&st);
+    let id = st.db.insert_or_update_media(&fields(6, "anime"), Some("rewatching")).unwrap();
+    st.db.upsert_rating(id, &scores(6.5)).unwrap();
+    assert_eq!(call(&st, "GET", "/rerate", None).await, (200, json!({"items": []})));
+
+    let (s, _) = call(&st, "PUT", &format!("/media/{id}/progress"), Some(json!({"progress": 12}))).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        call(&st, "GET", "/rerate", None).await,
+        (200, json!({"items": [{"id": id, "repeat_count": 1, "rated_repeat_count": 0}]}))
+    );
+
+    let body = json!({"story": 8.0, "characters": 6.5, "animation": 6.5, "audio": 6.5, "enjoyment": 7.0});
+    let (s, _) = call(&st, "PUT", &format!("/media/{id}/rating"), Some(body)).await;
+    assert_eq!(s, 200);
+    assert_eq!(call(&st, "GET", "/rerate", None).await, (200, json!({"items": []})));
+}

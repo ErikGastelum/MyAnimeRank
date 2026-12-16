@@ -210,6 +210,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/rating/undo", post(undo_rating))
         .route("/media/{id}/rating/restore", post(restore_rating))
         .route("/history/changes", get(get_score_changes))
+        .route("/rerate", get(get_rerate_due))
         .route("/media/{id}/anchors", get(get_anchors))
         .route("/media/{id}/status", put(put_status))
         .route("/media/{id}/progress", put(put_progress))
@@ -479,6 +480,12 @@ struct RestoreIn {
 async fn restore_rating(State(st): State<Shared>, Id(id): Id, Body(body): Body<RestoreIn>) -> ApiResult {
     let outcome = st.db.restore_rating(id, body.history_id)?;
     restored(&st, id, outcome, "no such snapshot for this title")
+}
+
+/// GET /rerate: titles rewatched since their rating last changed (backlog
+/// idea 5, db::Db::rerate_due). The app offers to re-rate them.
+async fn get_rerate_due(State(st): State<Shared>) -> ApiResult {
+    ok(json!({"items": st.db.rerate_due()?}))
 }
 
 /// GET /history/changes?from=&to=[&media_type=]: how overalls moved in
