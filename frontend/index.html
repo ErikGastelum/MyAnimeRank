@@ -4948,7 +4948,7 @@ function groupView(){
 }
 
 // PRD 4.26: every friend by taste match, and their picks merged into one list.
-const FRIEND_RECS_HELP="Titles a friend finished and scored 8 or higher that you haven't seen (or only plan to). The number is a weighted average of those friends' scores: a closer taste match counts for more (match squared), a friend with a known match is read on your scale (shifted by how much harsher or kinder they score), and your own average counts as half a vote so one friend alone can't top the list.";
+const FRIEND_RECS_HELP="Titles a friend finished and scored 8 or higher that you haven't seen (or only plan to). The number is a weighted average of those friends' scores: a closer taste match counts for more (match squared), a friend with a known match is read on your scale (shifted by how much harsher or kinder they score), and your own average counts as half a vote, so a title with less support behind it is pulled further toward your usual score.";
 const TASTE_RECS_SHOWN=24;
 function tasteView(){
   const t=state.taste;if(!t)return profileView();

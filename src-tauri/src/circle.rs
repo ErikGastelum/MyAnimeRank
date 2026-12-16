@@ -19,8 +19,8 @@ use crate::db::{round1, Friend, FriendEntry, Media, FINISHED, HIGHLY_RATED, MIN_
 /// FR-163: a friend whose taste match is unknown (under 5 shared titles)
 /// still counts, as much as a friend with a 50% match would.
 pub const UNKNOWN_MATCH_WEIGHT: f64 = 0.25;
-/// FR-163: your own average counts as this many extra votes, so one lone
-/// friend's 10 doesn't top the list on its own.
+/// FR-163: your own average counts as this many extra votes, pulling every
+/// fit toward it, the more so the less weight is behind a title.
 pub const PRIOR_WEIGHT: f64 = 0.5;
 /// FR-163: your average when you've rated nothing of that type yet.
 const DEFAULT_PRIOR: f64 = 7.0;
