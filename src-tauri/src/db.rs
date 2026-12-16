@@ -1696,6 +1696,44 @@ impl Db {
         Ok(Some(out))
     }
 
+    /// Group consensus (PRD 4.20) for one media type, from stored data only:
+    /// your library, the chosen friends' lists, and every other visible
+    /// friend's list. None when one of them isn't a (visible) friend.
+    pub fn group_consensus(&self, friend_ids: &[i64], media_type: &str) -> DbResult<Option<Value>> {
+        let mut friends = Vec::new();
+        for &id in friend_ids {
+            let Some(f) = self.get_friend(id)? else { return Ok(None) };
+            friends.push((f, self.friend_entries(id, media_type)?));
+        }
+        let yours = self.get_library(Some(media_type), None, "overall")?;
+        let outsiders = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT e.friend_id, e.anilist_id, e.media_type, e.status, e.score, e.title, e.title_english, e.cover_url, e.genres, e.popularity, e.progress
+                 FROM friend_entry e JOIN friend f ON f.anilist_user_id = e.friend_id
+                 WHERE f.hidden = 0 AND e.media_type = ? ORDER BY e.friend_id, e.rowid",
+            )?;
+            let rows = stmt.query_map([media_type], |r| {
+                Ok((r.get::<_, i64>(0)?, FriendEntry {
+                    anilist_id: r.get(1)?,
+                    media_type: r.get(2)?,
+                    status: r.get(3)?,
+                    score: r.get(4)?,
+                    title: r.get(5)?,
+                    title_english: r.get(6)?,
+                    cover_url: r.get(7)?,
+                    genres: json_list(r.get(8)?),
+                    popularity: r.get(9)?,
+                    progress: r.get(10)?,
+                }))
+            })?;
+            rows.filter(|r| r.as_ref().map_or(true, |(fid, _)| !friend_ids.contains(fid)))
+                .map(|r| r.map(|(_, e)| e))
+                .collect::<DbResult<Vec<_>>>()?
+        };
+        Ok(Some(crate::group::build(media_type, &yours, &friends, &outsiders)))
+    }
+
     // ------------------------------------------------- predicted score ----
 
     /// Backlog idea 24: the live guess for `target` (in the library or not),

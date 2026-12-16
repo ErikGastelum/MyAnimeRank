@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
 use crate::db::{self, AnchorError, Auth, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
 use crate::duel::{self, Answer, Margin, Outcome};
+use crate::group;
 use crate::reorder;
 use crate::limiter::Priority;
 use crate::predict;
@@ -247,6 +248,7 @@ pub fn router(st: Shared) -> Router {
         .route("/friends", get(friends_list).post(friends_add))
         .route("/friends/sync", post(friends_sync))
         .route("/friends/settings", put(friends_settings))
+        .route("/friends/group", get(friends_group))
         .route("/friends/{id}", delete(friends_delete))
         .route("/friends/{id}/refresh", post(friends_refresh))
         .route("/friends/{id}/unhide", post(friends_unhide))
@@ -1198,6 +1200,59 @@ async fn friends_compare(State(st): State<Shared>, Id(id): Id, q: Params) -> Api
         return Err(e);
     }
     found(st.db.compare_with_friend(id, media_type)?, "friend")
+}
+
+/// PRD 4.20: you and 1 to 8 friends (`ids`, comma-separated, in the order
+/// picked). As FR-81, each friend's list is fetched first, all at once, if
+/// it's missing or stale and they aren't marked private; a failed fetch falls
+/// back to the stored copy, and a friend with no stored copy fails the
+/// request with that fetch's error.
+async fn friends_group(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    let mut ids: Vec<i64> = Vec::new();
+    for part in required(&q, "ids")?.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let id = part.parse().map_err(|_| ApiError::new(422, "ids must be comma-separated integers"))?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() || ids.len() > group::MAX_FRIENDS {
+        return Err(ApiError::new(400, format!("Pick 1 to {} friends", group::MAX_FRIENDS)));
+    }
+    let mut friends = Vec::new();
+    for &id in &ids {
+        friends.push(st.db.get_friend(id)?.ok_or_else(|| ApiError::new(404, "friend not found"))?);
+    }
+    let mut fetches = tokio::task::JoinSet::new();
+    for f in friends.iter().filter(|f| f.list_status != "private" && db::friend_list_is_stale(f.fetched_at.as_deref())) {
+        let (st, name, id) = (st.clone(), f.name.clone(), f.anilist_user_id);
+        fetches.spawn(async move { (id, sync::fetch_friend(&st, &name, Some(id), Priority::Interactive).await) });
+    }
+    let mut refused: HashMap<i64, ApiError> = HashMap::new();
+    while let Some(done) = fetches.join_next().await {
+        let Ok((id, answer)) = done else { continue };
+        let name = friends.iter().find(|f| f.anilist_user_id == id).map(|f| f.name.clone()).unwrap_or_default();
+        match answer {
+            Ok(FriendLookup::Found(_)) => {}
+            Ok(FriendLookup::Private(name)) => {
+                refused.insert(id, private_list(&name));
+            }
+            Ok(FriendLookup::NoSuchUser) => {
+                refused.insert(id, ApiError::new(404, format!("No AniList user named {name}")));
+            }
+            Err(e) => {
+                refused.insert(id, e.into());
+            }
+        }
+    }
+    for f in &friends {
+        if f.fetched_at.is_some() || st.db.get_friend(f.anilist_user_id)?.is_some_and(|f| f.fetched_at.is_some()) {
+            continue;
+        }
+        return Err(refused.remove(&f.anilist_user_id).unwrap_or_else(|| private_list(&f.name)));
+    }
+    found(st.db.group_consensus(&ids, media_type)?, "friend")
 }
 
 /// FR-78: works whether or not the title is in the library.

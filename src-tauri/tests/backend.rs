@@ -6423,6 +6423,169 @@ async fn an_in_memory_library_has_no_backups() {
     st.db.backup_quietly(Kind::Pull);
 }
 
+// ---------------------------------------------------------- group consensus ----
+
+fn fresh() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+/// You, Amy (42) and Ben (43) as a group, plus Cal (44), a friend outside it.
+async fn group_fixture() -> (Fake, Shared) {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let st = state_with(&fake);
+    login(&st);
+    mine(&st, 1, "anime", "completed", Some(9.0), &["Action"]);
+    mine(&st, 2, "anime", "completed", Some(6.0), &["Drama"]);
+    mine(&st, 3, "anime", "completed", Some(8.0), &["Action"]);
+    // On your Planning list, with AniList's community score and no outside score.
+    let mut f = fields(10, "anime");
+    f.genres = vec!["Comedy".into()];
+    f.avg_score = Some(7.0);
+    st.db.insert_or_update_media(&f, Some("planning")).unwrap();
+    // A manga never shows up in an anime group.
+    mine(&st, 30, "manga", "completed", Some(9.0), &["Action"]);
+    let amy = vec![
+        their(1, "anime", "completed", Some(9.0), &["Action"]),
+        their(2, "anime", "completed", Some(10.0), &["Drama"]),
+        their(3, "anime", "completed", Some(7.0), &["Action"]),
+        their(4, "anime", "completed", Some(8.0), &["Action"]),
+        their(11, "anime", "planning", None, &["Comedy"]),
+    ];
+    let ben = vec![
+        their(1, "anime", "completed", Some(8.0), &["Action"]),
+        their(3, "anime", "dropped", Some(5.0), &["Action"]),
+        their(4, "anime", "completed", Some(8.0), &["Action"]),
+        their(31, "manga", "completed", Some(9.0), &["Action"]),
+    ];
+    let cal = vec![
+        their(20, "anime", "completed", Some(9.0), &["Action"]),
+        their(21, "anime", "completed", Some(6.0), &["Drama"]),
+        their(1, "anime", "completed", Some(10.0), &["Action"]),
+        their(4, "anime", "completed", Some(9.0), &["Action"]), // Amy has seen it
+        their(11, "anime", "completed", Some(8.0), &["Comedy"]),
+        their(22, "anime", "completed", None, &["Action"]), // unscored: no support
+    ];
+    st.db.replace_friend_list(&friend_list(42, "Amy", amy), &fresh()).unwrap();
+    st.db.replace_friend_list(&friend_list(43, "Ben", ben), &fresh()).unwrap();
+    st.db.replace_friend_list(&friend_list(44, "Cal", cal), &fresh()).unwrap();
+    (fake, st)
+}
+
+#[tokio::test]
+async fn group_consensus_ranks_by_average_minus_disagreement() {
+    let (fake, st) = group_fixture().await;
+    let (s, b) = call(&st, "GET", "/friends/group?ids=42,43&media_type=anime", None).await;
+    assert_eq!(s, 200, "{b}");
+    assert!(fake.calls().is_empty()); // fresh lists: nothing calls AniList
+
+    let names: Vec<&str> = b["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["You", "Amy", "Ben"]);
+    assert_eq!(b["members"][0]["is_you"], json!(true));
+    assert_eq!(b["members"][0]["anilist_user_id"], Value::Null);
+    assert_eq!((b["members"][0]["rated"].as_i64(), b["members"][2]["rated"].as_i64()), (Some(3), Some(3)));
+    assert_eq!(b["min_raters"], json!(2));
+
+    // 1: 9, 9, 8 -> 8.4.  4: 8, 8 -> 8.0.  2: 6, 10 -> 8 - 0.5 * 2 = 7.0.
+    // 3: 8, 7, 5 -> 6.0. A title only one of you scored never ranks.
+    let r = &b["ranking"];
+    assert_eq!(ids(r), [1, 4, 2, 3]);
+    assert_eq!(r[0]["scores"], json!([9.0, 9.0, 8.0]));
+    assert_eq!((r[0]["consensus"].as_f64(), r[0]["mean"].as_f64(), r[0]["raters"].as_i64()), (Some(8.4), Some(8.7), Some(3)));
+    assert_eq!(r[1]["scores"], json!([null, 8.0, 8.0]));
+    assert_eq!(r[1]["media_id"], Value::Null); // not in your library
+    assert!(r[2]["media_id"].is_i64());
+    assert_eq!((r[2]["consensus"].as_f64(), r[2]["spread"].as_f64()), (Some(7.0), Some(4.0)));
+    assert_eq!(r[3]["consensus"].as_f64(), Some(6.0));
+
+    // Biggest spread first; a title you all scored the same isn't divisive.
+    assert_eq!(ids(&b["divisive"]), [2, 3, 1]);
+
+    // Under 5 shared titles no pair has a match, so the group has no harmony.
+    assert_eq!(b["harmony"]["score"], Value::Null);
+    assert_eq!(b["harmony"]["closest"], Value::Null);
+    let shared: Vec<i64> = b["harmony"]["pairs"].as_array().unwrap().iter().map(|p| p["shared"].as_i64().unwrap()).collect();
+    assert_eq!(shared, [3, 2, 3]); // You-Amy, You-Ben, Amy-Ben
+}
+
+#[tokio::test]
+async fn group_watch_together_lists_what_nobody_in_the_group_has_seen() {
+    let (_, st) = group_fixture().await;
+    let (_, b) = call(&st, "GET", "/friends/group?ids=42,43&media_type=anime", None).await;
+    let w = &b["watch_together"];
+    // 1 and 4 are seen. The group averages 7.8 over its 10 scores, and leans
+    // +0.1 on Action (you +0.8, Amy -0.5, Ben 0).
+    // 20: (9 + 7.8) / 2 = 8.4, +0.1 -> 8.5.  11: (8 + 7.8) / 2 = 7.9, on Amy's
+    // Planning list.  10: your Planning list, community 7.0.  21: 6.9.
+    assert_eq!(ids(w), [20, 11, 10, 21]);
+    assert_eq!((w[0]["fit"].as_f64(), w[0]["base"].as_f64(), w[0]["lean"].as_f64()), (Some(8.5), Some(8.4), Some(0.1)));
+    assert_eq!((w[0]["supporters"].as_i64(), &w[0]["planned_by"]), (Some(1), &json!([])));
+    assert_eq!(w[1]["planned_by"], json!(["Amy"]));
+    assert_eq!((w[2]["fit"].as_f64(), w[2]["supporters"].as_i64(), &w[2]["planned_by"]), (Some(7.0), Some(0), &json!(["You"])));
+
+    // Cal in the group: what Cal has seen drops out, and nobody outside is left.
+    let (_, b) = call(&st, "GET", "/friends/group?ids=42,43,44&media_type=anime", None).await;
+    assert_eq!(ids(&b["watch_together"]), [10]);
+    assert_eq!(b["min_raters"], json!(2));
+    // A removed friend no longer counts from outside the group either.
+    call(&st, "DELETE", "/friends/44", None).await;
+    let (_, b) = call(&st, "GET", "/friends/group?ids=42,43&media_type=anime", None).await;
+    assert_eq!(ids(&b["watch_together"]), [10]);
+}
+
+#[tokio::test]
+async fn group_harmony_averages_every_pairs_taste_match() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let st = state_with(&fake);
+    login(&st);
+    for id in 1..=5 {
+        mine(&st, id, "anime", "completed", Some(8.0), &["Action"]);
+    }
+    let list = |v: f64| (1..=5).map(|id| their(id, "anime", "completed", Some(v), &["Action"])).collect::<Vec<_>>();
+    st.db.replace_friend_list(&friend_list(42, "Amy", list(8.0)), &fresh()).unwrap();
+    st.db.replace_friend_list(&friend_list(43, "Ben", list(5.0)), &fresh()).unwrap();
+    let (_, b) = call(&st, "GET", "/friends/group?ids=42,43&media_type=anime", None).await;
+    // You-Amy 100%, You-Ben and Amy-Ben 3 apart: 100 * (1 - 3/9) = 67%.
+    assert_eq!(b["harmony"]["score"], json!(78));
+    assert_eq!(b["harmony"]["closest"], json!({"a": "You", "b": "Amy", "match": 100}));
+    assert_eq!(b["harmony"]["furthest"], json!({"a": "You", "b": "Ben", "match": 67}));
+    // A group of you and one friend has one pair: no separate furthest.
+    let (_, b) = call(&st, "GET", "/friends/group?ids=43&media_type=anime", None).await;
+    assert_eq!((b["harmony"]["score"].as_i64(), &b["harmony"]["furthest"]), (Some(67), &Value::Null));
+}
+
+#[tokio::test]
+async fn group_consensus_checks_its_input() {
+    let (fake, st) = group_fixture().await;
+    let nine = (42..51).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    for (path, status) in [
+        ("/friends/group?media_type=anime".to_string(), 422),
+        ("/friends/group?ids=42".to_string(), 422),
+        ("/friends/group?ids=42&media_type=movie".to_string(), 400),
+        ("/friends/group?ids=&media_type=anime".to_string(), 400),
+        (format!("/friends/group?ids={nine}&media_type=anime"), 400),
+        ("/friends/group?ids=42,x&media_type=anime".to_string(), 422),
+        ("/friends/group?ids=42,99&media_type=anime".to_string(), 404),
+    ] {
+        assert_eq!(call(&st, "GET", &path, None).await.0, status, "{path}");
+    }
+    // The same friend twice counts once.
+    let (s, b) = call(&st, "GET", "/friends/group?ids=42,42&media_type=anime", None).await;
+    assert_eq!((s, b["members"].as_array().unwrap().len()), (200, 2));
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn group_consensus_refetches_a_stale_list_and_falls_back_to_the_stored_copy() {
+    let (fake, st) = group_fixture().await;
+    st.db.replace_friend_list(&friend_list(45, "Old", vec![their(1, "anime", "completed", Some(2.0), &[])]), "2026-01-01T00:00:00+00:00").unwrap();
+    let (s, b) = call(&st, "GET", "/friends/group?ids=42,45&media_type=anime", None).await;
+    assert_eq!(s, 200, "{b}");
+    // AniList was asked for Old's list (only), failed, and the stored copy was used.
+    assert!(!fake.calls().is_empty());
+    let one = b["ranking"].as_array().unwrap().iter().find(|r| r["anilist_id"] == 1).unwrap();
+    assert_eq!(one["scores"], json!([9.0, 9.0, 2.0]));
+}
+
 // ------------------------------------------------------- drag to reorder ----
 // Backlog idea 1, PRD 4.18, FR-121 to FR-124.
 
