@@ -75,7 +75,7 @@ The app runs entirely on your machine: a Rust backend running in-process inside 
 | FR-5 | Anime: 5-step rating stepper — Story, Characters, Animation, Audio, Enjoyment. |
 | FR-6 | Manga: 4-step rating stepper — Story, Characters, Art, Enjoyment. The Audio step does not exist in the manga flow (not hidden — absent). The client must send `audio: 0.0` for manga; any non-zero value is rejected with 422 rather than silently ignored. Audio is stored as 0.0 and is always excluded from the manga average. |
 | FR-7 | Each criterion: 1.0–10.0 **in 0.5 increments**. |
-| FR-8 | While rating, the app shows anchors: same `media_type`, shared genre (default), sorted by that criterion. A pill switch labeled "Your calibration" (default: shared genre) lets the user manually flip to "All [Anime\|Manga]" — same `media_type`, no genre filter — or "Same Series" — the title's franchise (FR-69), same `media_type`, no genre filter — at any point during rating, without leaving the stepper. "Same Series" is offered when at least one other library title of the same `media_type` is in that franchise, rated or not (with none rated, it lists no anchors yet); it appears once the franchise arrives, without shifting the layout. Every scope lists its anchors the same way, sorted by the current criterion, and marks them on the score slider; the chosen scope stays selected when the criterion changes. |
+| FR-8 | While rating, the app shows anchors: same `media_type`, shared genre (default), sorted by that criterion. A pill switch labeled "Your calibration" (default: shared genre) lets the user manually flip to "All [Anime\|Manga]" — same `media_type`, no genre filter — or "Same Series" — the title's franchise (FR-69), same `media_type`, no genre filter — at any point during rating, without leaving the stepper. "Same Series" is offered when at least one other library title of the same `media_type` is in that franchise, rated or not (with none rated, it lists no anchors yet); it appears once the franchise arrives, without shifting the layout. Every scope lists its anchors the same way, sorted by the current criterion, and marks them on the score slider; the chosen scope stays selected when the criterion changes. When Same Genre has too few titles near the score being placed, other-genre titles are mixed in and marked (FR-139). |
 | FR-9 | Overall = average of active criteria, rounded to one decimal; computed server-side from `media_type`, never trusted from the client. |
 | FR-10 | Re-rating any title recomputes overall and re-sorts rankings immediately. |
 | FR-44 | "Rate Series" (available from a title's detail view when it has a prequel or sequel relation of its own `media_type`) walks through every entry in that title's chain in release-date order (full start date; a missing month or day sorts after the known ones in that year or month; undated entries last; ties by AniList ID), running the normal rating stepper (FR-5/FR-6) for each one in turn. The chain is every entry reached over PREQUEL and SEQUEL edges in both directions, following every candidate, so it is the same from every entry in it. Recaps and alternate versions the relations reach are included, and each step shows its format as a label. If AniList can't be read for the whole chain, Rate Series shows "Couldn't load the whole series - Retry" instead of opening a short chain; Retry walks the whole series again. The chain is filtered to the same media_type as the title Rate Series was launched from — an Adaptation relation (e.g. an anime's manga adaptation) is never included, consistent with anime and manga never anchoring against each other elsewhere in the app. Only chain entries already in the local library are included; a chain entry that isn't imported yet is shown as a skipped step with an inline "Add & rate" option, not silently omitted. |
@@ -323,6 +323,17 @@ Backlog idea 31. Pick a few friends, and the app ranks what you've all seen toge
 | FR-134 | Splits the group: up to 5 titles scored by at least 2 members with the largest spread, ties to the higher average, then AniList id; a title everyone scored the same is never listed. Group harmony: FR-74's taste match for every pair in the group (you included) with at least 5 shared rated titles, averaged and rounded to a whole percent; "—" when no pair qualifies. Next to it, the most and least in-sync pairs (the least only when 2 or more pairs qualify; ties go to the pair listed first: you, then friends in the order picked). |
 | FR-135 | Watch together: titles nobody in the group has on their list with any status other than Planning. Candidates are the titles friends outside the group (every other visible friend) have scored, and titles on any member's Planning list. Fit = the outside friends' average score, pulled toward the group's own average score as if that were one more score; for a title no outside friend scored, AniList's community average (only known for titles in your library), and a title with neither isn't listed. Fit then moves by the group's genre lean, clamped to ±1.5: for each member, their average in a genre (with at least 2 rated titles) minus their own overall average, averaged over the members who have one, then averaged over the title's genres. Fit is clamped to 1.0–10.0. Ordered by fit, then on more members' Planning lists, then more outside scores, then AniList popularity (unknown least), then id; the top 30 show as covers with the fit, and "Planned: …" or "Rated by N friends" underneath. A tooltip explains fit. |
 | FR-136 | `GET /friends/group?ids=&media_type=` (§7) serves the whole page in one response. Group consensus reads friends' data but stays isolated like the rest of 4.12: it never feeds rankings, anchors, Insights or sync. (Shipped in the group consensus PR, 2026-12.) |
+
+## 4.21 Calibration Health and Cross-Genre Anchors
+
+Backlog ideas 11 and 12. Calibration health puts one number on how consistent your list is, from two things the app already stores: This or That? answers (FR-90) and score history (FR-96). The cross-genre fallback keeps the rating stepper useful for a title whose genres you've barely rated, which settles the old open question of whether anchors should fall back to other genres or stay strict: they fall back, but only to fill a gap, and the extra titles are marked. The math is in `src-tauri/src/calibration.rs`; neither part needs a schema change or an AniList call.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-137 | Calibration health, per media type, as a whole number from 0 to 100. It blends two parts. **Agreement** is FR-94's share of answered This or That? picks (skips excluded) that matched your scores at the time; it counts once there are at least 5 answered picks. **Stability** is 1 − (average drift ÷ 2.0), floored at 0, where a title's drift is how far its overall now sits from its first score (its oldest score history snapshot). Only titles that were re-scored (2 or more snapshots) count, since a title rated once says nothing about drift, and stability counts once there are at least 3 of them. With both parts the health is 60% agreement and 40% stability; with one, it is that part alone; with neither, there is no number and the card says what's missing ("Answer 5 This or That? picks, or re-score 3 titles"). |
+| FR-138 | Insights shows a "Calibration Health" card per media type, above This or That? Consistency: the number out of 100, a label (90 and up "Very consistent", 75 to 89 "Mostly consistent", 60 to 74 "Some drift", under 60 "Needs a recalibration"), one line for each part ("86% of 7 picks matched your scores"; "re-scored titles moved 0.64 on average (7 re-scored, 3 by 1.0 or more)", or how many more are needed), and the 3 biggest moves (title, first score → now; moves under 0.05 aren't listed; ties go to the lower id). |
+| FR-139 | Cross-genre anchor fallback (decided 2026-12-16). In the stepper's Same Genre scope (FR-8), when fewer than 3 same-genre titles sit within 1.5 of the score being placed, the closest titles of the same media type from other genres inside that window are added, just enough to make 3 near titles (ties: higher score first, then lower id). They're listed and ticked on the slider with the rest, each marked "other genre" (a dotted tick), and the thin-genre note says how many were mixed in, still offering "Try All Anime/Manga". The list follows the slider, so the fallback appears and disappears as the score moves. All Anime/Manga and Same Series never fall back. Anime and manga still never anchor against each other. |
+| FR-140 | `GET /media/{id}/anchors` takes an optional `value` (1.0 to 10.0; anything else is 400). With `scope=genre` and a `value`, it applies FR-139: added anchors carry `cross_genre: true` and the response adds `fallback` (how many were added). Without `value`, or with `scope=all`, it is unchanged. |
 
 # 5. Data Model
 
@@ -646,11 +657,12 @@ Response: { "results": [ { ...media fields, rating: {...} } ], "count": number }
 // q filters results by title match; applied client-side or server-side, same effect either way.
 ```
 
-## GET /media/{id}/anchors?criterion=story&scope=genre|all
+## GET /media/{id}/anchors?criterion=story&scope=genre|all&value=
 
 ```
-Response: { "anchors": [ { id, title, cover_url, score } ] }
-// Always same media_type as {id}, sorted desc by criterion. scope=genre (default) filters to shared genre; scope=all removes the genre filter entirely — driven by the pill switch in FR-8, not an automatic fallback.
+Response: { "anchors": [ { id, title, title_english, cover_url, score, cross_genre?: true } ], fallback?: number }
+// Always same media_type as {id}, sorted desc by criterion. scope=genre (default) filters to shared genre; scope=all removes the genre filter entirely, driven by the pill switch in FR-8.
+// Optional &value= (1.0 to 10.0, else 400): with scope=genre, the FR-139 cross-genre fallback tops up a thin genre with marked other-genre titles near value (FR-140); fallback is how many were added.
 ```
 
 ## GET /media/{id}/prediction and GET /media/by-anilist/{anilist_id}/prediction
@@ -680,6 +692,10 @@ Response: {
   community_divergence: { avg_divergence, most_above: [ { media_id, title, your_score, avg_score, delta } ], most_below: [ ... ] },
   distribution: { anime: [ { bucket, count } ], manga: [ { bucket, count } ] },
   duel_consistency: { anime: { agreed, total }, manga: { agreed, total } },
+  calibration_health: { anime: { score: number | null, label: string | null, reason: "not_enough_data" | null,
+                                  agreement: { agreed, total, share: number | null, min_picks },
+                                  drift: { rated, rescored, moved, avg_change: number | null, stability: number | null, min_rescored,
+                                           biggest: [ { media_id, title, title_english, cover_url, first, current, delta } ] } }, manga: { ... } },
   taste_profile: { anime: { count, top: string | null, criteria: [ { criterion, correlation: number | null, avg_score } ] }, manga: { ... } },
   studio_affinity: { baseline: number | null, count, rows: [ { studio, avg_overall, count, delta } ] },
   tag_insights: { anime: { baseline, count, rows: [ { tag, avg_overall, count, delta } ] }, manga: { ... } },
@@ -691,6 +707,7 @@ Response: {
 }
 // prediction_accuracy is FR-131 (titles: the 10 biggest misses; the numbers are null when count is 0).
 // taste_profile through bias_trends are FR-116 to FR-120. top is null under 5 real ratings; rows are sorted by delta, highest first.
+// calibration_health is FR-137/FR-138: score 0 to 100 blends agreement (5+ picks) and stability (3+ re-scored titles).
 // duel_consistency is FR-94: answered This or That? picks (skips excluded) that agreed with the scores at the time.
 // FR-60 through FR-63. Computed from local rating data (community_divergence uses avg_score already captured at import, no live AniList call needed).
 ```
@@ -1113,6 +1130,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M15 | Insights batch (FR-116 to FR-120, backlog ideas 19 to 23): taste profile, studio affinity, tag-level insights, drop analysis and bias trends on the Insights page; new fields on GET /insights, no schema changes. |
 | M16 | Drag to reorder (4.18, FR-121 to FR-124; backlog idea 1): drag a title in the Anime/Manga tabs sorted by score or a criterion, review the suggested score changes, apply through This or That's apply. /reorder/suggest and /reorder/apply, history cause `reorder`, no schema changes. |
 | M17 | Predicted score (4.19, FR-127 to FR-131, backlog idea 24): the Detail card, the kept guess and how close it got, and the Insights accuracy card; the additive `prediction` table (schema version 2) and GET /media/{id}/prediction. |
+| M18 | Calibration health and cross-genre anchors (4.21, FR-137 to FR-140, backlog ideas 11 and 12): the Insights card, the stepper's marked other-genre anchors, and `value` on the anchors route; no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

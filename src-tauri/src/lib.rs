@@ -9,6 +9,7 @@ pub mod anilist;
 pub mod api;
 pub mod backup;
 pub mod cache;
+pub mod calibration;
 pub mod config;
 pub mod db;
 pub mod duel;

@@ -1891,22 +1891,40 @@ function scopeAnchors(it,critKey,scope){
   const series=scope==='series'?(_seriesIds[it.id]||[]):null;
   return library.filter(x=>x.media_type===it.media_type && x.id!==it.id && x.rating && x.rating[critKey]>0
       && (scope==='all' || (series?series.includes(x.anilist_id):x.genres.some(g=>it.genres.includes(g)))))
-    .map(x=>({title:x.title,title_english:x.title_english,score:x.rating[critKey],overall:x.rating.overall,rated_at:Date.parse(x.rating.updated_at)||0,cover_url:x.cover_url,media_type:x.media_type}));
+    .map(x=>({id:x.id,title:x.title,title_english:x.title_english,score:x.rating[critKey],overall:x.rating.overall,rated_at:Date.parse(x.rating.updated_at)||0,cover_url:x.cover_url,media_type:x.media_type}));
+}
+// FR-139 cross-genre fallback: when fewer than ANCHOR_SPARSE same-genre titles sit within
+// ANCHOR_NEAR of the value, the closest other-genre titles of the same media type inside that
+// window join the list, just enough to make ANCHOR_SPARSE (ties: higher score first). They're
+// marked crossGenre. Same rule as calibration::anchor_fallback on the backend.
+function crossGenreFill(it,critKey,pool,value){
+  const isNear=a=>Math.abs(a.score-value)<=ANCHOR_NEAR+1e-9;
+  const near=pool.filter(isNear).length;
+  if(near>=ANCHOR_SPARSE)return [];
+  const inPool=new Set(pool.map(a=>a.id));
+  return scopeAnchors(it,critKey,'all').filter(a=>!inPool.has(a.id)&&isNear(a))
+    .sort((a,b)=>Math.abs(a.score-value)-Math.abs(b.score-value)||b.score-a.score||a.id-b.id)
+    .slice(0,ANCHOR_SPARSE-near).map(a=>({...a,crossGenre:true}));
 }
 // The titles closest to `value`, up to ANCHOR_SIDE on each side of it and filled
 // from the other side when one is short, each side high to low. A title exactly
 // on the value sits just above it. Ties go to the closer overall, then the most
 // recently rated. `sparse` is how few same-genre titles are near the value, when
-// that's too few to place against (null otherwise).
+// that's too few to place against (null otherwise); `fallback` is how many
+// other-genre titles were mixed in for it (FR-139).
 function nearestAnchors(it,critKey,scope,value,overall){
-  const pool=scopeAnchors(it,critKey,scope);
+  const own=scopeAnchors(it,critKey,scope);
+  const fill=scope==='genre'?crossGenreFill(it,critKey,own,value):[];
+  const pool=own.concat(fill);
   const closer=(a,b)=>Math.abs(a.score-value)-Math.abs(b.score-value)||Math.abs(a.overall-overall)-Math.abs(b.overall-overall)||b.rated_at-a.rated_at;
   const up=pool.filter(a=>a.score>=value).sort(closer),down=pool.filter(a=>a.score<value).sort(closer);
   let nUp=Math.min(ANCHOR_SIDE,up.length),nDown=Math.min(ANCHOR_SIDE,down.length);
   nUp=Math.min(up.length,ANCHOR_SIDE*2-nDown);nDown=Math.min(down.length,ANCHOR_SIDE*2-nUp);
-  const near=pool.filter(a=>Math.abs(a.score-value)<=ANCHOR_NEAR).length;
+  const near=own.filter(a=>Math.abs(a.score-value)<=ANCHOR_NEAR+1e-9).length;
+  // Mixed-in titles are all within ANCHOR_NEAR and there are at most ANCHOR_SPARSE near
+  // titles in all, so the side caps never drop one.
   return {above:up.slice(0,nUp).sort((a,b)=>b.score-a.score),below:down.slice(0,nDown).sort((a,b)=>b.score-a.score),
-    sparse:scope==='genre'&&near<ANCHOR_SPARSE?near:null};
+    sparse:scope==='genre'&&near<ANCHOR_SPARSE?near:null,fallback:fill.length};
 }
 
 /* ---- rating screen fragments, shared between ratingView()'s full render and the
@@ -1928,19 +1946,21 @@ function stepsNavHtml(){
   }).join('');
 }
 function sliderTicksHtml(anchors){
-  return anchors.map(a=>`<div title="${esc(displayTitle(a))} · ${fmtScore(a.score)}" style="position:absolute;left:${pct(a.score-1,9)};top:-3px;transform:translateX(-50%);pointer-events:none;"><div style="width:2px;height:14px;background:var(--t4);border-radius:2px;"></div></div>`).join('');
+  return anchors.map(a=>`<div title="${esc(displayTitle(a))} · ${fmtScore(a.score)}${a.crossGenre?' · other genre':''}" style="position:absolute;left:${pct(a.score-1,9)};top:-3px;transform:translateX(-50%);pointer-events:none;"><div style="width:2px;height:14px;background:${a.crossGenre?'transparent':'var(--t4)'};${a.crossGenre?'border-left:2px dotted var(--t4);':''}border-radius:2px;"></div></div>`).join('');
 }
 function anchorRowHtml(a){
   return `<div style="display:flex;align-items:center;gap:11px;padding:9px;border-radius:10px;background:var(--s2);border:1px solid var(--line2);">
     <div style="flex:0 0 34px;height:48px;border-radius:5px;position:relative;overflow:hidden;background:${cover(a.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.05);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:11px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(a)))}</span>${povr(a.cover_url,displayTitle(a))}</div>
-    <div style="min-width:0;flex:1;"><div style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(a))}</div><div style="height:4px;border-radius:3px;background:var(--s3);margin-top:6px;overflow:hidden;"><div style="height:100%;width:${pct(a.score,10)};background:var(--t3);border-radius:3px;"></div></div></div>
+    <div style="min-width:0;flex:1;"><div style="display:flex;align-items:center;gap:6px;min-width:0;"><div style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${esc(displayTitle(a))}</div>${a.crossGenre?`<span class="rs-cross-genre" title="Not in this title's genres: mixed in because too few same-genre titles are near this score" style="flex:0 0 auto;font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:.5px;text-transform:uppercase;color:var(--t4);border:1px dashed var(--line);border-radius:5px;padding:1px 5px;">other genre</span>`:''}</div><div style="height:4px;border-radius:3px;background:var(--s3);margin-top:6px;overflow:hidden;"><div style="height:100%;width:${pct(a.score,10)};background:var(--t3);border-radius:3px;"></div></div></div>
     <span style="font-family:'Overpass Mono',monospace;font-size:15px;font-weight:700;color:var(--t2);">${fmtScore(a.score)}</span>
   </div>`;
 }
 function anchorListHtml(view,value,allLabel){
   const rows=[...view.above,...view.below];
   // FR-8: scope only ever changes through the pills, so a thin genre says so and offers the pill's own action.
-  const note=view.sparse==null?'':`<div id="rs-anchor-sparse" style="font-size:11.5px;color:var(--t4);line-height:1.45;">${view.sparse===0?'No':'Only '+view.sparse} same-genre ${view.sparse===1?'title':'titles'} within ${ANCHOR_NEAR} of ${fmtScore(value)}. <span data-act="setAnchorScope" data-arg="all" style="color:var(--accent);font-weight:600;cursor:pointer;">Try ${allLabel}</span></div>`;
+  const thin=`${view.sparse===0?'No':'Only '+view.sparse} same-genre ${view.sparse===1?'title':'titles'} within ${ANCHOR_NEAR} of ${fmtScore(value)}`;
+  const mixed=view.fallback?`, so ${view.fallback===1?'1 title':view.fallback+' titles'} from other genres ${view.fallback===1?'is':'are'} mixed in`:'';
+  const note=view.sparse==null?'':`<div id="rs-anchor-sparse" style="font-size:11.5px;color:var(--t4);line-height:1.45;">${thin}${mixed}. <span data-act="setAnchorScope" data-arg="all" style="color:var(--accent);font-weight:600;cursor:pointer;">Try ${allLabel}</span></div>`;
   if(!rows.length)return note+`<div style="text-align:center;padding:30px 10px;color:var(--t4);font-family:'Overpass Mono',monospace;font-size:11px;line-height:1.6;">no comparable<br>titles rated yet</div>`;
   const divider=`<div id="rs-anchor-divider" style="text-align:center;font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:var(--accent);">— ${fmtScore(value)} —</div>`;
   return note+view.above.map(anchorRowHtml).join('')+divider+view.below.map(anchorRowHtml).join('');
@@ -3467,6 +3487,23 @@ function insightsView(){
     const pctv=c.total?Math.round(c.agreed/c.total*100):null;
     return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;flex:1;"><div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;margin-bottom:10px;">${label}</div>${pctv==null?`<div style="font-size:12.5px;color:var(--t4);">No rounds yet.</div>`:`<div style="font-size:20px;font-weight:700;">${pctv}%</div><div style="font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t3);margin-top:4px;">${c.agreed} of ${c.total} picks matched your scores</div>`}</div>`;
   };
+  // FR-137/FR-138: one number for how consistent the list is.
+  const healthCard=(mt,label)=>{
+    const h=(I.calibration_health||{})[mt];
+    const head=`<div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;margin-bottom:10px;">${label}</div>`;
+    const box=(inner)=>`<div class="calibration-health" data-media-type="${mt}" style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;flex:1;min-width:0;">${head}${inner}</div>`;
+    if(!h)return box(`<div style="font-size:12.5px;color:var(--t4);">Not enough data yet.</div>`);
+    const ag=h.agreement,dr=h.drift;
+    const agLine=ag.share!=null?`This or That? picks: ${Math.round(ag.share*100)}% of ${ag.total} matched your scores`
+      :`This or That? picks: ${ag.total} of ${ag.min_picks} needed`;
+    const drLine=dr.stability!=null?`Score drift: re-scored titles moved ${dr.avg_change.toFixed(2)} on average (${dr.rescored} re-scored, ${dr.moved} by 1.0 or more)`
+      :`Score drift: ${dr.rescored} of ${dr.min_rescored} re-scored titles needed`;
+    const lines=`<div style="display:flex;flex-direction:column;gap:4px;margin-top:12px;font-size:12px;color:var(--t3);line-height:1.45;"><div>${agLine}</div><div>${drLine}</div></div>`;
+    const moves=dr.biggest&&dr.biggest.length?`<div style="margin-top:12px;"><div style="font-size:11px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin-bottom:4px;">Biggest moves</div>${dr.biggest.map(b=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--line2);"><span style="font-size:12.5px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(b))}</span><span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t4);flex:0 0 auto;">${fmtScore(b.first)} &rarr; ${fmtScore(b.current)}</span></div>`).join('')}</div>`:'';
+    if(h.score==null)return box(`<div style="font-size:12.5px;color:var(--t4);line-height:1.5;">Not enough data yet. Answer ${ag.min_picks} This or That? picks, or re-score ${dr.min_rescored} titles.</div>${lines}`);
+    const color=h.score>=75?'#6bd08a':h.score>=60?'var(--accent)':'#e57373';
+    return box(`<div style="display:flex;align-items:baseline;gap:8px;"><span class="calibration-score" style="font-family:'Overpass Mono',monospace;font-size:30px;font-weight:700;color:${color};">${h.score}</span><span style="font-size:12px;color:var(--t4);">/ 100</span></div><div style="font-size:14px;font-weight:600;margin-top:2px;">${esc(h.label)}</div>${lines}${moves}`);
+  };
   const divergenceRow=(e)=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line2);"><span style="font-size:13px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(e))}</span><span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t4);flex:0 0 auto;">${fmtScore(e.your_score)} vs ${fmtScore(e.avg_score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:${e.delta>=0?'#6bd08a':'#e57373'};flex:0 0 48px;text-align:right;">${e.delta>=0?'+':''}${e.delta.toFixed(1)}</span></div>`;
   const distChart=(mt)=>{
     const buckets=I.distribution[mt];
@@ -3609,6 +3646,9 @@ function insightsView(){
 
     <div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">Top Criterion</div>
     <div style="display:flex;gap:18px;margin-bottom:28px;">${criterionCard('anime','Anime')}${criterionCard('manga','Manga')}</div>
+
+    <div style="display:flex;align-items:baseline;gap:10px;margin-bottom:12px;"><span style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;">Calibration Health</span><span style="font-size:11.5px;color:var(--t4);">How consistent your list is: This or That? agreement and how far re-scored titles drift</span></div>
+    <div style="display:flex;gap:18px;margin-bottom:28px;">${healthCard('anime','Anime')}${healthCard('manga','Manga')}</div>
 
     <div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">This or That? Consistency</div>
     <div style="display:flex;gap:18px;margin-bottom:28px;">${consistencyCard('anime','Anime')}${consistencyCard('manga','Manga')}</div>
