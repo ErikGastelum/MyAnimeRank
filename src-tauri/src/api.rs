@@ -26,6 +26,7 @@ use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickPo
 use crate::db::{self, AnchorError, Auth, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
 use crate::duel::{self, Answer, Margin, Outcome};
 use crate::limiter::Priority;
+use crate::predict;
 use crate::sync::{self, SyncError};
 use crate::{oauth, Shared};
 
@@ -202,6 +203,8 @@ pub fn router(st: Shared) -> Router {
         .route("/media/by-anilist/{id}", get(get_media_by_anilist))
         .route("/media/{id}/rating", put(put_rating))
         .route("/media/{id}/rating/history", get(get_rating_history))
+        .route("/media/{id}/prediction", get(get_prediction))
+        .route("/media/by-anilist/{id}/prediction", get(get_prediction_by_anilist))
         .route("/media/{id}/rating/undo", post(undo_rating))
         .route("/media/{id}/rating/restore", post(restore_rating))
         .route("/history/changes", get(get_score_changes))
@@ -352,6 +355,9 @@ async fn import_media(State(st): State<Shared>, Body(body): Body<MediaImport>) -
     fields.popularity = remote.popularity;
     validate_status(&fields.media_type, &body.status)?;
     let id = st.db.insert_or_update_media(&fields, Some(&body.status))?;
+    if predict::STARTED.contains(&body.status.as_str()) {
+        keep_prediction(&st, id);
+    }
     // FR-24: adding a title sets its status, so it pushes like any other change.
     sync::spawn_push(&st, id);
     ok(json!({"id": id}))
@@ -376,10 +382,59 @@ async fn get_media_by_anilist(State(st): State<Shared>, Id(anilist_id): Id) -> A
 async fn put_rating(State(st): State<Shared>, Id(id): Id, Body(scores): Body<Scores>) -> ApiResult {
     let media = st.db.get_media_by_id(id)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
     validate_scores(&media.fields.media_type, &scores, media.rating.as_ref())?;
+    // Idea 24: a first score kept before it's written, if starting didn't.
+    keep_prediction(&st, id);
     let (overall, media_type) = st.db.upsert_rating(id, &scores)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
     // FR-24/FR-25: local changes push automatically in the background.
     sync::spawn_push(&st, id);
     ok(json!({"overall": overall, "media_type": media_type}))
+}
+
+// --------------------------------------------------------- predicted score ----
+// Backlog idea 24 (crate::predict). The live guess is shown until a title is
+// scored; the one kept when you started it is shown with how close it got.
+
+/// Keeps the title's prediction if it has none yet (Db::keep_prediction).
+/// Never fails the request it rides on.
+fn keep_prediction(st: &Shared, id: i64) {
+    if let Err(e) = st.db.keep_prediction(id) {
+        log::warn!("could not keep the prediction for media {id}: {e}");
+    }
+}
+
+fn prediction_json(st: &Shared, fields: &MediaFields, rated: bool, media_id: Option<i64>) -> ApiResult {
+    let kept = match media_id {
+        Some(id) => st.db.kept_prediction(id)?,
+        None => None,
+    };
+    let (live, reason) = if rated {
+        (None, None)
+    } else {
+        match st.db.predict(fields)? {
+            Ok(p) => (Some(p), None),
+            Err(why) => (None, Some(why)),
+        }
+    };
+    ok(json!({
+        "prediction": live, "reason": reason, "kept": kept,
+        "min_rated": predict::MIN_RATED, "media_type": fields.media_type,
+    }))
+}
+
+/// GET /media/{id}/prediction
+async fn get_prediction(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    let media = st.db.get_media_by_id(id)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+    prediction_json(&st, &media.fields, media.rating.is_some(), Some(id))
+}
+
+/// GET /media/by-anilist/{id}/prediction: a title in the library or not
+/// (Discover), the latter looked up on AniList for its genres and tags.
+async fn get_prediction_by_anilist(State(st): State<Shared>, Id(anilist_id): Id) -> ApiResult {
+    if let Some(media) = st.db.get_media_by_anilist_id(anilist_id)? {
+        return prediction_json(&st, &media.fields, media.rating.is_some(), Some(media.id));
+    }
+    let fields = st.anilist.get_by_id(anilist_id).await?.ok_or_else(|| ApiError::new(404, "anilist_id not found"))?;
+    prediction_json(&st, &fields, false, None)
 }
 
 // ----------------------------------------------------------- score history ----
@@ -666,6 +721,9 @@ async fn put_status(State(st): State<Shared>, Id(id): Id, Body(body): Body<Statu
     let media = st.db.get_media_by_id(id)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
     validate_status(&media.fields.media_type, &body.status)?;
     let status = st.db.update_status(id, &body.status)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+    if predict::STARTED.contains(&status.as_str()) {
+        keep_prediction(&st, id);
+    }
     sync::spawn_push(&st, id);
     ok(json!({"status": status}))
 }

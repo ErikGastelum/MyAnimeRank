@@ -15,6 +15,7 @@ pub mod duel;
 pub mod insights;
 pub mod limiter;
 pub mod oauth;
+pub mod predict;
 pub mod review;
 pub mod scoring;
 pub mod sync;
