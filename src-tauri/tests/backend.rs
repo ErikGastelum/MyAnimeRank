@@ -6422,3 +6422,251 @@ async fn an_in_memory_library_has_no_backups() {
     // The automatic kinds are a quiet no-op there.
     st.db.backup_quietly(Kind::Pull);
 }
+
+// ------------------------------------------------------ predicted score (idea 24) ----
+
+use myanimerank_lib::predict::{self, FriendSignal, NoPrediction};
+
+fn titled(anilist_id: i64, media_type: &str, genres: &[&str], tags: &[&str], avg: Option<f64>) -> MediaFields {
+    let mut f = fields(anilist_id, media_type);
+    f.genres = genres.iter().map(|g| g.to_string()).collect();
+    f.tags = tags.iter().map(|g| g.to_string()).collect();
+    f.avg_score = avg;
+    f
+}
+
+/// Adds `f` to the library with `status`, rated `overall` if given; its media id.
+fn add_title(st: &Shared, f: &MediaFields, status: &str, overall: Option<f64>) -> i64 {
+    let id = st.db.insert_or_update_media(f, Some(status)).unwrap();
+    if let Some(v) = overall {
+        st.db.upsert_rating(id, &scores(v)).unwrap();
+    }
+    id
+}
+
+fn library_of(st: &Shared) -> Vec<db::Media> {
+    st.db.get_library(None, None, "overall").unwrap()
+}
+
+#[test]
+fn similarity_weighs_genres_tags_and_studios_and_skips_what_the_target_lacks() {
+    let a = titled(1, "anime", &["Action", "Drama"], &["Mecha"], None);
+    assert!((predict::similarity(&a, &a) - 1.0).abs() < 1e-9);
+    let disjoint = titled(2, "anime", &["Romance"], &["Idol"], None);
+    assert_eq!(predict::similarity(&a, &disjoint), 0.0);
+    // No tags on the target: genres alone decide (studios are empty too).
+    let untagged = titled(3, "anime", &["Action", "Drama"], &[], None);
+    let other = titled(4, "anime", &["Action", "Drama"], &["Idol"], None);
+    assert!((predict::similarity(&untagged, &other) - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn taste_match_needs_five_shared_titles_and_reports_the_skew() {
+    assert_eq!(predict::taste_match(&[(8.0, 7.0); 4]), None);
+    let (m, skew) = predict::taste_match(&[(8.0, 7.0); 5]).unwrap();
+    assert_eq!(m, 89.0); // 100 * (1 - 1/9)
+    assert!((skew - 1.0).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn no_prediction_until_five_titles_of_that_media_type_are_rated() {
+    let st = offline_state().await;
+    for i in 1..=4 {
+        add_title(&st, &titled(i, "anime", &["Action"], &[], None), "completed", Some(8.0));
+    }
+    // Manga don't count toward an anime prediction.
+    add_title(&st, &titled(50, "manga", &["Action"], &[], None), "completed", Some(8.0));
+    let target = titled(99, "anime", &["Action"], &[], None);
+    assert_eq!(predict::predict(&target, &library_of(&st), &[]), Err(NoPrediction::TooFewRated));
+    add_title(&st, &titled(5, "anime", &["Action"], &[], None), "completed", Some(8.0));
+    assert!(predict::predict(&target, &library_of(&st), &[]).is_ok());
+}
+
+#[tokio::test]
+async fn similar_titles_pull_the_guess_toward_how_you_scored_them() {
+    let st = offline_state().await;
+    for i in 1..=5 {
+        add_title(&st, &titled(i, "anime", &["Action"], &["Mecha"], None), "completed", Some(9.0));
+        add_title(&st, &titled(10 + i, "anime", &["Romance"], &["Idol"], None), "completed", Some(5.0));
+    }
+    let lib = library_of(&st);
+    let action = predict::predict(&titled(99, "anime", &["Action"], &["Mecha"], None), &lib, &[]).unwrap();
+    let romance = predict::predict(&titled(98, "anime", &["Romance"], &["Idol"], None), &lib, &[]).unwrap();
+    assert_eq!(action.your_average, 7.0);
+    assert!(action.predicted > 8.0, "{action:?}");
+    assert!(romance.predicted < 6.0, "{romance:?}");
+    let similar = action.signals.iter().find(|s| s["kind"] == "similar").unwrap();
+    assert_eq!(similar["estimate"], json!(9.0));
+    assert_eq!(similar["titles"].as_array().unwrap().len(), 3);
+    // The target itself never counts as its own neighbour.
+    let mut lib2 = lib.clone();
+    let id = add_title(&st, &titled(97, "anime", &["Action"], &["Mecha"], None), "completed", Some(1.0));
+    lib2.push(st.db.get_media_by_id(id).unwrap().unwrap());
+    let again = predict::predict(&titled(97, "anime", &["Action"], &["Mecha"], None), &lib2, &[]).unwrap();
+    assert_eq!(again.predicted, action.predicted);
+}
+
+#[tokio::test]
+async fn the_community_score_is_shifted_by_how_you_usually_score_against_it() {
+    let st = offline_state().await;
+    // You score every title exactly 1.0 above its community average.
+    for (i, avg) in [(1, 6.0), (2, 7.0), (3, 7.5), (4, 8.0), (5, 6.5)] {
+        add_title(&st, &titled(i, "anime", &["Action"], &[], Some(avg)), "completed", Some(avg + 1.0));
+    }
+    let p = predict::predict(&titled(99, "anime", &["Sports"], &[], Some(6.0)), &library_of(&st), &[]).unwrap();
+    let c = p.signals.iter().find(|s| s["kind"] == "community").unwrap();
+    assert_eq!(c["estimate"], json!(7.0));
+    assert_eq!(c["offset"], json!(1.0));
+    assert!(p.signals.iter().all(|s| s["kind"] != "similar"));
+    assert_eq!(p.confidence, "low");
+}
+
+#[tokio::test]
+async fn friends_count_by_taste_match_and_are_shifted_by_their_skew() {
+    let st = offline_state().await;
+    for i in 1..=6 {
+        add_title(&st, &titled(i, "anime", &["Action"], &[], None), "completed", Some(8.0));
+    }
+    let lib = library_of(&st);
+    let yours: std::collections::HashMap<i64, f64> = (1..=6).map(|i| (i, 8.0)).collect();
+    // Close: always 0.5 lower than you. Far: 4 points off, a 56% match.
+    let close = FriendSignal {
+        anilist_user_id: 1, name: "Close".into(), avatar_url: None, score: 6.0,
+        shared: predict::shared_pairs(&yours, &(1..=6).map(|i| (i, 7.5)).collect::<Vec<_>>()),
+    };
+    let far = FriendSignal {
+        anilist_user_id: 2, name: "Far".into(), avatar_url: None, score: 10.0,
+        shared: predict::shared_pairs(&yours, &(1..=6).map(|i| (i, 4.0)).collect::<Vec<_>>()),
+    };
+    let few = FriendSignal { anilist_user_id: 3, name: "Few".into(), avatar_url: None, score: 1.0, shared: vec![(8.0, 8.0); 4] };
+    let p = predict::predict(&titled(99, "anime", &["Sports"], &[], None), &lib, &[close, far, few]).unwrap();
+    let f = p.signals.iter().find(|s| s["kind"] == "friends").unwrap();
+    let names: Vec<&str> = f["friends"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["Close"]);
+    assert_eq!(f["estimate"], json!(6.5));
+    assert_eq!(f["friends"][0]["taste_match"], json!(94));
+    assert!(p.predicted < 8.0 && p.predicted > 6.5, "{p:?}");
+}
+
+#[tokio::test]
+async fn the_prediction_route_reads_stored_friends_and_hides_hidden_ones() {
+    let st = offline_state().await;
+    login(&st);
+    for i in 1..=6 {
+        add_title(&st, &titled(i, "anime", &["Action"], &[], None), "completed", Some(8.0));
+    }
+    let target = add_title(&st, &titled(99, "anime", &["Sports"], &[], None), "planning", None);
+    let mut entries: Vec<FriendEntry> = (1..=6).map(|i| their(i, "anime", "completed", Some(8.0), &["Action"])).collect();
+    entries.push(their(99, "anime", "completed", Some(10.0), &["Sports"]));
+    st.db.replace_friend_list(&friend_list(42, "Pal", entries), "2026-01-01T00:00:00+00:00").unwrap();
+
+    let (code, body) = call(&st, "GET", &format!("/media/{target}/prediction"), None).await;
+    assert_eq!(code, 200, "{body}");
+    let friends = body["prediction"]["signals"].as_array().unwrap().iter().find(|s| s["kind"] == "friends").unwrap().clone();
+    assert_eq!(friends["friends"][0]["name"], "Pal");
+    assert_eq!(friends["friends"][0]["taste_match"], json!(100));
+    assert!(body["kept"].is_null());
+
+    st.db.delete_friend(42).unwrap();
+    let (_, body) = call(&st, "GET", &format!("/media/{target}/prediction"), None).await;
+    assert!(body["prediction"]["signals"].as_array().unwrap().iter().all(|s| s["kind"] != "friends"), "{body}");
+}
+
+#[tokio::test]
+async fn starting_a_title_keeps_its_prediction_and_scoring_it_shows_how_close_it_got() {
+    let st = offline_state().await;
+    login(&st);
+    for i in 1..=5 {
+        add_title(&st, &titled(i, "anime", &["Action"], &[], None), "completed", Some(9.0));
+    }
+    let target = add_title(&st, &titled(99, "anime", &["Action"], &[], None), "planning", None);
+    // Planning keeps nothing.
+    let (_, body) = call(&st, "GET", &format!("/media/{target}/prediction"), None).await;
+    assert!(body["kept"].is_null());
+    let live = body["prediction"]["predicted"].as_f64().unwrap();
+    assert_eq!(live, 9.0);
+
+    let (code, _) = call(&st, "PUT", &format!("/media/{target}/status"), Some(json!({"status": "watching"}))).await;
+    assert_eq!(code, 200);
+    let (_, body) = call(&st, "GET", &format!("/media/{target}/prediction"), None).await;
+    assert_eq!(body["kept"]["predicted"], json!(9.0));
+    assert!(body["kept"]["outcome"].is_null());
+
+    // New ratings since don't move what was kept.
+    for i in 6..=15 {
+        add_title(&st, &titled(i, "anime", &["Action"], &[], None), "completed", Some(3.0));
+    }
+    let (code, _) = call(&st, "PUT", &format!("/media/{target}/rating"), Some(json!({"story": 7.0, "characters": 7.0, "animation": 7.0, "audio": 7.0, "enjoyment": 7.0}))).await;
+    assert_eq!(code, 200);
+    let (_, body) = call(&st, "GET", &format!("/media/{target}/prediction"), None).await;
+    assert!(body["prediction"].is_null(), "a scored title gets no live guess");
+    assert_eq!(body["kept"]["predicted"], json!(9.0));
+    assert_eq!(body["kept"]["outcome"]["first_score"], json!(7.0));
+    assert_eq!(body["kept"]["outcome"]["diff"], json!(-2.0));
+
+    // A rescore later is the current score; the first one is what's judged.
+    call(&st, "PUT", &format!("/media/{target}/rating"), Some(json!({"story": 8.0, "characters": 8.0, "animation": 8.0, "audio": 8.0, "enjoyment": 8.0}))).await;
+    let (_, body) = call(&st, "GET", &format!("/media/{target}/prediction"), None).await;
+    assert_eq!(body["kept"]["outcome"]["first_score"], json!(7.0));
+    assert_eq!(body["kept"]["outcome"]["current_score"], json!(8.0));
+
+    let (_, ins) = call(&st, "GET", "/insights", None).await;
+    let a = &ins["prediction_accuracy"];
+    assert_eq!(a["count"], json!(1));
+    assert_eq!(a["mean_error"], json!(2.0));
+    assert_eq!(a["bias"], json!(-2.0));
+    assert_eq!(a["within_one"], json!(0));
+    assert_eq!(a["titles"][0]["media_id"], json!(target));
+}
+
+#[tokio::test]
+async fn a_first_score_keeps_the_prediction_but_a_scored_title_never_gets_one() {
+    let st = offline_state().await;
+    login(&st);
+    for i in 1..=5 {
+        add_title(&st, &titled(i, "anime", &["Action"], &[], None), "completed", Some(8.0));
+    }
+    // Rated straight from Planning: the guess is kept just before the score lands.
+    let fresh = add_title(&st, &titled(98, "anime", &["Action"], &[], None), "planning", None);
+    call(&st, "PUT", &format!("/media/{fresh}/rating"), Some(json!({"story": 8.5, "characters": 8.5, "animation": 8.5, "audio": 8.5, "enjoyment": 8.5}))).await;
+    let (_, body) = call(&st, "GET", &format!("/media/{fresh}/prediction"), None).await;
+    assert_eq!(body["kept"]["predicted"], json!(8.0));
+    assert_eq!(body["kept"]["outcome"]["first_score"], json!(8.5));
+
+    // Already scored before it was started (e.g. from AniList): nothing to keep.
+    let old = add_title(&st, &titled(97, "anime", &["Action"], &[], None), "planning", Some(6.0));
+    call(&st, "PUT", &format!("/media/{old}/status"), Some(json!({"status": "watching"}))).await;
+    let (_, body) = call(&st, "GET", &format!("/media/{old}/prediction"), None).await;
+    assert!(body["kept"].is_null());
+    assert!(body["prediction"].is_null());
+
+    // Removing a title drops its kept prediction with it.
+    assert!(st.db.delete_media(fresh).unwrap());
+    let (_, ins) = call(&st, "GET", "/insights", None).await;
+    assert_eq!(ins["prediction_accuracy"]["count"], json!(0));
+}
+
+#[tokio::test]
+async fn too_few_ratings_says_why_and_titles_outside_the_library_are_looked_up() {
+    let fake = fake_anilist(media_lookup).await;
+    let st = state_with(&fake);
+    login(&st);
+    let (code, body) = call(&st, "GET", "/media/by-anilist/9/prediction", None).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body["prediction"].is_null());
+    assert_eq!(body["reason"], "too_few_rated");
+    assert_eq!(body["min_rated"], json!(5));
+
+    for i in 1..=5 {
+        add_title(&st, &titled(100 + i, "anime", &["Action"], &[], Some(7.0)), "completed", Some(8.0));
+    }
+    let (_, body) = call(&st, "GET", "/media/by-anilist/9/prediction", None).await;
+    // media_node(9) is an Action anime with a 7.5 community average.
+    let p = &body["prediction"];
+    assert_eq!(body["media_type"], "anime");
+    assert!(p["signals"].as_array().unwrap().iter().any(|s| s["kind"] == "similar"), "{body}");
+    assert!(p["signals"].as_array().unwrap().iter().any(|s| s["kind"] == "community" && s["estimate"] == json!(8.5)), "{body}");
+
+    let (code, _) = call(&st, "GET", "/media/by-anilist/12345/prediction", None).await;
+    assert_eq!(code, 404);
+}

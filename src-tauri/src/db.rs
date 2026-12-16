@@ -20,6 +20,8 @@ use rusqlite::{named_params, params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::predict::{FriendSignal, NoPrediction, Prediction};
+
 pub type DbResult<T> = rusqlite::Result<T>;
 
 /// `PRAGMA user_version` once every migration below has run. Bump it with
@@ -27,7 +29,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -166,6 +168,18 @@ CREATE TABLE IF NOT EXISTS rating_history (
 );
 CREATE INDEX IF NOT EXISTS rating_history_media ON rating_history (media_id, id);
 CREATE INDEX IF NOT EXISTS rating_history_changed ON rating_history (changed_at);
+
+-- Predicted score (backlog idea 24): the guess shown for a title, kept
+-- the moment you start it (or first rate it, if that comes first) so it can
+-- later be held against the score you actually gave. `basis` is the
+-- prediction's signals as JSON. One row per title, never rewritten.
+CREATE TABLE IF NOT EXISTS prediction (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    predicted REAL NOT NULL,
+    confidence TEXT NOT NULL,
+    basis TEXT NOT NULL DEFAULT '[]',
+    made_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS comparison (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1290,6 +1304,7 @@ impl Db {
         tx.execute("DELETE FROM rating_history WHERE media_id = ?", [media_id])?;
         tx.execute("DELETE FROM criteria_conflict WHERE media_id = ?", [media_id])?;
         tx.execute("DELETE FROM criteria_synced WHERE media_id = ?", [media_id])?;
+        tx.execute("DELETE FROM prediction WHERE media_id = ?", [media_id])?;
         let n = tx.execute("DELETE FROM media WHERE id = ?", [media_id])?;
         tx.commit()?;
         Ok(n > 0)
@@ -1681,6 +1696,126 @@ impl Db {
         Ok(Some(out))
     }
 
+    // ------------------------------------------------- predicted score ----
+
+    /// Backlog idea 24: the live guess for `target` (in the library or not),
+    /// from your rated titles and the friends who scored it.
+    pub fn predict(&self, target: &MediaFields) -> DbResult<Result<Prediction, NoPrediction>> {
+        let library = self.select_media(
+            "SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id WHERE m.media_type = ?",
+            &[&target.media_type],
+        )?;
+        let yours: HashMap<i64, f64> = library
+            .iter()
+            .filter(|m| m.fields.anilist_id != target.anilist_id)
+            .filter_map(|m| Some((m.fields.anilist_id, m.rating.as_ref()?.overall.clamp(1.0, 10.0))))
+            .collect();
+        let friends = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT f.anilist_user_id, f.name, f.avatar_url, e.score
+                 FROM friend_entry e JOIN friend f ON f.anilist_user_id = e.friend_id
+                 WHERE e.anilist_id = ? AND e.media_type = ? AND e.score IS NOT NULL AND f.hidden = 0
+                 ORDER BY f.anilist_user_id",
+            )?;
+            let who = stmt
+                .query_map(params![target.anilist_id, target.media_type], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, f64>(3)?))
+                })?
+                .collect::<DbResult<Vec<_>>>()?;
+            let mut scored = conn.prepare(
+                "SELECT anilist_id, score FROM friend_entry
+                 WHERE friend_id = ? AND media_type = ? AND score IS NOT NULL AND anilist_id != ?",
+            )?;
+            let mut out = Vec::with_capacity(who.len());
+            for (id, name, avatar_url, score) in who {
+                let theirs = scored
+                    .query_map(params![id, target.media_type, target.anilist_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?
+                    .collect::<DbResult<Vec<_>>>()?;
+                out.push(FriendSignal {
+                    anilist_user_id: id,
+                    name,
+                    avatar_url,
+                    score,
+                    shared: crate::predict::shared_pairs(&yours, &theirs),
+                });
+            }
+            out
+        };
+        Ok(crate::predict::predict(target, &library, &friends))
+    }
+
+    /// Keeps this title's prediction for the before/after comparison, once:
+    /// only while it has no score yet and nothing was kept before. True if
+    /// one was kept now. Nothing is kept when no prediction can be made.
+    pub fn keep_prediction(&self, media_id: i64) -> DbResult<bool> {
+        let Some(media) = self.get_media_by_id(media_id)? else { return Ok(false) };
+        if media.rating.is_some() || self.kept_prediction_row(media_id)?.is_some() {
+            return Ok(false);
+        }
+        let Ok(p) = self.predict(&media.fields)? else { return Ok(false) };
+        let basis = serde_json::to_string(&p.signals).unwrap_or_else(|_| "[]".into());
+        let n = self.conn().execute(
+            "INSERT OR IGNORE INTO prediction (media_id, predicted, confidence, basis, made_at) VALUES (?, ?, ?, ?, ?)",
+            params![media_id, p.predicted, p.confidence, basis, now_iso()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// (predicted, confidence, basis, made_at) as kept, if one was.
+    fn kept_prediction_row(&self, media_id: i64) -> DbResult<Option<(f64, String, Value, String)>> {
+        self.conn()
+            .query_row("SELECT predicted, confidence, basis, made_at FROM prediction WHERE media_id = ?", [media_id], |r| {
+                let basis: String = r.get(2)?;
+                Ok((r.get(0)?, r.get(1)?, serde_json::from_str(&basis).unwrap_or(Value::Array(vec![])), r.get(3)?))
+            })
+            .optional()
+    }
+
+    /// The first overall recorded at or after `since` (score history): the
+    /// score the prediction is judged against, so later rescores don't move it.
+    fn first_score_since(&self, media_id: i64, since: &str) -> DbResult<Option<f64>> {
+        self.conn()
+            .query_row(
+                "SELECT overall FROM rating_history WHERE media_id = ? AND changed_at >= ? ORDER BY id LIMIT 1",
+                params![media_id, since],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// The kept prediction and, once the title is scored, how close it got.
+    /// None when nothing was kept.
+    pub fn kept_prediction(&self, media_id: i64) -> DbResult<Option<Value>> {
+        let Some((predicted, confidence, basis, made_at)) = self.kept_prediction_row(media_id)? else { return Ok(None) };
+        let first = self.first_score_since(media_id, &made_at)?;
+        let current = self.get_media_by_id(media_id)?.and_then(|m| m.rating.map(|r| r.overall));
+        let outcome = first.map(|f| {
+            json!({"first_score": f, "current_score": current, "diff": round1(f - predicted)})
+        });
+        Ok(Some(json!({
+            "predicted": predicted, "confidence": confidence, "signals": basis,
+            "made_at": made_at, "outcome": outcome,
+        })))
+    }
+
+    /// Insights: how close every kept prediction got, over the titles scored since.
+    pub fn prediction_accuracy(&self) -> DbResult<Value> {
+        let kept: Vec<(i64, f64, String)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare("SELECT media_id, predicted, made_at FROM prediction ORDER BY media_id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<DbResult<Vec<_>>>()?
+        };
+        let mut rows = Vec::new();
+        for (media_id, predicted, made_at) in kept {
+            let Some(actual) = self.first_score_since(media_id, &made_at)? else { continue };
+            let Some(media) = self.get_media_by_id(media_id)? else { continue };
+            rows.push((media, predicted, actual));
+        }
+        Ok(crate::predict::accuracy(&rows))
+    }
+
     // ---------------------------------------------------------- insights ----
 
     // ------------------------------------------------------- this or that ----
@@ -1835,6 +1970,8 @@ impl Db {
                 "anime": crate::insights::bias_trends(&rated, "anime", &first_rated),
                 "manga": crate::insights::bias_trends(&rated, "manga", &first_rated),
             },
+            // Predicted score (backlog idea 24), in crate::predict.
+            "prediction_accuracy": self.prediction_accuracy()?,
         }))
     }
 
