@@ -334,7 +334,6 @@ Backlog ideas 11 and 12. Calibration health puts one number on how consistent yo
 | FR-138 | Insights shows a "Calibration Health" card per media type, above This or That? Consistency: the number out of 100, a label (90 and up "Very consistent", 75 to 89 "Mostly consistent", 60 to 74 "Some drift", under 60 "Needs a recalibration"), one line for each part ("86% of 7 picks matched your scores"; "re-scored titles moved 0.64 on average (7 re-scored, 3 by 1.0 or more)", or how many more are needed), and the 3 biggest moves (title, first score → now; moves under 0.05 aren't listed; ties go to the lower id). |
 | FR-139 | Cross-genre anchor fallback (decided 2026-12-16). In the stepper's Same Genre scope (FR-8), when fewer than 3 same-genre titles sit within 1.5 of the score being placed, the closest titles of the same media type from other genres inside that window are added, just enough to make 3 near titles (ties: higher score first, then lower id). They're listed and ticked on the slider with the rest, each marked "other genre" (a dotted tick), and the thin-genre note says how many were mixed in, still offering "Try All Anime/Manga". The list follows the slider, so the fallback appears and disappears as the score moves. All Anime/Manga and Same Series never fall back. Anime and manga still never anchor against each other. |
 | FR-140 | `GET /media/{id}/anchors` takes an optional `value` (1.0 to 10.0; anything else is 400). With `scope=genre` and a `value`, it applies FR-139: added anchors carry `cross_genre: true` and the response adds `fallback` (how many were added). Without `value`, or with `scope=all`, it is unchanged. |
-
 ## 4.22 Rank Your Backlog
 
 Backlog idea 25. This or That? (4.15) asks which of two rated titles is better; this asks which of two titles on your Planning list you'd rather start next, and puts the Planning list in that order. The order is the app's own: nothing here changes a score, a status or anything on AniList. Pick an anime can draw from the top of it. The math is in `src-tauri/src/backlog.rs`.
@@ -348,6 +347,17 @@ Backlog idea 25. This or That? (4.15) asks which of two rated titles is better; 
 | FR-147 | Pick an anime (FR-84): on On Planning, once at least one Planning anime is ranked, an "Only the top of my backlog" toggle (remembered with the other filters) limits the pool to the 10 best-ranked Planning anime; every filter, the prequel check (FR-85) and the no-repeat rule still apply. With no match it says none of the top 10 match and how to widen it. A picked Planning anime shows "#N in your backlog". |
 | FR-148 | "Start over" (two clicks: it asks first) deletes every backlog answer of that media type, so every title goes back to Not compared yet. Titles stay on Planning. Deleting a title deletes its answers. |
 
+
+## 4.23 Rewatch Re-rate
+
+Backlog idea 5. Finishing a rewatch (or reread) of a rated title offers to re-rate it, opening the rating stepper with the old scores in view so you adjust them instead of starting over. It reads the rewatch count FR-53 already keeps and the count score history stores with each snapshot (FR-106); there is no schema change and no AniList call.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-149 | A title is due for a re-rate when it has a rating, it isn't Rewatching or Rereading right now, and its rewatch count is above the count stored with its newest score history snapshot. So a rewatch finished here (FR-53), one logged on AniList and brought in by a Pull, or a count raised by hand all count, and any later change to the rating settles it, since that change is stored at the new count. A Pull that brings a new score along with the rewatch is already the re-rate. Unrated titles are never due. |
+| FR-150 | When progress finishes a rewatch of a rated title (any progress path, FR-53), a "Rewatch finished" (or "Reread finished") dialog says which rewatch it was and the old overall, with Re-rate, Keep my scores, and Not now. While a title is due, its Detail page shows a banner with the same Re-rate and Keep my scores. Not now leaves the banner. Keep my scores settles it for that rewatch count; since keeping the same scores writes no history, the app remembers it on this computer. A later rewatch makes the title due again. |
+| FR-151 | Re-rate opens the rating stepper on the current scores, with a "Re-rating after rewatch #N" banner. Each criterion shows "Before rewatch: X" with how far it has moved (green up, red down, or "unchanged"), and the old value is marked with a diamond on the score slider. Under Live Overall, "Before rewatch: X" shows the old overall and the change. For a rating that only copied AniList's overall (FR-82) there are no real criteria before, so only the existing "Previous" overall shows. Finishing saves like any rating (cause `rating`); the Score history row then says "After rewatch" (FR-108). Finishing with every score unchanged counts as keeping them. Back saves nothing and leaves the title due. |
+| FR-152 | `GET /rerate` (§7) lists the titles due, most recently updated first. |
 
 # 5. Data Model
 
@@ -1096,6 +1106,15 @@ Response: { "changes": [ { media_id, title, title_english, media_type, cover_url
 // Baseline snapshots never count as changes. before/delta are null for a title first rated inside the window.
 // 422 without from or to; 400 on another media_type.
 
+## GET /rerate
+
+```
+Response: { "items": [ { id, repeat_count, rated_repeat_count } ] }
+// FR-149/FR-152: rated titles whose rewatch count (repeat_count) is above the count stored with their newest
+// score history snapshot (rated_repeat_count), not counting titles being rewatched or reread right now.
+// Most recently updated first. "Keep my scores" is remembered by the app, so a kept title can still be listed here.
+```
+
 ## GET /backups
 
 ```
@@ -1190,6 +1209,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M17 | Predicted score (4.19, FR-127 to FR-131, backlog idea 24): the Detail card, the kept guess and how close it got, and the Insights accuracy card; the additive `prediction` table (schema version 2) and GET /media/{id}/prediction. |
 | M18 | Calibration health and cross-genre anchors (4.21, FR-137 to FR-140, backlog ideas 11 and 12): the Insights card, the stepper's marked other-genre anchors, and `value` on the anchors route; no schema change. |
 | M19 | Rank your backlog (4.22, FR-143 to FR-148, backlog idea 25): This or That over the Planning list, the backlog page and ranks on Planning rows, and Pick an anime's "Only the top of my backlog"; the additive `backlog_comparison` table (schema version 4) and the /backlog routes. |
+| M20 | Rewatch re-rate (4.23, FR-149 to FR-152, backlog idea 5): the dialog when a rewatch finishes, the Detail banner, the stepper's before-rewatch marks, and GET /rerate; no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

@@ -1368,6 +1368,31 @@ impl Db {
         Ok(n > 0)
     }
 
+    // ------------------------------------------------ rewatch re-rate ----
+
+    /// Backlog idea 5: titles rewatched (or reread) since their rating last
+    /// changed, so the app can offer to re-rate them with the old scores in
+    /// view. A title is due when its rewatch count is above the count stored
+    /// with its newest score-history snapshot. Titles being rewatched right
+    /// now wait until that rewatch finishes, and unrated titles never count.
+    /// Most recently updated first.
+    pub fn rerate_due(&self) -> DbResult<Vec<RerateDue>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.repeat_count, h.repeat_count
+             FROM media m
+             JOIN rating r ON r.media_id = m.id
+             JOIN rating_history h ON h.id = (SELECT MAX(id) FROM rating_history WHERE media_id = m.id)
+             WHERE m.repeat_count > h.repeat_count
+               AND m.status NOT IN ('rewatching', 'rereading')
+             ORDER BY m.updated_at DESC, m.id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(RerateDue { id: r.get(0)?, repeat_count: r.get(1)?, rated_repeat_count: r.get(2)? })
+        })?;
+        rows.collect()
+    }
+
     // ----------------------------------------------------- score history ----
 
     /// Backlog idea 4: every snapshot of this title's rating, newest first,
@@ -2685,6 +2710,16 @@ pub struct HistoryEntry {
     pub changes: Vec<HistoryChange>,
     /// The rewatch count went up since the snapshot before this one.
     pub after_rewatch: bool,
+}
+
+/// A title waiting to be re-rated after a rewatch (Db::rerate_due).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RerateDue {
+    pub id: i64,
+    /// The rewatch count now.
+    pub repeat_count: i64,
+    /// The rewatch count when the rating last changed.
+    pub rated_repeat_count: i64,
 }
 
 /// A title's overall over a window (Db::score_changes).
