@@ -26,6 +26,7 @@ use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickPo
 use crate::db::{self, AnchorError, Auth, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
 use crate::duel::{self, Answer, Margin, Outcome};
 use crate::group;
+use crate::reorder;
 use crate::limiter::Priority;
 use crate::predict;
 use crate::sync::{self, SyncError};
@@ -216,6 +217,8 @@ pub fn router(st: Shared) -> Router {
         .route("/duel/round", get(duel_round))
         .route("/duel/answers", post(duel_answers))
         .route("/duel/apply", post(duel_apply))
+        .route("/reorder/suggest", post(reorder_suggest))
+        .route("/reorder/apply", post(reorder_apply))
         .route("/sync/pull", post(sync_pull))
         .route("/sync/pending-conflicts", get(sync_pending_conflicts))
         .route("/sync/resolve/{id}", post(sync_resolve))
@@ -656,8 +659,14 @@ struct DuelApplyIn {
 /// skipped, not forced. Only a title whose overall actually changed pushes
 /// to AniList, in the background.
 async fn duel_apply(State(st): State<Shared>, Body(body): Body<DuelApplyIn>) -> ApiResult {
+    apply_changes(&st, &body.changes, HistoryCause::Duel)
+}
+
+/// FR-93's apply, shared by This or That and drag to reorder (FR-124):
+/// title by title through the rating upsert, recorded under `cause`.
+fn apply_changes(st: &Shared, all: &[DuelChangeIn], cause: HistoryCause) -> ApiResult {
     let mut by_media: Vec<(i64, Vec<&DuelChangeIn>)> = Vec::new();
-    for c in &body.changes {
+    for c in all {
         match by_media.iter_mut().find(|(id, _)| *id == c.media_id) {
             Some((_, list)) => list.push(c),
             None => by_media.push((c.media_id, vec![c])),
@@ -703,15 +712,90 @@ async fn duel_apply(State(st): State<Shared>, Body(body): Body<DuelApplyIn>) -> 
         // values as the only side unchanged and the two would never meet.
         let criteria_on_anilist = st.db.get_criteria_synced(id)?.is_some();
         let (overall, _) =
-            st.db.upsert_rating_as(id, &scores, HistoryCause::Duel)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+            st.db.upsert_rating_as(id, &scores, cause)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
         let push = overall != r.overall || criteria_on_anilist;
         if push {
-            sync::spawn_push_at(&st, id, Priority::Background);
+            sync::spawn_push_at(st, id, Priority::Background);
         }
         let rating = st.db.get_media_by_id(id)?.and_then(|m| m.rating);
         applied.push(json!({"media_id": id, "rating": rating, "pushed": push}));
     }
     ok(json!({"applied": applied, "skipped": skipped}))
+}
+
+// ------------------------------------------------------- drag to reorder ----
+// Backlog idea 1, PRD 4.18. The page sends the list as you dropped it; this
+// suggests the score changes that make it hold, and the ones you keep are
+// applied like This or That's (FR-93), recorded in history as 'reorder'.
+
+#[derive(Deserialize)]
+struct ReorderIn {
+    media_type: String,
+    /// "overall" (default) or one of the media type's criteria: what the
+    /// list is sorted by.
+    #[serde(default)]
+    sort: Option<String>,
+    /// The rated titles in the list, top first, after the drop.
+    order: Vec<i64>,
+    moved_id: i64,
+}
+
+/// FR-122/FR-123: POST /reorder/suggest. Writes nothing.
+async fn reorder_suggest(State(st): State<Shared>, Body(body): Body<ReorderIn>) -> ApiResult {
+    check_media_type(Some(&body.media_type), "media_type")?;
+    let sort = body.sort.as_deref().unwrap_or("overall");
+    let key = reorder::Key::parse(&body.media_type, sort)
+        .ok_or_else(|| ApiError::new(422, format!("sort must be 'overall' or a {} criterion", body.media_type)))?;
+    if body.order.len() < 2 || body.order.len() > reorder::MAX_LIST {
+        return Err(ApiError::new(422, format!("order must hold 2 to {} titles", reorder::MAX_LIST)));
+    }
+    if body.order.iter().collect::<HashSet<_>>().len() != body.order.len() {
+        return Err(ApiError::new(422, "order lists a title twice"));
+    }
+    let titles = st.db.get_rankings(Some(&body.media_type), None, None, "overall", None)?;
+    let by_id: HashMap<i64, &Media> = titles.iter().map(|m| (m.id, m)).collect();
+    let mut listed = Vec::with_capacity(body.order.len());
+    for id in &body.order {
+        let m = by_id.get(id).ok_or_else(|| ApiError::new(422, format!("title {id} isn't a rated {} in your library", body.media_type)))?;
+        listed.push(*m);
+    }
+    let plan = match reorder::plan(&listed, &body.order, body.moved_id, key) {
+        Ok(p) => p,
+        Err(reorder::PlanError::NotInList) => return Err(ApiError::new(422, "moved_id must be in order")),
+        Err(reorder::PlanError::NotMovable) => {
+            return Err(ApiError::new(422, "That title's score came from AniList without category scores. Rate it here first to move it."))
+        }
+        Err(reorder::PlanError::NoRoom) => {
+            return Err(ApiError::new(422, "There's no room to put it there on the 1 to 10 scale without moving a title rated only on AniList."))
+        }
+    };
+    let out: Vec<Value> = plan
+        .suggestions
+        .iter()
+        .map(|s| {
+            let m = by_id[&s.media_id];
+            let r = m.rating.as_ref().expect("ranked titles are rated");
+            let mut scores = Scores { story: r.story, characters: r.characters, animation: r.animation.unwrap_or(0.0), audio: r.audio, enjoyment: r.enjoyment };
+            for c in &s.changes {
+                scores.set(&c.criterion, c.to);
+            }
+            let mut v = to_json(s);
+            v["title"] = duel_title(m);
+            v["overall_from"] = json!(r.overall);
+            v["overall_to"] = json!(db::compute_overall(&m.fields.media_type, &scores));
+            for side in ["above", "below"] {
+                let id = s.media_id_of(side);
+                v[side] = id.and_then(|id| by_id.get(&id)).map(|o| duel_title(o)).unwrap_or(Value::Null);
+            }
+            v
+        })
+        .collect();
+    ok(json!({"sort": key.as_str(), "suggestions": out}))
+}
+
+/// FR-124: POST /reorder/apply, the same body and checks as /duel/apply.
+async fn reorder_apply(State(st): State<Shared>, Body(body): Body<DuelApplyIn>) -> ApiResult {
+    apply_changes(&st, &body.changes, HistoryCause::Reorder)
 }
 
 #[derive(Deserialize)]

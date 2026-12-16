@@ -2493,6 +2493,8 @@ pub enum HistoryCause {
     Conflict,
     /// Undo, or a restore to an earlier snapshot.
     Undo,
+    /// Drag to reorder's applied suggestions (FR-124).
+    Reorder,
 }
 
 impl HistoryCause {
@@ -2504,6 +2506,7 @@ impl HistoryCause {
             HistoryCause::Pull => "pull",
             HistoryCause::Conflict => "conflict",
             HistoryCause::Undo => "undo",
+            HistoryCause::Reorder => "reorder",
         }
     }
 }

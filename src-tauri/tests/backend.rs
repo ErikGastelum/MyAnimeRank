@@ -6586,6 +6586,212 @@ async fn group_consensus_refetches_a_stale_list_and_falls_back_to_the_stored_cop
     assert_eq!(one["scores"], json!([9.0, 9.0, 2.0]));
 }
 
+// ------------------------------------------------------- drag to reorder ----
+// Backlog idea 1, PRD 4.18, FR-121 to FR-124.
+
+use myanimerank_lib::reorder::{self, Key, PlanError, Role};
+
+/// A rated title with these criteria (anime: 5, manga: 4) and its overall
+/// computed like the upsert does.
+fn ro_media(id: i64, media_type: &str, c: &[f64], source: &str) -> Media {
+    let s = if media_type == "anime" {
+        Scores { story: c[0], characters: c[1], animation: c[2], audio: c[3], enjoyment: c[4] }
+    } else {
+        Scores { story: c[0], characters: c[1], animation: c[2], audio: 0.0, enjoyment: c[3] }
+    };
+    let overall = myanimerank_lib::db::compute_overall(media_type, &s);
+    let mut m = duel_media(id, &["Action"], 0.0, 0.0, "2024-01-01", source);
+    m.fields.media_type = media_type.into();
+    m.rating = Some(Rating {
+        story: s.story,
+        characters: s.characters,
+        animation: Some(s.animation),
+        audio: s.audio,
+        enjoyment: s.enjoyment,
+        overall,
+        updated_at: "2024-01-01".into(),
+        source: source.into(),
+    });
+    m
+}
+
+fn ro_plan(titles: &[Media], order: &[i64], moved: i64, key: Key) -> Result<reorder::Plan, PlanError> {
+    let refs: Vec<&Media> = titles.iter().collect();
+    reorder::plan(&refs, order, moved, key)
+}
+
+#[test]
+fn reorder_moves_only_the_dragged_title_when_there_is_room() {
+    let titles = vec![
+        ro_media(1, "anime", &[8.5, 8.5, 8.5, 8.0, 8.5], "app"), // 8.4
+        ro_media(2, "anime", &[8.0; 5], "app"),                  // 8.0
+        ro_media(3, "anime", &[6.0; 5], "app"),                  // 6.0, dragged between
+    ];
+    let plan = ro_plan(&titles, &[1, 3, 2], 3, Key::Overall).unwrap();
+    assert_eq!(plan.suggestions.len(), 1);
+    let s = &plan.suggestions[0];
+    assert_eq!((s.media_id, s.role.clone(), s.value_from, s.value_to), (3, Role::Moved, 6.0, 8.1));
+    // Lowest criterion first, criteria order on a tie: every criterion to 8.0, then Story to 8.5.
+    let to: Vec<(String, f64)> = s.changes.iter().map(|c| (c.criterion.clone(), c.to)).collect();
+    assert_eq!(to, vec![("story".into(), 8.5), ("characters".into(), 8.0), ("animation".into(), 8.0), ("audio".into(), 8.0), ("enjoyment".into(), 8.0)]);
+    assert_eq!((s.above_id, s.above_value, s.below_id, s.below_value), (Some(1), Some(8.4), Some(2), Some(8.0)));
+
+    // Dragged to the top: just past the old leader, no further.
+    let plan = ro_plan(&titles, &[2, 1, 3], 2, Key::Overall).unwrap();
+    let s = &plan.suggestions[0];
+    assert_eq!((s.media_id, s.value_to), (2, 8.5));
+
+    // Already in place: nothing to change.
+    assert!(ro_plan(&titles, &[1, 2, 3], 3, Key::Overall).unwrap().suggestions.is_empty());
+    // A stale page order is ranked again by current scores around the drop.
+    assert!(ro_plan(&titles, &[2, 1, 3], 3, Key::Overall).unwrap().suggestions.is_empty());
+}
+
+#[test]
+fn reorder_makes_room_when_the_neighbours_are_too_close() {
+    let titles = vec![
+        ro_media(1, "anime", &[8.0, 8.0, 8.0, 8.5, 8.5], "app"), // 8.2
+        ro_media(2, "anime", &[8.0, 8.0, 8.0, 8.0, 8.5], "app"), // 8.1
+        ro_media(3, "anime", &[7.0, 7.0, 7.0, 7.0, 7.0], "app"), // 7.0
+        ro_media(4, "anime", &[6.0; 5], "app"),
+    ];
+    let plan = ro_plan(&titles, &[1, 4, 2, 3], 4, Key::Overall).unwrap();
+    // Down plan: the moved title to 8.1, and the 8.1 below it to 8.0
+    // (cheaper than the moved title to 8.2 and the 8.2 above it to 8.3).
+    let got: Vec<(i64, Role, f64, f64)> = plan.suggestions.iter().map(|s| (s.media_id, s.role.clone(), s.value_from, s.value_to)).collect();
+    assert_eq!(got, vec![(4, Role::Moved, 6.0, 8.1), (2, Role::Lowered, 8.1, 8.0)]);
+    // The lowered title moves its highest criterion, and says what it stays below.
+    let lowered = &plan.suggestions[1];
+    assert_eq!(lowered.changes.len(), 1);
+    assert_eq!((lowered.changes[0].criterion.as_str(), lowered.changes[0].to), ("enjoyment", 8.0));
+    assert_eq!((lowered.above_id, lowered.above_value), (Some(4), Some(8.1)));
+    // It stops at the 7.0, which is already clear.
+    assert!(plan.suggestions.iter().all(|s| s.media_id != 3));
+}
+
+#[test]
+fn reorder_at_the_top_goes_as_high_as_the_scale_allows() {
+    let titles = vec![ro_media(1, "anime", &[10.0; 5], "app"), ro_media(2, "anime", &[9.0; 5], "app"), ro_media(3, "anime", &[6.0; 5], "app")];
+    let plan = ro_plan(&titles, &[3, 1, 2], 3, Key::Overall).unwrap();
+    let got: Vec<(i64, f64)> = plan.suggestions.iter().map(|s| (s.media_id, s.value_to)).collect();
+    assert_eq!(got, vec![(3, 10.0), (1, 9.9)]);
+    // Dropped at the bottom: only below the last title.
+    let plan = ro_plan(&titles, &[3, 2, 1], 1, Key::Overall).unwrap();
+    assert_eq!(plan.suggestions.iter().map(|s| (s.media_id, s.value_to)).collect::<Vec<_>>(), vec![(1, 5.9)]);
+}
+
+#[test]
+fn reorder_by_a_criterion_moves_only_that_criterion() {
+    let titles = vec![
+        ro_media(1, "anime", &[9.0, 5.0, 5.0, 5.0, 5.0], "app"),
+        ro_media(2, "anime", &[7.0, 5.0, 5.0, 5.0, 5.0], "app"),
+        ro_media(3, "anime", &[6.0, 9.0, 9.0, 9.0, 9.0], "app"),
+    ];
+    let plan = ro_plan(&titles, &[1, 3, 2], 3, Key::Criterion("story")).unwrap();
+    assert_eq!(plan.suggestions.len(), 1);
+    let s = &plan.suggestions[0];
+    assert_eq!(s.changes.len(), 1);
+    assert_eq!((s.changes[0].criterion.as_str(), s.changes[0].from, s.changes[0].to), ("story", 6.0, 7.5));
+    assert_eq!((s.value_from, s.value_to), (6.0, 7.5));
+    // A decimal criterion snaps onto the 0.5 grid: 7.2 dropped above 7.5 goes to 8.0.
+    let mut t = titles.clone();
+    t[2] = ro_media(3, "anime", &[7.2, 9.0, 9.0, 9.0, 9.0], "app");
+    t[1] = ro_media(2, "anime", &[7.5, 5.0, 5.0, 5.0, 5.0], "app");
+    let plan = ro_plan(&t, &[1, 3, 2], 3, Key::Criterion("story")).unwrap();
+    assert_eq!(plan.suggestions[0].changes[0].to, 8.0);
+    assert_eq!(Key::parse("manga", "audio"), None);
+    assert_eq!(Key::parse("anime", "audio"), Some(Key::Criterion("audio")));
+}
+
+#[test]
+fn reorder_manga_lands_strictly_between_on_the_rounded_overall() {
+    let titles = vec![
+        ro_media(1, "manga", &[8.0, 8.0, 8.0, 8.5], "app"), // 8.125 -> 8.1
+        ro_media(2, "manga", &[7.5, 7.5, 7.5, 7.5], "app"), // 7.5
+        ro_media(3, "manga", &[5.0; 4], "app"),
+    ];
+    let plan = ro_plan(&titles, &[1, 3, 2], 3, Key::Overall).unwrap();
+    let s = &plan.suggestions[0];
+    assert!(s.value_to > 7.5 && s.value_to < 8.1, "{}", s.value_to);
+    assert_eq!(s.value_to, 7.6);
+}
+
+#[test]
+fn reorder_never_moves_an_anilist_only_rating() {
+    let titles = vec![
+        ro_media(1, "anime", &[8.2; 5], "anilist"),
+        ro_media(2, "anime", &[8.1; 5], "anilist"),
+        ro_media(3, "anime", &[6.0; 5], "app"),
+        ro_media(4, "anime", &[5.0; 5], "anilist"),
+    ];
+    assert_eq!(ro_plan(&titles, &[1, 3, 2, 4], 3, Key::Overall), Err(PlanError::NoRoom));
+    assert_eq!(ro_plan(&titles, &[4, 1, 2, 3], 4, Key::Overall), Err(PlanError::NotMovable));
+    assert_eq!(ro_plan(&titles, &[1, 2, 3], 9, Key::Overall), Err(PlanError::NotInList));
+    // Between AniList-only titles with room, the app-rated one still moves.
+    let plan = ro_plan(&titles, &[1, 2, 4, 3], 3, Key::Overall).unwrap();
+    assert!(plan.suggestions.is_empty() || plan.suggestions[0].media_id == 3);
+}
+
+#[tokio::test]
+async fn reorder_routes_suggest_then_apply_through_the_rating_upsert() {
+    let st = offline_state().await;
+    login(&st);
+    let mut ids = Vec::new();
+    for (n, s) in [(1, [8.0, 8.0, 8.0, 8.5, 8.5]), (2, [8.0, 8.0, 8.0, 8.0, 8.5]), (3, [6.0; 5])] {
+        let id = st.db.insert_or_update_media(&fields(n, "anime"), Some("completed")).unwrap();
+        st.db.upsert_rating(id, &Scores { story: s[0], characters: s[1], animation: s[2], audio: s[3], enjoyment: s[4] }).unwrap();
+        ids.push(id);
+    }
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    let body = json!({"media_type": "anime", "order": [a, c, b], "moved_id": c});
+    let (status, out) = call(&st, "POST", "/reorder/suggest", Some(body)).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["sort"], "overall");
+    let sugg = out["suggestions"].as_array().unwrap();
+    assert_eq!(sugg.len(), 2, "{out}");
+    assert_eq!((sugg[0]["media_id"].as_i64(), sugg[0]["role"].as_str()), (Some(c), Some("moved")));
+    assert_eq!((sugg[0]["above"]["id"].as_i64(), sugg[0]["below"]["id"].as_i64()), (Some(a), Some(b)));
+    assert_eq!((sugg[0]["overall_from"].as_f64(), sugg[0]["overall_to"].as_f64()), (Some(6.0), Some(8.1)));
+    assert_eq!((sugg[1]["media_id"].as_i64(), sugg[1]["role"].as_str(), sugg[1]["above"]["id"].as_i64()), (Some(b), Some("lowered"), Some(c)));
+    // Suggesting writes nothing.
+    assert_eq!(st.db.get_media_by_id(c).unwrap().unwrap().rating.unwrap().overall, 6.0);
+
+    // Apply every change, as the review sends them.
+    let changes: Vec<Value> = sugg
+        .iter()
+        .flat_map(|s| {
+            let id = s["media_id"].clone();
+            s["changes"].as_array().unwrap().iter().map(move |c| json!({"media_id": id, "criterion": c["criterion"], "from": c["from"], "to": c["to"]})).collect::<Vec<_>>()
+        })
+        .collect();
+    let (status, res) = call(&st, "POST", "/reorder/apply", Some(json!({"changes": changes}))).await;
+    assert_eq!(status, 200, "{res}");
+    assert_eq!(res["applied"].as_array().unwrap().len(), 2, "{res}");
+    let overall = |id| st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap().overall;
+    assert_eq!((overall(a), overall(c), overall(b)), (8.2, 8.1, 8.0));
+    assert_eq!(history_causes(&st, c).last().map(String::as_str), Some("reorder"));
+    assert_eq!(history_causes(&st, b).last().map(String::as_str), Some("reorder"));
+    // The rankings now read in the dropped order.
+    let (_, r) = call(&st, "GET", "/rankings?media_type=anime", None).await;
+    let order: Vec<i64> = r["results"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect();
+    assert_eq!(order, vec![a, c, b]);
+    // Applying the same changes again is stale and skipped.
+    let (_, again) = call(&st, "POST", "/reorder/apply", Some(json!({"changes": changes}))).await;
+    assert_eq!(again["applied"].as_array().unwrap().len(), 0);
+
+    // Bad input.
+    for (body, why) in [
+        (json!({"media_type": "anime", "order": [a], "moved_id": a}), "one title"),
+        (json!({"media_type": "anime", "order": [a, a], "moved_id": a}), "twice"),
+        (json!({"media_type": "anime", "order": [a, b], "moved_id": c}), "moved not listed"),
+        (json!({"media_type": "anime", "order": [a, 999], "moved_id": a}), "unknown title"),
+        (json!({"media_type": "manga", "order": [a, b], "moved_id": a, "sort": "audio"}), "manga audio"),
+        (json!({"media_type": "anime", "order": [a, b], "moved_id": a, "sort": "vibes"}), "sort"),
+    ] {
+        assert_eq!(call(&st, "POST", "/reorder/suggest", Some(body)).await.0, 422, "{why}");
+    }
+}
+
 // ------------------------------------------------------ predicted score (idea 24) ----
 
 use myanimerank_lib::predict::{self, FriendSignal, NoPrediction};
