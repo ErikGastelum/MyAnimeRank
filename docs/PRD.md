@@ -271,9 +271,9 @@ Backlog idea 4. Every score change is recorded, so each title has a timeline ("S
 
 | **ID** | **Requirement** |
 | --- | --- |
-| FR-96 | Every write to a title's rating records a snapshot of the whole rating (every criterion, overall, source) in `rating_history` (§5), in the same transaction as the write: the rating stepper and Rate Series (cause `rating`), This or That's applied suggestions (`duel`), a Pull or import taking AniList's score or advanced scores (`pull`), picking AniList's side of a sync or criteria conflict (`conflict`), and undo/restore (`undo`). A write that leaves every value and the source as the latest snapshot has them records nothing, so a Pull that finds no change adds no row. |
+| FR-96 | Every write to a title's rating records a snapshot of the whole rating (every criterion, overall, source) in `rating_history` (§5), in the same transaction as the write: the rating stepper and Rate Series (cause `rating`), This or That's applied suggestions (`duel`), a Pull or import taking AniList's score or advanced scores (`pull`), picking AniList's side of a sync or criteria conflict (`conflict`), undo/restore (`undo`), and drag to reorder's applied suggestions (`reorder`, FR-124). A write that leaves every value and the source as the latest snapshot has them records nothing, so a Pull that finds no change adds no row. |
 | FR-97 | Ratings that existed before score history get one `baseline` snapshot on the first open, dated by the rating's own updated_at, so their first real change has a "before". Deleting a title deletes its history. |
-| FR-98 | The title's Detail page shows "Score history" under the criteria breakdown, newest first: the date, what moved since the snapshot before (each criterion and the overall, old → new, green up / red down), what wrote it (Rated, This or That, From AniList, Took AniList's, Restored to <date and time>, Before history), and "After rewatch" when the rewatch count went up since the snapshot before. Five rows show; "Show all N changes" expands. |
+| FR-98 | The title's Detail page shows "Score history" under the criteria breakdown, newest first: the date, what moved since the snapshot before (each criterion and the overall, old → new, green up / red down), what wrote it (Rated, This or That, Reordered, From AniList, Took AniList's, Restored to <date and time>, Before history), and "After rewatch" when the rewatch count went up since the snapshot before. Five rows show; "Show all N changes" expands. |
 | FR-99 | "Undo last change" puts the rating back to the snapshot before the newest one; each older row has "Restore" to put back that snapshot. Either is a local edit: the values (source included, so a rating copied from AniList stays copied with AniList's exact overall) are written, media.updated_at moves, it pushes like any rating change (FR-24, through the guarded push), and the restore is itself recorded, so undoing twice redoes. Restoring the values the rating already has writes nothing. |
 | FR-100 | `GET /history/changes?from=&to=` reports how each title's overall moved in the window: the overall just before it, the latest inside it, the delta, and how many changes fell inside; biggest rise first, titles first rated inside the window last. Year in Review's risers are the rows with a positive delta. (Shipped in the score history PR, 2026-12.) |
 
@@ -288,6 +288,17 @@ Everything the app knows lives in one file, `library.db`, and the auto-updater c
 | FR-103 | Retention: each kind keeps its newest 10 files; older ones of that kind are deleted after each new one, so frequent Pulls can never push out a migration or manual backup. |
 | FR-104 | Settings: Account & Sync has a Backups & restore button that opens the list, newest first, each row with its reason, local time, title and rated counts, and size, plus Back up now (`manual`). The backups folder's path is shown under the list. |
 | FR-105 | Restore: a row's Restore asks for confirmation, then replaces the whole library with that backup. The backup is read and checked first (it must pass `quick_check` and have the media and rating tables); a bad file changes nothing. The current library is then backed up as `restore` ("Before restore"), so a restore can be undone from the same list. The copy goes into the open connection, an older backup is migrated up to the current schema, and queued pushes for the replaced library are dropped. Nothing is sent to AniList; the next Pull reconciles as usual. |
+
+## 4.18 Drag to Reorder
+
+Backlog idea 1. Drag a title up or down in a ranked list, and the app suggests the smallest score changes that make the new order hold. You approve them on a review screen, as with This or That (4.15), and nothing changes before that.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-121 | Where: the Anime and Manga tabs, when sorted By Score (ranked by overall) or by one criterion (ranked by that criterion). Other sorts (title, progress, last updated) have no dragging. A row rated in the app (rating.source = 'app') shows a grip in its left margin and can be dragged; a title rated only on AniList (source = 'anilist', FR-88's reason) can't be picked up and is never moved, but still counts as a neighbour. A title drops only within the list it's in (a status section, or one format group under Completed). A hint under the header says dragging is available. Dropping a title where it was does nothing. Drag uses the webview's native HTML5 drag and drop; the window sets `dragDropEnabled: false` so Tauri's file-drop handling doesn't swallow those events (WebView2). |
+| FR-122 | The goal: the dropped title ends strictly below the title now above it and strictly above the title now below it, compared in tenths (the same rounding the list shows). The page sends every rated title in the list, top first, as dropped; the server ranks the others again by their current value (ties keep the sent order), so a stale page can't ask for a different order than the drop. First choice is moving only the dropped title, by the least change: sorted by a criterion, only that criterion moves, onto the 0.5 grid (a decimal 7.2 goes to 7.5 or 7.0); sorted by overall, criteria move one 0.5 step at a time, the lowest criterion first on the way up and the highest first on the way down (criteria order breaks ties), until the recomputed overall lands in place. Criteria that don't move keep their exact values, decimals included. If it already sits there by its scores, the review says so and nothing changes. |
+| FR-123 | Making room: when there's no value strictly between the new neighbours (8.2 and 8.1 overall), two plans are tried. Up: the title goes just above the one below it, and the titles above it shift up, each to just above the one under it, stopping at the first that is already clear. Down: the mirror, just below the one above it, with the titles below shifting down. The plan that changes fewer titles wins, then the one with fewer 0.5 steps in all. A plan that would move an AniList-only rating, or leave 1.0 to 10.0, is out. Dropped at the very top or bottom, the title goes just past its one neighbour (just above the old leader). When no plan fits, the drop is refused with a plain message and nothing changes. |
+| FR-124 | Review: "Move it here?" lists one row per title (cover, title, each criterion old → new, overall before → after, and why: "You put it below X (8.2) and above Y (8.0)", "Makes room: moves down to stay below X (8.1)"), all ticked; clicking a row toggles that title. "Apply N titles" writes the ticked titles; Cancel writes nothing. Applying goes through the same apply as This or That (FR-93): per title, all or nothing, skipped with a reason when a score changed since the suggestion, a target is off the 0.5 grid, or the title's rating came from AniList; pushes at background priority when the overall changed or the criteria are on AniList. Each applied title gets a score history snapshot with cause `reorder` (FR-96), so it can be undone from its Detail page. |
 
 # 5. Data Model
 
@@ -883,6 +894,26 @@ Response: { "applied": [ { media_id, rating: { ...as in GET /media/{id} }, pushe
 // One skipped title never fails the others. pushed = the overall changed or the title's criteria are on AniList, so a background push was queued.
 ```
 
+## POST /reorder/suggest
+
+```
+Body: { "media_type": "anime"|"manga", "sort": "overall"|criterion (default "overall"),
+  "order": [ media_id, ... ],     // every rated title in the list, top first, after the drop (2 to 5000, no repeats)
+  "moved_id": media_id }
+Response: { "sort": "overall"|criterion, "suggestions": [ { media_id, role: "moved"|"raised"|"lowered",
+    changes: [ { criterion, from, to } ], value_from, value_to, overall_from, overall_to,
+    above: { id, title, ... } | null, above_value, below: { ... } | null, below_value, title: { ... } } ] }
+// FR-122/FR-123. Writes nothing. suggestions is [] when the title already sits there.
+// 422: unknown sort for the media type (manga has no audio), an id that isn't a rated title of that type, moved_id not in order,
+// the moved title rated only on AniList, or no plan fits on 1.0-10.0 without moving an AniList-only rating (detail says which).
+```
+
+## POST /reorder/apply
+
+```
+Same body, checks and response as POST /duel/apply; each applied title is recorded in score history as `reorder` (FR-124).
+```
+
 ## GET /media/{id}/rating/history
 
 ```
@@ -1006,6 +1037,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M13 | Advanced scores and Rate Series (shipped 2026-12-09): criteria push to AniList as advanced scores and pull back (FR-25, FR-28), with the additive `criteria_conflict` / `criteria_synced` tables and /sync/criteria-conflicts; Rate Series walks the whole franchise from GET /media/{id}/series (FR-44, FR-69). |
 | M14 | Local backup and restore (4.17, FR-101 to FR-105), PR #8, 2026-12-15: automatic backups before Pull, app update and schema migration, plus daily and manual, with Restore in Account & Sync; `PRAGMA user_version` schema versioning. |
 | M15 | Insights batch (FR-116 to FR-120, backlog ideas 19 to 23): taste profile, studio affinity, tag-level insights, drop analysis and bias trends on the Insights page; new fields on GET /insights, no schema changes. |
+| M16 | Drag to reorder (4.18, FR-121 to FR-124; backlog idea 1): drag a title in the Anime/Manga tabs sorted by score or a criterion, review the suggested score changes, apply through This or That's apply. /reorder/suggest and /reorder/apply, history cause `reorder`, no schema changes. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

@@ -195,6 +195,8 @@ const api={
   duelRound:(mediaType,scope)=>apiFetch(`/duel/round?media_type=${mediaType}&scope=${scope}`),
   duelAnswers:(body)=>apiFetch('/duel/answers',{method:'POST',body:JSON.stringify(body)}),
   duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
+  reorderSuggest:(body)=>apiFetch('/reorder/suggest',{method:'POST',body:JSON.stringify(body)}),
+  reorderApply:(changes)=>apiFetch('/reorder/apply',{method:'POST',body:JSON.stringify({changes})}),
   getRatingHistory:(id)=>apiFetch(`/media/${id}/rating/history`),
   undoRating:(id)=>pushes(id,apiFetch(`/media/${id}/rating/undo`,{method:'POST'})),
   restoreRating:(id,historyId)=>pushes(id,apiFetch(`/media/${id}/rating/restore`,{method:'POST',body:JSON.stringify({history_id:historyId})})),
@@ -328,7 +330,7 @@ async function restoreHistory(id,historyId){
   state.historyBusy=null;
   await loadHistory(id);
 }
-const HISTORY_CAUSE={baseline:'Before history',rating:'Rated',duel:'This or That',pull:'From AniList',conflict:"Took AniList's",undo:'Undo'};
+const HISTORY_CAUSE={baseline:'Before history',rating:'Rated',duel:'This or That',pull:'From AniList',conflict:"Took AniList's",undo:'Undo',reorder:'Reordered'};
 function historyDate(iso){
   const d=new Date(iso);if(isNaN(d))return '';
   return d.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'});
@@ -636,6 +638,7 @@ const state = {
   // scrolled when a title was opened, so Back finds it as it was left.
   compareShowAll:{they:false,you:false}, compareScroll:0,
   compareOpen:null,          // FR-82: the one expanded title, "dis:<id>" / "agr:<id>" / "all:<id>"
+  reorder:null,              // drag to reorder (PRD 4.18): {mt, sort, movedId, phase, result, accept, applied, error}
   duel:null,                 // PRD 4.13 This or That?: {mt, scope, phase, pairs, idx, answers, flips, result, accept, applied, error}
 };
 function persistExpanded(){localStorage.setItem('mar_expanded',JSON.stringify(state.expanded));}
@@ -1979,7 +1982,7 @@ function screenKey(){
     person:state.person&&state.person.favType+state.person.anilist_id,studio:state.studio&&state.studio.anilist_id,
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
     compare:state.compare&&state.compare.friendId+state.compare.mediaType,
-    duel:state.duel&&state.duel.phase+state.duel.idx}[v];
+    duel:state.duel&&state.duel.phase+state.duel.idx,reorder:state.reorder&&state.reorder.phase}[v];
   return `${state.connected}:${v}:${sub}`;
 }
 
@@ -2169,6 +2172,7 @@ function shell(){
     case 'user': body=userView(); break;
     case 'compare': body=compareView(); break;
     case 'duel': body=duelView(); break;
+    case 'reorder': body=reorderView(); break;
     default: body=libraryView();
   }
   return `<div style="flex:1;display:flex;flex-direction:column;min-height:0;min-width:0;">
@@ -2277,6 +2281,7 @@ function libraryView(){
         </div>
       </div>
     </div>
+    ${reorderKey()&&tabItems.some(reorderable)?`<div style="font-size:11.5px;color:var(--t4);margin:2px 0 0 2px;">Drag a title to move it ${reorderKey()==='overall'?'in your ranking':`by ${esc(duelCritLabel(mt,reorderKey()))}`}. You'll see the score changes before anything is saved.</div>`:''}
   </div>`;
 
   const order=STATUS[mt];
@@ -2306,10 +2311,10 @@ function libraryView(){
                 <span style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;font-weight:700;">${esc(fg.label)}</span>
                 <span style="font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t4);">${fg.items.length}</span>
               </div>
-              <div style="display:flex;flex-direction:column;gap:8px;">${fg.items.map(libRow).join('')}</div>
+              <div data-dropgroup style="display:flex;flex-direction:column;gap:8px;">${fg.items.map(libRow).join('')}</div>
             </div>`).join('')}</div></div>`;
         } else {
-          inner=`<div style="padding:0 0 16px;"><div style="display:flex;flex-direction:column;gap:8px;">${sec.rows.map(libRow).join('')||emptyRow()}</div></div>`;
+          inner=`<div style="padding:0 0 16px;"><div data-dropgroup style="display:flex;flex-direction:column;gap:8px;">${sec.rows.map(libRow).join('')||emptyRow()}</div></div>`;
         }
       }
       return `<div style="border-bottom:1px solid var(--line2);">
@@ -2331,7 +2336,11 @@ function libRow(it){
   // same width keeps the score badges lined up with rows that still have +1.
   const total=totalCount(it),done=total!=null&&it.progress>=total;
   const repLabel=(it.media_type==='anime'?'↺ ':'↺ ')+it.repeat_count+'×';
-  return `<div data-act="openDetail" data-arg="${it.id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:8px 4px 8px 26px;border-radius:10px;cursor:pointer;">
+  // Drag to reorder (PRD 4.18): rated rows carry their id for the drop
+  // order; only app-rated rows can be picked up, by the grip in the margin.
+  const drag=reorderKey()&&reorderable(it);
+  return `<div data-act="openDetail" data-arg="${it.id}"${it.rating?` data-rank-id="${it.id}"`:''}${drag?' draggable="true"':''} data-hover="background:var(--s2)" style="position:relative;display:flex;align-items:center;gap:12px;padding:8px 4px 8px 26px;border-radius:10px;cursor:pointer;">
+    ${drag?`<div data-grip title="Drag to move it in your ranking" style="position:absolute;left:4px;top:50%;transform:translateY(-50%);width:18px;height:30px;display:flex;align-items:center;justify-content:center;color:var(--t4);cursor:grab;"><svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor"><circle cx="2.5" cy="3" r="1.4"/><circle cx="7.5" cy="3" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13" r="1.4"/><circle cx="7.5" cy="13" r="1.4"/></svg></div>`:''}
     <div style="flex:0 0 40px;height:56px;border-radius:6px;position:relative;overflow:hidden;background:${cover(it.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);">
       <span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:11px;color:rgba(255,255,255,.82);">${esc(initials(displayTitle(it)))}</span>${povr(it.cover_url,displayTitle(it))}
     </div>
@@ -3626,6 +3635,161 @@ function reviewView(){
     ${monthChart}`);
 }
 
+
+/* ============================================================= drag to reorder (PRD 4.18) */
+// Sorted by score or by one criterion, a rated title can be dragged to a new
+// spot in its list. The page sends the list as dropped; the backend suggests
+// the smallest score changes that make it hold (FR-122/123), and only the
+// ones you keep are applied (FR-124). Native HTML5 drag and drop: the
+// engine tracks the gesture, not JS pointer events, which WebView2 doesn't
+// deliver reliably (see H.trackInput). The window turns off Tauri's own file
+// drop handling (dragDropEnabled: false) so these events reach the page.
+function reorderKey(){
+  const s=state.libSort;
+  if(s==='score')return 'overall';
+  return crits(state.mediaType).some(c=>c.key===s)?s:null;
+}
+// FR-121: AniList-only ratings copy one number into every criterion, so
+// they can be passed but never picked up.
+function reorderable(it){return !!(it&&it.rating&&it.rating.source==='app');}
+let _drag=null; // {id, group, row}
+function clearDropMarks(){screenEl.querySelectorAll('[data-drop-mark]').forEach(n=>{n.style.boxShadow='';n.removeAttribute('data-drop-mark');});}
+// Where in the group's rated rows the pointer is: the index to insert at
+// (among rated rows other than the dragged one), and the row to mark.
+function dropSlot(group,y){
+  const rows=[...group.querySelectorAll(':scope > [data-rank-id]')].filter(r=>+r.dataset.rankId!==_drag.id);
+  let idx=rows.length;
+  for(let i=0;i<rows.length;i++){const b=rows[i].getBoundingClientRect();if(y<b.top+b.height/2){idx=i;break;}}
+  return {rows,idx};
+}
+root.addEventListener('dragstart',(e)=>{
+  const row=e.target.closest&&e.target.closest('[data-rank-id][draggable]');
+  if(!row||state.view!=='library'){return;}
+  _drag={id:+row.dataset.rankId,group:row.parentElement,row};
+  try{e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',String(_drag.id));}catch(err){}
+  requestAnimationFrame(()=>{if(_drag&&_drag.row===row)row.style.opacity='.4';});
+});
+root.addEventListener('dragover',(e)=>{
+  if(!_drag)return;
+  const group=e.target.closest&&e.target.closest('[data-dropgroup]');
+  if(group!==_drag.group)return;
+  e.preventDefault();
+  try{e.dataTransfer.dropEffect='move';}catch(err){}
+  const {rows,idx}=dropSlot(group,e.clientY);
+  clearDropMarks();
+  const mark=rows[idx]||rows[rows.length-1];
+  if(!mark)return;
+  mark.setAttribute('data-drop-mark','');
+  mark.style.boxShadow=rows[idx]?'inset 0 2px 0 var(--accent)':'inset 0 -2px 0 var(--accent)';
+});
+root.addEventListener('drop',(e)=>{
+  if(!_drag)return;
+  const group=e.target.closest&&e.target.closest('[data-dropgroup]');
+  const d=_drag;
+  if(group!==d.group)return;
+  e.preventDefault();
+  const {rows,idx}=dropSlot(group,e.clientY);
+  const ids=rows.map(r=>+r.dataset.rankId);
+  const before=[...group.querySelectorAll(':scope > [data-rank-id]')].map(r=>+r.dataset.rankId);
+  ids.splice(idx,0,d.id);
+  endDrag();
+  if(ids.join()===before.join())return; // dropped where it was
+  startReorder(state.mediaType,reorderKey(),ids,d.id);
+});
+function endDrag(){if(_drag&&_drag.row)_drag.row.style.opacity='';_drag=null;clearDropMarks();}
+root.addEventListener('dragend',endDrag);
+
+async function startReorder(mt,sort,order,movedId){
+  const r=state.reorder={mt,sort,movedId,phase:'loading',result:null,accept:{},applied:null,error:null};
+  go('reorder');
+  try{
+    const res=await api.reorderSuggest({media_type:mt,sort,order,moved_id:movedId});
+    if(state.reorder!==r)return;
+    r.result=res;
+    res.suggestions.forEach((s,i)=>{r.accept[i]=true;});
+    r.phase='review';
+  }catch(e){
+    if(state.reorder!==r)return;
+    r.phase='error';
+    r.error=e.status===422&&e.detail?e.detail:"Couldn't work out the score changes. Nothing was changed.";
+  }
+  render();
+}
+H.reorderExit=()=>{state.reorder=null;backTo('library');};
+H.reorderToggle=(el)=>{const r=state.reorder;const i=+el.dataset.arg;r.accept[i]=!r.accept[i];render();};
+H.reorderApply=async()=>{
+  const r=state.reorder;if(!r||r.phase!=='review')return;
+  const changes=r.result.suggestions.filter((s,i)=>r.accept[i])
+    .flatMap(s=>s.changes.map(c=>({media_id:s.media_id,criterion:c.criterion,from:c.from,to:c.to})));
+  if(!changes.length){H.reorderExit();return;}
+  r.phase='applying';render();
+  try{
+    const res=await api.reorderApply(changes);
+    if(state.reorder!==r)return;
+    res.applied.forEach(a=>{const it=byId(a.media_id);if(it&&a.rating){it.rating=a.rating;it.updated_at=a.rating.updated_at;}});
+    r.applied=res;r.phase='done';
+    invalidateInsights();
+  }catch(e){
+    if(state.reorder!==r)return;
+    r.phase='review';r.error="Couldn't apply the changes. Nothing was changed; try again.";
+  }
+  render();
+};
+function reorderReasonText(s,label){
+  const t=(x,v)=>`${esc(displayTitle(x||{title:'another title'}))} (${fmtScore(v)})`;
+  if(s.role==='moved'){
+    if(s.above&&s.below)return `You put it below ${t(s.above,s.above_value)} and above ${t(s.below,s.below_value)}.`;
+    if(s.below)return `You put it at the top, above ${t(s.below,s.below_value)}.`;
+    if(s.above)return `You put it at the bottom, below ${t(s.above,s.above_value)}.`;
+    return 'You moved it.';
+  }
+  if(s.role==='raised')return `Makes room: moves up to stay above ${t(s.below,s.below_value)}.`;
+  return `Makes room: moves down to stay below ${t(s.above,s.above_value)}.`;
+}
+function reorderView(){
+  const r=state.reorder;
+  const shell=(inner)=>`<div style="padding:26px 30px 60px;max-width:820px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div style="margin-bottom:20px;"><div data-act="reorderExit" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>
+    <h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;margin-bottom:4px;">Move it here?</h1>
+    ${inner}
+  </div>`;
+  if(!r)return shell('');
+  const btn=(act,label,primary)=>`<div data-act="${act}" style="padding:11px 18px;border-radius:11px;font-weight:700;font-size:13px;cursor:pointer;text-align:center;${primary?'background:var(--accent);color:#04121d;':'background:var(--s3);border:1px solid var(--line);color:var(--t2);'}">${label}</div>`;
+  if(r.phase==='loading')return shell(`<div style="padding:40px 0;">${syncingBlock('Working out the score changes…')}</div>`);
+  if(r.phase==='applying')return shell(`<div style="padding:40px 0;">${syncingBlock('Updating scores…')}</div>`);
+  if(r.phase==='error')return shell(`<div style="margin-top:18px;font-size:13.5px;color:var(--t2);line-height:1.6;">${esc(r.error)}</div><div style="display:flex;gap:10px;margin-top:16px;">${btn('reorderExit','Back',true)}</div>`);
+  const label=r.sort==='overall'?'overall':duelCritLabel(r.mt,r.sort);
+  if(r.phase==='done'){
+    const a=r.applied,pushed=a.applied.filter(x=>x.pushed).length;
+    return shell(`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:20px;margin-top:14px;font-size:13.5px;color:var(--t2);line-height:1.6;">
+      Updated ${a.applied.length} title${a.applied.length===1?'':'s'}.${pushed?` ${pushed} title${pushed===1?'':'s'} syncing to AniList in the background.`:''}
+      ${a.skipped.map(x=>{const it=byId(x.media_id);return `<div style="color:var(--t4);margin-top:6px;">Skipped ${esc(it?displayTitle(it):'a title')}: ${esc(x.reason)}.</div>`;}).join('')}
+    </div><div style="display:flex;gap:10px;margin-top:16px;">${btn('reorderExit','Done',true)}</div>`);
+  }
+  const sug=r.result.suggestions;
+  if(!sug.length)return shell(`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:20px;margin-top:14px;font-size:13.5px;color:var(--t2);">It already sits there by your scores, so nothing needs to change.</div><div style="display:flex;gap:10px;margin-top:16px;">${btn('reorderExit','Back',true)}</div>`);
+  const n=sug.filter((s,i)=>r.accept[i]).length;
+  const rows=sug.map((s,i)=>{
+    const on=!!r.accept[i];
+    const changes=s.changes.map(c=>`${esc(duelCritLabel(r.mt,c.criterion))} <span style="color:var(--t4);">${fmtScore(c.from)}</span> &rarr; <span style="color:${c.to>c.from?'#6bd08a':'#e57373'};font-weight:700;">${fmtScore(c.to)}</span>`).join('<span style="color:var(--t4);"> &middot; </span>');
+    return `<div data-act="reorderToggle" data-arg="${i}" style="display:flex;gap:14px;align-items:flex-start;padding:14px;border-radius:12px;cursor:pointer;background:${on?'color-mix(in srgb,var(--accent) 7%,var(--s1))':'var(--s1)'};border:1px solid ${on?'color-mix(in srgb,var(--accent) 35%,var(--line))':'var(--line)'};opacity:${on?1:.6};">
+      <div style="flex:0 0 18px;height:18px;margin-top:2px;border-radius:5px;border:1.5px solid ${on?'var(--accent)':'var(--t4)'};background:${on?'var(--accent)':'transparent'};display:flex;align-items:center;justify-content:center;">${on?'<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#04121d" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>':''}</div>
+      ${titleThumb(s.title,40,58)}
+      <div style="flex:1;min-width:0;">
+        <div style="font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(s.title))}</div>
+        <div style="margin-top:4px;font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t2);line-height:1.6;">${changes}</div>
+        <div style="margin-top:2px;font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t4);">overall ${fmtScore(s.overall_from)} &rarr; ${fmtScore(s.overall_to)}</div>
+        <div style="margin-top:4px;font-size:12px;color:var(--t4);">${reorderReasonText(s,label)}</div>
+      </div>
+    </div>`;
+  }).join('');
+  const others=sug.length-1;
+  return shell(`<div style="font-size:13.5px;color:var(--t3);margin:6px 0 20px;line-height:1.6;">These are the smallest score changes that put it where you dropped it${r.sort==='overall'?'':` by ${esc(label)}`}.${others>0?` There wasn't room between its new neighbours, so ${others===1?'one more title shifts':others+' more titles shift'} a little to make room.`:''} Untick anything you'd rather keep.</div>`+
+    (r.error?`<div style="font-size:12.5px;color:#e57373;margin-bottom:12px;">${esc(r.error)}</div>`:'')+
+    `<div style="display:flex;flex-direction:column;gap:8px;">${rows}</div>
+    <div style="font-size:12px;color:var(--t4);margin-top:12px;">A title syncs to AniList when its overall changes, or when its criteria are on AniList as advanced scores. Every change shows in the title's score history, where you can undo it.</div>
+    <div style="display:flex;gap:10px;margin-top:16px;">${btn('reorderApply',n?`Apply ${n} title${n===1?'':'s'}`:'Keep my scores',true)}${btn('reorderExit','Cancel',false)}</div>`);
+}
 
 /* ============================================================= this or that (PRD 4.13) */
 // A round of blind head-to-heads between titles you've already rated. The
