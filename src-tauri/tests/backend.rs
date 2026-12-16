@@ -585,8 +585,8 @@ async fn status_must_be_valid_for_the_titles_media_type_and_only_valid_changes_p
     }
     // Only accepted changes push (FR-24). AniList is unreachable here, so
     // every push that runs lands in the retry queue (FR-26).
-    wait_for(|| st.push_queue.lock().unwrap().len() >= accepted.len()).await;
-    assert_eq!(st.push_queue.lock().unwrap().iter().copied().collect::<Vec<_>>(), accepted);
+    wait_for(|| st.db.queued_pushes().unwrap().len() >= accepted.len()).await;
+    assert_eq!(st.db.queued_pushes().unwrap(), accepted);
 
     let (mut anime, mut manga) = (ANIME_STATUSES.to_vec(), MANGA_STATUSES.to_vec());
     anime.sort_unstable();
@@ -1182,14 +1182,14 @@ async fn guarded_push_refuses_on_conflict_and_never_writes_to_anilist() {
     let id = st.db.insert_or_update_media(&fields(9, "anime"), Some("watching")).unwrap();
     st.db.set_last_synced(id, "2026-01-01T00:00:00+00:00").unwrap();
     st.db.update_status(id, "paused").unwrap();
-    st.push_queue.lock().unwrap().insert(id);
+    st.db.queue_push(id).unwrap();
 
     let out = sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
     assert_eq!(out["conflict"], true);
     assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
     assert!(st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
     // Only an explicit resolve settles it, so it leaves the retry queue.
-    assert!(!st.push_queue.lock().unwrap().contains(&id));
+    assert!(!st.db.queued_pushes().unwrap().contains(&id));
 }
 
 // The page's "not synced" warning relies on this: the edit returns before its
@@ -1439,7 +1439,77 @@ async fn offline_push_is_queued_for_retry() {
     login(&st);
     let id = st.db.insert_or_update_media(&fields(9, "anime"), None).unwrap();
     assert!(sync::push_now_guarded(&st, id, Priority::Interactive).await.is_err());
-    assert!(st.push_queue.lock().unwrap().contains(&id));
+    assert!(st.db.queued_pushes().unwrap().contains(&id));
+}
+
+/// Backlog 46: a push queued offline is saved in the library, so closing the
+/// app before it goes through no longer loses the edit. The next run's retry
+/// sends it and empties the queue.
+#[tokio::test]
+async fn a_queued_push_survives_a_restart_and_is_sent_by_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let offline = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let id = {
+        let st = state_at(&offline, &path);
+        login(&st);
+        let id = synced_then_edited(&st, 9);
+        assert!(sync::push_now_guarded(&st, id, Priority::Interactive).await.is_err());
+        assert_eq!(st.db.queued_pushes().unwrap(), vec![id]);
+        id
+    }; // the app closes
+
+    let online = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }).await;
+    let st = state_at(&online, &path);
+    assert_eq!(st.db.queued_pushes().unwrap(), vec![id], "the queue is still there after reopening");
+    assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 1);
+    let saves = online.calls_containing("SaveMediaListEntry");
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0]["progress"], json!(12));
+    assert!(st.db.queued_pushes().unwrap().is_empty());
+    assert!(st.db.get_media_by_id(id).unwrap().unwrap().last_synced_at.is_some_and(|t| !t.starts_with("2026-01-01")));
+}
+
+#[test]
+fn the_saved_push_queue_holds_each_title_once_and_forgets_deleted_ones() {
+    let db = Db::open_in_memory().unwrap();
+    let a = db.insert_or_update_media(&fields(1, "anime"), None).unwrap();
+    let b = db.insert_or_update_media(&fields(2, "manga"), None).unwrap();
+    db.queue_push(b).unwrap();
+    db.queue_push(a).unwrap();
+    db.queue_push(b).unwrap();
+    // A title that doesn't exist is never queued.
+    db.queue_push(9999).unwrap();
+    assert_eq!(db.queued_pushes().unwrap(), vec![a, b]);
+    db.unqueue_push(a).unwrap();
+    db.unqueue_push(a).unwrap();
+    assert_eq!(db.queued_pushes().unwrap(), vec![b]);
+    // Deleting a title takes its queued push with it.
+    db.delete_media(b).unwrap();
+    assert!(db.queued_pushes().unwrap().is_empty());
+    db.queue_push(a).unwrap();
+    db.clear_push_queue().unwrap();
+    assert!(db.queued_pushes().unwrap().is_empty());
+}
+
+/// A library from before the queue was saved (schema 2) gets the table, and
+/// its migration backup, on first open.
+#[test]
+fn a_schema_2_library_gains_the_saved_push_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let id = {
+        let db = Db::open(&path).unwrap();
+        db.insert_or_update_media(&fields(1, "anime"), None).unwrap()
+    };
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE push_queue; PRAGMA user_version = 2;")
+        .unwrap();
+    let db = Db::open(&path).unwrap();
+    db.queue_push(id).unwrap();
+    assert_eq!(db.queued_pushes().unwrap(), vec![id]);
+    assert_eq!(db.list_backups().unwrap().len(), 1, "a migration backup was taken first");
 }
 
 #[tokio::test]
@@ -4132,17 +4202,21 @@ async fn the_push_retry_loop_stops_at_a_429_and_when_there_is_no_spare_budget() 
     let fake = fake_anilist(|_, _| (429, json!({}), Some("0.05"))).await;
     let st = state_windowed(&fake, Duration::from_secs(1));
     let ids: Vec<i64> = (20..23).map(|anilist_id| synced_then_edited(&st, anilist_id)).collect();
-    st.push_queue.lock().unwrap().extend(&ids);
+    for &id in &ids {
+        st.db.queue_push(id).unwrap();
+    }
     assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 1);
     assert_eq!(fake.calls().len(), 1);
-    assert_eq!(st.push_queue.lock().unwrap().iter().copied().collect::<Vec<_>>(), ids);
+    assert_eq!(st.db.queued_pushes().unwrap(), ids);
 
     // AniList answers, but the last minute leaves background work nothing.
     let fake = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }).await;
     let window = Duration::from_millis(1000);
     let st = state_windowed(&fake, window);
     let ids: Vec<i64> = (20..23).map(|anilist_id| synced_then_edited(&st, anilist_id)).collect();
-    st.push_queue.lock().unwrap().extend(&ids);
+    for &id in &ids {
+        st.db.queue_push(id).unwrap();
+    }
     fill(&st.anilist, 18, Duration::ZERO).await;
     assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 0);
     assert_eq!(fake.calls().len(), 18);
@@ -4155,7 +4229,7 @@ async fn the_push_retry_loop_stops_at_a_429_and_when_there_is_no_spare_budget() 
     assert_eq!(fake.calls().len(), 18 + 6);
     let t = fake.times();
     assert!(t[20] - t[19] >= spacing && t[22] - t[21] >= spacing, "retries {:?} and {:?} apart", t[20] - t[19], t[22] - t[21]);
-    assert!(st.push_queue.lock().unwrap().is_empty());
+    assert!(st.db.queued_pushes().unwrap().is_empty());
 }
 
 const SHELVES: [&str; 6] = ["trending", "current_season", "upcoming_season", "top_ranked", "top_ranked_movies", "popular"];
@@ -4270,7 +4344,9 @@ async fn the_whole_app_stays_within_the_budget_in_every_window_under_a_mixed_loa
     let st = state_windowed(&fake, window);
     let rated: Vec<i64> = (20..23).map(|anilist_id| synced_then_edited(&st, anilist_id)).collect();
     let retried: Vec<i64> = (30..38).map(|anilist_id| synced_then_edited(&st, anilist_id)).collect();
-    st.push_queue.lock().unwrap().extend(&retried);
+    for &id in &retried {
+        st.db.queue_push(id).unwrap();
+    }
 
     let mut work = Vec::new();
     let spawn = |work: &mut Vec<tokio::task::JoinHandle<()>>, f: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>| work.push(tokio::spawn(f));
@@ -4328,7 +4404,7 @@ async fn the_whole_app_stays_within_the_budget_in_every_window_under_a_mixed_loa
     let s = st.clone();
     spawn(&mut work, Box::pin(async move {
         for _ in 0..20 {
-            if s.push_queue.lock().unwrap().is_empty() {
+            if s.db.queued_pushes().unwrap().is_empty() {
                 break;
             }
             sync::retry_pushes(&s, scaled(sync::PUSH_RETRY_SPACING)).await;
@@ -4346,7 +4422,7 @@ async fn the_whole_app_stays_within_the_budget_in_every_window_under_a_mixed_loa
     assert!(times.len() >= 70, "only {} requests", times.len());
     // Counted as AniList counts them, on arrival, over the full window.
     assert!(busiest(&times, window) <= limiter::BUDGET, "busiest {}", busiest(&times, window));
-    assert!(st.push_queue.lock().unwrap().is_empty(), "every retried push went through");
+    assert!(st.db.queued_pushes().unwrap().is_empty(), "every retried push went through");
     let fetched = st.db.get_friends().unwrap().iter().filter(|f| f.fetched_at.is_some()).count();
     assert!(fetched >= 3, "the friend-list queue ran too: {fetched} fetched");
 }
@@ -5480,7 +5556,7 @@ async fn an_open_criteria_conflict_keeps_the_rating_off_every_push() {
     // progress, but neither the overall nor the criteria.
     sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
     // The retry queue goes through the same push.
-    st.push_queue.lock().unwrap().insert(id);
+    st.db.queue_push(id).unwrap();
     assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 1);
     let saves = fake.calls_containing("SaveMediaListEntry");
     assert_eq!(saves.len(), 2);
@@ -6308,6 +6384,8 @@ async fn back_up_now_and_restore_round_trip_through_the_api() {
     login(&st);
     let kept = st.db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
     st.db.upsert_rating(kept, &scores(8.0)).unwrap();
+    // Backlog 46: the snapshot carries a saved queued push of its own.
+    st.db.queue_push(kept).unwrap();
 
     let (s, b) = call(&st, "POST", "/backups", None).await;
     assert_eq!(s, 200, "{b}");
@@ -6318,7 +6396,7 @@ async fn back_up_now_and_restore_round_trip_through_the_api() {
     // Change the library after the snapshot.
     st.db.delete_media(kept).unwrap();
     let added = st.db.insert_or_update_media(&fields(2, "manga"), Some("reading")).unwrap();
-    st.push_queue.lock().unwrap().insert(added);
+    st.db.queue_push(added).unwrap();
 
     let name = snap["name"].as_str().unwrap();
     let (s, b) = call(&st, "POST", &format!("/backups/{name}/restore"), None).await;
@@ -6328,8 +6406,9 @@ async fn back_up_now_and_restore_round_trip_through_the_api() {
     assert_eq!(back.rating.unwrap().overall, 8.0);
     assert!(st.db.get_media_by_anilist_id(2).unwrap().is_none());
     assert!(st.db.is_connected());
-    // Pushes queued for the replaced library are dropped.
-    assert!(st.push_queue.lock().unwrap().is_empty());
+    // Pushes queued for the replaced library, and any saved in the
+    // snapshot, are dropped.
+    assert!(st.db.queued_pushes().unwrap().is_empty());
     // The replaced library was saved first, so the restore can be undone.
     let listed: Vec<&str> = b["backups"].as_array().unwrap().iter().map(|x| x["kind"].as_str().unwrap()).collect();
     assert_eq!(listed, vec!["restore", "manual"]);

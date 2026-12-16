@@ -1443,7 +1443,7 @@ async fn backups_create(State(st): State<Shared>) -> ApiResult {
 /// first). Pushes still queued belong to the library being replaced, so
 /// they're dropped rather than sent from under the restored one.
 async fn backups_restore(State(st): State<Shared>, Path(name): Path<String>) -> ApiResult {
+    // The restore itself empties the saved retry queue (FR-26).
     st.db.restore_backup(&name)?;
-    st.push_queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
     backups_payload(&st)
 }
