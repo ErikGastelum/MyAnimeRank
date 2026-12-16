@@ -30,7 +30,7 @@ Comparison, M11 Pick an anime).
 | DB | SQLite via rusqlite (bundled), same schema as the Python app |
 | Frontend | single vanilla HTML/JS file, no build step |
 | Login | AniList implicit grant, built-in client ID, no secret |
-| Tests / lint | `cargo test` (259), `cargo clippy --all-targets` (clean) |
+| Tests / lint | `cargo test` (268), `cargo clippy --all-targets` (clean) |
 
 Platforms: Windows (WebView2), macOS (WebKit), Linux (WebKitGTK).
 
@@ -66,7 +66,7 @@ src-tauri/src/predict.rs  Predicted score (idea 24): the blended guess and how c
 src-tauri/src/duel.rs     This or That? (PRD 4.15): pair picking and suggested 0.5-step fixes
 src-tauri/src/anilist.rs  all GraphQL through one graphql() (errors/404/429 handling)
 src-tauri/src/limiter.rs  the shared AniList budget: 27 per rolling 60 s, by priority (FR-86)
-src-tauri/src/sync.rs     Pull, guarded push, conflicts, in-memory retry queue, friend
+src-tauri/src/sync.rs     Pull, guarded push, conflicts, saved retry queue, friend
                           sync, the friend-list queue (one fetch per friend at a time)
 src-tauri/src/oauth.rs    one-shot callback listener on 8931 (implicit grant)
 src-tauri/src/cache.rs    TTL cache: Discover 10 min, Feed 60 s, pick lists 24 h
@@ -247,13 +247,13 @@ Roughly by priority:
 2. **`--serve` defaults to `./library.db`.** `.claude/launch.json` runs it
    from `src-tauri/`, so it uses `src-tauri/library.db` unless
    `MYANIMERANK_DB` is set. Consider requiring `MYANIMERANK_DB` in that mode.
-3. **Retry queue is in memory only (FR-26):** queued pushes are lost when the
-   app closes. See item 6.
+3. ~~**Retry queue is in memory only (FR-26).**~~ Fixed (backlog 46): the
+   queue is saved in the library's `push_queue` table and survives a restart.
 4. **Wire FR-25/FR-28:** the score-format consent dialog on first login, and a
    drift message when a push reports `score_format_drift`.
 5. **Token expiry:** `token_expires_at` is stored but never checked (implicit
    grant tokens last about a year); show a clear re-login prompt.
-6. **Persist the retry queue** across restarts (FR-26).
+6. ~~**Persist the retry queue** across restarts (FR-26).~~ Done, see item 3.
 7. **macOS look:** the custom Windows-style titlebar buttons; consider native
    traffic-light controls on macOS only.
 8. **Schema defects** (each a migration against live data): nullable

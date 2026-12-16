@@ -7,6 +7,7 @@
 
 pub mod anilist;
 pub mod api;
+pub mod backlog;
 pub mod backup;
 pub mod cache;
 pub mod calibration;
@@ -24,7 +25,7 @@ pub mod scoring;
 pub mod sync;
 pub mod updater;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -38,8 +39,6 @@ pub struct AppState {
     pub db: db::Db,
     pub anilist: anilist::AniList,
     pub config: config::Config,
-    /// FR-26 retry queue. In memory, as before (a known open item).
-    pub push_queue: Mutex<BTreeSet<i64>>,
     pub cache: cache::TtlCache,
     pub oauth_port: u16,
     pub oauth_active: Mutex<bool>,
@@ -57,7 +56,6 @@ impl AppState {
             db,
             anilist,
             config,
-            push_queue: Mutex::new(BTreeSet::new()),
             cache: cache::TtlCache::default(),
             oauth_port: oauth::OAUTH_PORT,
             oauth_active: Mutex::new(false),
