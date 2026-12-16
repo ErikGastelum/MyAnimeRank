@@ -7137,3 +7137,119 @@ async fn anchors_fall_back_to_other_genres_only_when_asked_with_a_value_and_too_
         assert_eq!(s, 400, "{bad}");
     }
 }
+
+// ------------------------------------------------------- rank your backlog ----
+
+/// Four Planning anime (anilist 201..204), one Watching anime and one
+/// Planning manga. Returns the four Planning anime's media ids.
+fn seed_backlog(st: &Shared) -> Vec<i64> {
+    let ids: Vec<i64> = (201..=204).map(|aid| st.db.insert_or_update_media(&fields(aid, "anime"), Some("planning")).unwrap()).collect();
+    st.db.insert_or_update_media(&fields(205, "anime"), Some("watching")).unwrap();
+    st.db.insert_or_update_media(&fields(206, "manga"), Some("planning")).unwrap();
+    ids
+}
+
+fn ranked_ids(v: &Value) -> Vec<i64> {
+    v["ranked"].as_array().unwrap().iter().map(|r| r["title"]["id"].as_i64().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn backlog_round_answers_and_order_end_to_end() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let st = state_with(&fake);
+    login(&st);
+    let ids = seed_backlog(&st);
+    let (a, b, c, d) = (ids[0], ids[1], ids[2], ids[3]);
+
+    // Nothing compared yet: all four wait, in the order they were added.
+    let (status, start) = call(&st, "GET", "/backlog?media_type=anime", None).await;
+    assert_eq!(status, 200, "{start}");
+    assert_eq!(start["planning"], 4);
+    assert!(start["ranked"].as_array().unwrap().is_empty());
+    let waiting: Vec<i64> = start["unranked"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
+    assert_eq!(waiting, ids);
+
+    // A round only pairs Planning anime, each at most twice.
+    let (status, round) = call(&st, "GET", "/backlog/round?media_type=anime", None).await;
+    assert_eq!(status, 200, "{round}");
+    let pairs = round["pairs"].as_array().unwrap();
+    assert!(!pairs.is_empty());
+    let seen: Set<i64> = pairs.iter().flat_map(|p| [p["a"]["id"].as_i64().unwrap(), p["b"]["id"].as_i64().unwrap()]).collect();
+    assert!(seen.is_subset(&ids.iter().copied().collect()), "{seen:?}");
+
+    // Bad input is refused before anything is stored.
+    let watching = st.db.get_media_by_anilist_id(205).unwrap().unwrap().id;
+    for (body, why) in [
+        (json!({"media_type": "anime", "answers": []}), "empty"),
+        (json!({"media_type": "anime", "answers": [{"a_id": a, "b_id": b, "result": "maybe"}]}), "result"),
+        (json!({"media_type": "anime", "answers": [{"a_id": a, "b_id": a, "result": "a"}]}), "self"),
+        (json!({"media_type": "anime", "answers": [{"a_id": a, "b_id": watching, "result": "a"}]}), "not planning"),
+        (json!({"media_type": "manga", "answers": [{"a_id": a, "b_id": b, "result": "a"}]}), "wrong media type"),
+    ] {
+        assert_eq!(call(&st, "POST", "/backlog/answers", Some(body)).await.0, 422, "{why}");
+    }
+    assert_eq!(call(&st, "GET", "/backlog/round?media_type=both", None).await.0, 400);
+    assert_eq!(call(&st, "GET", "/backlog/round?media_type=anime&size=31", None).await.0, 422);
+    assert!(st.db.backlog_answers("anime").unwrap().is_empty());
+
+    // c beats a, a beats b, d is skipped: c, a, b in order, d still waiting.
+    let answers = json!({"media_type": "anime", "answers": [
+        {"a_id": c, "b_id": a, "result": "a"},
+        {"a_id": a, "b_id": b, "result": "a"},
+        {"a_id": d, "b_id": b, "result": "skip"},
+    ]});
+    let (status, out) = call(&st, "POST", "/backlog/answers", Some(answers)).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(ranked_ids(&out), [c, a, b]);
+    assert_eq!(out["ranked"][0]["rank"], 1);
+    assert_eq!(out["ranked"][0]["was"], Value::Null);
+    assert_eq!(out["unranked"][0]["id"].as_i64(), Some(d));
+
+    // Nothing else changed: no rating, the status as it was, no AniList call.
+    for id in &ids {
+        let m = st.db.get_media_by_id(*id).unwrap().unwrap();
+        assert!(m.rating.is_none());
+        assert_eq!(m.status, "planning");
+    }
+    assert!(fake.calls().is_empty());
+
+    // Answered pairs, skips included, sit out the next round.
+    let (_, next) = call(&st, "GET", "/backlog/round?media_type=anime&size=30", None).await;
+    for p in next["pairs"].as_array().unwrap() {
+        let key = myanimerank_lib::backlog::pair_key(p["a"]["id"].as_i64().unwrap(), p["b"]["id"].as_i64().unwrap());
+        assert!(![(a.min(c), a.max(c)), (a.min(b), a.max(b)), (b.min(d), b.max(d))].contains(&key), "{key:?}");
+    }
+
+    // The next round reports where each title was.
+    let answers = json!({"media_type": "anime", "answers": [{"a_id": b, "b_id": c, "result": "a"}]});
+    let (_, out) = call(&st, "POST", "/backlog/answers", Some(answers)).await;
+    let was: Vec<Option<i64>> = out["ranked"].as_array().unwrap().iter().map(|r| r["was"].as_i64()).collect();
+    assert!(was.iter().all(|w| w.is_some()), "{out}");
+
+    // Leaving Planning drops a title from the list; Start over forgets the rest.
+    st.db.update_status(c, "watching").unwrap();
+    let (_, now) = call(&st, "GET", "/backlog?media_type=anime", None).await;
+    assert!(!ranked_ids(&now).contains(&c));
+    let (status, cleared) = call(&st, "DELETE", "/backlog?media_type=anime", None).await;
+    assert_eq!((status, cleared["cleared"].as_i64()), (200, Some(4)));
+    assert!(cleared["ranked"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pick_top_of_backlog_offers_only_the_best_ranked_planning_anime() {
+    let fake = fake_anilist(|q, v| pool_reply(3, q, v)).await;
+    let st = state_with(&fake);
+    login(&st);
+    let ids = seed_backlog(&st);
+    // 203 beats 201; 202 and 204 never compared.
+    st.db
+        .record_backlog_answers("anime", &[myanimerank_lib::backlog::Answer { a: ids[2], b: ids[0], result: myanimerank_lib::backlog::Outcome::A }])
+        .unwrap();
+    let body = json!({"source": "planning", "roll": 0.5, "backlog_top": true, "exclude": [201]});
+    assert_eq!(call(&st, "POST", "/pick", Some(body)).await.0, 200);
+    let (q, v) = fake.calls()[0].clone();
+    assert_eq!(sorted_ids(pick_arg(&q, &v, "id_in")), [203]);
+    // Only with Planning.
+    let bad = json!({"source": "not_planning", "roll": 0.5, "backlog_top": true});
+    assert_eq!(call(&st, "POST", "/pick", Some(bad)).await.0, 422);
+}

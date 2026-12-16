@@ -335,6 +335,20 @@ Backlog ideas 11 and 12. Calibration health puts one number on how consistent yo
 | FR-139 | Cross-genre anchor fallback (decided 2026-12-16). In the stepper's Same Genre scope (FR-8), when fewer than 3 same-genre titles sit within 1.5 of the score being placed, the closest titles of the same media type from other genres inside that window are added, just enough to make 3 near titles (ties: higher score first, then lower id). They're listed and ticked on the slider with the rest, each marked "other genre" (a dotted tick), and the thin-genre note says how many were mixed in, still offering "Try All Anime/Manga". The list follows the slider, so the fallback appears and disappears as the score moves. All Anime/Manga and Same Series never fall back. Anime and manga still never anchor against each other. |
 | FR-140 | `GET /media/{id}/anchors` takes an optional `value` (1.0 to 10.0; anything else is 400). With `scope=genre` and a `value`, it applies FR-139: added anchors carry `cross_genre: true` and the response adds `fallback` (how many were added). Without `value`, or with `scope=all`, it is unchanged. |
 
+## 4.22 Rank Your Backlog
+
+Backlog idea 25. This or That? (4.15) asks which of two rated titles is better; this asks which of two titles on your Planning list you'd rather start next, and puts the Planning list in that order. The order is the app's own: nothing here changes a score, a status or anything on AniList. Pick an anime can draw from the top of it. The math is in `src-tauri/src/backlog.rs`.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-141 | Where: a "Rank backlog" button on the Planning section header of the Anime and Manga tabs, shown when that tab has 2 or more Planning titles, opens the Rank your backlog page for that media type. A round is 10 pairs by default (1 to 30), both titles of the pair on that media type's Planning list; anime and manga are never mixed. |
+| FR-142 | Pairing: titles compared least come first (the pair whose two titles have the fewest counted answers between them), then the pair whose Elo (FR-143) is closest, in 25-point buckets; the title added to the library first breaks a tie. The same two titles appear at most once per round, and any one title at most twice. A pair answered in either order, skips included, isn't asked again for 14 days. |
+| FR-143 | Answers: the page shows the two covers side by side (random sides) with title, year, format, episodes or chapters and up to 3 genres, under "Which would you rather watch next?" ("read" for manga). Keys: Left / Right pick, Down is "Either is fine", S is "Not sure" (a skip), Backspace undoes the last pick; buttons do the same, plus "Finish round now". Leaving mid-round discards the round. At the end every answer is stored in `backlog_comparison` (§5) in one transaction; a round with an answer about a title not on that media type's Planning list, or a title against itself, is refused whole (422). The order is an Elo rating replayed over every stored answer of that media type, oldest first: everyone starts at 1500, K = 32, "Either is fine" counts as half a win each, a skip counts for nothing. Replaying means a newer answer can outweigh an older one, so the order follows your mood. |
+| FR-144 | The page lists "Up next": every Planning title with at least one counted answer, best Elo first (equal Elo: more wins, then the title added first), with its rank, cover, year, format and record (picked–passed over–even). Below it, "Not compared yet" lists the rest in the order they were added. After a round it says how many picks counted and marks each title's move (↑2, ↓1, or NEW for a title ranked for the first time). A title that leaves Planning drops off the list, but its answers still count for the titles it was compared with. Titles open their Detail page. In the Anime and Manga tabs, Planning rows carry their rank ("#3"), and under By Score (which can't order unrated titles) the Planning section shows ranked titles first in backlog order, then the rest as before. |
+| FR-145 | Pick an anime (FR-84): on On Planning, once at least one Planning anime is ranked, an "Only the top of my backlog" toggle (remembered with the other filters) limits the pool to the 10 best-ranked Planning anime; every filter, the prequel check (FR-85) and the no-repeat rule still apply. With no match it says none of the top 10 match and how to widen it. A picked Planning anime shows "#N in your backlog". |
+| FR-146 | "Start over" (two clicks: it asks first) deletes every backlog answer of that media type, so every title goes back to Not compared yet. Titles stay on Planning. Deleting a title deletes its answers. |
+
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -455,6 +469,18 @@ One row per answer in a This or That? round (FR-90). Created on open if missing 
 | margin | TEXT | FR-95: 'slightly' \| 'clearly' \| 'way' for an 'a' or 'b' result, NULL otherwise (and on answers from before margins, read as 'slightly'), CHECK. Added on open to an older table. |
 | a_score / b_score | REAL | Both titles' scores on the criterion when the round ended, NOT NULL |
 | created_at | TEXT | ISO timestamp; the cooldown (FR-88) reads it |
+
+## backlog_comparison
+
+One row per answer in a Rank your backlog round (FR-143). Created on open if missing (CREATE TABLE IF NOT EXISTS); schema version 3.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| id | INTEGER PK | Autoincrement; answer order, which the Elo replay follows |
+| media_type | TEXT | 'anime' \| 'manga', NOT NULL, same CHECK as media |
+| a_id / b_id | INTEGER | The two titles as asked; References media.id, ON DELETE CASCADE (delete_media also deletes the rows), NOT NULL |
+| result | TEXT | 'a' \| 'b' (you'd rather start that one), 'tie' (either is fine) or 'skip', NOT NULL, CHECK |
+| created_at | TEXT | ISO timestamp; the 14-day cooldown (FR-142) reads it |
 
 ## rating_history
 
@@ -915,6 +941,7 @@ Body: {
   roll: number,                    // the client's Math.random(), 0 <= roll < 1
   exclude: [anilist_id],           // titles already shown for this source + filters (FR-84)
   size: { lo, hi, shown },         // optional: the previous response's size for this source + filters
+  backlog_top: boolean,            // optional, source "planning" only (else 422): the 10 best-ranked Planning anime (FR-145)
   filters: {                       // every field optional
     genres_in, genres_not_in, tags_in, tags_not_in: [string],
     popularity_min, popularity_max: number,      // AniList members, inclusive
@@ -997,6 +1024,37 @@ Response: { "sort": "overall"|criterion, "suggestions": [ { media_id, role: "mov
 // FR-122/FR-123. Writes nothing. suggestions is [] when the title already sits there.
 // 422: unknown sort for the media type (manga has no audio), an id that isn't a rated title of that type, moved_id not in order,
 // the moved title rated only on AniList, or no plan fits on 1.0-10.0 without moving an AniList-only rating (detail says which).
+```
+
+## GET /backlog?media_type=anime|manga
+
+```
+Response: { "media_type": string, "planning": number,
+  "ranked": [ { rank, title: { id, title, title_english, cover_url, year, format, genres }, elo, wins, losses, ties } ],
+  "unranked": [ { id, title, title_english, cover_url, year, format, genres } ] }
+// FR-144. ranked is best first; unranked in the order the titles were added. 400 on a bad media_type.
+```
+
+## DELETE /backlog?media_type=anime|manga
+
+```
+Response: GET /backlog's, plus "cleared": number (answers deleted). FR-146.
+```
+
+## GET /backlog/round?media_type=anime|manga&size=
+
+```
+Response: { "media_type": string, "planning": number, "pairs": [ { a: {...title}, b: {...title} } ] }
+// FR-141/FR-142. size 1-30 (default 10), else 422. Empty pairs when fewer than 2 titles or every pair is resting.
+```
+
+## POST /backlog/answers
+
+```
+Body: { media_type, answers: [ { a_id, b_id, result: "a"|"b"|"tie"|"skip" } ] }   // 1 to 30 answers
+Response: GET /backlog's, each ranked row also carrying "was": its rank before this round, or null
+// FR-143. 422 when a title isn't on that media type's Planning list, a title faces itself, or a result is unknown;
+// nothing is stored then.
 ```
 
 ## POST /reorder/apply
@@ -1131,6 +1189,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M16 | Drag to reorder (4.18, FR-121 to FR-124; backlog idea 1): drag a title in the Anime/Manga tabs sorted by score or a criterion, review the suggested score changes, apply through This or That's apply. /reorder/suggest and /reorder/apply, history cause `reorder`, no schema changes. |
 | M17 | Predicted score (4.19, FR-127 to FR-131, backlog idea 24): the Detail card, the kept guess and how close it got, and the Insights accuracy card; the additive `prediction` table (schema version 2) and GET /media/{id}/prediction. |
 | M18 | Calibration health and cross-genre anchors (4.21, FR-137 to FR-140, backlog ideas 11 and 12): the Insights card, the stepper's marked other-genre anchors, and `value` on the anchors route; no schema change. |
+| M19 | Rank your backlog (4.22, FR-141 to FR-146, backlog idea 25): This or That over the Planning list, the backlog page and ranks on Planning rows, and Pick an anime's "Only the top of my backlog"; the additive `backlog_comparison` table (schema version 3) and the /backlog routes. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

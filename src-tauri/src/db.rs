@@ -29,7 +29,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -193,6 +193,19 @@ CREATE TABLE IF NOT EXISTS comparison (
     b_score REAL NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- Rank your backlog (backlog idea 25): one row per answer to which would
+-- you rather start next? between two Planning titles. The order is
+-- replayed from these rows (backlog.rs); nothing else is stored.
+CREATE TABLE IF NOT EXISTS backlog_comparison (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_type TEXT NOT NULL CHECK (media_type IN ('anime','manga')),
+    a_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    b_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    result TEXT NOT NULL CHECK (result IN ('a','b','tie','skip')),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS backlog_comparison_type ON backlog_comparison (media_type, id);
 ";
 
 pub const ANIME_CRITERIA: [&str; 5] = ["story", "characters", "animation", "audio", "enjoyment"];
@@ -1305,6 +1318,7 @@ impl Db {
         tx.execute("DELETE FROM criteria_conflict WHERE media_id = ?", [media_id])?;
         tx.execute("DELETE FROM criteria_synced WHERE media_id = ?", [media_id])?;
         tx.execute("DELETE FROM prediction WHERE media_id = ?", [media_id])?;
+        tx.execute("DELETE FROM backlog_comparison WHERE a_id = ?1 OR b_id = ?1", [media_id])?;
         let n = tx.execute("DELETE FROM media WHERE id = ?", [media_id])?;
         tx.commit()?;
         Ok(n > 0)
@@ -1914,6 +1928,51 @@ impl Db {
             )?;
         }
         tx.commit()
+    }
+
+    // ------------------------------------------------- rank your backlog ----
+
+    /// FR-141: this media type's Planning titles, in the order they were added.
+    pub fn backlog_titles(&self, media_type: &str) -> DbResult<Vec<Media>> {
+        self.select_media("SELECT * FROM media WHERE media_type = ? AND status = 'planning' ORDER BY id", &[&media_type])
+    }
+
+    /// FR-143: every backlog answer of this media type, oldest first.
+    pub fn backlog_answers(&self, media_type: &str) -> DbResult<Vec<crate::backlog::Answer>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT a_id, b_id, result FROM backlog_comparison WHERE media_type = ? ORDER BY id")?;
+        let rows = stmt.query_map([media_type], |r| {
+            let result: String = r.get(2)?;
+            Ok(crate::backlog::Answer { a: r.get(0)?, b: r.get(1)?, result: crate::backlog::Outcome::parse(&result).unwrap_or(crate::backlog::Outcome::Skip) })
+        })?;
+        rows.collect()
+    }
+
+    /// FR-142: pairs (either way round) answered since `since`, skips included.
+    pub fn backlog_recent_pairs(&self, media_type: &str, since: &str) -> DbResult<HashSet<(i64, i64)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT a_id, b_id FROM backlog_comparison WHERE media_type = ? AND created_at >= ?")?;
+        let rows = stmt.query_map(params![media_type, since], |r| Ok(crate::backlog::pair_key(r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// FR-143: one round's answers, in one transaction.
+    pub fn record_backlog_answers(&self, media_type: &str, answers: &[crate::backlog::Answer]) -> DbResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        for a in answers {
+            tx.execute(
+                "INSERT INTO backlog_comparison (media_type, a_id, b_id, result, created_at) VALUES (?, ?, ?, ?, ?)",
+                params![media_type, a.a, a.b, a.result.as_str(), now],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// FR-146: forgets this media type's backlog answers (Start over).
+    pub fn clear_backlog(&self, media_type: &str) -> DbResult<usize> {
+        self.conn().execute("DELETE FROM backlog_comparison WHERE media_type = ?", [media_type])
     }
 
     /// FR-137: every rated title of this media type, with its overall when
