@@ -197,6 +197,7 @@ const api={
   duelAnswers:(body)=>apiFetch('/duel/answers',{method:'POST',body:JSON.stringify(body)}),
   duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
   getRatingHistory:(id)=>apiFetch(`/media/${id}/rating/history`),
+  getPrediction:(it,inLib)=>apiFetch(inLib?`/media/${it.id}/prediction`:`/media/by-anilist/${it.anilist_id}/prediction`),
   undoRating:(id)=>pushes(id,apiFetch(`/media/${id}/rating/undo`,{method:'POST'})),
   restoreRating:(id,historyId)=>pushes(id,apiFetch(`/media/${id}/rating/restore`,{method:'POST',body:JSON.stringify({history_id:historyId})})),
   getBackups:()=>apiFetch('/backups'),
@@ -232,7 +233,7 @@ async function loadInsights(){
 // on every rating save, status or progress edit, import, delete or library
 // reload; refetch at once if it's on screen.
 // Score history goes stale the same way, so it's dropped here too.
-function invalidateInsights(){ _insights=null; _history={}; if(state.view==='insights')loadInsights(); invalidateReview(); }
+function invalidateInsights(){ _insights=null; _history={}; _prediction={}; if(state.view==='insights')loadInsights(); invalidateReview(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -301,6 +302,17 @@ async function loadFriendScores(anilistId){
   try{ _friendScores[anilistId]=(await api.getFriendScores(anilistId)).scores; }
   catch(e){ console.error('friend scores fetch failed:',e); }
   render();
+}
+// Predicted score (backlog idea 24). _prediction[anilist_id]: undefined =
+// not asked yet, null = in flight, false = failed, object = the response.
+// It's computed from your scores and friends' lists, so any rating or status
+// edit drops it (invalidateInsights), and opening Detail asks again.
+let _prediction={};
+async function loadPrediction(it,inLib){
+  const key=it.anilist_id;_prediction[key]=null;
+  try{ _prediction[key]=await api.getPrediction(it,inLib); }
+  catch(e){ console.error('prediction fetch failed:',e); _prediction[key]=false; }
+  if(state.view==='detail')render();
 }
 // Score history (backlog idea 4). _history[media_id]: undefined = not asked
 // yet, null = in flight, false = failed, array = the timeline, newest first.
@@ -632,7 +644,7 @@ const state = {
   friendInput:'', friendBusy:null, friendError:null, groupError:null,
   hiddenOpen:false, hiddenNote:null,  // the collapsed Hidden list, and what the last Unhide did
   compare:null,              // {friendId, mediaType}
-  group:null,                // PRD 4.18: {ids, mediaType}, ids in the order picked
+  group:null,                // PRD 4.20: {ids, mediaType}, ids in the order picked
   groupShowAll:false,
   compareSort:{key:'your_score',dir:-1}, compareReturn:null,
   // FR-77: which completed lists show everything, and where the page was
@@ -1657,6 +1669,8 @@ function openCompare(friendId,mediaType){
 }
 // data-mt: the detail page's friend chips open the title's own media type.
 H.openCompare = (el)=>openCompare(+el.dataset.arg,el.dataset.mt);
+H.togglePrediction = ()=>{state.predictionOpen=!state.predictionOpen;render();};
+H.openPredictedFrom = (el)=>{const it=byId(+el.dataset.arg);if(it)openDetail({item:it,source:'lib'});};
 // FR-70: a user's profile adds them as a friend first if they aren't one yet.
 H.compareUser = async ()=>{
   const u=state.user;if(!u)return;
@@ -1686,7 +1700,7 @@ H.retryCompare = ()=>{loadCompare();render();};
 // FR-76: a new column sorts high to low; the same column again flips it.
 H.sortCompare = (el)=>{const k=el.dataset.arg,s=state.compareSort;state.compareSort={key:k,dir:s.key===k?-s.dir:-1};render();};
 
-/* group consensus (PRD 4.18) */
+/* group consensus (PRD 4.20) */
 // _group: undefined = nothing picked or loading, false = failed, object = the
 // answer for state.group. A response for a group no longer on screen is dropped.
 let _group,_groupSeq=0;
@@ -1780,6 +1794,7 @@ function openDetail(cur){
   if(state.view&&state.view!=='detail'){state.detailReturn=state.view;state.detailReturnTab=navTab();}
   state.current=cur;state.detailMenuOpen=false;state.editStatus=false;state.editProgress=false;state.rewatchConfirm=null;state.chainError=null;
   state.historyError=null;state.historyAll=null;if(cur.item&&cur.source==='lib')delete _history[cur.item.id];
+  if(cur.item)delete _prediction[cur.item.anilist_id];state.predictionOpen=false;
   if(_profileFavorites){
     cur.item._fav=_profileFavorites[cur.item.media_type].some(f=>f.anilist_id===cur.item.anilist_id);
   } else {
@@ -3367,6 +3382,7 @@ function detailView(){
           <div style="display:flex;flex-wrap:wrap;gap:8px;">${STATUS[it.media_type].map(s=>`<div data-act="addStatus" data-arg="${s}" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:11px 16px;border-radius:10px;cursor:pointer;font-weight:600;font-size:13px;background:var(--s1);color:var(--t2);border:1px solid var(--line);">${STATUS_LABEL[s]}</div>`).join('')}</div>
         </div>`}
         ${friendScoresRow(it)}
+        ${predictionCard(it,inLib)}
 
         <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px;max-width:520px;">
           ${commLoading?skeletonRankingStats():comm.rankingStats.map(rs=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:12px 10px;text-align:center;"><div style="font-family:'Overpass Mono',monospace;font-size:18px;font-weight:700;">${esc(rs.value)}</div><div style="font-family:'Overpass Mono',monospace;font-size:8px;letter-spacing:.4px;color:var(--t4);text-transform:uppercase;margin-top:5px;">${esc(rs.label)}</div></div>`).join('')}
@@ -3541,6 +3557,17 @@ function insightsView(){
     const quarters=b.by_quarter.slice(-8);
     return card(`${cardLabel(label)}<div style="font-size:11px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin-bottom:4px;">Do you rate older shows higher?</div><div style="font-size:13px;color:var(--t2);">${release}</div>${trendBars(b.by_decade,r=>`${r.decade}s`)}<div style="font-size:11px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin:20px 0 4px;">Are you getting harsher?</div><div style="font-size:13px;color:var(--t2);">${time}</div>${trendBars(quarters,r=>r.period.replace(/^20/,"'"))}`);
   };
+  // Idea 24: kept predictions against the first score you gave.
+  const predictionAccuracyCard=()=>{
+    const a=I.prediction_accuracy;
+    if(!a||!a.count)return card(empty('No predictions to check yet. Start a title you haven\'t scored: its predicted score is kept, and once you score it, it shows up here.'));
+    const stat=(v,l)=>`<div><div style="font-family:'Overpass Mono',monospace;font-size:22px;font-weight:700;">${v}</div><div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:.6px;color:var(--t4);text-transform:uppercase;margin-top:3px;">${l}</div></div>`;
+    const lean=Math.abs(a.bias)<0.25?'The guesses are about right on average.':a.bias>0?`You score about <b style="color:var(--t1);">${a.bias.toFixed(1)}</b> higher than predicted.`:`You score about <b style="color:var(--t1);">${Math.abs(a.bias).toFixed(1)}</b> lower than predicted.`;
+    const row=(t)=>`<div data-act="openPredictedFrom" data-arg="${t.media_id}" data-hover="background:var(--s2)" style="display:grid;grid-template-columns:minmax(0,1fr) 110px 56px;gap:12px;align-items:center;padding:7px 6px;border-bottom:1px solid var(--line2);cursor:pointer;border-radius:6px;"><span style="font-size:13px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(t))}</span><span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t4);text-align:right;">${fmtScore(t.predicted)} → ${fmtScore(t.actual)}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;text-align:right;color:${Math.abs(t.diff)<=0.75?'#6bd08a':Math.abs(t.diff)<=1.5?'#e0a24a':'#e57373'};">${signed(t.diff)}</span></div>`;
+    return card(`<div style="display:flex;gap:34px;flex-wrap:wrap;margin-bottom:14px;">${stat(a.count,'titles checked')}${stat('±'+a.mean_error.toFixed(1),'average miss')}${stat(a.within_half+'%','within 0.5')}${stat(a.within_one+'%','within 1.0')}</div>
+      <div style="font-size:13px;color:var(--t2);margin-bottom:12px;">${lean}</div>
+      <div style="font-size:11px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin-bottom:4px;">Biggest surprises</div>${a.titles.map(row).join('')}`);
+  };
   const batchSections=ins?`
     ${sectionTitle('Taste Profile','Which criterion tracks your overall score most closely')}
     <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${tasteCard('anime','Anime')}${tasteCard('manga','Manga')}</div>
@@ -3553,6 +3580,9 @@ function insightsView(){
 
     ${sectionTitle('Drops','Where you drop titles, and which genres you drop most')}
     <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${dropCard('anime','Anime')}${dropCard('manga','Manga')}</div>
+
+    ${sectionTitle('Predicted Score','How close the guess got, against the score you first gave')}
+    <div style="margin-bottom:28px;">${predictionAccuracyCard()}</div>
 
     ${sectionTitle('Bias Trends')}
     <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${biasCard('anime','Anime')}${biasCard('manga','Manga')}</div>
@@ -4080,6 +4110,59 @@ function friendScoresRow(it){
   </div>`;
 }
 
+// Predicted score (backlog idea 24): before you've scored a title, the
+// app's guess from similar titles you rated, the community score and
+// friends whose taste matches yours. Once you score it, the guess kept when
+// you started it, against the score you first gave.
+const PREDICTION_SIGNAL={similar:'Similar titles',community:'Community',friends:'Friends',baseline:'Your average'};
+const PREDICTION_HELP='A blend of: your scores for the rated titles that share the most genres, tags and studios with this one; AniList\'s average, shifted by how far above or below the community you usually score; and friends with a taste match over 60%, shifted by how much harsher or kinder they score than you. Everything is pulled toward your own average, more so when there is little to go on.';
+function predictionCard(it,inLib){
+  const P=_prediction[it.anilist_id];
+  if(P===undefined)loadPrediction(it,inLib);
+  if(!P)return '';
+  const rated=inLib&&!!it.rating;
+  const box=(inner)=>`<div id="prediction-card" style="margin-top:14px;max-width:520px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:12px 15px;">${inner}</div>`;
+  const label=`<span style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;" title="${esc(PREDICTION_HELP)}">Predicted score</span>`;
+  const big=(v,color)=>`<span style="font-family:'Overpass Mono',monospace;font-size:22px;font-weight:700;color:${color||'var(--t1)'};">${fmtScore(v)}</span>`;
+  const signed=(x)=>`${x>=0?'+':''}${x.toFixed(1)}`;
+  const K=P.kept;
+  if(rated){
+    // Only a guess kept before you scored it is worth comparing.
+    if(!K||!K.outcome)return '';
+    const o=K.outcome,off=Math.abs(o.diff);
+    const verdict=off<=0.25?'Spot on':off<=0.75?'Close':off<=1.5?'A bit off':'Way off';
+    const color=off<=0.75?'#6bd08a':off<=1.5?'#e0a24a':'#e57373';
+    return box(`<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+      <div>${label}<div style="display:flex;align-items:baseline;gap:8px;margin-top:2px;">${big(K.predicted,'var(--t3)')}<span style="font-size:12px;color:var(--t4);">predicted</span></div></div>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--t4)" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <div><span style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;">You gave</span><div style="display:flex;align-items:baseline;gap:8px;margin-top:2px;">${big(o.first_score,'var(--accent)')}${o.current_score!=null&&o.current_score!==o.first_score?`<span style="font-size:12px;color:var(--t4);">now ${fmtScore(o.current_score)}</span>`:''}</div></div>
+      <div style="margin-left:auto;text-align:right;"><div style="font-size:13px;font-weight:700;color:${color};">${verdict}</div><div style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);margin-top:2px;">${signed(o.diff)} vs the guess</div></div>
+    </div>`);
+  }
+  const p=P.prediction;
+  if(!p){
+    if(P.reason!=='too_few_rated')return '';
+    return box(`${label}<div style="font-size:12.5px;color:var(--t4);margin-top:4px;">Rate at least ${P.min_rated} ${P.media_type==='manga'?'manga':'anime'} to get a predicted score.</div>`);
+  }
+  const conf={high:'High confidence',medium:'Medium confidence',low:'Low confidence'}[p.confidence]||'';
+  const open=state.predictionOpen;
+  const parts=p.signals.map(g=>`<span style="white-space:nowrap;margin-right:12px;">${esc(PREDICTION_SIGNAL[g.kind]||g.kind)} <b style="color:var(--t2);font-family:'Overpass Mono',monospace;">${fmtScore(g.estimate)}</b> <span style="color:var(--t4);">${Math.round(g.share*100)}%</span></span>`).join('');
+  const detail=(g)=>{
+    if(g.kind==='similar')return `<div style="margin-top:8px;"><div style="font-size:11px;color:var(--t4);margin-bottom:4px;">Most like, of the ${g.count} similar titles you rated</div>${g.titles.map(t=>`<div data-act="openPredictedFrom" data-arg="${t.media_id}" data-hover="color:var(--t1)" style="display:flex;justify-content:space-between;gap:10px;padding:3px 0;font-size:12.5px;color:var(--t2);cursor:pointer;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(t))}</span><span style="font-family:'Overpass Mono',monospace;color:var(--t3);">${fmtScore(t.overall)}</span></div>`).join('')}</div>`;
+    if(g.kind==='friends')return `<div style="margin-top:8px;"><div style="font-size:11px;color:var(--t4);margin-bottom:4px;">Friends whose taste matches yours</div>${g.friends.map(f=>`<div style="display:flex;justify-content:space-between;gap:10px;padding:3px 0;font-size:12.5px;color:var(--t2);"><span>${esc(f.name)} <span style="color:var(--t4);font-size:11.5px;">${f.taste_match}% match</span></span><span style="font-family:'Overpass Mono',monospace;color:var(--t3);">${fmtScore(f.score)}${Math.abs(f.adjusted-f.score)>=0.05?` <span style="color:var(--t4);">→ ${fmtScore(f.adjusted)}</span>`:''}</span></div>`).join('')}</div>`;
+    if(g.kind==='community')return `<div style="margin-top:8px;font-size:12.5px;color:var(--t3);">AniList average ${fmtScore(g.community)}${g.offset?`, and you usually score ${signed(g.offset)} against it`:''}.</div>`;
+    return '';
+  };
+  const keptLine=K&&inLib?`<div style="font-size:11.5px;color:var(--t4);margin-top:6px;">Kept for later: ${fmtScore(K.predicted)} when you started it. Once you score it you'll see how close it got.</div>`:'';
+  return box(`<div style="display:flex;align-items:center;gap:14px;">
+      <div>${label}<div style="display:flex;align-items:baseline;gap:8px;margin-top:2px;">${big(p.predicted,'var(--accent)')}<span style="font-size:12px;color:var(--t4);">${esc(conf)}</span></div></div>
+      <div data-act="togglePrediction" data-hover="color:var(--t1)" style="margin-left:auto;font-size:12px;font-weight:600;color:var(--t3);cursor:pointer;">${open?'Hide why':'Why?'}</div>
+    </div>
+    <div style="font-size:12px;color:var(--t3);margin-top:6px;line-height:1.7;">${parts}</div>
+    ${open?p.signals.map(detail).join(''):''}
+    ${keptLine}`);
+}
+
 // FR-74: what the Taste match tooltip says.
 const TASTE_MATCH_HELP='Taste match = 100 × (1 − average gap ÷ 9). The gap is how far apart your two scores are on a title you both rated, averaged over all of them; 9 is the widest gap a 1–10 scale allows. 100% means you scored every shared title the same, 0% means 9 points apart every time. Shown once you share 5 rated titles.';
 
@@ -4231,7 +4314,7 @@ function compareView(){
     ${table}`);
 }
 
-// PRD 4.18: you and up to 8 friends, one media type at a time.
+// PRD 4.20: you and up to 8 friends, one media type at a time.
 const GROUP_CONSENSUS_HELP='Group score = the average of everyone who scored it, minus half a point for each point of disagreement (standard deviation). A title you all gave 8 beats one that got a 10 and a 6. A title needs scores from at least 2 of you, or half the group if that is more.';
 const GROUP_FIT_HELP="Fit = what your other friends (the ones not in this group) scored it, pulled toward this group's own average, then nudged up or down by how the group usually rates its genres. A title only on someone's Planning list uses AniList's community score instead.";
 const GROUP_HARMONY_HELP='The average taste match over every pair in the group. Taste match is 100 × (1 − average gap ÷ 9) over the titles a pair both rated, and a pair needs 5 shared titles to count.';

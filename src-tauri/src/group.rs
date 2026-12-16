@@ -1,4 +1,4 @@
-//! Group consensus (backlog idea 31, PRD 4.18): you and a few friends get one
+//! Group consensus (backlog idea 31, PRD 4.20): you and a few friends get one
 //! combined ranking, the titles that split the group most, how well the group
 //! agrees, and what none of you has seen yet that would suit all of you.
 //!
@@ -13,23 +13,23 @@ use serde_json::{json, Value};
 
 use crate::db::{round1, Friend, FriendEntry, Media};
 
-/// FR-106: how many friends one group can hold (you come on top).
+/// FR-132: how many friends one group can hold (you come on top).
 pub const MAX_FRIENDS: usize = 8;
-/// FR-107: a title needs at least this many of the group's scores to rank.
+/// FR-133: a title needs at least this many of the group's scores to rank.
 pub const MIN_RATERS: usize = 2;
-/// FR-107: how much a point of disagreement (standard deviation) costs.
+/// FR-133: how much a point of disagreement (standard deviation) costs.
 pub const DISAGREEMENT_WEIGHT: f64 = 0.5;
-/// FR-108: how many "splits the group" titles are listed.
+/// FR-134: how many "splits the group" titles are listed.
 pub const DIVISIVE_N: usize = 5;
-/// FR-108: as FR-74, under this many shared titles a pair's match is noise.
+/// FR-134: as FR-74, under this many shared titles a pair's match is noise.
 pub const MIN_OVERLAP_FOR_MATCH: usize = 5;
-/// FR-109: how many "watch together" picks are listed.
+/// FR-135: how many "watch together" picks are listed.
 pub const WATCH_N: usize = 30;
-/// FR-109: a member's genre lean needs this many rated titles in the genre.
+/// FR-135: a member's genre lean needs this many rated titles in the genre.
 pub const MIN_GENRE_TITLES: usize = 2;
-/// FR-109: the group's genre lean moves a pick at most this far.
+/// FR-135: the group's genre lean moves a pick at most this far.
 pub const MAX_LEAN: f64 = 1.5;
-/// FR-109: the prior the outside friends' average is pulled toward counts as
+/// FR-135: the prior the outside friends' average is pulled toward counts as
 /// this many extra scores.
 const PRIOR_WEIGHT: f64 = 1.0;
 
@@ -60,7 +60,7 @@ impl Member {
         self.list.get(&id).and_then(|(_, s)| *s)
     }
 
-    /// FR-109: on their list with any status but Planning.
+    /// FR-135: on their list with any status but Planning.
     fn has_seen(&self, id: i64) -> bool {
         self.list.get(&id).is_some_and(|(status, _)| status != "planning")
     }
@@ -84,26 +84,26 @@ fn std_dev(xs: &[f64]) -> f64 {
     (xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / xs.len() as f64).sqrt()
 }
 
-/// FR-107: what a title needs to rank: 2 scores, or half the group when
+/// FR-133: what a title needs to rank: 2 scores, or half the group when
 /// that's more (rounded up).
 pub fn min_raters(group_size: usize) -> usize {
     MIN_RATERS.max(group_size.div_ceil(2))
 }
 
-/// FR-107: the group's average, minus half a point per point of standard
+/// FR-133: the group's average, minus half a point per point of standard
 /// deviation, so a title everyone likes beats one that splits the room.
 pub fn consensus_score(scores: &[f64]) -> f64 {
     mean(scores) - DISAGREEMENT_WEIGHT * std_dev(scores)
 }
 
-/// FR-108: FR-74's taste match between two members, None under 5 shared.
+/// FR-134: FR-74's taste match between two members, None under 5 shared.
 fn pair_match(a: &Member, b: &Member) -> (usize, Option<i64>) {
     let gaps: Vec<f64> = a.rated().filter_map(|(id, x)| Some(round1(x - b.score(id)?).abs())).collect();
     let n = gaps.len();
     (n, (n >= MIN_OVERLAP_FOR_MATCH).then(|| (100.0 * (1.0 - mean(&gaps) / 9.0)).round() as i64))
 }
 
-/// FR-109: how much each genre lifts or sinks one member's scores against
+/// FR-135: how much each genre lifts or sinks one member's scores against
 /// their own average, for genres with at least 2 rated titles.
 fn genre_lean(m: &Member, titles: &HashMap<i64, Title>) -> HashMap<String, f64> {
     let rated: Vec<(i64, f64)> = m.rated().collect();
@@ -131,10 +131,10 @@ fn title_row(id: i64, media_type: &str, t: &Title) -> Value {
     })
 }
 
-/// PRD 4.18 for one media type. `yours` is your library of that type,
+/// PRD 4.20 for one media type. `yours` is your library of that type,
 /// `friends` the chosen friends (in the order picked) with their stored list
 /// of that type, `outsiders` every other visible friend's entries of that
-/// type (FR-109's "friends outside the group").
+/// type (FR-135's "friends outside the group").
 pub fn build(media_type: &str, yours: &[Media], friends: &[(Friend, Vec<FriendEntry>)], outsiders: &[FriendEntry]) -> Value {
     let mut titles: HashMap<i64, Title> = HashMap::new();
     for m in yours {
@@ -183,7 +183,7 @@ pub fn build(media_type: &str, yours: &[Media], friends: &[(Friend, Vec<FriendEn
     let n = members.len();
     let need = min_raters(n);
 
-    // FR-107/FR-108: every title at least two of you scored.
+    // FR-133/FR-134: every title at least two of you scored.
     let mut ids: Vec<i64> = members.iter().flat_map(|m| m.rated().map(|r| r.0)).collect::<HashSet<_>>().into_iter().collect();
     ids.sort_unstable();
     struct Ranked {
@@ -214,12 +214,12 @@ pub fn build(media_type: &str, yours: &[Media], friends: &[(Friend, Vec<FriendEn
         })
         .collect();
 
-    // FR-108: biggest spread first, ties to the title the group liked more.
+    // FR-134: biggest spread first, ties to the title the group liked more.
     let mut split: Vec<&Ranked> = ranked.iter().filter(|r| r.spread > 0.0).collect();
     split.sort_by(|a, b| b.spread.total_cmp(&a.spread).then(b.mean.total_cmp(&a.mean)).then(a.id.cmp(&b.id)));
     let divisive: Vec<Value> = split.into_iter().take(DIVISIVE_N).map(|r| r.row.clone()).collect();
 
-    // FR-107: consensus first, then more of the group behind it, then the
+    // FR-133: consensus first, then more of the group behind it, then the
     // plain average, then id.
     ranked.retain(|r| r.rated.len() >= need);
     ranked.sort_by(|a, b| {
@@ -230,7 +230,7 @@ pub fn build(media_type: &str, yours: &[Media], friends: &[(Friend, Vec<FriendEn
             .then(a.id.cmp(&b.id))
     });
 
-    // FR-108: every pair's taste match, and the group's harmony.
+    // FR-134: every pair's taste match, and the group's harmony.
     let mut pairs = Vec::new();
     for i in 0..n {
         for j in i + 1..n {
@@ -251,7 +251,7 @@ pub fn build(media_type: &str, yours: &[Media], friends: &[(Friend, Vec<FriendEn
         _ => Some(p),
     });
 
-    // FR-109: what nobody in the group has seen. Candidates are titles friends
+    // FR-135: what nobody in the group has seen. Candidates are titles friends
     // outside the group scored, and titles on anyone's Planning list.
     let mut outside: HashMap<i64, Vec<f64>> = HashMap::new();
     for e in outsiders {

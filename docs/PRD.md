@@ -213,7 +213,7 @@ Same live pass-through model as 4.9: nothing here is stored in the local databas
 
 ## 4.12 Friend Comparison
 
-Compare your list against a friend's. Your friends are the AniList users you follow, read from your following list (FR-79: without the token, except one read for mutual follows), plus anyone you add by username. A friend is a local record, not an AniList follow: adding, hiding or removing one changes nothing on AniList, and nothing here follows or unfollows anyone. Unlike 4.8–4.11, a friend's list IS stored locally (`friend`, `friend_entry`), because a comparison needs the whole list and refetching it on every view would burn AniList's rate limit; lists are fetched by a slow background queue (FR-80), when a comparison needs one (FR-81), or on Refresh. Friend data is read-only and isolated: it never feeds rankings, anchors, Insights, or sync, and is never pushed anywhere Group consensus (4.18) reads it on its own page under the same rules.
+Compare your list against a friend's. Your friends are the AniList users you follow, read from your following list (FR-79: without the token, except one read for mutual follows), plus anyone you add by username. A friend is a local record, not an AniList follow: adding, hiding or removing one changes nothing on AniList, and nothing here follows or unfollows anyone. Unlike 4.8–4.11, a friend's list IS stored locally (`friend`, `friend_entry`), because a comparison needs the whole list and refetching it on every view would burn AniList's rate limit; lists are fetched by a slow background queue (FR-80), when a comparison needs one (FR-81), or on Refresh. Friend data is read-only and isolated: it never feeds rankings, anchors, Insights, or sync, and is never pushed anywhere Group consensus (4.20) reads it on its own page under the same rules.
 
 | **ID** | **Requirement** |
 | --- | --- |
@@ -289,17 +289,29 @@ Everything the app knows lives in one file, `library.db`, and the auto-updater c
 | FR-104 | Settings: Account & Sync has a Backups & restore button that opens the list, newest first, each row with its reason, local time, title and rated counts, and size, plus Back up now (`manual`). The backups folder's path is shown under the list. |
 | FR-105 | Restore: a row's Restore asks for confirmation, then replaces the whole library with that backup. The backup is read and checked first (it must pass `quick_check` and have the media and rating tables); a bad file changes nothing. The current library is then backed up as `restore` ("Before restore"), so a restore can be undone from the same list. The copy goes into the open connection, an older backup is migrated up to the current schema, and queued pushes for the replaced library are dropped. Nothing is sent to AniList; the next Pull reconciles as usual. |
 
-## 4.18 Group Consensus
+## 4.19 Predicted Score
+
+Before you start a title, the app guesses the overall you'll give it; once you've scored it, you can see how close the guess got. (Backlog idea 24.) The math is a pure function in `src-tauri/src/predict.rs`, over data the library and friends' lists already store.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-127 | The guess, for one media type at a time, blends four estimates by weight. **Similar titles** (weight up to 2): your overalls for the 8 rated titles most like it, by similarity = 0.5 × genre Jaccard + 0.35 × tag Jaccard + 0.15 × studio Jaccard (a facet the target has nothing for is left out and the rest are renormalized), keeping only similarity ≥ 0.2, each weighted by similarity squared; the weight scales with the summed similarity, full at 3. **Community** (weight 1): AniList's average plus your usual offset from it (your mean overall minus community average over your rated titles that have one; 0 under 5 such titles). **Friends** (weight up to 2): each non-hidden friend who scored it, with a taste match (FR-74, needs 5 shared titles) over 60%, their score shifted by their skew (your mean score minus theirs on shared titles), weighted ((match − 60) ÷ 40)²; the group weight is 1.5 × the summed weights, capped at 2. **Your average** (weight 0.5, always). The result is clamped to 1.0–10.0 and rounded to 0.1. The title itself never counts as its own neighbour or shared title. Under 5 rated titles of that media type there is no prediction, and the page says how many are needed. |
+| FR-128 | Confidence: the total weight of the signals other than your average; 3 or more is High, 1.5 or more Medium, otherwise Low. |
+| FR-129 | Detail page, any title you haven't scored (in the library or not, e.g. from Discover): a Predicted score card under the friends row with the guess, its confidence, and each signal's estimate and share. "Why?" expands the 3 most similar titles (each opens its page), the friends used (score, taste match, and the shifted score), and the community calibration. |
+| FR-130 | Kept prediction: the guess is stored once per title (`prediction` table) the first time the title moves to a started status (watching/reading, completed, rewatching/rereading, paused or dropped, including when it's added with one), or, if that never happened, just before its first score is saved, but only while it has no score. It's never rewritten. A title already scored when started keeps nothing. Deleting the title deletes it. |
+| FR-131 | How close it got: on a scored title with a kept prediction, the Detail card shows predicted → the first score recorded after it (from score history, FR-96, so later rescores don't move it), the current score when it has changed since, the difference, and a verdict (Spot on ≤ 0.25, Close ≤ 0.75, A bit off ≤ 1.5, else Way off). Insights adds a Predicted Score card: titles checked, average miss, % within 0.5 and within 1.0, your average lean (score minus prediction), and the 10 biggest surprises. |
+
+## 4.20 Group Consensus
 
 Backlog idea 31. Pick a few friends, and the app ranks what you've all seen together, shows what splits the group, and suggests what none of you has seen yet that would suit everyone. It builds on Friend Comparison (4.12) and reads only its stored lists, your library, and nothing else: it never writes anything, and its own numbers are never stored or pushed.
 
 | **ID** | **Requirement** |
 | --- | --- |
-| FR-106 | Profile's Friends section has a "Group consensus" button (shown once you have a friend) that opens the Group consensus page. The group is you plus 1 to 8 friends, picked by toggling chips of your friends; a private friend with no stored list can't be picked, and a ninth can't be added. The pick is remembered on this device for next time (friends you no longer have are dropped from it). One media type at a time (Anime/Manga toggle), never mixed. As FR-81, each picked friend's list is fetched first, all at once at interactive priority, if it's never been fetched or is older than 24 hours and they aren't marked private; a failed fetch falls back to the stored copy, and a friend with nothing stored fails the page with that fetch's error. Back returns to Profile; a title opened from the page comes back to it. |
-| FR-107 | Group ranking: every title of that media type scored by at least 2 of the group, or half the group rounded up when that's more. Scores are FR-72's (your local overall; friends' normalized scores). Each title's group score = the average of the scores it has minus 0.5 × their standard deviation (population), so agreement beats a split ("everyone gave it 8" outranks "10 and 6"). Ordered by group score, then more scores behind it, then the plain average, then AniList id. Each row shows rank, cover, title, average and spread (highest minus lowest), each member's score (· when they haven't scored it), and the group score; the top 25 show, with "Show all (N)". A tooltip on the Group column explains the formula. |
-| FR-108 | Splits the group: up to 5 titles scored by at least 2 members with the largest spread, ties to the higher average, then AniList id; a title everyone scored the same is never listed. Group harmony: FR-74's taste match for every pair in the group (you included) with at least 5 shared rated titles, averaged and rounded to a whole percent; "—" when no pair qualifies. Next to it, the most and least in-sync pairs (the least only when 2 or more pairs qualify; ties go to the pair listed first: you, then friends in the order picked). |
-| FR-109 | Watch together: titles nobody in the group has on their list with any status other than Planning. Candidates are the titles friends outside the group (every other visible friend) have scored, and titles on any member's Planning list. Fit = the outside friends' average score, pulled toward the group's own average score as if that were one more score; for a title no outside friend scored, AniList's community average (only known for titles in your library), and a title with neither isn't listed. Fit then moves by the group's genre lean, clamped to ±1.5: for each member, their average in a genre (with at least 2 rated titles) minus their own overall average, averaged over the members who have one, then averaged over the title's genres. Fit is clamped to 1.0–10.0. Ordered by fit, then on more members' Planning lists, then more outside scores, then AniList popularity (unknown least), then id; the top 30 show as covers with the fit, and "Planned: …" or "Rated by N friends" underneath. A tooltip explains fit. |
-| FR-110 | `GET /friends/group?ids=&media_type=` (§7) serves the whole page in one response. Group consensus reads friends' data but stays isolated like the rest of 4.12: it never feeds rankings, anchors, Insights or sync. (Shipped in the group consensus PR, 2026-12.) |
+| FR-132 | Profile's Friends section has a "Group consensus" button (shown once you have a friend) that opens the Group consensus page. The group is you plus 1 to 8 friends, picked by toggling chips of your friends; a private friend with no stored list can't be picked, and a ninth can't be added. The pick is remembered on this device for next time (friends you no longer have are dropped from it). One media type at a time (Anime/Manga toggle), never mixed. As FR-81, each picked friend's list is fetched first, all at once at interactive priority, if it's never been fetched or is older than 24 hours and they aren't marked private; a failed fetch falls back to the stored copy, and a friend with nothing stored fails the page with that fetch's error. Back returns to Profile; a title opened from the page comes back to it. |
+| FR-133 | Group ranking: every title of that media type scored by at least 2 of the group, or half the group rounded up when that's more. Scores are FR-72's (your local overall; friends' normalized scores). Each title's group score = the average of the scores it has minus 0.5 × their standard deviation (population), so agreement beats a split ("everyone gave it 8" outranks "10 and 6"). Ordered by group score, then more scores behind it, then the plain average, then AniList id. Each row shows rank, cover, title, average and spread (highest minus lowest), each member's score (· when they haven't scored it), and the group score; the top 25 show, with "Show all (N)". A tooltip on the Group column explains the formula. |
+| FR-134 | Splits the group: up to 5 titles scored by at least 2 members with the largest spread, ties to the higher average, then AniList id; a title everyone scored the same is never listed. Group harmony: FR-74's taste match for every pair in the group (you included) with at least 5 shared rated titles, averaged and rounded to a whole percent; "—" when no pair qualifies. Next to it, the most and least in-sync pairs (the least only when 2 or more pairs qualify; ties go to the pair listed first: you, then friends in the order picked). |
+| FR-135 | Watch together: titles nobody in the group has on their list with any status other than Planning. Candidates are the titles friends outside the group (every other visible friend) have scored, and titles on any member's Planning list. Fit = the outside friends' average score, pulled toward the group's own average score as if that were one more score; for a title no outside friend scored, AniList's community average (only known for titles in your library), and a title with neither isn't listed. Fit then moves by the group's genre lean, clamped to ±1.5: for each member, their average in a genre (with at least 2 rated titles) minus their own overall average, averaged over the members who have one, then averaged over the title's genres. Fit is clamped to 1.0–10.0. Ordered by fit, then on more members' Planning lists, then more outside scores, then AniList popularity (unknown least), then id; the top 30 show as covers with the fit, and "Planned: …" or "Rated by N friends" underneath. A tooltip explains fit. |
+| FR-136 | `GET /friends/group?ids=&media_type=` (§7) serves the whole page in one response. Group consensus reads friends' data but stays isolated like the rest of 4.12: it never feeds rankings, anchors, Insights or sync. (Shipped in the group consensus PR, 2026-12.) |
 
 # 5. Data Model
 
@@ -437,9 +449,21 @@ FR-96/FR-97. One snapshot per recorded change, oldest first by id. Created on op
 | restored_from | INTEGER | For 'undo': the snapshot it went back to; NULL otherwise |
 | changed_at | TEXT | ISO timestamp (UTC); a baseline carries the rating's own updated_at. Indexed for date windows |
 
+## prediction
+
+FR-130. One row per title, written once, never rewritten. Created on open if missing (CREATE TABLE IF NOT EXISTS); the schema version moved to 2 with it, so an existing library is backed up once first.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| media_id | INTEGER PK | References media.id, ON DELETE CASCADE (delete_media also deletes the row) |
+| predicted | REAL | The guess, 1.0–10.0 |
+| confidence | TEXT | 'low' \| 'medium' \| 'high' |
+| basis | TEXT | The signals at that moment, as JSON (the same shape as GET /media/{id}/prediction's signals) |
+| made_at | TEXT | ISO timestamp (UTC); the first rating_history snapshot at or after it is the score it is judged against |
+
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 1). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 2: version 2 added `prediction`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -618,6 +642,24 @@ Response: { "anchors": [ { id, title, cover_url, score } ] }
 // Always same media_type as {id}, sorted desc by criterion. scope=genre (default) filters to shared genre; scope=all removes the genre filter entirely — driven by the pill switch in FR-8, not an automatic fallback.
 ```
 
+## GET /media/{id}/prediction and GET /media/by-anilist/{anilist_id}/prediction
+
+```
+Response: {
+  prediction: { predicted, confidence: "low"|"medium"|"high", your_average,
+                signals: [ { kind: "similar"|"community"|"friends"|"baseline", estimate, share,
+                             // similar: count, titles: [ { media_id, anilist_id, title, title_english, cover_url, overall, similarity } ] (top 3)
+                             // community: community, offset, calibrated_on
+                             // friends: friends: [ { anilist_user_id, name, avatar_url, score, taste_match, adjusted } ]
+                           } ] } | null,
+  reason: "too_few_rated" | null,
+  kept: { predicted, confidence, signals, made_at, outcome: { first_score, current_score, diff } | null } | null,
+  min_rated: 5, media_type
+}
+// FR-127 to FR-131. prediction is null once the title is scored. The by-anilist form serves titles outside the library
+// by looking them up on AniList (404 when AniList has no such id); kept is always null for those.
+```
+
 ## GET /insights
 
 ```
@@ -632,9 +674,11 @@ Response: {
   tag_insights: { anime: { baseline, count, rows: [ { tag, avg_overall, count, delta } ] }, manga: { ... } },
   drop_analysis: { anime: { dropped, finished, drop_rate: number | null, median_progress: number | null, median_percent: number | null,
                             buckets: [ { label, count } ], genres: [ { genre, dropped, finished, drop_rate } ] }, manga: { ... } },
+  prediction_accuracy: { count, mean_error, within_half, within_one, bias, titles: [ { media_id, anilist_id, media_type, title, title_english, cover_url, predicted, actual, diff } ] },
   bias_trends: { anime: { by_decade: [ { decade, avg_overall, count } ], release_slope_per_decade: number | null, release_count,
                           by_quarter: [ { period: "2026 Q3", avg_overall, count } ], time_slope_per_year: number | null, time_count }, manga: { ... } }
 }
+// prediction_accuracy is FR-131 (titles: the 10 biggest misses; the numbers are null when count is 0).
 // taste_profile through bias_trends are FR-116 to FR-120. top is null under 5 real ratings; rows are sorted by delta, highest first.
 // duel_consistency is FR-94: answered This or That? picks (skips excluded) that agreed with the scores at the time.
 // FR-60 through FR-63. Computed from local rating data (community_divergence uses avg_score already captured at import, no live AniList call needed).
@@ -818,7 +862,7 @@ Response: {
 }
 Row = { anilist_id, media_id: number | null, media_type, title, title_english, cover_url }
 Pair = { a, b, match }
-// PRD 4.18 (FR-106 to FR-110). ids: 1 to 8 friend ids, comma-separated; repeats count once. 400 outside 1 to 8 or for a bad media_type, 422 for a non-integer id, 404 if one isn't a (visible) friend.
+// PRD 4.20 (FR-132 to FR-136). ids: 1 to 8 friend ids, comma-separated; repeats count once. 400 outside 1 to 8 or for a bad media_type, 422 for a non-integer id, 404 if one isn't a (visible) friend.
 // FR-81 per friend, all fetches at once: 403 "X's list is private on AniList" for a private friend with nothing stored, or that fetch's error.
 // media_id is set when the title is in your library. Everything is rounded to one decimal; sorting uses the unrounded values.
 ```
@@ -1036,6 +1080,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M13 | Advanced scores and Rate Series (shipped 2026-12-09): criteria push to AniList as advanced scores and pull back (FR-25, FR-28), with the additive `criteria_conflict` / `criteria_synced` tables and /sync/criteria-conflicts; Rate Series walks the whole franchise from GET /media/{id}/series (FR-44, FR-69). |
 | M14 | Local backup and restore (4.17, FR-101 to FR-105), PR #8, 2026-12-15: automatic backups before Pull, app update and schema migration, plus daily and manual, with Restore in Account & Sync; `PRAGMA user_version` schema versioning. |
 | M15 | Insights batch (FR-116 to FR-120, backlog ideas 19 to 23): taste profile, studio affinity, tag-level insights, drop analysis and bias trends on the Insights page; new fields on GET /insights, no schema changes. |
+| M17 | Predicted score (4.19, FR-127 to FR-131, backlog idea 24): the Detail card, the kept guess and how close it got, and the Insights accuracy card; the additive `prediction` table (schema version 2) and GET /media/{id}/prediction. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
