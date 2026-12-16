@@ -198,6 +198,10 @@ const api={
   duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
   reorderSuggest:(body)=>apiFetch('/reorder/suggest',{method:'POST',body:JSON.stringify(body)}),
   reorderApply:(changes)=>apiFetch('/reorder/apply',{method:'POST',body:JSON.stringify({changes})}),
+  backlogGet:(mediaType)=>apiFetch(`/backlog?media_type=${mediaType}`),
+  backlogRound:(mediaType)=>apiFetch(`/backlog/round?media_type=${mediaType}`),
+  backlogAnswers:(body)=>apiFetch('/backlog/answers',{method:'POST',body:JSON.stringify(body)}),
+  backlogClear:(mediaType)=>apiFetch(`/backlog?media_type=${mediaType}`,{method:'DELETE'}),
   getRatingHistory:(id)=>apiFetch(`/media/${id}/rating/history`),
   getPrediction:(it,inLib)=>apiFetch(inLib?`/media/${it.id}/prediction`:`/media/by-anilist/${it.anilist_id}/prediction`),
   undoRating:(id)=>pushes(id,apiFetch(`/media/${id}/rating/undo`,{method:'POST'})),
@@ -579,7 +583,7 @@ const PICK_SEASONS=['WINTER','SPRING','SUMMER','FALL'];
 const PICK_ADULT_GENRES=['Hentai'];
 function pickDefaults(){
   return {source:'not_planning',genres:{},tags:{},pop:null,popMin:null,popMax:null,scoreMin:null,formats:[],
-    yearMin:null,yearMax:null,season:null,eps:null,epsMin:null,epsMax:null,statuses:[],adult:false,spoilers:false,sequels:false};
+    yearMin:null,yearMax:null,season:null,eps:null,epsMin:null,epsMax:null,statuses:[],adult:false,spoilers:false,sequels:false,backlogTop:false};
 }
 // Last-used source and filters survive restarts; anything unreadable falls
 // back to the defaults, key by key.
@@ -654,6 +658,7 @@ const state = {
   compareShowAll:{they:false,you:false}, compareScroll:0,
   compareOpen:null,          // FR-82: the one expanded title, "dis:<id>" / "agr:<id>" / "all:<id>"
   reorder:null,              // drag to reorder (PRD 4.18): {mt, sort, movedId, phase, result, accept, applied, error}
+  backlog:null,              // PRD 4.22 rank your backlog: {mt, phase, data, pairs, idx, answers, flips, error, moved, confirmClear, lastRound}
   duel:null,                 // PRD 4.13 This or That?: {mt, scope, phase, pairs, idx, answers, flips, result, accept, applied, error}
 };
 function persistExpanded(){localStorage.setItem('mar_expanded',JSON.stringify(state.expanded));}
@@ -983,9 +988,9 @@ async function loadPickOptions(){
 async function runPick(){
   if(state.pickBusy)return;
   if(pickWaitMs()>0){render();pickCooldown();return;}
-  const p=state.pick, filters=pickFilters(p), key=JSON.stringify([p.source,filters]);
+  const p=state.pick, filters=pickFilters(p), top=pickBacklogTop(), key=JSON.stringify([p.source,filters,top]);
   const seen=_pickSeen[key]||(_pickSeen[key]={ids:[],size:null});
-  const ask=()=>api.pick({source:p.source,roll:Math.random(),exclude:seen.ids,filters,...(seen.size?{size:seen.size}:{})});
+  const ask=()=>api.pick({source:p.source,roll:Math.random(),exclude:seen.ids,filters,...(seen.size?{size:seen.size}:{}),...(top?{backlog_top:true}:{})});
   // The server rejects these too; catching them here keeps the wording plain.
   const backwards=[['year','The start year “From”','“To”'],['popularity','Minimum members','maximum members'],['episodes','Minimum episodes','maximum episodes']]
     .find(([k])=>filters[k+'_min']!=null&&filters[k+'_max']!=null&&filters[k+'_min']>filters[k+'_max']);
@@ -1004,7 +1009,7 @@ async function runPick(){
     if(resp.result)seen.ids.push(resp.result.anilist_id);
     // Everything that matched: what's left (pool, this pick included) plus what was shown before.
     const total=resp.result?resp.pool+seen.ids.length-1:0;
-    state.pickResult={item:resp.result,total,exact:resp.pool_exact,capped:!resp.pool_exact&&resp.pool>=5000,source:p.source,usedUp,fresh:true,
+    state.pickResult={item:resp.result,total,exact:resp.pool_exact,capped:!resp.pool_exact&&resp.pool>=5000,source:p.source,top,usedUp,fresh:true,
       nextUpFor:resp.next_up_for,blocked:resp.blocked};
   }catch(e){
     // Not yet: nothing was sent; the button counts down the limiter's wait.
@@ -1020,7 +1025,13 @@ async function runPick(){
   pickCooldown();
 }
 function pickLibItem(r){return r?library.find(x=>x.anilist_id===r.anilist_id):null;}
+// FR-147: "Top of my backlog" applies only on Planning, once something is ranked.
+const PICK_BACKLOG_TOP=10;
+function pickRankedCount(){return Object.keys(backlogRanks('anime')).length;}
+function pickBacklogTop(){return state.pick.source==='planning'&&state.pick.backlogTop&&pickRankedCount()>0;}
+H.togglePickBacklogTop=()=>{if(state.pickBusy)return;state.pick.backlogTop=!state.pick.backlogTop;savePickPrefs();runPick();};
 H.openPick = ()=>{
+  loadBacklogOrder('anime',true);
   state.pickOpen=true;state.pickJustOpened=true;loadPickOptions();render();state.pickJustOpened=false;
   if(!state.pickResult)runPick();
   else if(pickWaitMs()>0)pickCooldown();
@@ -2056,7 +2067,7 @@ function screenKey(){
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
     compare:state.compare&&state.compare.friendId+state.compare.mediaType,
     group:state.group&&state.group.mediaType,
-    duel:state.duel&&state.duel.phase+state.duel.idx,reorder:state.reorder&&state.reorder.phase}[v];
+    duel:state.duel&&state.duel.phase+state.duel.idx,backlog:state.backlog&&state.backlog.phase+state.backlog.idx,reorder:state.reorder&&state.reorder.phase}[v];
   return `${state.connected}:${v}:${sub}`;
 }
 
@@ -2247,6 +2258,7 @@ function shell(){
     case 'compare': body=compareView(); break;
     case 'group': body=groupView(); break;
     case 'duel': body=duelView(); break;
+    case 'backlog': body=backlogView(); break;
     case 'reorder': body=reorderView(); break;
     default: body=libraryView();
   }
@@ -2360,8 +2372,17 @@ function libraryView(){
   </div>`;
 
   const order=STATUS[mt];
+  // Rank your backlog (PRD 4.22): Planning titles carry their backlog rank,
+  // and By Score (meaningless for unrated titles) shows them in that order.
+  if(backlogOrder[mt]===null)loadBacklogOrder(mt);
+  const ranks=backlogRanks(mt);
+  const planningCount=tabItems.filter(x=>x.status==='planning').length;
   const sections=order.map(status=>{
-    const rows=items.filter(x=>x.status===status);
+    let rows=items.filter(x=>x.status===status);
+    if(status==='planning'&&state.libSort==='score'){
+      const at=(x)=>ranks[x.id]??Infinity;
+      rows=rows.map((x,i)=>[x,i]).sort((p,q)=>(at(p[0])-at(q[0]))||(p[1]-q[1])).map(p=>p[0]);
+    }
     return {status,rows};
   }).filter(s=>s.rows.length||true); // keep all headers (design shows counts)
 
@@ -2386,16 +2407,17 @@ function libraryView(){
                 <span style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;font-weight:700;">${esc(fg.label)}</span>
                 <span style="font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t4);">${fg.items.length}</span>
               </div>
-              <div data-dropgroup style="display:flex;flex-direction:column;gap:8px;">${fg.items.map(libRow).join('')}</div>
+              <div data-dropgroup style="display:flex;flex-direction:column;gap:8px;">${fg.items.map(r=>libRow(r)).join('')}</div>
             </div>`).join('')}</div></div>`;
         } else {
-          inner=`<div style="padding:0 0 16px;"><div data-dropgroup style="display:flex;flex-direction:column;gap:8px;">${sec.rows.map(libRow).join('')||emptyRow()}</div></div>`;
+          inner=`<div style="padding:0 0 16px;"><div data-dropgroup style="display:flex;flex-direction:column;gap:8px;">${sec.rows.map(r=>libRow(r,sec.status==='planning'?ranks[r.id]:null)).join('')||emptyRow()}</div></div>`;
         }
       }
       return `<div style="border-bottom:1px solid var(--line2);">
         <div data-act="toggleSec" data-arg="${mt}:${sec.status}" style="display:flex;align-items:center;gap:10px;padding:14px 4px;cursor:pointer;">
           <svg width="12" height="12" viewBox="0 0 24 24" style="transform:rotate(${exp?90:0}deg);transition:transform .15s;color:var(--t3);flex:0 0 auto;"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span style="font-weight:700;font-size:15px;flex:1;">${STATUS_LABEL[sec.status]}</span>
+          ${sec.status==='planning'&&planningCount>=2?`<span data-act="openBacklog" data-arg="${mt}" title="Put your Planning list in order: which would you rather ${backlogVerb(mt)} next?" data-hover="border-color:var(--accent);color:var(--accent)" style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:8px;border:1px solid var(--line);background:var(--s1);font-size:11.5px;font-weight:700;color:var(--t2);"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4 3 8l4 4"/><path d="M3 8h13"/><path d="m17 12 4 4-4 4"/><path d="M21 16H8"/></svg>Rank backlog</span>`:''}
           <span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:var(--t4);">${sec.rows.length}</span>
         </div>
         ${inner}
@@ -2405,7 +2427,8 @@ function libraryView(){
   return header+body;
 }
 function emptyRow(){return `<div style="padding:12px 26px;color:var(--t4);font-family:'Overpass Mono',monospace;font-size:11px;">nothing here yet</div>`;}
-function libRow(it){
+// rank: the title's place in your ranked backlog (PRD 4.22), Planning only.
+function libRow(it,rank){
   const rep=it.repeat_count>0;
   // Nothing left to count once a known total is reached; an empty slot of the
   // same width keeps the score badges lined up with rows that still have +1.
@@ -2422,6 +2445,7 @@ function libRow(it){
     <div style="min-width:0;flex:1;">
       <div style="font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(it))}</div>
       <div style="display:flex;align-items:center;gap:7px;margin-top:3px;">
+        ${rank?`<span title="#${rank} in your ranked backlog" style="font-family:'Overpass Mono',monospace;font-size:9.5px;font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:5px;padding:2px 6px;">#${rank}</span>`:''}
         <span style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);">${esc(progressLabel(it))}</span>
         ${rep?`<span style="font-family:'Overpass Mono',monospace;font-size:9.5px;font-weight:700;color:var(--t3);background:var(--s3);border-radius:5px;padding:2px 6px;">${repLabel}</span>`:''}
       </div>
@@ -2654,6 +2678,8 @@ function pickModal(){
         <div data-act="includeSequelsAndPick" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:9px 16px;border-radius:9px;background:var(--s3);border:1px solid var(--line);color:var(--t2);font-weight:600;font-size:13px;cursor:pointer;">Include those sequels</div>
         <div data-act="resetPickFilters" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:9px 16px;border-radius:9px;background:var(--s3);border:1px solid var(--line);color:var(--t2);font-weight:600;font-size:13px;cursor:pointer;">Reset filters</div>
       </div>`);
+  else if(!r&&res.top)result=msg(`<div style="font-weight:700;color:var(--t1);margin-bottom:6px;">None of your top ${PICK_BACKLOG_TOP} match these filters</div>
+      Loosen a filter, or turn off “Only the top of my backlog” to pick from your whole Planning list.`);
   else if(!r)result=msg(`<div style="font-weight:700;color:var(--t1);margin-bottom:6px;">${res.source==='planning'&&!planningCount?'Your Planning list has no anime':'Nothing matches these filters'}</div>
       ${res.source==='planning'&&!planningCount?'Add some from Search or Discover, or pick from anime not on your list.':'Try loosening a filter: fewer tags or genres, a wider year or popularity range, or another format.'}
       ${res.source==='planning'&&!planningCount?'':`<div style="display:flex;justify-content:center;margin-top:16px;"><div data-act="resetPickFilters" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:9px 16px;border-radius:9px;background:var(--s3);border:1px solid var(--line);color:var(--t2);font-weight:600;font-size:13px;cursor:pointer;">Reset filters</div></div>`}`);
@@ -2676,6 +2702,7 @@ function pickModal(){
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span style="font-family:'Overpass Mono',monospace;font-size:13px;font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:7px;padding:4px 9px;">⭐ ${fmtScore(r.avg_score)}</span>
             ${inLib?`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;font-weight:600;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:5px;padding:3px 8px;">${STATUS_LABEL[inLib.status]}</span>`:''}
+            ${inLib&&inLib.status==='planning'&&backlogRanks('anime')[inLib.id]?`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;font-weight:600;color:var(--t2);background:var(--s3);border-radius:5px;padding:3px 8px;">#${backlogRanks('anime')[inLib.id]} in your backlog</span>`:''}
           </div>
           ${r.genres.length?`<div style="display:flex;flex-wrap:wrap;gap:5px;">${r.genres.map(g=>`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t2);background:var(--s3);border-radius:5px;padding:3px 7px;">${esc(g)}</span>`).join('')}</div>`:''}
           ${tags.length?`<div style="display:flex;flex-wrap:wrap;gap:5px;">${tags.map(t=>`<span title="${esc(t.name)}: ${t.rank}% of voters" style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t3);border:1px solid var(--line);border-radius:5px;padding:2px 7px;">${esc(t.name)} <span style="color:var(--t4);">${t.rank}%</span></span>`).join('')}</div>`:''}
@@ -2700,7 +2727,8 @@ function pickModal(){
       </div>
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px;">
         <div style="display:flex;background:var(--s2);border:1px solid var(--line);border-radius:10px;padding:3px;gap:3px;flex:0 0 auto;">${seg('planning','On Planning')}${seg('not_planning','Not on Planning')}</div>
-        <span style="font-size:12.5px;color:var(--t4);">${p.source==='planning'?`From the ${planningCount} anime on your Planning list`:'From AniList anime that aren’t in your library'}</span>
+        <span style="font-size:12.5px;color:var(--t4);">${p.source==='planning'?(pickBacklogTop()?`From the top ${Math.min(PICK_BACKLOG_TOP,pickRankedCount())} of your ranked backlog`:`From the ${planningCount} anime on your Planning list`):'From AniList anime that aren’t in your library'}</span>
+        ${p.source==='planning'&&pickRankedCount()>0?`<span style="margin-left:auto;">${toggle(p.backlogTop,'togglePickBacklogTop','Only the top of my backlog')}</span>`:''}
       </div>
       <!-- Result first, reversed: filters sit on the left when both fit, and the result tops a narrow window. -->
       <div style="display:flex;flex-direction:row-reverse;gap:22px;align-items:flex-start;flex-wrap:wrap;">
@@ -4117,6 +4145,186 @@ function duelView(){
     </div><div style="display:flex;gap:10px;margin-top:16px;">${btn('duelRetry','Another round',true)}${btn('duelExit','Done',false)}</div>`);
   }
   return shell('');
+}
+
+/* ============================================================= rank your backlog (PRD 4.22) */
+// This or That for the Planning list: "which would you rather start next?".
+// The backend picks the pairs and keeps the order; nothing here touches a
+// score, a status or AniList. backlogOrder[mt] is the ranked order (media
+// ids, best first) as last loaded, for the Planning section and Pick an anime.
+const backlogOrder={anime:null,manga:null};
+let _backlogLoading={};
+async function loadBacklogOrder(mt,force){
+  if((backlogOrder[mt]&&!force)||_backlogLoading[mt])return;
+  _backlogLoading[mt]=true;
+  try{const r=await api.backlogGet(mt);backlogOrder[mt]=r.ranked.map(x=>x.title.id);}
+  catch(e){console.error('backlog load failed:',e);backlogOrder[mt]=backlogOrder[mt]||[];}
+  _backlogLoading[mt]=false;
+  render();
+}
+// Rank (from 1) of each title still on Planning, by the stored order.
+function backlogRanks(mt){
+  const order=backlogOrder[mt]||[],out={};let n=0;
+  order.forEach(id=>{const it=byId(id);if(it&&it.status==='planning'&&it.media_type===mt)out[id]=++n;});
+  return out;
+}
+function backlogVerb(mt){return mt==='manga'?'read':'watch';}
+async function openBacklog(mt){
+  const b=state.backlog={mt,phase:'loading',data:null,pairs:[],idx:0,answers:[],flips:[],error:null,moved:false,confirmClear:false,lastRound:0};
+  go('backlog');
+  try{
+    const r=await api.backlogGet(mt);
+    if(state.backlog!==b)return;
+    b.data=r;b.phase='list';backlogOrder[mt]=r.ranked.map(x=>x.title.id);
+  }catch(e){
+    if(state.backlog!==b)return;
+    b.phase='error';b.error="Couldn't load your backlog. Try again in a moment.";
+  }
+  render();
+}
+H.openBacklog=(el)=>openBacklog((el&&el.dataset.arg)||state.mediaType);
+H.backlogExit=()=>{state.backlog=null;backTo('library');};
+H.backlogRetry=()=>openBacklog(state.backlog?state.backlog.mt:state.mediaType);
+H.backlogStart=async()=>{
+  const b=state.backlog;if(!b)return;
+  b.phase='loading';b.idx=0;b.answers=[];b.error=null;b.confirmClear=false;render();
+  try{
+    const r=await api.backlogRound(b.mt);
+    if(state.backlog!==b)return;
+    b.pairs=r.pairs;b.flips=r.pairs.map(()=>Math.random()<.5);
+    b.phase=r.pairs.length?'pick':'list';
+    if(!r.pairs.length)b.error=r.planning<2?null:'No new pairs right now. Pairs you\'ve answered rest for 14 days.';
+  }catch(e){
+    if(state.backlog!==b)return;
+    b.phase='list';b.error="Couldn't start a round. Try again in a moment.";
+  }
+  render();
+};
+function backlogPick(side){
+  const b=state.backlog;if(!b||b.phase!=='pick')return;
+  const p=b.pairs[b.idx],flip=b.flips[b.idx];
+  const result=side==='left'?(flip?'b':'a'):side==='right'?(flip?'a':'b'):side;
+  b.answers.push({a_id:p.a.id,b_id:p.b.id,result});
+  b.idx++;
+  if(b.idx>=b.pairs.length)finishBacklog();else render();
+}
+H.backlogPick=(el)=>backlogPick(el.dataset.arg);
+H.backlogUndo=()=>{const b=state.backlog;if(b&&b.phase==='pick'&&b.idx>0){b.answers.pop();b.idx--;render();}};
+H.backlogFinish=()=>{const b=state.backlog;if(b&&b.answers.length)finishBacklog();};
+H.backlogLeaveRound=()=>{const b=state.backlog;if(b){b.phase='list';b.answers=[];b.idx=0;render();}};
+async function finishBacklog(){
+  const b=state.backlog;
+  b.phase='submitting';render();
+  try{
+    const r=await api.backlogAnswers({media_type:b.mt,answers:b.answers});
+    if(state.backlog!==b)return;
+    b.data=r;b.moved=true;b.lastRound=b.answers.filter(a=>a.result!=='skip').length;
+    backlogOrder[b.mt]=r.ranked.map(x=>x.title.id);
+    b.phase='list';
+  }catch(e){
+    if(state.backlog!==b)return;
+    b.phase='list';b.error="Couldn't save this round. Your backlog order didn't change.";
+  }
+  render();
+}
+// Start over takes two clicks: the first asks, the second clears.
+H.backlogClear=async()=>{
+  const b=state.backlog;if(!b||b.phase!=='list')return;
+  if(!b.confirmClear){b.confirmClear=true;render();return;}
+  b.phase='loading';render();
+  try{
+    const r=await api.backlogClear(b.mt);
+    if(state.backlog!==b)return;
+    b.data=r;b.moved=false;b.confirmClear=false;backlogOrder[b.mt]=[];b.phase='list';
+  }catch(e){
+    if(state.backlog!==b)return;
+    b.phase='list';b.confirmClear=false;b.error="Couldn't clear your backlog order. Nothing changed.";
+  }
+  render();
+};
+H.backlogKeep=()=>{const b=state.backlog;if(b){b.confirmClear=false;render();}};
+document.addEventListener('keydown',(e)=>{
+  const b=state.backlog;
+  if(state.view!=='backlog'||!b||b.phase!=='pick'||e.isComposing||e.ctrlKey||e.metaKey||e.altKey)return;
+  if(e.target&&/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
+  const map={ArrowLeft:'left',ArrowRight:'right',ArrowDown:'tie',s:'skip',S:'skip'};
+  if(map[e.key]){e.preventDefault();backlogPick(map[e.key]);}
+  else if(e.key==='Backspace'||e.key==='z'||e.key==='Z'){e.preventDefault();H.backlogUndo();}
+});
+function backlogCard(t,side){
+  const it=byId(t.id);
+  const meta=joinMeta([t.year,t.format?enumLabel(t.format):null,it&&totalCount(it)!=null?countLabel(it):null]);
+  return `<div data-act="backlogPick" data-arg="${side}" data-hover="border-color:var(--accent);transform:translateY(-2px)" style="flex:1;min-width:0;max-width:220px;background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:14px;cursor:pointer;transition:transform .12s,border-color .12s;">
+    <div style="position:relative;width:100%;aspect-ratio:2/3;border-radius:10px;overflow:hidden;background:${cover(t.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:28px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(t)))}</span>${povr(t.cover_url,displayTitle(t))}</div>
+    <div style="margin-top:12px;font-size:15px;font-weight:700;line-height:1.3;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(displayTitle(t))}</div>
+    <div style="margin-top:4px;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);">${esc(meta)}</div>
+    ${(t.genres||[]).length?`<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:4px;">${t.genres.slice(0,3).map(g=>`<span style="font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t3);background:var(--s3);border-radius:5px;padding:2px 6px;">${esc(g)}</span>`).join('')}</div>`:''}
+    <div style="margin-top:10px;font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t4);letter-spacing:.5px;">${side==='left'?'&larr; LEFT':'RIGHT &rarr;'}</div>
+  </div>`;
+}
+function backlogView(){
+  const b=state.backlog;
+  const mt=b?b.mt:state.mediaType,verb=backlogVerb(mt),mtLabel=mt==='manga'?'manga':'anime';
+  const inRound=b&&b.phase==='pick';
+  const shell=(inner)=>`<div style="padding:26px 30px 60px;max-width:820px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;">
+      <div data-act="${inRound?'backlogLeaveRound':'backlogExit'}" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>${inRound&&b.answers.length?'Leave (discards this round)':'Back'}</div>
+      ${inRound?`<div style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t3);">${b.idx+1} / ${b.pairs.length}</div>`:''}
+    </div>
+    <h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;margin-bottom:4px;">Rank your backlog</h1>
+    ${inner}
+  </div>`;
+  if(!b)return shell('');
+  const btn=(act,label,primary,arg)=>`<div data-act="${act}"${arg!=null?` data-arg="${arg}"`:''} style="padding:11px 18px;border-radius:11px;font-weight:700;font-size:13px;cursor:pointer;text-align:center;${primary?'background:var(--accent);color:#04121d;':'background:var(--s3);border:1px solid var(--line);color:var(--t2);'}">${label}</div>`;
+  if(b.phase==='loading')return shell(`<div style="padding:40px 0;">${syncingBlock('Loading your Planning list…')}</div>`);
+  if(b.phase==='submitting')return shell(`<div style="padding:40px 0;">${syncingBlock('Putting your backlog in order…')}</div>`);
+  if(b.phase==='error')return shell(`<div style="margin-top:18px;font-size:13px;color:#e57373;">${esc(b.error)}</div><div style="display:flex;gap:10px;margin-top:16px;">${btn('backlogRetry','Try again',true)}${btn('backlogExit','Back',false)}</div>`);
+  if(b.phase==='pick'){
+    const p=b.pairs[b.idx],flip=b.flips[b.idx];
+    const left=flip?p.b:p.a,right=flip?p.a:p.b;
+    return shell(`
+      <div style="font-size:12.5px;color:var(--t4);margin-bottom:22px;">Click the one you'd rather start first. This only orders your Planning list: no score changes.</div>
+      <div style="text-align:center;margin-bottom:18px;">
+        <div style="font-size:28px;font-weight:800;letter-spacing:-.5px;color:var(--accent);">Which would you rather ${verb} next?</div>
+      </div>
+      <div style="display:flex;gap:18px;justify-content:center;align-items:stretch;">${backlogCard(left,'left')}<div style="align-self:center;font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t4);">or</div>${backlogCard(right,'right')}</div>
+      <div style="display:flex;gap:10px;justify-content:center;margin-top:20px;flex-wrap:wrap;">
+        ${btn('backlogPick','Either is fine &darr;',false,'tie')}
+        ${btn('backlogPick','Not sure (S)',false,'skip')}
+        ${b.idx>0?btn('backlogUndo','Undo last',false):''}
+        ${b.answers.length?btn('backlogFinish','Finish round now',false):''}
+      </div>
+      <div style="text-align:center;margin-top:14px;font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">&larr; / &rarr; pick &middot; &darr; either is fine &middot; S not sure &middot; Backspace undo</div>`);
+  }
+  // List: the ranked order, then the titles not compared yet.
+  const d=b.data,ranked=d.ranked,unranked=d.unranked;
+  const intro=`<div style="font-size:13.5px;color:var(--t3);margin:6px 0 18px;line-height:1.55;">Your ${mtLabel} Planning list in the order you'd rather ${verb} it, built from This or That picks. It never changes a score or anything on AniList.</div>`;
+  if(d.planning<2)return shell(intro+`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:20px;font-size:13.5px;color:var(--t2);">You need at least two ${mtLabel} on your Planning list to compare. You have ${d.planning}.</div><div style="display:flex;gap:10px;margin-top:16px;">${btn('backlogExit','Back',false)}</div>`);
+  const move=(r)=>{
+    if(!b.moved)return '';
+    if(r.was==null)return `<span style="font-family:'Overpass Mono',monospace;font-size:10px;font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:5px;padding:2px 6px;">NEW</span>`;
+    const dlt=r.was-r.rank;
+    return dlt?`<span style="font-family:'Overpass Mono',monospace;font-size:11px;font-weight:700;color:${dlt>0?'#6bd08a':'#e57373'};">${dlt>0?'&uarr;':'&darr;'}${Math.abs(dlt)}</span>`:'';
+  };
+  const row=(t,rank,extra)=>`<div data-act="openDetail" data-arg="${t.id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:8px 10px;border-radius:10px;cursor:pointer;">
+      <span style="flex:0 0 34px;font-family:'Overpass Mono',monospace;font-size:13px;font-weight:700;color:${rank&&rank<=3?'var(--accent)':'var(--t3)'};text-align:right;">${rank?'#'+rank:'&middot;'}</span>
+      ${titleThumb(t,34,48)}
+      <div style="flex:1;min-width:0;"><div style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(t))}</div>
+      <div style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);margin-top:2px;">${esc(joinMeta([t.year,t.format?enumLabel(t.format):null]))}</div></div>
+      ${extra||''}
+    </div>`;
+  const record=(r)=>`<span title="Picked ${r.wins}, passed over ${r.losses}${r.ties?`, even ${r.ties}`:''}" style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">${r.wins}&ndash;${r.losses}${r.ties?'&ndash;'+r.ties:''}</span>`;
+  const head=(label,n)=>`<div style="display:flex;align-items:baseline;gap:8px;margin:22px 0 8px;"><span style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;">${label}</span><span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">${n}</span></div>`;
+  const done=b.moved?`<div style="font-size:13px;color:var(--t2);margin-bottom:6px;">${b.lastRound?`Order updated from ${b.lastRound} pick${b.lastRound===1?'':'s'}.`:'You skipped every pair, so the order is as it was.'}</div>`:'';
+  const actions=`<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+      ${btn('backlogStart',ranked.length?'Another round':'Start ranking',true)}
+      ${ranked.length?(b.confirmClear
+        ?`<span style="font-size:12.5px;color:var(--t3);">Forget every pick and start over?</span>${btn('backlogClear','Yes, start over',false)}${btn('backlogKeep','Keep it',false)}`
+        :btn('backlogClear','Start over',false)):''}
+    </div>`;
+  return shell(intro+done+(b.error?`<div style="font-size:12.5px;color:#e0a24a;margin-bottom:12px;">${esc(b.error)}</div>`:'')+actions
+    +(ranked.length?head('Up next',ranked.length)+`<div style="display:flex;flex-direction:column;gap:2px;">${ranked.map(r=>row(r.title,r.rank,`${move(r)}${record(r)}`)).join('')}</div>`:'')
+    +(unranked.length?head(ranked.length?'Not compared yet':'Your Planning list',unranked.length)+`<div style="display:flex;flex-direction:column;gap:2px;">${unranked.map(t=>row(t,null)).join('')}</div>`:''));
 }
 
 /* ---- character / staff ---- */

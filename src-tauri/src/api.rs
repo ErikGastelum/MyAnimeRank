@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 
 use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
 use crate::db::{self, AnchorError, Auth, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
+use crate::backlog;
 use crate::duel::{self, Answer, Margin, Outcome};
 use crate::group;
 use crate::reorder;
@@ -217,6 +218,9 @@ pub fn router(st: Shared) -> Router {
         .route("/duel/round", get(duel_round))
         .route("/duel/answers", post(duel_answers))
         .route("/duel/apply", post(duel_apply))
+        .route("/backlog", get(backlog_get).delete(backlog_clear))
+        .route("/backlog/round", get(backlog_round))
+        .route("/backlog/answers", post(backlog_answers))
         .route("/reorder/suggest", post(reorder_suggest))
         .route("/reorder/apply", post(reorder_apply))
         .route("/sync/pull", post(sync_pull))
@@ -659,6 +663,127 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
         })
         .collect();
     ok(json!({"suggestions": out, "agreed": agreed, "total": total}))
+}
+
+// ------------------------------------------------------- rank your backlog ----
+// PRD 4.22 (backlog idea 25). This or That for the Planning list: the order
+// it builds is this app's own, and nothing here writes a score or a status
+// or calls AniList.
+
+/// FR-146: the backlog of one media type, ranked first, then the titles not
+/// compared yet. Each ranked row carries its rank (from 1) and record.
+fn backlog_payload(st: &Shared, media_type: &str) -> Result<Value, ApiError> {
+    let titles = st.db.backlog_titles(media_type)?;
+    let answers = st.db.backlog_answers(media_type)?;
+    let standings = backlog::standings(&answers);
+    let ids: Vec<i64> = titles.iter().map(|m| m.id).collect();
+    let by_id: HashMap<i64, &Media> = titles.iter().map(|m| (m.id, m)).collect();
+    let (ranked, unranked) = backlog::order(&ids, &standings);
+    let ranked: Vec<Value> = ranked
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            json!({
+                "rank": i + 1, "title": duel_title(by_id[&s.media_id]), "elo": s.elo.round(),
+                "wins": s.wins, "losses": s.losses, "ties": s.ties,
+            })
+        })
+        .collect();
+    let unranked: Vec<Value> = unranked.iter().map(|id| duel_title(by_id[id])).collect();
+    Ok(json!({"media_type": media_type, "planning": titles.len(), "ranked": ranked, "unranked": unranked}))
+}
+
+fn backlog_media_type(q: &Params) -> Result<&str, ApiError> {
+    let media_type = required(q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    Ok(media_type)
+}
+
+/// FR-146: GET /backlog?media_type=
+async fn backlog_get(State(st): State<Shared>, q: Params) -> ApiResult {
+    ok(backlog_payload(&st, backlog_media_type(&q)?)?)
+}
+
+/// FR-148: DELETE /backlog?media_type= forgets every answer of that media
+/// type, so the order starts over. Titles stay on Planning.
+async fn backlog_clear(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = backlog_media_type(&q)?;
+    let cleared = st.db.clear_backlog(media_type)?;
+    let mut out = backlog_payload(&st, media_type)?;
+    out["cleared"] = json!(cleared);
+    ok(out)
+}
+
+/// FR-143/FR-144: GET /backlog/round?media_type=&size=
+async fn backlog_round(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = backlog_media_type(&q)?;
+    let size = optional_int(&q, "size")?.unwrap_or(backlog::DEFAULT_ROUND as i64);
+    if !(1..=backlog::MAX_ROUND as i64).contains(&size) {
+        return Err(ApiError::new(422, format!("size must be between 1 and {}", backlog::MAX_ROUND)));
+    }
+    let titles = st.db.backlog_titles(media_type)?;
+    let ids: Vec<i64> = titles.iter().map(|m| m.id).collect();
+    let standings = backlog::standings(&st.db.backlog_answers(media_type)?);
+    let since = (chrono::Utc::now() - chrono::Duration::days(backlog::COOLDOWN_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+    let cooldown = st.db.backlog_recent_pairs(media_type, &since)?;
+    let by_id: HashMap<i64, &Media> = titles.iter().map(|m| (m.id, m)).collect();
+    let pairs: Vec<Value> = backlog::pick_pairs(&ids, &standings, &cooldown, size as usize)
+        .iter()
+        .map(|(a, b)| json!({"a": duel_title(by_id[a]), "b": duel_title(by_id[b])}))
+        .collect();
+    ok(json!({"media_type": media_type, "planning": titles.len(), "pairs": pairs}))
+}
+
+#[derive(Deserialize)]
+struct BacklogAnswerIn {
+    a_id: i64,
+    b_id: i64,
+    result: String,
+}
+
+#[derive(Deserialize)]
+struct BacklogAnswersIn {
+    media_type: String,
+    answers: Vec<BacklogAnswerIn>,
+}
+
+/// FR-145: POST /backlog/answers. Stores the round, all or nothing, and
+/// answers with the new order plus each ranked title's rank before it.
+async fn backlog_answers(State(st): State<Shared>, Body(body): Body<BacklogAnswersIn>) -> ApiResult {
+    check_media_type(Some(&body.media_type), "media_type")?;
+    if body.answers.is_empty() || body.answers.len() > backlog::MAX_ROUND {
+        return Err(ApiError::new(422, format!("answers must hold 1 to {} entries", backlog::MAX_ROUND)));
+    }
+    let titles = st.db.backlog_titles(&body.media_type)?;
+    let planning: HashSet<i64> = titles.iter().map(|m| m.id).collect();
+    let mut answers = Vec::new();
+    for a in &body.answers {
+        let result = backlog::Outcome::parse(&a.result).ok_or_else(|| ApiError::new(422, "result must be 'a', 'b', 'tie' or 'skip'"))?;
+        if a.a_id == a.b_id {
+            return Err(ApiError::new(422, "a title can't be compared with itself"));
+        }
+        if !planning.contains(&a.a_id) || !planning.contains(&a.b_id) {
+            return Err(ApiError::new(422, format!("both titles must be on your {} Planning list", body.media_type)));
+        }
+        answers.push(backlog::Answer { a: a.a_id, b: a.b_id, result });
+    }
+    let before = backlog_payload(&st, &body.media_type)?;
+    st.db.record_backlog_answers(&body.media_type, &answers)?;
+    let mut out = backlog_payload(&st, &body.media_type)?;
+    let old: HashMap<i64, i64> = before["ranked"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r["title"]["id"].as_i64()?, r["rank"].as_i64()?)))
+        .collect();
+    if let Some(rows) = out["ranked"].as_array_mut() {
+        for r in rows {
+            let id = r["title"]["id"].as_i64().unwrap_or_default();
+            r["was"] = old.get(&id).map_or(Value::Null, |v| json!(v));
+        }
+    }
+    ok(out)
 }
 
 #[derive(Deserialize)]
@@ -1299,6 +1424,9 @@ struct PickIn {
     filters: PickFilters,
     /// The previous response's `size` for this source and filters.
     size: Option<SizeHint>,
+    /// FR-147: with source "planning", only the top of your ranked backlog.
+    #[serde(default)]
+    backlog_top: bool,
 }
 
 /// A pool's measured size, and how many titles `exclude` held then.
@@ -1314,6 +1442,9 @@ fn validate_pick(p: &PickIn) -> Result<(), ApiError> {
     let fail = |detail: String| Err(ApiError::new(422, detail));
     if !matches!(p.source.as_str(), "planning" | "not_planning") {
         return fail("source must be 'planning' or 'not_planning'".into());
+    }
+    if p.backlog_top && p.source != "planning" {
+        return fail("backlog_top only goes with source 'planning'".into());
     }
     if !(0.0..1.0).contains(&p.roll) {
         return fail("roll must be at least 0 and less than 1".into());
@@ -1359,7 +1490,14 @@ async fn pick(State(st): State<Shared>, Body(body): Body<PickIn>) -> Result<Resp
     let shown: HashSet<i64> = body.exclude.iter().copied().collect();
     let library = st.db.get_library(Some("anime"), None, "overall")?;
     let pool = if body.source == "planning" {
-        let planning: Vec<i64> = library.iter().filter(|m| m.status == "planning").map(|m| m.fields.anilist_id).collect();
+        let mut planning: Vec<i64> = library.iter().filter(|m| m.status == "planning").map(|m| m.fields.anilist_id).collect();
+        if body.backlog_top {
+            // FR-147: the PICK_TOP best-ranked Planning anime, by AniList id.
+            let ids: Vec<i64> = st.db.backlog_titles("anime")?.iter().map(|m| m.id).collect();
+            let (ranked, _) = backlog::order(&ids, &backlog::standings(&st.db.backlog_answers("anime")?));
+            let anilist: HashMap<i64, i64> = library.iter().map(|m| (m.id, m.fields.anilist_id)).collect();
+            planning = ranked.iter().take(backlog::PICK_TOP).filter_map(|s| anilist.get(&s.media_id).copied()).collect();
+        }
         let left: Vec<i64> = planning.iter().copied().filter(|id| !shown.contains(id)).collect();
         if left.is_empty() {
             // No AniList call: there's nothing to ask about.

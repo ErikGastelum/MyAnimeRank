@@ -7,6 +7,7 @@
 
 pub mod anilist;
 pub mod api;
+pub mod backlog;
 pub mod backup;
 pub mod cache;
 pub mod calibration;
