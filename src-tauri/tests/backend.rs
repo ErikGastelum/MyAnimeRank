@@ -7967,8 +7967,13 @@ async fn taste_leaderboard_ranks_friends_by_taste_match() {
     assert_eq!(b["below_threshold"].as_array().unwrap().len(), 1);
     assert_eq!((b["below_threshold"][0]["name"].as_str(), b["below_threshold"][0]["overlap"].as_i64()), (Some("Cal"), Some(2)));
     assert_eq!(b["below_threshold"][0]["taste_match"], Value::Null);
-    assert_eq!(b["not_fetched"], json!(1));
+    assert_eq!((b["not_fetched"].clone(), b["private"].clone()), (json!(1), json!(0)));
     assert_eq!((b["min_overlap"].as_i64(), b["your_rated"].as_i64()), (Some(5), Some(6)));
+    // A friend whose list turned out private is counted as private, not as
+    // waiting to be fetched.
+    st.db.mark_friend_private(45, &fresh()).unwrap();
+    let (_, p) = call(&st, "GET", "/friends/taste?media_type=anime", None).await;
+    assert_eq!((p["not_fetched"].clone(), p["private"].clone()), (json!(0), json!(1)));
 
     // Manga is its own pool: Amy's one manga shares nothing with you.
     let (_, m) = call(&st, "GET", "/friends/taste?media_type=manga", None).await;
@@ -8135,6 +8140,93 @@ fn the_rewatch_log_dates_each_rewatch_and_shows_the_re_rate() {
     d.update_status(id, "completed").unwrap();
     assert_eq!(d.rewatch_log(id).unwrap().unwrap().len(), 2);
 
+}
+
+/// Run-through bug 1: a finished rewatch that wasn't re-rated, then "Keep
+/// my scores". The log row says so (the frontend reads `kept` from here, not
+/// from a device-local list), and a later re-rate or rewatch replaces it.
+#[tokio::test]
+async fn the_rewatch_log_shows_keep_my_scores_on_its_rewatch() {
+    let st = offline_state().await;
+    login(&st);
+    let id = st.db.insert_or_update_media(&fields(8, "anime"), Some("completed")).unwrap();
+    st.db.upsert_rating(id, &scores(7.0)).unwrap();
+    st.db.update_status(id, "rewatching").unwrap();
+    st.db.update_progress(id, 0).unwrap();
+    st.db.update_progress(id, 12).unwrap();
+    let log_path = format!("/media/{id}/rewatches");
+    let row = || async { call(&st, "GET", &log_path, None).await.1["items"][0].clone() };
+
+    // Finished, not re-rated ("Not now"): nothing kept yet.
+    let r = row().await;
+    assert_eq!((r["number"].as_i64(), r["in_progress"].as_bool(), r["kept"].as_bool()), (Some(1), Some(false), Some(false)));
+    assert_eq!(r["overall_after"], Value::Null);
+
+    // Keep my scores marks this rewatch's row.
+    assert_eq!(call(&st, "POST", &format!("/rerate/{id}/keep"), None).await.0, 200);
+    assert_eq!(row().await["kept"], json!(true));
+
+    // The next rewatch is its own row; #1 keeps its mark until re-rated.
+    st.db.update_status(id, "rewatching").unwrap();
+    st.db.update_progress(id, 0).unwrap();
+    let items = call(&st, "GET", &log_path, None).await.1["items"].clone();
+    assert_eq!((items[0]["in_progress"].as_bool(), items[0]["kept"].as_bool(), items[1]["kept"].as_bool()), (Some(true), Some(false), Some(true)));
+    st.db.update_progress(id, 12).unwrap();
+    assert_eq!(row().await["kept"], json!(false));
+
+    // A real re-rate shows as the re-rate, not as kept, even when the
+    // stepper also tells the library the choice is settled.
+    st.db.upsert_rating(id, &scores(8.0)).unwrap();
+    call(&st, "POST", &format!("/rerate/{id}/keep"), None).await;
+    let r = row().await;
+    assert_eq!((r["kept"].as_bool(), r["overall_after"].as_f64()), (Some(false), Some(8.0)));
+}
+
+/// Run-through bug 1 came from a frontend global (`_rerateKept`) that one PR
+/// removed and another still read, so the detail page threw on render. Every
+/// underscore-named global the frontend uses must be declared somewhere in it.
+#[test]
+fn every_frontend_global_the_page_reads_is_declared() {
+    let html = include_str!("../../frontend/index.html");
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let mut declared = std::collections::HashSet::new();
+    let mut used = std::collections::BTreeSet::new();
+    for line in html.lines() {
+        let code = line.trim_start();
+        if code.starts_with("//") || code.starts_with("/*") || code.starts_with('*') {
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let starts = chars[i] == '_'
+                && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic())
+                && (i == 0 || !(ident(chars[i - 1]) || matches!(chars[i - 1], '.' | '\'' | '"' | '-')));
+            if !starts {
+                i += 1;
+                continue;
+            }
+            let end = (i..chars.len()).find(|&j| !ident(chars[j])).unwrap_or(chars.len());
+            let name: String = chars[i..end].iter().collect();
+            let before: String = chars[..i].iter().collect();
+            let before = before.trim_end();
+            let after: String = chars[end..].iter().collect();
+            let after = after.trim_start();
+            let assigns = after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>");
+            // `let a=1,_b=2` declares _b too; a declaration starts the statement.
+            let in_decl = ["let ", "const ", "var "].iter().any(|k| before.rsplit(';').next().unwrap_or("").contains(k));
+            if before.ends_with("let") || before.ends_with("const") || before.ends_with("var") || before.ends_with("function")
+                || (assigns && in_decl && before.ends_with(','))
+            {
+                declared.insert(name);
+            } else {
+                used.insert(name);
+            }
+            i = end;
+        }
+    }
+    let missing: Vec<&String> = used.iter().filter(|n| !declared.contains(*n) && !n.ends_with('_')).collect();
+    assert!(missing.is_empty(), "frontend/index.html uses globals it never declares: {missing:?}");
 }
 
 #[tokio::test]

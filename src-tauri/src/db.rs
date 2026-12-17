@@ -442,6 +442,9 @@ pub struct RewatchEntry {
     /// Overall from the newest rating change made at this rewatch's count
     /// (a re-rate after it), if any.
     pub overall_after: Option<f64>,
+    /// "Keep my scores" was chosen for this rewatch (backlog idea 5) and
+    /// the rating hasn't changed at its count since.
+    pub kept: bool,
 }
 
 /// What setting a rewatch's dates did (Db::set_rewatch_dates).
@@ -1105,22 +1108,27 @@ impl Db {
         let overall_at = |sql: &str, n: i64| -> DbResult<Option<f64>> {
             conn.query_row(sql, params![media_id, n], |r| r.get(0)).optional()
         };
+        let kept_at: Option<i64> =
+            conn.query_row("SELECT repeat_count FROM rerate_kept WHERE media_id = ?", [media_id], |r| r.get(0)).optional()?;
         let mut out = Vec::new();
         for n in (1..=last).rev() {
             let (started_at, finished_at) = dates.remove(&n).unwrap_or_default();
+            let overall_after = overall_at(
+                "SELECT overall FROM rating_history WHERE media_id = ? AND repeat_count = ? AND cause <> 'baseline' ORDER BY id DESC LIMIT 1",
+                n,
+            )?;
+            let in_progress = rewatching && n == last;
             out.push(RewatchEntry {
                 number: n,
                 started_at,
                 finished_at,
-                in_progress: rewatching && n == last,
+                in_progress,
                 overall_before: overall_at(
                     "SELECT overall FROM rating_history WHERE media_id = ? AND repeat_count < ? ORDER BY id DESC LIMIT 1",
                     n,
                 )?,
-                overall_after: overall_at(
-                    "SELECT overall FROM rating_history WHERE media_id = ? AND repeat_count = ? AND cause <> 'baseline' ORDER BY id DESC LIMIT 1",
-                    n,
-                )?,
+                kept: !in_progress && overall_after.is_none() && kept_at == Some(n),
+                overall_after,
             });
         }
         Ok(Some(out))
