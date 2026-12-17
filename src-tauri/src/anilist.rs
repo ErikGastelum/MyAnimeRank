@@ -857,7 +857,7 @@ impl AniList {
         let q = format!(
             "query ($id: Int) {{ Media(id: $id) {{ {SERIES_FIELDS}
                relations {{ edges {{ relationType node {{ {SERIES_FIELDS}
-                 relations {{ edges {{ relationType node {{ id type }} }} }} }} }} }} }} }}"
+                 relations {{ edges {{ relationType node {{ {SERIES_FIELDS} }} }} }} }} }} }} }} }}"
         );
         let mut walk = SeriesWalk { media_type, ..Default::default() };
         walk.queue.push(anilist_id);
@@ -881,11 +881,15 @@ impl AniList {
         if error.is_none() && !walk.entries.contains_key(&anilist_id) {
             error = Some(format!("AniList has no entry {anilist_id}"));
         }
-        let SeriesWalk { entries, side, .. } = walk;
-        let side_anilist_ids = side.into_iter().filter(|id| !entries.contains_key(id)).collect();
+        let SeriesWalk { entries, side, adaptations, links, .. } = walk;
+        let mut side_entries: Vec<Value> = side.into_iter().filter(|(id, _)| !entries.contains_key(id)).map(|(_, e)| e).collect();
+        side_entries.sort_by_key(series_order);
+        let side_anilist_ids = side_entries.iter().filter_map(|e| e["anilist_id"].as_i64()).collect::<BTreeSet<_>>().into_iter().collect();
         let mut entries: Vec<Value> = entries.into_values().collect();
         entries.sort_by_key(series_order);
-        Series { entries, side_anilist_ids, error }
+        let mut adaptations: Vec<Value> = adaptations.into_values().collect();
+        adaptations.sort_by_key(series_order);
+        Series { entries, side_anilist_ids, side_entries, adaptations, adaptation_links: links.into_iter().collect(), error }
     }
 
     // -------------------------------------------------------------- profile ----
@@ -1144,6 +1148,13 @@ pub struct Series {
     pub entries: Vec<Value>,
     /// FR-69: one side edge from any entry, entries themselves left out.
     pub side_anilist_ids: Vec<i64>,
+    /// Idea 16: the same side entries in full, in FR-44's order.
+    pub side_entries: Vec<Value>,
+    /// Idea 10: the other media type's entries one ADAPTATION or SOURCE edge
+    /// from any chain entry, in FR-44's order. Never part of the chain.
+    pub adaptations: Vec<Value>,
+    /// Idea 10: (chain entry, adaptation) pairs, each joined by such an edge.
+    pub adaptation_links: Vec<(i64, i64)>,
     /// Set when a request failed, so `entries` may be short.
     pub error: Option<String>,
 }
@@ -1157,7 +1168,9 @@ const SERIES_SIDE_RELATIONS: [&str; 5] = ["PARENT", "SIDE_STORY", "ALTERNATIVE",
 struct SeriesWalk<'a> {
     media_type: &'a str,
     entries: BTreeMap<i64, Value>,
-    side: BTreeSet<i64>,
+    side: BTreeMap<i64, Value>,
+    adaptations: BTreeMap<i64, Value>,
+    links: BTreeSet<(i64, i64)>,
     /// Entries whose relations have been read.
     settled: HashSet<i64>,
     queue: Vec<i64>,
@@ -1175,18 +1188,41 @@ impl SeriesWalk<'_> {
         for edge in arr(&node["relations"]["edges"]) {
             let related = &edge["node"];
             let Some(related_id) = related["id"].as_i64() else { continue };
-            if !related["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(self.media_type)) {
+            let relation = edge["relationType"].as_str().unwrap_or_default();
+            let Some(related_type) = related["type"].as_str() else { continue };
+            if !related_type.eq_ignore_ascii_case(self.media_type) {
+                // Idea 10: an adaptation sits beside the chain, never in it,
+                // and only anime against manga (AniList uses ADAPTATION, and
+                // sometimes SOURCE, from both sides).
+                if ADAPTATION_RELATIONS.contains(&relation) && ["ANIME", "MANGA"].contains(&related_type) {
+                    keep_fullest(&mut self.adaptations, related_id, related);
+                    self.links.insert((id, related_id));
+                }
                 continue;
             }
-            let relation = edge["relationType"].as_str().unwrap_or_default();
             if SERIES_SIDE_RELATIONS.contains(&relation) {
-                self.side.insert(related_id);
+                keep_fullest(&mut self.side, related_id, related);
             } else if relation == "PREQUEL" || relation == "SEQUEL" {
                 self.queue.push(related_id);
                 if related["relations"]["edges"].is_array() {
                     self.absorb(related);
                 }
             }
+        }
+    }
+}
+
+/// Idea 10: the edges between an anime and the manga (or novel) it adapts.
+const ADAPTATION_RELATIONS: [&str; 2] = ["ADAPTATION", "SOURCE"];
+
+/// Keeps one entry per id, taking a later sighting only when the first came
+/// without a title (an edge that stopped at id and type).
+fn keep_fullest(map: &mut BTreeMap<i64, Value>, id: i64, node: &Value) {
+    let entry = series_entry(node);
+    match map.get(&id) {
+        Some(had) if had["title"].is_string() || !entry["title"].is_string() => {}
+        _ => {
+            map.insert(id, entry);
         }
     }
 }

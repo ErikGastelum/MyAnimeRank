@@ -53,6 +53,8 @@ if (error) {
 /// scoreFormat is stored as-is: FR-25's consent step is a separate, explicit
 /// action, so this never silently mutates the user's AniList settings.
 async fn finish_login(st: &Shared, access_token: &str, expires_in: Option<i64>) -> Result<String, String> {
+    // Idea 41: from here on no log line can carry it, even a failed check's.
+    crate::applog::register_secret(access_token);
     let viewer = st.anilist.get_viewer(access_token).await.map_err(|e| e.to_string())?;
     // Checked math: expires_in now comes from a URL, not AniList's JSON.
     let expires_at = expires_in
