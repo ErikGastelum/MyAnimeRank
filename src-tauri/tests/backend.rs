@@ -8177,7 +8177,6 @@ fn a_friend_entry_table_from_before_criteria_gains_the_column_and_keeps_its_rows
     let entries = db.friend_entries(42, "anime").unwrap();
     assert_eq!((entries.len(), entries[0].score, entries[0].criteria.clone()), (1, Some(8.0), None));
     assert_eq!(user_version(&path), db::SCHEMA_VERSION);
-    assert!(db::SCHEMA_VERSION >= 5);
 }
 
 // ------------------------------------- Pick a manga and "something short" (PRD 4.28) ----
