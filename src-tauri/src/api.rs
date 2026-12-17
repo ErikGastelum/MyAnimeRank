@@ -245,6 +245,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/community", get(media_community))
         .route("/media/by-anilist/{id}/community", get(media_community_by_anilist))
         .route("/media/{id}/series", get(media_series))
+        .route("/media/{id}/franchise", get(media_franchise))
         .route("/library", get(get_library))
         .route("/insights", get(get_insights))
         .route("/year-review", get(get_year_review))
@@ -264,6 +265,7 @@ pub fn router(st: Shared) -> Router {
         .route("/pick", post(pick))
         .route("/backups", get(backups_list).post(backups_create))
         .route("/backups/{name}/restore", post(backups_restore))
+        .route("/export/rankings", get(export_rankings))
         .route("/debug/rate-limit", get(debug_rate_limit))
         // FR-47: nothing below is usable without a stored token.
         .route_layer(middleware::from_fn_with_state(st.clone(), require_auth));
@@ -273,6 +275,10 @@ pub fn router(st: Shared) -> Router {
         .route("/auth/anilist/login", get(auth_login))
         .route("/auth/status", get(auth_status))
         .route("/auth/logout", post(auth_logout))
+        // Idea 41: logs stay readable signed out, since a failed login is
+        // one of the things a bug report is for. Neither holds the token.
+        .route("/logs", get(logs_recent))
+        .route("/logs/bundle", get(logs_bundle))
         .merge(protected)
         .fallback(|| async { ApiError::new(404, "Not Found") })
         .with_state(st)
@@ -1174,6 +1180,24 @@ async fn media_series(State(st): State<Shared>, Id(id): Id) -> ApiResult {
     }))
 }
 
+/// Ideas 16 and 10 (PRD 4.24, 4.25): the franchise ranked, and its
+/// adaptations face to face. The same live walk as /series (FR-49), so a
+/// failed AniList request is `partial` in a 200 too.
+async fn media_franchise(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    let local = st.db.get_media_by_id(id)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+    let (anilist_id, media_type) = (local.fields.anilist_id, local.fields.media_type);
+    let series = st.anilist.get_series(anilist_id, &media_type).await;
+    let mut rows = std::collections::HashMap::new();
+    for entry in series.entries.iter().chain(&series.side_entries).chain(&series.adaptations) {
+        if let Some(aid) = entry["anilist_id"].as_i64() {
+            if let Some(m) = st.db.get_media_by_anilist_id(aid)? {
+                rows.insert(aid, m);
+            }
+        }
+    }
+    ok(crate::franchise::build(&media_type, anilist_id, series, &rows))
+}
+
 // -------------------------------------------------- library / rankings / profile ----
 
 async fn get_library(State(st): State<Shared>, q: Params) -> ApiResult {
@@ -1592,6 +1616,73 @@ async fn backups_restore(State(st): State<Shared>, Path(name): Path<String>) -> 
     // The restore itself empties the saved retry queue (FR-26).
     st.db.restore_backup(&name)?;
     backups_payload(&st)
+}
+
+// ------------------------------------------------------- export (idea 39) ----
+
+/// `?format=csv|json` (default csv) and an optional `media_type`. Answers
+/// with the file itself; the desktop app saves the same content through the
+/// `export_rankings` command and a save dialog instead.
+async fn export_rankings(State(st): State<Shared>, q: Params) -> Result<Response, ApiError> {
+    let format = crate::export::Format::parse(q.get("format").map(String::as_str).unwrap_or("csv"))
+        .ok_or_else(|| ApiError::new(400, "format must be 'csv' or 'json'"))?;
+    let media_type = q.get("media_type").map(String::as_str).filter(|m| !m.is_empty() && *m != "all");
+    check_media_type(media_type, "media_type")?;
+    let export = crate::export::rankings(&st.db, format, media_type)?;
+    Ok(file_response(format.content_type(), &export.file_name, export.content.into_bytes()))
+}
+
+fn file_response(content_type: &str, file_name: &str, bytes: Vec<u8>) -> Response {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, content_type.to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file_name}\"")),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+// ------------------------------------------------------ app logs (idea 41) ----
+
+/// `?level=warn|error` (default: info and up) and `limit` (default and
+/// most: the whole ring). Oldest first.
+async fn logs_recent(q: Params) -> ApiResult {
+    let level = match q.get("level").map(String::as_str).unwrap_or("info") {
+        "info" | "all" | "" => log::Level::Info,
+        "warn" => log::Level::Warn,
+        "error" => log::Level::Error,
+        _ => return Err(ApiError::new(400, "level must be 'info', 'warn' or 'error'")),
+    };
+    let limit = optional_int(&q, "limit")?.unwrap_or(crate::applog::CAPACITY as i64).clamp(1, crate::applog::CAPACITY as i64);
+    let entries = crate::applog::recent(level, limit as usize);
+    let folder = crate::applog::file_dir().map(|p| p.display().to_string());
+    ok(json!({ "entries": entries, "capacity": crate::applog::CAPACITY, "folder": folder }))
+}
+
+/// What a bug report says about the app, before redaction.
+pub fn about_text() -> String {
+    format!(
+        "MyAnimeRank {}\nOS: {} ({})\nLibrary schema: {}\nReport made: {}\n\n\
+         This report holds the app's recent logs and nothing else: no library,\n\
+         no settings, and never the AniList login.\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        db::SCHEMA_VERSION,
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+}
+
+/// The bug-report zip, redacted again with the stored token (if any).
+pub fn bug_report(st: &Shared) -> Vec<u8> {
+    let token = st.db.get_auth().ok().flatten().map(|a| a.access_token);
+    let secrets: Vec<&str> = token.as_deref().into_iter().collect();
+    crate::applog::bug_report(&about_text(), &secrets)
+}
+
+async fn logs_bundle(State(st): State<Shared>) -> Response {
+    file_response("application/zip", &crate::applog::bug_report_name(), bug_report(&st))
 }
 
 /// PRD 4.26: every visible friend ranked by taste match, and what they've
