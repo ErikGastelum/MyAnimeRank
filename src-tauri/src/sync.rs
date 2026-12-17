@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use serde_json::{json, Value};
 
 use crate::anilist::{AlError, AniList, DateChanges, FriendLookup, ListEntry};
-use crate::db::{detect_conflict, now_iso, HistoryCause, ListDates, Media, Scores, SyncOutcome};
+use crate::db::{detect_conflict_on_both_clocks, now_iso, HistoryCause, ListDates, Media, Scores, SyncOutcome};
 use crate::limiter::{Lane, Priority};
 use crate::scoring::{self, ListOptions};
 use crate::Shared;
@@ -206,7 +206,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         // updated_at == last_synced_at, so the row starts in sync. Its
         // advanced scores, when complete, are its real criteria; otherwise
         // the criteria are copied from the overall.
-        st.db.import_remote_entry(
+        let media_id = st.db.import_remote_entry(
             &entry.media,
             entry.list_entry_id,
             &entry.status,
@@ -217,6 +217,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
             entry.criteria.as_ref(),
             now,
         )?;
+        st.db.set_synced(media_id, now, entry.updated_at.as_deref())?;
         return Ok(Pulled::Imported);
     };
     // Backlog idea 36: the first time the dates are compared, AniList's win
@@ -237,7 +238,12 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         st.db.set_media_popularity(local.id, popularity)?;
     }
 
-    let outcome = detect_conflict(local.updated_at.as_deref(), entry.updated_at.as_deref(), local.last_synced_at.as_deref());
+    let outcome = detect_conflict_on_both_clocks(
+        local.updated_at.as_deref(),
+        entry.updated_at.as_deref(),
+        local.last_synced_at.as_deref(),
+        local.remote_synced_at.as_deref(),
+    );
     let asking = st.db.get_criteria_conflict(local.id)?.is_some();
     let synced = st.db.get_criteria_synced(local.id)?;
     let step = criteria_step(&local, entry.criteria.as_ref(), synced.as_ref(), asking);
@@ -257,6 +263,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
                 CriteriaStep::Leave | CriteriaStep::Agree(_) => (remote_score(&local, entry.score, format), None),
             };
             st.db.apply_remote_entry(local.id, &entry.status, entry.progress, entry.repeat_count, &entry.dates, score, criteria, now)?;
+            st.db.set_synced(local.id, now, entry.updated_at.as_deref())?;
             Pulled::Updated
         }
         other => {
@@ -277,7 +284,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
                 }
                 // Local wins but is pushed separately (FR-24); just mark seen.
                 SyncOutcome::Local => {
-                    st.db.set_last_synced(local.id, now)?;
+                    st.db.set_synced(local.id, now, entry.updated_at.as_deref())?;
                     if took { Pulled::Updated } else { Pulled::Unchanged }
                 }
                 _ if took => Pulled::Updated,
@@ -335,6 +342,7 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
             &now,
             HistoryCause::Conflict,
         )?;
+        st.db.set_synced(media_id, &now, remote.updated_at.as_deref())?;
         st.db.set_pending_conflict(media_id, false)?;
         return Ok(json!({"status": remote.status, "progress": remote.progress}));
     }
@@ -388,6 +396,9 @@ pub struct PushLookup {
     /// Backlog idea 36: the entry's dates on AniList now; None when it isn't
     /// on the list.
     pub remote_dates: Option<ListDates>,
+    /// FR-58: the entry's updatedAt on AniList now (AniList's clock); None
+    /// when it isn't on the list.
+    pub remote_updated_at: Option<String>,
 }
 
 /// Backlog idea 36: only the dates that differ from AniList's are sent, so
@@ -417,6 +428,7 @@ async fn lookup(anilist: &AniList, auth: &crate::db::Auth, local: &Media) -> Syn
     Ok(PushLookup {
         options,
         remote_dates: remote.as_ref().map(|r| r.dates.clone()),
+        remote_updated_at: remote.as_ref().and_then(|r| r.updated_at.clone()),
         remote_advanced: remote.and_then(|r| r.advanced_scores),
     })
 }
@@ -426,6 +438,26 @@ async fn lookup(anilist: &AniList, auth: &crate::db::Auth, local: &Media) -> Syn
 /// `lookup` is one the caller already fetched fresh for this push; when
 /// None it is fetched here. Either way the format is re-checked every push.
 pub async fn push_now(st: &Shared, media_id: i64, lookup: Option<PushLookup>, priority: Priority) -> SyncResult<Value> {
+    let _turn = push_lock(st, media_id).await;
+    push_now_locked(st, media_id, lookup, priority).await
+}
+
+/// FR-58: waits for this title's turn to push. Two pushes of one title must
+/// never overlap: a second one that read the title before the first one's
+/// save recorded the sync, and looked AniList up after that save landed,
+/// would take our own save for a change made on AniList and raise a false
+/// conflict. Pushes of different titles still run side by side.
+pub async fn push_lock(st: &Shared, media_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = st.push_locks.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop locks no push holds or waits on, so the map stays small.
+        locks.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+        locks.entry(media_id).or_default().clone()
+    };
+    lock.lock_owned().await
+}
+
+async fn push_now_locked(st: &Shared, media_id: i64, lookup: Option<PushLookup>, priority: Priority) -> SyncResult<Value> {
     let auth = auth(st)?;
     let local = local(st, media_id)?;
     match push_inner(st, &st.anilist.at(priority), &auth, &local, lookup).await {
@@ -475,7 +507,7 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
     let score = rating.and_then(|r| scoring::to_anilist_score(r.overall, format));
     let advanced = rating
         .and_then(|r| scoring::advanced_scores(&local.fields.media_type, r, &lookup.options, lookup.remote_advanced.as_ref()));
-    let entry_id = anilist
+    let saved = anilist
         .push_list_entry(
             &auth.access_token,
             local.fields.anilist_id,
@@ -487,8 +519,17 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
             advanced.as_deref(),
         )
         .await?;
+    // FR-58: the sync is recorded on both clocks: ours, and the updatedAt
+    // AniList stamped on this save with its own. The next check compares
+    // each side with its own clock, so our own save never reads as a
+    // change on AniList, and a real one is never missed, however far apart
+    // the two clocks are.
+    // AniList's stamp after our save can't be older than the one the lookup
+    // just saw, so the later of the two is kept should it send an odd one.
     let now = now_iso();
-    st.db.set_last_synced(local.id, &now)?;
+    let remote_now = latest(saved.updated_at, lookup.remote_updated_at);
+    st.db.set_synced(local.id, &now, remote_now.as_deref())?;
+    let entry_id = saved.id;
     // AniList now has exactly these criteria.
     if let (Some(_), Some(r)) = (&advanced, rating) {
         st.db.set_criteria_synced(local.id, &r.scores())?;
@@ -502,6 +543,14 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
         st.db.set_push_rejected(local.id, None)?;
     }
     Ok(json!({"synced_at": now, "score_format_drift": false}))
+}
+
+/// The later of two optional timestamps.
+fn latest(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if crate::db::ts_after(&b, &a) { b } else { a }),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Deletes the entry from the real AniList list BEFORE the caller deletes the
@@ -521,6 +570,9 @@ pub async fn delete_remote_entry(st: &Shared, media_id: i64) -> SyncResult<()> {
 /// with NO remote counterpart is the ordinary first push, not a conflict.
 /// Your edits push at interactive priority, retries in the background (FR-86).
 pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) -> SyncResult<Value> {
+    // The title is read only once it's this push's turn, so it sees the
+    // sync the previous push recorded.
+    let _turn = push_lock(st, media_id).await;
     let auth = auth(st)?;
     let local = local(st, media_id)?;
     let (remote, options) = match st
@@ -552,11 +604,15 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
             }
             SyncError::from(e)
         })?;
-        let lookup = PushLookup { options: options.options, remote_advanced: None, remote_dates: None };
-        return push_now(st, media_id, Some(lookup), priority).await;
+        let lookup = PushLookup { options: options.options, remote_advanced: None, remote_dates: None, remote_updated_at: None };
+        return push_now_locked(st, media_id, Some(lookup), priority).await;
     };
-    if detect_conflict(local.updated_at.as_deref(), remote.updated_at.as_deref(), local.last_synced_at.as_deref())
-        == SyncOutcome::Conflict
+    if detect_conflict_on_both_clocks(
+        local.updated_at.as_deref(),
+        remote.updated_at.as_deref(),
+        local.last_synced_at.as_deref(),
+        local.remote_synced_at.as_deref(),
+    ) == SyncOutcome::Conflict
     {
         st.db.set_pending_conflict(media_id, true)?;
         // Only an explicit POST /sync/resolve can settle a conflict.
@@ -567,9 +623,10 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
     let lookup = PushLookup {
         options: options.unwrap_or_default(),
         remote_dates: Some(remote.dates),
+        remote_updated_at: remote.updated_at,
         remote_advanced: remote.advanced_scores,
     };
-    push_now(st, media_id, Some(lookup), priority).await
+    push_now_locked(st, media_id, Some(lookup), priority).await
 }
 
 /// Background push for a local edit: never awaited by the request, so a slow
