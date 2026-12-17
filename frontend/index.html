@@ -4708,12 +4708,12 @@ function wrapGroupCard(D){
     split=`<div style="border-top:1px solid ${WR.rule};padding-top:22px;">
         <div style="display:flex;justify-content:space-between;align-items:baseline;">${wrapSmallMono(G.split_in_year?'THE ONE THAT SPLIT YOU':'THE ONE THAT SPLIT YOU, ALL TIME')}<div style="font-size:14px;color:${WR.t3};">${fmtScore(G.split.spread)} points apart</div></div>
         <div style="font-size:26px;font-weight:800;margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(G.split))}</div>
-        <div style="position:relative;height:74px;margin:10px 12px 0;" role="img" aria-label="Scores on a 1 to 10 line: ${esc(pts.map(p=>`${nameOf(p.i)} ${fmtScore(p.s)}`).join(', '))}">
+        <div style="position:relative;height:74px;margin:10px 34px 0 26px;" role="img" aria-label="Scores on a 1 to 10 line: ${esc(pts.map(p=>`${nameOf(p.i)} ${fmtScore(p.s)}`).join(', '))}">
           <div style="position:absolute;left:0;right:0;top:30px;height:2px;background:${WR.rule};"></div>
           <div style="position:absolute;left:${pos(lo)}%;width:${(pos(hi)-pos(lo)).toFixed(1)}%;top:29px;height:4px;background:${WR.bar};"></div>
           ${dots}
-          <div style="position:absolute;left:-12px;top:46px;font-family:'Overpass Mono',monospace;font-size:12px;color:${WR.t4};">1</div>
-          <div style="position:absolute;right:-12px;top:46px;font-family:'Overpass Mono',monospace;font-size:12px;color:${WR.t4};">10</div>
+          <div style="position:absolute;right:100%;margin-right:12px;top:23px;font-family:'Overpass Mono',monospace;font-size:12px;color:${WR.t4};">1</div>
+          <div style="position:absolute;left:100%;margin-left:12px;top:23px;font-family:'Overpass Mono',monospace;font-size:12px;color:${WR.t4};">10</div>
         </div>
       </div>`;
   }
