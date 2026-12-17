@@ -201,6 +201,7 @@ mod tests {
             pending_conflict: false,
             dates: Default::default(),
             dates_synced: false,
+            push_rejected: None,
             rating: Some(Rating {
                 story: overall,
                 characters: overall + 1.0,

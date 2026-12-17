@@ -11,7 +11,7 @@
 //! created, so an existing `library.db` opens here unchanged; the friend
 //! tables are simply created on open if they're missing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -29,7 +29,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS media (
     popularity INTEGER,
     started_at TEXT,
     completed_at TEXT,
-    dates_synced INTEGER NOT NULL DEFAULT 0
+    dates_synced INTEGER NOT NULL DEFAULT 0,
+    push_rejected TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rating (
@@ -116,6 +117,7 @@ CREATE TABLE IF NOT EXISTS friend_entry (
     genres TEXT,
     popularity INTEGER,
     progress INTEGER,
+    criteria TEXT,
     PRIMARY KEY (friend_id, anilist_id)
 );
 
@@ -196,6 +198,16 @@ CREATE TABLE IF NOT EXISTS prediction (
     made_at TEXT NOT NULL
 );
 
+-- Rewatch re-rate (backlog idea 5): Keep my scores for a title, at the
+-- rewatch count it was chosen for. Saving the same scores writes no score
+-- history, so this is how the library remembers the choice (and a backup
+-- carries it). A deleted title takes it along.
+CREATE TABLE IF NOT EXISTS rerate_kept (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    repeat_count INTEGER NOT NULL,
+    kept_at TEXT NOT NULL
+);
+
 -- FR-26 retry queue (backlog idea 46): titles whose push failed on a
 -- network error and is retried in the background. Kept here, not in memory,
 -- so edits made offline still reach AniList after the app is closed and
@@ -230,6 +242,30 @@ CREATE TABLE IF NOT EXISTS backlog_comparison (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS backlog_comparison_type ON backlog_comparison (media_type, id);
+
+-- Daily duel (backlog idea 42): one This or That? pair a day per media type,
+-- kept from the moment it is first shown so it stays the same all day.
+-- `day` is the local calendar day (YYYY-MM-DD). The answer itself is also a
+-- row in `comparison`; `result` here only marks the day as answered, which
+-- is what the streak counts. No foreign keys: a deleted title must not take
+-- an answered day (and the streak) with it.
+CREATE TABLE IF NOT EXISTS daily_duel (
+    day TEXT NOT NULL,
+    media_type TEXT NOT NULL CHECK (media_type IN ('anime','manga')),
+    criterion TEXT NOT NULL,
+    a_id INTEGER NOT NULL,
+    b_id INTEGER NOT NULL,
+    result TEXT CHECK (result IN ('a','b','tie','skip')),
+    answered_at TEXT,
+    PRIMARY KEY (day, media_type)
+);
+
+-- Achievements (backlog idea 45): when each badge was first earned. Badges
+-- are computed from counts; a row here keeps one earned for good.
+CREATE TABLE IF NOT EXISTS achievement (
+    id TEXT PRIMARY KEY,
+    unlocked_at TEXT NOT NULL
+);
 ";
 
 pub const ANIME_CRITERIA: [&str; 5] = ["story", "characters", "animation", "audio", "enjoyment"];
@@ -354,6 +390,10 @@ pub struct Media {
     /// they have, a missing date means "not known here", not "none".
     #[serde(skip)]
     pub dates_synced: bool,
+    /// FR-26: why AniList refused this title's last push outright (a hard
+    /// rejection, e.g. HTTP 400). Such a push is not retried; the app shows
+    /// this until a push of the title goes through.
+    pub push_rejected: Option<String>,
     pub rating: Option<Rating>,
 }
 
@@ -440,6 +480,10 @@ pub struct FriendEntry {
     pub popularity: Option<i64>,
     /// Their episode/chapter progress, FR-82.
     pub progress: Option<i64>,
+    /// Criteria vs. friends: their AniList advanced scores under this app's
+    /// criterion keys, 1.0-10.0 (scoring::friend_criteria); None when they
+    /// gave none or don't use advanced scoring.
+    pub criteria: Option<BTreeMap<String, f64>>,
 }
 
 /// A friend's anime and manga lists, as fetched from AniList.
@@ -625,6 +669,7 @@ fn row_to_media(row: &Row) -> DbResult<Media> {
         pending_conflict: row.get::<_, i64>("pending_conflict")? != 0,
         dates: ListDates { started_at: row.get("started_at")?, completed_at: row.get("completed_at")? },
         dates_synced: row.get::<_, i64>("dates_synced")? != 0,
+        push_rejected: row.get("push_rejected")?,
         rating: None,
     })
 }
@@ -1244,6 +1289,13 @@ impl Db {
         ids
     }
 
+    /// FR-26: records (Some) or clears (None) AniList's hard rejection of
+    /// this title's last push.
+    pub fn set_push_rejected(&self, media_id: i64, reason: Option<&str>) -> DbResult<()> {
+        self.conn().execute("UPDATE media SET push_rejected = ? WHERE id = ?", params![reason, media_id])?;
+        Ok(())
+    }
+
     pub fn clear_push_queue(&self) -> DbResult<()> {
         self.conn().execute("DELETE FROM push_queue", [])?;
         Ok(())
@@ -1620,12 +1672,31 @@ impl Db {
              JOIN rating_history h ON h.id = (SELECT MAX(id) FROM rating_history WHERE media_id = m.id)
              WHERE m.repeat_count > h.repeat_count
                AND m.status NOT IN ('rewatching', 'rereading')
+               AND NOT EXISTS (SELECT 1 FROM rerate_kept k WHERE k.media_id = m.id AND k.repeat_count >= m.repeat_count)
              ORDER BY m.updated_at DESC, m.id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(RerateDue { id: r.get(0)?, repeat_count: r.get(1)?, rated_repeat_count: r.get(2)? })
         })?;
         rows.collect()
+    }
+
+    /// Backlog idea 5: "Keep my scores" settles the re-rate for this rewatch
+    /// count (the title's current one when None), so it stops being due until
+    /// the next rewatch. Saved with the library, not per device. Returns the
+    /// count stored, or None when there is no such title.
+    pub fn keep_rerate(&self, media_id: i64, repeat_count: Option<i64>) -> DbResult<Option<i64>> {
+        let conn = self.conn();
+        let current: Option<i64> =
+            conn.query_row("SELECT repeat_count FROM media WHERE id = ?", [media_id], |r| r.get(0)).optional()?;
+        let Some(current) = current else { return Ok(None) };
+        let count = repeat_count.unwrap_or(current);
+        conn.execute(
+            "INSERT INTO rerate_kept (media_id, repeat_count, kept_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(media_id) DO UPDATE SET repeat_count = MAX(repeat_count, ?2), kept_at = ?3",
+            params![media_id, count, now_iso()],
+        )?;
+        Ok(Some(count))
     }
 
     // ----------------------------------------------------- score history ----
@@ -1959,7 +2030,7 @@ impl Db {
     pub fn friend_entries(&self, anilist_user_id: i64, media_type: &str) -> DbResult<Vec<FriendEntry>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT anilist_id, media_type, status, score, title, title_english, cover_url, genres, popularity, progress
+            "SELECT anilist_id, media_type, status, score, title, title_english, cover_url, genres, popularity, progress, criteria
              FROM friend_entry WHERE friend_id = ? AND media_type = ? ORDER BY rowid",
         )?;
         let entries = stmt
@@ -1975,6 +2046,7 @@ impl Db {
                     genres: json_list(r.get(7)?),
                     popularity: r.get(8)?,
                     progress: r.get(9)?,
+                    criteria: r.get::<_, Option<String>>(10)?.and_then(|c| serde_json::from_str(&c).ok()),
                 })
             })?
             .collect::<DbResult<Vec<_>>>()?;
@@ -2009,6 +2081,7 @@ impl Db {
         let yours = self.get_library(Some(media_type), None, "overall")?;
         let theirs = self.friend_entries(anilist_user_id, media_type)?;
         let mut out = compare_lists(&yours, &theirs);
+        out["criteria"] = compare_criteria(media_type, &yours, &theirs);
         out["friend"] = json!(friend);
         out["media_type"] = json!(media_type);
         Ok(Some(out))
@@ -2043,6 +2116,8 @@ impl Db {
                     genres: json_list(r.get(8)?),
                     popularity: r.get(9)?,
                     progress: r.get(10)?,
+                    // Group consensus reads overall scores only.
+                    criteria: None,
                 }))
             })?;
             rows.filter(|r| r.as_ref().map_or(true, |(fid, _)| !friend_ids.contains(fid)))
@@ -2245,6 +2320,101 @@ impl Db {
             )?;
         }
         tx.commit()
+    }
+
+    // ---------------------------------------------------------- daily duel ----
+
+    /// FR-171: the daily duel of one media type on `day`, if one was picked:
+    /// (pair, result if answered).
+    pub fn daily_get(&self, day: &str, media_type: &str) -> DbResult<Option<(crate::duel::Pair, Option<String>)>> {
+        self.conn()
+            .query_row(
+                "SELECT criterion, a_id, b_id, result FROM daily_duel WHERE day = ? AND media_type = ?",
+                params![day, media_type],
+                |r| Ok((crate::duel::Pair { criterion: r.get(0)?, a: r.get(1)?, b: r.get(2)? }, r.get(3)?)),
+            )
+            .optional()
+    }
+
+    /// FR-171: keeps `pair` as the daily duel of `day`, replacing an
+    /// unanswered one (whose titles went away). An answered day is kept.
+    pub fn daily_set_pair(&self, day: &str, media_type: &str, pair: &crate::duel::Pair) -> DbResult<()> {
+        self.conn().execute(
+            "INSERT INTO daily_duel (day, media_type, criterion, a_id, b_id) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (day, media_type) DO UPDATE SET criterion = excluded.criterion, a_id = excluded.a_id, b_id = excluded.b_id
+             WHERE daily_duel.result IS NULL",
+            params![day, media_type, pair.criterion, pair.a, pair.b],
+        )?;
+        Ok(())
+    }
+
+    /// FR-171: marks the day answered. False if there was no unanswered
+    /// daily duel to mark.
+    pub fn daily_mark_answered(&self, day: &str, media_type: &str, result: &str) -> DbResult<bool> {
+        let n = self.conn().execute(
+            "UPDATE daily_duel SET result = ?, answered_at = ? WHERE day = ? AND media_type = ? AND result IS NULL",
+            params![result, now_iso(), day, media_type],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// FR-172: every day with at least one answered daily duel, oldest first.
+    pub fn daily_answered_days(&self) -> DbResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT DISTINCT day FROM daily_duel WHERE result IS NOT NULL ORDER BY day")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    // -------------------------------------------------------- achievements ----
+
+    /// FR-173: the counts the badges are measured on.
+    pub fn achievement_counts(&self, today: &str) -> DbResult<crate::daily::Counts> {
+        let (rated_anime, rated_manga, duel_picks, backlog_picks) = {
+            let conn = self.conn();
+            let rated = |mt: &str| -> DbResult<i64> {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM rating r JOIN media m ON m.id = r.media_id WHERE r.source = 'app' AND m.media_type = ?",
+                    [mt],
+                    |r| r.get(0),
+                )
+            };
+            (
+                rated("anime")?,
+                rated("manga")?,
+                conn.query_row("SELECT COUNT(*) FROM comparison WHERE result != 'skip'", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM backlog_comparison WHERE result != 'skip'", [], |r| r.get(0))?,
+            )
+        };
+        let mut calibration: Option<i64> = None;
+        for mt in ["anime", "manga"] {
+            if let Some(s) = self.calibration_health(mt)?["score"].as_i64() {
+                calibration = Some(calibration.map_or(s, |c| c.max(s)));
+            }
+        }
+        let best_streak = crate::daily::streak(&self.daily_answered_days()?, today).best;
+        Ok(crate::daily::Counts { rated_anime, rated_manga, duel_picks, backlog_picks, calibration, best_streak })
+    }
+
+    /// FR-174: records every badge `counts` meets that wasn't earned yet,
+    /// and returns (every earned badge with when, the ids earned just now).
+    pub fn achievements_update(&self, counts: &crate::daily::Counts) -> DbResult<(Vec<crate::daily::Earned>, Vec<&'static str>)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        let mut new = Vec::new();
+        for id in crate::daily::met(counts) {
+            if tx.execute("INSERT OR IGNORE INTO achievement (id, unlocked_at) VALUES (?, ?)", params![id, now])? == 1 {
+                new.push(id);
+            }
+        }
+        let earned = {
+            let mut stmt = tx.prepare("SELECT id, unlocked_at FROM achievement ORDER BY unlocked_at, id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<DbResult<Vec<(String, String)>>>()?
+        };
+        tx.commit()?;
+        Ok((earned, new))
     }
 
     // ------------------------------------------------- rank your backlog ----
@@ -2509,7 +2679,7 @@ fn migrate_existing_media_columns(conn: &Connection) -> DbResult<()> {
     let cols: HashSet<String> = stmt
         .query_map([], |r| r.get::<_, String>("name"))?
         .collect::<DbResult<_>>()?;
-    for col in ["updated_at", "last_synced_at"] {
+    for col in ["updated_at", "last_synced_at", "push_rejected"] {
         if !cols.contains(col) {
             conn.execute_batch(&format!("ALTER TABLE media ADD COLUMN {col} TEXT"))?;
             log::info!("migrated: added media.{col}");
@@ -2558,6 +2728,11 @@ fn migrate_friend_table(conn: &Connection) -> DbResult<()> {
             conn.execute_batch(&format!("ALTER TABLE friend_entry ADD COLUMN {col} INTEGER"))?;
             log::info!("migrated: added friend_entry.{col}");
         }
+    }
+    // Criteria vs. friends: NULL until that friend's next list fetch.
+    if !entry_has("criteria")? {
+        conn.execute_batch("ALTER TABLE friend_entry ADD COLUMN criteria TEXT")?;
+        log::info!("migrated: added friend_entry.criteria");
     }
     Ok(())
 }
@@ -2730,14 +2905,15 @@ fn row_to_friend(r: &Row) -> DbResult<Friend> {
 fn write_friend_entries(tx: &rusqlite::Transaction, list: &FriendList) -> DbResult<()> {
     tx.execute("DELETE FROM friend_entry WHERE friend_id = ?", [list.anilist_user_id])?;
     let mut stmt = tx.prepare(
-        "INSERT INTO friend_entry (friend_id, anilist_id, media_type, status, score, title, title_english, cover_url, genres, popularity, progress)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO friend_entry (friend_id, anilist_id, media_type, status, score, title, title_english, cover_url, genres, popularity, progress, criteria)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
     for e in &list.entries {
         let genres = serde_json::to_string(&e.genres).unwrap_or_else(|_| "[]".into());
+        let criteria = e.criteria.as_ref().and_then(|c| serde_json::to_string(c).ok());
         stmt.execute(params![
             list.anilist_user_id, e.anilist_id, e.media_type, e.status, e.score,
-            e.title, e.title_english, e.cover_url, genres, e.popularity, e.progress,
+            e.title, e.title_english, e.cover_url, genres, e.popularity, e.progress, criteria,
         ])?;
     }
     Ok(())
@@ -2823,7 +2999,7 @@ pub fn compare_lists(yours: &[Media], theirs: &[FriendEntry]) -> Value {
                     "cover_url": m.fields.cover_url.as_ref().or(t.cover_url.as_ref()),
                     "your_score": mine, "their_score": other, "delta": round1(mine - other),
                     "rated_in_app": rated_in_app(m), "your_criteria": your_criteria(m),
-                    "their_status": t.status, "their_progress": t.progress,
+                    "their_criteria": t.criteria, "their_status": t.status, "their_progress": t.progress,
                 }),
             })
         })
@@ -2898,6 +3074,70 @@ pub fn compare_lists(yours: &[Media], theirs: &[FriendEntry]) -> Value {
             yours.iter().filter_map(|m| Some((&m.fields.genres, your_score(m)?))),
             theirs.iter().filter_map(|e| Some((&e.genres, e.score?))),
         ),
+    })
+}
+
+/// (yours, theirs, your title, their entry) for one title both of you
+/// scored on one criterion.
+type CriterionPair<'a> = (f64, f64, &'a Media, &'a FriendEntry);
+
+/// Criteria vs. friends: for each criterion of this media type, the titles
+/// where you have real criteria (rated in the app, FR-82) and they gave that
+/// category an advanced score on AniList. Per criterion: how many, both
+/// averages, skew (yours − theirs), a match by FR-74's formula once there
+/// are 5, and the single biggest gap (ties to the title you both liked
+/// more, then id). `closest` / `furthest` name the criteria with the highest
+/// and lowest match. `friend_scores_criteria` says whether any entry of
+/// theirs in this media type carries advanced scores at all.
+pub fn compare_criteria(media_type: &str, yours: &[Media], theirs: &[FriendEntry]) -> Value {
+    let their_by_id: HashMap<i64, &FriendEntry> = theirs.iter().map(|e| (e.anilist_id, e)).collect();
+    let mut rows = Vec::new();
+    for key in criteria_for(media_type) {
+        let mut pairs: Vec<CriterionPair> = yours
+            .iter()
+            .filter(|m| rated_in_app(m))
+            .filter_map(|m| {
+                let mine = m.rating.as_ref()?.criterion(key)?;
+                let t = their_by_id.get(&m.fields.anilist_id)?;
+                let other = *t.criteria.as_ref()?.get(*key)?;
+                Some((mine, other, m, *t))
+            })
+            .collect();
+        pairs.sort_by_key(|p| p.2.fields.anilist_id);
+        let n = pairs.len();
+        let gap = |p: &CriterionPair| round1(p.0 - p.1).abs();
+        let avg = |f: &dyn Fn(&CriterionPair) -> f64| (n > 0).then(|| round1(pairs.iter().map(f).sum::<f64>() / n as f64));
+        let matched = (n >= MIN_OVERLAP_FOR_MATCH).then(|| {
+            let mean_gap = pairs.iter().map(gap).sum::<f64>() / n as f64;
+            (100.0 * (1.0 - mean_gap / 9.0)).round() as i64
+        });
+        let biggest = pairs
+            .iter()
+            .max_by(|a, b| gap(a).total_cmp(&gap(b)).then((a.0 + a.1).total_cmp(&(b.0 + b.1))).then(b.2.fields.anilist_id.cmp(&a.2.fields.anilist_id)))
+            .filter(|p| gap(p) > 0.0)
+            .map(|(mine, other, m, t)| json!({
+                "anilist_id": m.fields.anilist_id, "media_id": m.id,
+                "title": m.fields.title, "title_english": m.fields.title_english,
+                "cover_url": m.fields.cover_url.as_ref().or(t.cover_url.as_ref()),
+                "yours": mine, "theirs": other, "delta": round1(mine - other),
+            }));
+        rows.push(json!({
+            "key": key, "shared": n,
+            "your_avg": avg(&|p| p.0), "their_avg": avg(&|p| p.1),
+            "skew": avg(&|p| p.0 - p.1),
+            "match": matched, "biggest": biggest,
+        }));
+    }
+    let ranked: Vec<(&str, i64)> = rows.iter().filter_map(|r| Some((r["key"].as_str()?, r["match"].as_i64()?))).collect();
+    // Ties go to the criterion that comes first in the stepper's order.
+    let closest = ranked.iter().fold(None, |best: Option<(&str, i64)>, &(k, m)| match best { Some((_, b)) if b >= m => best, _ => Some((k, m)) });
+    let furthest = ranked.iter().fold(None, |best: Option<(&str, i64)>, &(k, m)| match best { Some((_, b)) if b <= m => best, _ => Some((k, m)) });
+    let distinct = ranked.len() >= 2 && closest.map(|c| c.1) != furthest.map(|f| f.1);
+    json!({
+        "friend_scores_criteria": theirs.iter().any(|e| e.criteria.is_some()),
+        "rows": rows,
+        "closest": closest.filter(|_| distinct).map(|c| c.0),
+        "furthest": furthest.filter(|_| distinct).map(|f| f.0),
     })
 }
 
