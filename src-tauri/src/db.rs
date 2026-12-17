@@ -603,7 +603,7 @@ pub fn normalize_score(score: Option<f64>, format: &str) -> Option<f64> {
     Some(s.clamp(1.0, 10.0))
 }
 
-fn ts_after(a: &str, b: &str) -> bool {
+pub fn ts_after(a: &str, b: &str) -> bool {
     match (DateTime::parse_from_rfc3339(a), DateTime::parse_from_rfc3339(b)) {
         (Ok(a), Ok(b)) => a > b,
         _ => a > b,

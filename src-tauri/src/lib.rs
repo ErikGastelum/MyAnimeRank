@@ -52,6 +52,9 @@ pub struct AppState {
     /// each with the channel that fetch answers on, so a second caller waits
     /// for it instead of fetching again (FR-80/FR-81).
     pub friend_fetching: Mutex<HashMap<i64, sync::RunningFetch>>,
+    /// FR-58: one push of a title at a time (see `sync::push_lock`), so a
+    /// second fast click never compares against the first push's own save.
+    pub push_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -66,6 +69,7 @@ impl AppState {
             oauth_port: oauth::OAUTH_PORT,
             oauth_active: Mutex::new(false),
             friend_fetching: Mutex::new(HashMap::new()),
+            push_locks: Mutex::new(HashMap::new()),
         })
     }
 }

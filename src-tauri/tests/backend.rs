@@ -8935,3 +8935,69 @@ async fn wrap_cover_fetches_only_anilist_images() {
     }
     assert_eq!(call(&st, "GET", "/wrap/cover", None).await.0, 422);
 }
+
+// ------------------------------------------------- overlapping pushes (FR-58) ----
+
+/// A fake AniList that behaves like the real one over time: every request
+/// takes `delay`, a save stamps the entry's updatedAt with the server's clock
+/// (`skew` seconds off ours, in whole seconds as AniList sends it), and a
+/// lookup returns the latest stamp.
+async fn slow_stamping_anilist(delay: Duration, skew: i64) -> Fake {
+    let stamp = Arc::new(Mutex::new(1_700_000_000i64));
+    fake_anilist(move |q, _| {
+        // Hand this worker's other tasks off while the request "takes" `delay`.
+        tokio::task::block_in_place(|| std::thread::sleep(delay));
+        let server_now = chrono::Utc::now().timestamp() + skew;
+        if q.contains("SaveMediaListEntry") {
+            *stamp.lock().unwrap() = server_now;
+            (200, json!({"data": {"SaveMediaListEntry": {"id": 1009, "status": "CURRENT", "progress": 4, "updatedAt": server_now}}}), None)
+        } else if q.contains("MediaList(userId") {
+            on_list("POINT_10_DECIMAL", *stamp.lock().unwrap())
+        } else {
+            save_ok()
+        }
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fast_repeated_edits_never_raise_a_false_conflict() {
+    // Two clicks a fraction of a second apart: the second push's lookup lands
+    // after the first push's save reached AniList. That save is our own, so
+    // it must never read as "changed on AniList".
+    // Every request takes 300 ms: the first push's save is in flight from
+    // 300 to 600 ms, and the second click at 450 ms looks AniList up from 450
+    // to 750 ms, so it sees the first save's stamp.
+    let fake = slow_stamping_anilist(Duration::from_millis(300), 0).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    st.db.update_progress(id, 4).unwrap();
+    sync::spawn_push(&st, id);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    st.db.update_progress(id, 5).unwrap();
+    sync::spawn_push(&st, id);
+
+    wait_for(|| fake.calls_containing("SaveMediaListEntry").len() >= 2).await;
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert!(!m.pending_conflict, "overlapping pushes of our own edits raised a conflict");
+    let saves = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!(saves.len(), 2, "both edits push");
+    assert_eq!(saves[1]["progress"], 5, "the second push carries the latest edit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn our_own_save_never_reads_as_a_remote_change_when_anilists_clock_runs_ahead() {
+    // AniList's clock is a few seconds ahead of this machine's: the updatedAt
+    // it stamps on our save is later than the moment we recorded the sync.
+    let fake = slow_stamping_anilist(Duration::ZERO, 5).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    st.db.update_progress(id, 4).unwrap();
+    let out = sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    assert!(out.get("conflict").is_none(), "second push saw a conflict: {out}");
+    assert!(!st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+    assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), 2);
+}

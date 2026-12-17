@@ -388,7 +388,7 @@ impl AniList {
         dates: &DateChanges,
         score: Option<f64>,
         advanced_scores: Option<&[f64]>,
-    ) -> AlResult<i64> {
+    ) -> AlResult<SavedEntry> {
         let q = "mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $repeat: Int, $score: Float, $advancedScores: [Float],
             $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
             SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, repeat: $repeat, score: $score, advancedScores: $advancedScores,
@@ -413,7 +413,11 @@ impl AniList {
             vars["completedAt"] = fuzzy_date_input(d.as_deref());
         }
         let data = self.graphql(q, Some(vars), Some(token), 15).await?;
-        data["SaveMediaListEntry"]["id"].as_i64().ok_or_else(|| unexpected("SaveMediaListEntry.id missing"))
+        let saved = &data["SaveMediaListEntry"];
+        Ok(SavedEntry {
+            id: saved["id"].as_i64().ok_or_else(|| unexpected("SaveMediaListEntry.id missing"))?,
+            updated_at: saved["updatedAt"].as_i64().filter(|t| *t != 0).map(iso_from_unix),
+        })
     }
 
     pub async fn delete_list_entry(&self, token: &str, list_entry_id: i64) -> AlResult<bool> {
@@ -1824,6 +1828,14 @@ fn season_year(offset: i32) -> (&'static str, i32) {
     let now = Utc::now();
     let idx = (now.month() as i32 - 1) / 3 + offset;
     (SEASONS[(idx % 4) as usize], now.year() + idx / 4)
+}
+
+/// What SaveMediaListEntry answers with: the entry's id, and the updatedAt
+/// AniList stamped on this save (its own clock).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedEntry {
+    pub id: i64,
+    pub updated_at: Option<String>,
 }
 
 fn iso_from_unix(ts: i64) -> String {
