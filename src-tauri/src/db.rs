@@ -1159,6 +1159,7 @@ impl Db {
             .optional()?;
         Ok(row.and_then(|(token, expires, user_id, username, score_format)| {
             let token = token.filter(|t| !t.is_empty())?;
+            crate::applog::register_secret(&token);
             Some(Auth {
                 access_token: token,
                 token_expires_at: expires,
@@ -1181,6 +1182,7 @@ impl Db {
         anilist_username: &str,
         score_format: Option<&str>,
     ) -> DbResult<()> {
+        crate::applog::register_secret(access_token);
         self.conn().execute(
             "INSERT INTO anilist_auth (id, access_token, token_expires_at, anilist_user_id, anilist_username, score_format)
              VALUES (1, :access_token, :token_expires_at, :anilist_user_id, :anilist_username, :score_format)
