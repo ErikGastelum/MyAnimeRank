@@ -351,7 +351,7 @@ fn apply_remote_entry_seeds_snapped_criteria_but_keeps_exact_overall() {
         for (score, snapped) in [(7.3, 7.5), (7.2, 7.0), (7.25, 7.5), (7.75, 8.0), (9.9, 10.0), (0.2, 1.0)] {
             anilist_id += 1;
             let id = db.insert_or_update_media(&fields(anilist_id, media_type), None).unwrap();
-            db.apply_remote_entry(id, "completed", 12, 0, Some(score), None, "2026-01-01T00:00:00+00:00").unwrap();
+            db.apply_remote_entry(id, "completed", 12, 0, &Default::default(), Some(score), None, "2026-01-01T00:00:00+00:00").unwrap();
             let r = db.get_media_by_id(id).unwrap().unwrap().rating.unwrap();
             let audio = if media_type == "anime" { snapped } else { 0.0 };
             assert_eq!(
@@ -371,7 +371,7 @@ fn apply_remote_entry_overwrites_overall_but_keeps_the_criteria() {
     let id = db.insert_or_update_media(&fields(1, "anime"), Some("watching")).unwrap();
     db.upsert_rating(id, &Scores { story: 6.0, characters: 7.0, animation: 8.0, audio: 9.0, enjoyment: 10.0 }).unwrap();
     let ts = "2026-01-01T00:20:00+00:00";
-    db.apply_remote_entry(id, "completed", 12, 1, Some(9.5), None, ts).unwrap();
+    db.apply_remote_entry(id, "completed", 12, 1, &Default::default(), Some(9.5), None, ts).unwrap();
     let m = db.get_media_by_id(id).unwrap().unwrap();
     assert_eq!((m.status.as_str(), m.progress, m.repeat_count), ("completed", 12, 1));
     assert_eq!((m.updated_at.as_deref(), m.last_synced_at.as_deref()), (Some(ts), Some(ts)));
@@ -388,8 +388,8 @@ fn apply_remote_entry_ignores_an_empty_score() {
         let unrated = db.insert_or_update_media(&fields(10 + n as i64, "anime"), None).unwrap();
         let rated = db.insert_or_update_media(&fields(20 + n as i64, "anime"), None).unwrap();
         db.upsert_rating(rated, &scores(6.5)).unwrap();
-        db.apply_remote_entry(unrated, "watching", 4, 0, score, None, "2026-01-01T00:00:00+00:00").unwrap();
-        db.apply_remote_entry(rated, "watching", 4, 0, score, None, "2026-01-01T00:00:00+00:00").unwrap();
+        db.apply_remote_entry(unrated, "watching", 4, 0, &Default::default(), score, None, "2026-01-01T00:00:00+00:00").unwrap();
+        db.apply_remote_entry(rated, "watching", 4, 0, &Default::default(), score, None, "2026-01-01T00:00:00+00:00").unwrap();
         assert!(db.get_media_by_id(unrated).unwrap().unwrap().rating.is_none(), "{score:?}");
         assert_eq!(db.get_media_by_id(rated).unwrap().unwrap().rating.unwrap().overall, 6.5, "{score:?}");
     }
@@ -586,7 +586,8 @@ async fn status_must_be_valid_for_the_titles_media_type_and_only_valid_changes_p
     for (media_type, statuses) in [("anime", ANIME_STATUSES), ("manga", MANGA_STATUSES)] {
         for status in statuses {
             let id = add(media_type);
-            assert_eq!(call(&st, "PUT", &format!("/media/{id}/status"), Some(json!({"status": status}))).await, (200, json!({"status": status})));
+            let (code, body) = call(&st, "PUT", &format!("/media/{id}/status"), Some(json!({"status": status}))).await;
+            assert_eq!((code, &body["status"]), (200, &json!(status)));
             assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().status, status);
             accepted.push(id);
         }
@@ -724,7 +725,7 @@ async fn a_status_change_keeps_a_seeded_score_exactly_locally_and_on_anilist() {
     login(&st);
     for (anilist_id, media_type, from, to) in [(7, "anime", "dropped", "completed"), (8, "manga", "dropped", "completed")] {
         let id = st.db.insert_or_update_media(&fields(anilist_id, media_type), None).unwrap();
-        st.db.apply_remote_entry(id, from, 12, 0, Some(7.8), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
+        st.db.apply_remote_entry(id, from, 12, 0, &Default::default(), Some(7.8), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
 
         let (s, _) = call(&st, "PUT", &format!("/media/{id}/status"), Some(json!({"status": to}))).await;
         assert_eq!(s, 200);
@@ -750,7 +751,7 @@ async fn the_rating_says_whether_its_criteria_are_seeded_or_rated_here() {
     login(&st);
     for (anilist_id, media_type, audio) in [(7, "anime", 6.0), (8, "manga", 0.0)] {
         let id = st.db.insert_or_update_media(&fields(anilist_id, media_type), None).unwrap();
-        st.db.apply_remote_entry(id, "completed", 12, 0, Some(7.8), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
+        st.db.apply_remote_entry(id, "completed", 12, 0, &Default::default(), Some(7.8), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
         let (_, seeded) = call(&st, "GET", &format!("/media/{id}"), None).await;
         assert_eq!(seeded["rating"]["source"], "anilist");
 
@@ -873,6 +874,7 @@ async fn get_list_entry_returns_the_entry_and_score_format_in_one_request() {
         status: "rereading".into(),
         progress: 4,
         repeat_count: 1,
+        dates: Default::default(),
         score: Some(8.5),
         updated_at: Some("2026-01-01T00:00:00+00:00".into()),
         advanced_scores: Some([("Art".to_string(), 7.5), ("Story".to_string(), 9.0)].into()),
@@ -1135,9 +1137,12 @@ async fn guarded_push_sends_a_clean_local_change_in_two_requests() {
 
     let out = sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
     assert_eq!(out["score_format_drift"], false);
+    // Started and finished here today (backlog idea 36); AniList has no dates.
+    let today = anilist::fuzzy_date_input(Some(&db::today()));
     assert_eq!(
         fake.calls_containing("SaveMediaListEntry"),
-        vec![json!({"mediaId": 9, "status": "COMPLETED", "progress": 12, "repeat": 0, "score": 7.5})]
+        vec![json!({"mediaId": 9, "status": "COMPLETED", "progress": 12, "repeat": 0, "score": 7.5,
+            "startedAt": today, "completedAt": today})]
     );
     // One combined entry + scoreFormat lookup, then the mutation: no separate Viewer call.
     assert_eq!(fake.calls().len(), 2);
@@ -1382,7 +1387,7 @@ async fn no_advanced_scores_when_disabled_or_when_the_rating_is_only_anilists_se
     .await;
     let st = state_with(&fake);
     login(&st);
-    let id = st.db.import_remote_entry(&fields(9, "anime"), 1009, "completed", 12, 0, Some(8.0), None, "2026-01-01T00:00:00+00:00").unwrap();
+    let id = st.db.import_remote_entry(&fields(9, "anime"), 1009, "completed", 12, 0, &Default::default(), Some(8.0), None, "2026-01-01T00:00:00+00:00").unwrap();
     st.db.update_progress(id, 11).unwrap();
     sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
     let saves = fake.calls_containing("SaveMediaListEntry");
@@ -1688,16 +1693,16 @@ async fn year_review_risers_are_the_titles_whose_score_rose_that_year() {
     login(&st);
     let rated = |n: i64| {
         let id = st.db.insert_or_update_media(&fields(n, "anime"), Some("completed")).unwrap();
-        st.db.apply_remote_entry(id, "completed", 1, 0, Some(6.0), None, "2025-06-01T12:00:00+00:00").unwrap();
+        st.db.apply_remote_entry(id, "completed", 1, 0, &Default::default(), Some(6.0), None, "2025-06-01T12:00:00+00:00").unwrap();
         id
     };
     let (small, big, faller) = (rated(1), rated(2), rated(3));
-    st.db.apply_remote_entry(small, "completed", 1, 0, Some(6.5), None, "2026-03-01T12:00:00+00:00").unwrap();
-    st.db.apply_remote_entry(big, "completed", 1, 0, Some(9.0), None, "2026-06-01T12:00:00+00:00").unwrap();
-    st.db.apply_remote_entry(faller, "completed", 1, 0, Some(4.0), None, "2026-06-01T12:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(small, "completed", 1, 0, &Default::default(), Some(6.5), None, "2026-03-01T12:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(big, "completed", 1, 0, &Default::default(), Some(9.0), None, "2026-06-01T12:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(faller, "completed", 1, 0, &Default::default(), Some(4.0), None, "2026-06-01T12:00:00+00:00").unwrap();
     // First rated in 2026: nothing to rise from.
     let new = st.db.insert_or_update_media(&fields(4, "anime"), Some("completed")).unwrap();
-    st.db.apply_remote_entry(new, "completed", 1, 0, Some(9.5), None, "2026-07-01T12:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(new, "completed", 1, 0, &Default::default(), Some(9.5), None, "2026-07-01T12:00:00+00:00").unwrap();
 
     let (s, r) = call(&st, "GET", "/year-review?year=2026", None).await;
     assert_eq!(s, 200, "{r}");
@@ -2258,7 +2263,7 @@ async fn compare_rows_carry_your_criteria_and_whether_you_rated_in_the_app() {
     // 1: rated here; 2: seeded by a Pull from AniList's 8.0; 3: a manga rated here.
     let one = st.db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
     st.db.upsert_rating(one, &Scores { story: 9.0, characters: 8.0, animation: 7.0, audio: 6.0, enjoyment: 10.0 }).unwrap();
-    st.db.import_remote_entry(&fields(2, "anime"), 1002, "completed", 12, 0, Some(8.0), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
+    st.db.import_remote_entry(&fields(2, "anime"), 1002, "completed", 12, 0, &Default::default(), Some(8.0), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
     let three = st.db.insert_or_update_media(&fields(3, "manga"), Some("reading")).unwrap();
     st.db.upsert_rating(three, &Scores { story: 6.0, characters: 7.0, animation: 9.0, audio: 0.0, enjoyment: 8.0 }).unwrap();
     let mut entries = vec![their(1, "anime", "watching", Some(7.0), &["Action"]), their(2, "anime", "completed", Some(8.0), &["Action"]), their(3, "manga", "reading", Some(7.5), &["Action"])];
@@ -2292,7 +2297,7 @@ async fn compare_rows_carry_your_criteria_and_whether_you_rated_in_the_app() {
 
     // A Pull that only updates the overall keeps a rating made here; rating
     // the seeded title here makes it real.
-    st.db.apply_remote_entry(one, "completed", 12, 0, Some(6.0), None, "2026-02-01T00:00:00.000000+00:00").unwrap();
+    st.db.apply_remote_entry(one, "completed", 12, 0, &Default::default(), Some(6.0), None, "2026-02-01T00:00:00.000000+00:00").unwrap();
     let two = st.db.get_media_by_anilist_id(2).unwrap().unwrap().id;
     st.db.upsert_rating(two, &Scores { story: 5.0, characters: 6.0, animation: 7.0, audio: 8.0, enjoyment: 9.0 }).unwrap();
     let (_, b) = call(&st, "GET", "/friends/42/compare?media_type=anime", None).await;
@@ -4694,7 +4699,7 @@ async fn backfill_replaces_copied_criteria_and_asks_about_real_ones_that_differ(
     .await;
     let st = state_with(&fake);
     login(&st);
-    st.db.import_remote_entry(&fields(1, "anime"), 1001, "completed", 12, 0, Some(7.5), None, "2026-01-01T00:00:00+00:00").unwrap();
+    st.db.import_remote_entry(&fields(1, "anime"), 1001, "completed", 12, 0, &Default::default(), Some(7.5), None, "2026-01-01T00:00:00+00:00").unwrap();
     rated_locally(&st, 2, neverland());
     let three = rated_locally(&st, 3, neverland());
     let four = rated_locally(&st, 4, neverland());
@@ -4769,7 +4774,7 @@ async fn the_stepper_gets_real_criteria_and_knows_copied_ones() {
     let st = offline_state().await;
     login(&st);
     let real = rated_locally(&st, 1, neverland());
-    let copied = st.db.import_remote_entry(&fields(2, "anime"), 1002, "completed", 12, 0, Some(7.8), None, "2026-01-01T00:00:00+00:00").unwrap();
+    let copied = st.db.import_remote_entry(&fields(2, "anime"), 1002, "completed", 12, 0, &Default::default(), Some(7.8), None, "2026-01-01T00:00:00+00:00").unwrap();
     let (_, b) = call(&st, "GET", &format!("/media/{real}"), None).await;
     let r = &b["rating"];
     assert_eq!(
@@ -5515,6 +5520,8 @@ fn duel_media(id: i64, genres: &[&str], story: f64, rest: f64, rated_at: &str, s
         updated_at: None,
         last_synced_at: None,
         pending_conflict: false,
+        dates: Default::default(),
+        dates_synced: false,
         push_rejected: None,
         rating: Some(Rating {
             story,
@@ -5678,7 +5685,7 @@ fn seed_duel_library(st: &Shared) -> Vec<i64> {
         std::thread::sleep(Duration::from_millis(2));
     }
     let al = st.db.insert_or_update_media(&fields(104, "anime"), Some("completed")).unwrap();
-    st.db.apply_remote_entry(al, "completed", 12, 0, Some(8.0), None, &db::now_iso()).unwrap();
+    st.db.apply_remote_entry(al, "completed", 12, 0, &Default::default(), Some(8.0), None, &db::now_iso()).unwrap();
     let manga = st.db.insert_or_update_media(&fields(105, "manga"), Some("completed")).unwrap();
     st.db.upsert_rating(manga, &Scores { audio: 0.0, ..scores(8.0) }).unwrap();
     ids
@@ -6174,7 +6181,7 @@ async fn taste_profile_names_the_criterion_that_tracks_the_rest_and_needs_five_r
     rate_anime(&st, 5, &rows[4..]);
     // A score copied from AniList (every criterion equal) doesn't count.
     let copied = st.db.insert_or_update_media(&fields(99, "anime"), None).unwrap();
-    st.db.apply_remote_entry(copied, "completed", 12, 0, Some(9.0), None, &db::now_iso()).unwrap();
+    st.db.apply_remote_entry(copied, "completed", 12, 0, &Default::default(), Some(9.0), None, &db::now_iso()).unwrap();
 
     let (_, i) = call(&st, "GET", "/insights", None).await;
     let tp = &i["taste_profile"]["anime"];
@@ -6373,12 +6380,12 @@ fn every_rating_change_is_recorded_once_with_what_moved() {
 fn manga_history_never_lists_audio_and_pull_overall_changes_are_recorded() {
     let st_db = Db::open_in_memory().unwrap();
     let id = st_db.insert_or_update_media(&fields(2, "manga"), Some("completed")).unwrap();
-    st_db.apply_remote_entry(id, "completed", 10, 0, Some(7.0), None, "2026-01-01T00:00:00+00:00").unwrap();
+    st_db.apply_remote_entry(id, "completed", 10, 0, &Default::default(), Some(7.0), None, "2026-01-01T00:00:00+00:00").unwrap();
     // A pull that finds the same score writes nothing new.
-    st_db.apply_remote_entry(id, "completed", 10, 0, Some(7.0), None, "2026-01-02T00:00:00+00:00").unwrap();
+    st_db.apply_remote_entry(id, "completed", 10, 0, &Default::default(), Some(7.0), None, "2026-01-02T00:00:00+00:00").unwrap();
     // An empty score isn't a rating.
-    st_db.apply_remote_entry(id, "completed", 10, 0, None, None, "2026-01-03T00:00:00+00:00").unwrap();
-    st_db.apply_remote_entry(id, "completed", 10, 0, Some(8.2), None, "2026-01-04T00:00:00+00:00").unwrap();
+    st_db.apply_remote_entry(id, "completed", 10, 0, &Default::default(), None, None, "2026-01-03T00:00:00+00:00").unwrap();
+    st_db.apply_remote_entry(id, "completed", 10, 0, &Default::default(), Some(8.2), None, "2026-01-04T00:00:00+00:00").unwrap();
     let h = st_db.rating_history(id).unwrap().unwrap();
     assert_eq!(h.len(), 2);
     assert_eq!((h[1].source.as_str(), h[1].cause.as_str()), ("anilist", "pull"));
@@ -6500,7 +6507,7 @@ async fn undo_restores_a_rating_copied_from_anilist_as_copied() {
     let st = offline_state().await;
     login(&st);
     let id = st.db.insert_or_update_media(&fields(8, "anime"), Some("completed")).unwrap();
-    st.db.apply_remote_entry(id, "completed", 12, 0, Some(7.8), None, "2026-01-01T00:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(id, "completed", 12, 0, &Default::default(), Some(7.8), None, "2026-01-01T00:00:00+00:00").unwrap();
     st.db.upsert_rating(id, &scores(9.0)).unwrap();
     let (s, b) = call(&st, "POST", &format!("/media/{id}/rating/undo"), None).await;
     assert_eq!(s, 200, "{b}");
@@ -6515,19 +6522,19 @@ async fn score_changes_over_a_window_rank_the_biggest_risers_first() {
     login(&st);
     let rated = |n: i64, mt: &str| {
         let id = st.db.insert_or_update_media(&fields(n, mt), Some("completed")).unwrap();
-        st.db.apply_remote_entry(id, "completed", 1, 0, Some(6.0), None, "2025-06-01T00:00:00+00:00").unwrap();
+        st.db.apply_remote_entry(id, "completed", 1, 0, &Default::default(), Some(6.0), None, "2025-06-01T00:00:00+00:00").unwrap();
         id
     };
     let (riser, faller, steady) = (rated(10, "anime"), rated(11, "anime"), rated(12, "anime"));
     let manga = rated(13, "manga");
-    st.db.apply_remote_entry(riser, "completed", 1, 0, Some(7.0), None, "2026-02-01T00:00:00+00:00").unwrap();
-    st.db.apply_remote_entry(riser, "completed", 1, 0, Some(8.5), None, "2026-03-01T00:00:00+00:00").unwrap();
-    st.db.apply_remote_entry(faller, "completed", 1, 0, Some(5.0), None, "2026-04-01T00:00:00+00:00").unwrap();
-    st.db.apply_remote_entry(manga, "completed", 1, 0, Some(9.0), None, "2026-05-01T00:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(riser, "completed", 1, 0, &Default::default(), Some(7.0), None, "2026-02-01T00:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(riser, "completed", 1, 0, &Default::default(), Some(8.5), None, "2026-03-01T00:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(faller, "completed", 1, 0, &Default::default(), Some(5.0), None, "2026-04-01T00:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(manga, "completed", 1, 0, &Default::default(), Some(9.0), None, "2026-05-01T00:00:00+00:00").unwrap();
     // Changed after the window: doesn't count.
-    st.db.apply_remote_entry(steady, "completed", 1, 0, Some(9.0), None, "2027-01-05T00:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(steady, "completed", 1, 0, &Default::default(), Some(9.0), None, "2027-01-05T00:00:00+00:00").unwrap();
     let new = st.db.insert_or_update_media(&fields(14, "anime"), Some("completed")).unwrap();
-    st.db.apply_remote_entry(new, "completed", 1, 0, Some(8.0), None, "2026-07-01T00:00:00+00:00").unwrap();
+    st.db.apply_remote_entry(new, "completed", 1, 0, &Default::default(), Some(8.0), None, "2026-07-01T00:00:00+00:00").unwrap();
 
     let (s, b) = call(&st, "GET", "/history/changes?from=2026-01-01&to=2027-01-01&media_type=anime", None).await;
     assert_eq!(s, 200, "{b}");
@@ -7554,13 +7561,13 @@ fn rereads_and_pulled_rewatch_counts_are_due_too() {
 
     // A rewatch logged on AniList arrives through a Pull with the same score.
     let anime = d.insert_or_update_media(&fields(4, "anime"), Some("completed")).unwrap();
-    d.apply_remote_entry(anime, "completed", 12, 0, Some(7.0), None, "2026-01-01T00:00:00+00:00").unwrap();
-    d.apply_remote_entry(anime, "completed", 12, 1, Some(7.0), None, "2026-02-01T00:00:00+00:00").unwrap();
+    d.apply_remote_entry(anime, "completed", 12, 0, &Default::default(), Some(7.0), None, "2026-01-01T00:00:00+00:00").unwrap();
+    d.apply_remote_entry(anime, "completed", 12, 1, &Default::default(), Some(7.0), None, "2026-02-01T00:00:00+00:00").unwrap();
     assert!(due_ids(&d).contains(&anime));
     // A Pull that brings a new score along with the rewatch is already the re-rate.
     let other = d.insert_or_update_media(&fields(5, "anime"), Some("completed")).unwrap();
-    d.apply_remote_entry(other, "completed", 12, 0, Some(7.0), None, "2026-01-01T00:00:00+00:00").unwrap();
-    d.apply_remote_entry(other, "completed", 12, 1, Some(8.0), None, "2026-02-01T00:00:00+00:00").unwrap();
+    d.apply_remote_entry(other, "completed", 12, 0, &Default::default(), Some(7.0), None, "2026-01-01T00:00:00+00:00").unwrap();
+    d.apply_remote_entry(other, "completed", 12, 1, &Default::default(), Some(8.0), None, "2026-02-01T00:00:00+00:00").unwrap();
     assert!(!due_ids(&d).contains(&other));
 
     // Lowering the count by hand isn't a rewatch.
@@ -8016,6 +8023,301 @@ async fn friend_taste_checks_its_input() {
     assert_eq!((s, &b["leaderboard"], &b["recs"], &b["your_average"]), (200, &json!([]), &json!([]), &Value::Null));
 }
 
+// ------------------------------------------- dates and rewatch log (36) ----
+
+#[test]
+fn list_dates_round_trip_anilists_fuzzy_dates() {
+    for ok in ["2026", "2026-02", "2024-02-29", "1900-01-01"] {
+        assert!(db::valid_list_date(ok), "{ok}");
+    }
+    for bad in ["", "26", "2026-2-1", "2023-02-29", "2026-13", "2026-00-10", "1899", "2026-01-01T00:00", "abcd"] {
+        assert!(!db::valid_list_date(bad), "{bad}");
+    }
+    let read = |v: Value| anilist::fuzzy_date(&v);
+    assert_eq!(read(json!({"year": 2026, "month": 3, "day": 7})).as_deref(), Some("2026-03-07"));
+    assert_eq!(read(json!({"year": 2026, "month": 3, "day": null})).as_deref(), Some("2026-03"));
+    assert_eq!(read(json!({"year": 2026, "month": null, "day": null})).as_deref(), Some("2026"));
+    assert_eq!(read(json!({"year": null, "month": null, "day": null})), None);
+    assert_eq!(read(Value::Null), None);
+    assert_eq!(anilist::fuzzy_date_input(Some("2026-03-07")), json!({"year": 2026, "month": 3, "day": 7}));
+    assert_eq!(anilist::fuzzy_date_input(Some("2026")), json!({"year": 2026, "month": null, "day": null}));
+    assert_eq!(anilist::fuzzy_date_input(None), json!({"year": null, "month": null, "day": null}));
+}
+
+#[test]
+fn starting_and_finishing_stamp_todays_date_once() {
+    let d = Db::open_in_memory().unwrap();
+    let today = db::today();
+    let dates = |id: i64| d.get_media_by_id(id).unwrap().unwrap().dates;
+
+    // Planning or paused says nothing about dates.
+    let planned = d.insert_or_update_media(&fields(1, "anime"), Some("planning")).unwrap();
+    d.update_status(planned, "paused").unwrap();
+    assert_eq!(dates(planned), db::ListDates::default());
+
+    // Adding as Watching starts it; reaching the total finishes it.
+    let id = d.insert_or_update_media(&fields(2, "anime"), Some("watching")).unwrap();
+    assert_eq!(dates(id).started_at.as_deref(), Some(today.as_str()));
+    d.update_progress(id, 12).unwrap();
+    assert_eq!(dates(id).completed_at.as_deref(), Some(today.as_str()));
+
+    // A date already there is never moved by a later status change.
+    d.set_dates(id, &db::ListDates { started_at: Some("2020-05-01".into()), completed_at: Some("2020-06-01".into()) }).unwrap();
+    d.update_status(id, "watching").unwrap();
+    d.update_status(id, "completed").unwrap();
+    assert_eq!(dates(id), db::ListDates { started_at: Some("2020-05-01".into()), completed_at: Some("2020-06-01".into()) });
+
+    // Marking a manga Completed by hand finishes it; progress while
+    // Reading starts one whose status was set before dates were kept.
+    let manga = d.insert_or_update_media(&fields(3, "manga"), None).unwrap();
+    d.update_status(manga, "completed").unwrap();
+    assert_eq!(dates(manga), db::ListDates { started_at: None, completed_at: Some(today.clone()) });
+    let reading = d.insert_or_update_media(&fields(4, "manga"), None).unwrap();
+    d.update_status(reading, "reading").unwrap();
+    d.set_dates(reading, &db::ListDates::default()).unwrap();
+    d.update_progress(reading, 5).unwrap();
+    assert_eq!(dates(reading).started_at.as_deref(), Some(today.as_str()));
+}
+
+#[test]
+fn the_rewatch_log_dates_each_rewatch_and_shows_the_re_rate() {
+    let d = Db::open_in_memory().unwrap();
+    let today = db::today();
+    let id = d.insert_or_update_media(&fields(5, "anime"), Some("completed")).unwrap();
+    d.upsert_rating(id, &scores(7.0)).unwrap();
+    assert_eq!(d.rewatch_log(id).unwrap().unwrap(), vec![]);
+    assert_eq!(d.rewatch_log(999).unwrap(), None);
+
+    // Starting a rewatch opens #1, dated today.
+    d.update_status(id, "rewatching").unwrap();
+    d.update_progress(id, 0).unwrap();
+    let log = d.rewatch_log(id).unwrap().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!((log[0].number, log[0].in_progress, log[0].started_at.as_deref(), log[0].finished_at.as_deref()), (1, true, Some(today.as_str()), None));
+    assert_eq!((log[0].overall_before, log[0].overall_after), (Some(7.0), None));
+
+    // Finishing it (FR-53) dates the finish; the title's own finish date stays.
+    let finished_before = d.get_media_by_id(id).unwrap().unwrap().dates.completed_at;
+    d.update_progress(id, 12).unwrap();
+    let m = d.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!((m.status.as_str(), m.repeat_count, m.dates.completed_at), ("completed", 1, finished_before));
+    let log = d.rewatch_log(id).unwrap().unwrap();
+    assert_eq!((log[0].in_progress, log[0].finished_at.as_deref()), (false, Some(today.as_str())));
+
+    // Re-rating after it shows on that rewatch (backlog idea 5).
+    d.upsert_rating(id, &scores(8.0)).unwrap();
+    let log = d.rewatch_log(id).unwrap().unwrap();
+    assert_eq!((log[0].overall_before, log[0].overall_after), (Some(7.0), Some(8.0)));
+
+    // A count raised by hand (or by a Pull) lists the rewatch with no dates.
+    d.update_repeat_count(id, 2).unwrap();
+    let log = d.rewatch_log(id).unwrap().unwrap();
+    assert_eq!(log.iter().map(|e| e.number).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!((log[0].started_at.as_ref(), log[0].finished_at.as_ref(), log[0].overall_before), (None, None, Some(8.0)));
+
+    // Dates can be set on any listed rewatch, and only those.
+    let set = d.set_rewatch_dates(id, 2, Some("2026-11-01"), Some("2026-11-20")).unwrap();
+    let db::RewatchEdit::Saved(e) = set else { panic!("{set:?}") };
+    assert_eq!((e.number, e.started_at.as_deref(), e.finished_at.as_deref()), (2, Some("2026-11-01"), Some("2026-11-20")));
+    assert_eq!(d.set_rewatch_dates(id, 3, None, None).unwrap(), db::RewatchEdit::NoSuchRewatch);
+    assert_eq!(d.set_rewatch_dates(id, 0, None, None).unwrap(), db::RewatchEdit::NoSuchRewatch);
+    assert_eq!(d.set_rewatch_dates(999, 1, None, None).unwrap(), db::RewatchEdit::NoMedia);
+
+    // Lowering the count drops the dates past it, so they can't come back
+    // on a different rewatch later.
+    d.update_repeat_count(id, 1).unwrap();
+    d.update_repeat_count(id, 2).unwrap();
+    assert_eq!(d.rewatch_log(id).unwrap().unwrap()[0].started_at, None);
+
+    // Leaving Rewatching before it's done drops the open one too.
+    d.update_status(id, "rewatching").unwrap();
+    assert_eq!(d.rewatch_log(id).unwrap().unwrap().len(), 3);
+    d.update_status(id, "completed").unwrap();
+    assert_eq!(d.rewatch_log(id).unwrap().unwrap().len(), 2);
+
+}
+
+#[tokio::test]
+async fn date_routes_validate_and_only_title_dates_push() {
+    let st = offline_state().await;
+    login(&st);
+    let id = st.db.insert_or_update_media(&fields(6, "anime"), Some("completed")).unwrap();
+    let dates_path = format!("/media/{id}/dates");
+    let put = |body: Value| call(&st, "PUT", &dates_path, Some(body));
+
+    for (body, why) in [
+        (json!({"started_at": "2026-13-01"}), "must be a date"),
+        (json!({"completed_at": "yesterday"}), "must be a date"),
+        (json!({"started_at": "2026-05-02", "completed_at": "2026-05-01"}), "can't be after"),
+        (json!({"started_at": "2026-06", "completed_at": "2026-05-20"}), "can't be after"),
+    ] {
+        let (s, b) = put(body.clone()).await;
+        assert_eq!(s, 422, "{body}");
+        assert!(b["detail"].as_str().unwrap().contains(why), "{b}");
+    }
+    assert_eq!(call(&st, "PUT", "/media/999/dates", Some(json!({}))).await.0, 404);
+
+    let (s, b) = put(json!({"started_at": "2026-05-01", "completed_at": " "})).await;
+    assert_eq!((s, b), (200, json!({"started_at": "2026-05-01", "completed_at": null, "changed": true})));
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!(m.dates, db::ListDates { started_at: Some("2026-05-01".into()), completed_at: None });
+    // A change pushes (here AniList is unreachable, so it's queued).
+    wait_for(|| st.db.queued_pushes().unwrap() == vec![id]).await;
+    st.db.unqueue_push(id).unwrap();
+    // The same dates again change nothing and push nothing.
+    assert_eq!(put(json!({"started_at": "2026-05-01"})).await.1["changed"], false);
+
+    // The rewatch log, local only.
+    st.db.update_repeat_count(id, 1).unwrap();
+    st.db.unqueue_push(id).unwrap();
+    let (s, b) = call(&st, "GET", &format!("/media/{id}/rewatches"), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(b["items"][0]["number"], 1);
+    let rewatch_path = format!("/media/{id}/rewatches");
+    let rewatch = |body: Value| call(&st, "PUT", &rewatch_path, Some(body));
+    assert_eq!(rewatch(json!({"number": 2})).await.0, 404);
+    assert_eq!(rewatch(json!({"number": 1, "started_at": "2026-09-09", "finished_at": "2026-09-01"})).await.0, 422);
+    let (s, b) = rewatch(json!({"number": 1, "started_at": "2026-09-01", "finished_at": "2026-09-09"})).await;
+    assert_eq!((s, &b["started_at"], &b["finished_at"]), (200, &json!("2026-09-01"), &json!("2026-09-09")));
+    assert_eq!(call(&st, "GET", "/media/999/rewatches", None).await.0, 404);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(st.db.queued_pushes().unwrap(), Vec::<i64>::new());
+
+    // Status and progress answers carry the dates they may have stamped.
+    let other = st.db.insert_or_update_media(&fields(7, "anime"), None).unwrap();
+    let (_, b) = call(&st, "PUT", &format!("/media/{other}/status"), Some(json!({"status": "watching"}))).await;
+    assert_eq!((&b["started_at"], &b["completed_at"]), (&json!(db::today()), &Value::Null));
+    let (_, b) = call(&st, "PUT", &format!("/media/{other}/progress"), Some(json!({"progress": 12}))).await;
+    assert_eq!(b["completed_at"], json!(db::today()));
+}
+
+/// A list entry with dates, as the Pull collection returns it.
+fn dated_node(anilist_id: i64, updated_at: i64, started: Value, completed: Value) -> Value {
+    let mut node = list_node(anilist_id, "ANIME", updated_at, 0.0);
+    node["startedAt"] = started;
+    node["completedAt"] = completed;
+    node
+}
+
+#[tokio::test]
+async fn pull_brings_anilists_dates_and_backfills_dates_never_kept_here() {
+    // (updatedAt, startedAt, completedAt) of title 8 on AniList; title 9 is
+    // on AniList with dates and also in the library from before dates.
+    let remote = Arc::new(Mutex::new((1_700_000_000_i64, json!({"year": 2025, "month": 1, "day": 2}), json!({"year": null}))));
+    let r = remote.clone();
+    let fake = fake_anilist(move |q, v| {
+        if q.contains("MediaListCollection") && v["type"] == "ANIME" {
+            let (ts, s, c) = r.lock().unwrap().clone();
+            let nine = dated_node(9, 1_700_000_000, json!({"year": 2024, "month": 3, "day": null}), json!({"year": 2024, "month": 4, "day": 1}));
+            let ten = dated_node(10, 1_700_000_000, json!({"year": null}), json!({"year": null}));
+            (200, collection(vec![dated_node(8, ts, s, c), nine, ten]), None)
+        } else {
+            (200, collection(vec![]), None)
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    // Title 9: in the library from before dates were kept, synced, then
+    // finished here while offline, which stamped today; AniList has both
+    // real dates.
+    let nine = st.db.insert_or_update_media(&fields(9, "anime"), None).unwrap();
+    st.db.set_last_synced(nine, "2026-01-01T00:00:00+00:00").unwrap();
+    st.db.update_status(nine, "completed").unwrap();
+    assert_eq!(st.db.get_media_by_id(nine).unwrap().unwrap().dates.completed_at, Some(db::today()));
+    // Title 10: same, but AniList has no dates: the stamp stays.
+    let ten = st.db.insert_or_update_media(&fields(10, "anime"), None).unwrap();
+    st.db.set_last_synced(ten, "2026-01-01T00:00:00+00:00").unwrap();
+    st.db.update_status(ten, "watching").unwrap();
+
+    sync::pull(&st).await.unwrap();
+    let eight = st.db.get_media_by_anilist_id(8).unwrap().unwrap();
+    assert_eq!(eight.dates, db::ListDates { started_at: Some("2025-01-02".into()), completed_at: None });
+    assert!(eight.dates_synced);
+    // Local changed only, but the first comparison takes AniList's real
+    // dates over the one stamped here.
+    let m = st.db.get_media_by_id(nine).unwrap().unwrap();
+    assert_eq!(m.dates, db::ListDates { started_at: Some("2024-03".into()), completed_at: Some("2024-04-01".into()) });
+    assert!(m.dates_synced);
+    let m = st.db.get_media_by_id(ten).unwrap().unwrap();
+    assert_eq!(m.dates, db::ListDates { started_at: Some(db::today()), completed_at: None });
+
+    // A later change on AniList (no local edit) replaces both dates, a
+    // cleared one included.
+    *remote.lock().unwrap() = (chrono::Utc::now().timestamp() + 3600, json!({"year": null}), json!({"year": 2026, "month": 2, "day": 3}));
+    sync::pull(&st).await.unwrap();
+    let eight = st.db.get_media_by_anilist_id(8).unwrap().unwrap();
+    assert_eq!(eight.dates, db::ListDates { started_at: None, completed_at: Some("2026-02-03".into()) });
+}
+
+#[tokio::test]
+async fn a_push_sends_only_the_dates_that_differ_from_anilists() {
+    // AniList: started 2024-03 (month only), finished 2024-04-01, last
+    // changed in 2023, before the sync.
+    let fake = fake_anilist(|q, _| {
+        if q.contains("MediaList(userId") {
+            (200, json!({"data": {"Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}},
+                "MediaList": {"id": 1009, "status": "COMPLETED", "progress": 12, "repeat": 0, "score": 0, "updatedAt": 1_700_000_000,
+                    "startedAt": {"year": 2024, "month": 3, "day": null}, "completedAt": {"year": 2024, "month": 4, "day": 1}}}}), None)
+        } else {
+            save_ok()
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = st.db.insert_or_update_media(&fields(9, "anime"), None).unwrap();
+    st.db.set_anilist_list_entry_id(id, 1009).unwrap();
+    st.db.set_last_synced(id, "2026-01-01T00:00:00+00:00").unwrap();
+    // From before dates were kept: nothing known here yet, so nothing is
+    // sent as cleared, and AniList's dates are kept here.
+    st.db.update_repeat_count(id, 0).unwrap();
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    let sent = fake.calls_containing("SaveMediaListEntry");
+    assert!(sent[0].get("startedAt").is_none() && sent[0].get("completedAt").is_none(), "{sent:?}");
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!(m.dates, db::ListDates { started_at: Some("2024-03".into()), completed_at: Some("2024-04-01".into()) });
+
+    // Now known: changing the start and clearing the finish sends just those.
+    st.db.set_dates(id, &db::ListDates { started_at: Some("2024-03-05".into()), completed_at: None }).unwrap();
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    let sent = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!(sent[1]["startedAt"], json!({"year": 2024, "month": 3, "day": 5}));
+    assert_eq!(sent[1]["completedAt"], json!({"year": null, "month": null, "day": null}));
+}
+
+// ============================ TESTER (PR 24) ============================
+
+fn t_remote_entry(status: &str) -> Reply {
+    (200, json!({"data": {"Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}},
+        "MediaList": {"id": 1009, "status": status, "progress": 12, "repeat": 0, "score": 0, "updatedAt": 1_700_000_000,
+            "startedAt": {"year": 2019, "month": 1, "day": 1}, "completedAt": {"year": 2020, "month": 2, "day": 2}}}}), None)
+}
+
+/// Pre-feature row (dates_synced=0), Pull failed at launch (offline), user marks
+/// a title Watching/Completed that AniList already has dates for. The push must
+/// not overwrite AniList's real dates with today.
+#[tokio::test]
+async fn tester_unsynced_status_change_does_not_overwrite_anilist_dates() {
+    for (al_status, local_status) in [("CURRENT", "completed")] {
+        let fake = fake_anilist(move |q, _| if q.contains("MediaList(userId") { t_remote_entry(al_status) } else { save_ok() }).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = st.db.insert_or_update_media(&fields(9, "anime"), None).unwrap();
+        st.db.set_anilist_list_entry_id(id, 1009).unwrap();
+        st.db.set_last_synced(id, "2026-01-01T00:00:00+00:00").unwrap();
+        assert!(!st.db.get_media_by_id(id).unwrap().unwrap().dates_synced);
+        st.db.update_status(id, local_status).unwrap();
+        sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+        let sent = fake.calls_containing("SaveMediaListEntry");
+        eprintln!("[{local_status}] sent startedAt={:?} completedAt={:?}", sent[0].get("startedAt"), sent[0].get("completedAt"));
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        eprintln!("[{local_status}] local after = {:?}", m.dates);
+        assert!(sent[0].get("startedAt").is_none() && sent[0].get("completedAt").is_none(),
+            "[{local_status}] overwrote AniList dates: {sent:?}");
+    }
+}
+
 // ------------------------------------------- daily duel and achievements ----
 // PRD 4.28 (backlog ideas 42 and 45).
 
@@ -8252,7 +8554,7 @@ async fn comparison_lines_up_each_criterion_with_the_friends_advanced_scores() {
         entries.push(e);
     }
     // 7: seeded from AniList's overall only, so it has no criteria of yours to compare.
-    st.db.import_remote_entry(&fields(7, "anime"), 1007, "completed", 12, 0, Some(8.0), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
+    st.db.import_remote_entry(&fields(7, "anime"), 1007, "completed", 12, 0, &Default::default(), Some(8.0), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
     let mut seven = their(7, "anime", "completed", Some(2.0), &["Action"]);
     seven.criteria = crit_map(&[("story", 1.0), ("audio", 1.0), ("enjoyment", 1.0)]);
     entries.push(seven);

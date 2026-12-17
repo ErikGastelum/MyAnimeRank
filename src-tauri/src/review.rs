@@ -199,6 +199,8 @@ mod tests {
             updated_at: None,
             last_synced_at: None,
             pending_conflict: false,
+            dates: Default::default(),
+            dates_synced: false,
             push_rejected: None,
             rating: Some(Rating {
                 story: overall,
