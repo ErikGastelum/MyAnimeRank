@@ -219,8 +219,8 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         )?;
         return Ok(Pulled::Imported);
     };
-    // Backlog idea 36: dates this app never had are taken from AniList the
-    // first time they're compared, whichever side changed since.
+    // Backlog idea 36: the first time the dates are compared, AniList's win
+    // over any date here, whichever side changed since (see backfill_dates).
     let local = if local.dates_synced {
         local
     } else {
@@ -432,8 +432,8 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
         Some(l) => l,
         None => self::lookup(anilist, auth, local).await?,
     };
-    // Backlog idea 36: dates this app never had are taken from AniList
-    // before pushing, so they aren't sent as cleared.
+    // Backlog idea 36: the first time the dates are compared, AniList's
+    // win, so a date stamped here before then never overwrites a real one.
     let backfilled;
     let local = if local.dates_synced {
         local

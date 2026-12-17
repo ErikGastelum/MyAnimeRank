@@ -8073,7 +8073,8 @@ async fn pull_brings_anilists_dates_and_backfills_dates_never_kept_here() {
         if q.contains("MediaListCollection") && v["type"] == "ANIME" {
             let (ts, s, c) = r.lock().unwrap().clone();
             let nine = dated_node(9, 1_700_000_000, json!({"year": 2024, "month": 3, "day": null}), json!({"year": 2024, "month": 4, "day": 1}));
-            (200, collection(vec![dated_node(8, ts, s, c), nine]), None)
+            let ten = dated_node(10, 1_700_000_000, json!({"year": null}), json!({"year": null}));
+            (200, collection(vec![dated_node(8, ts, s, c), nine, ten]), None)
         } else {
             (200, collection(vec![]), None)
         }
@@ -8081,20 +8082,29 @@ async fn pull_brings_anilists_dates_and_backfills_dates_never_kept_here() {
     .await;
     let st = state_with(&fake);
     login(&st);
-    // Title 9: in the library, synced, then edited here before dates were
-    // kept (its start date is set here, its finish date unknown).
+    // Title 9: in the library from before dates were kept, synced, then
+    // finished here while offline, which stamped today; AniList has both
+    // real dates.
     let nine = st.db.insert_or_update_media(&fields(9, "anime"), None).unwrap();
     st.db.set_last_synced(nine, "2026-01-01T00:00:00+00:00").unwrap();
-    st.db.set_dates(nine, &db::ListDates { started_at: Some("2024-03-05".into()), completed_at: None }).unwrap();
+    st.db.update_status(nine, "completed").unwrap();
+    assert_eq!(st.db.get_media_by_id(nine).unwrap().unwrap().dates.completed_at, Some(db::today()));
+    // Title 10: same, but AniList has no dates: the stamp stays.
+    let ten = st.db.insert_or_update_media(&fields(10, "anime"), None).unwrap();
+    st.db.set_last_synced(ten, "2026-01-01T00:00:00+00:00").unwrap();
+    st.db.update_status(ten, "watching").unwrap();
 
     sync::pull(&st).await.unwrap();
     let eight = st.db.get_media_by_anilist_id(8).unwrap().unwrap();
     assert_eq!(eight.dates, db::ListDates { started_at: Some("2025-01-02".into()), completed_at: None });
     assert!(eight.dates_synced);
-    // Local changed only: the date set here stays, the unknown one comes from AniList.
+    // Local changed only, but the first comparison takes AniList's real
+    // dates over the one stamped here.
     let m = st.db.get_media_by_id(nine).unwrap().unwrap();
-    assert_eq!(m.dates, db::ListDates { started_at: Some("2024-03-05".into()), completed_at: Some("2024-04-01".into()) });
+    assert_eq!(m.dates, db::ListDates { started_at: Some("2024-03".into()), completed_at: Some("2024-04-01".into()) });
     assert!(m.dates_synced);
+    let m = st.db.get_media_by_id(ten).unwrap().unwrap();
+    assert_eq!(m.dates, db::ListDates { started_at: Some(db::today()), completed_at: None });
 
     // A later change on AniList (no local edit) replaces both dates, a
     // cleared one included.
@@ -8138,4 +8148,36 @@ async fn a_push_sends_only_the_dates_that_differ_from_anilists() {
     let sent = fake.calls_containing("SaveMediaListEntry");
     assert_eq!(sent[1]["startedAt"], json!({"year": 2024, "month": 3, "day": 5}));
     assert_eq!(sent[1]["completedAt"], json!({"year": null, "month": null, "day": null}));
+}
+
+// ============================ TESTER (PR 24) ============================
+
+fn t_remote_entry(status: &str) -> Reply {
+    (200, json!({"data": {"Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}},
+        "MediaList": {"id": 1009, "status": status, "progress": 12, "repeat": 0, "score": 0, "updatedAt": 1_700_000_000,
+            "startedAt": {"year": 2019, "month": 1, "day": 1}, "completedAt": {"year": 2020, "month": 2, "day": 2}}}}), None)
+}
+
+/// Pre-feature row (dates_synced=0), Pull failed at launch (offline), user marks
+/// a title Watching/Completed that AniList already has dates for. The push must
+/// not overwrite AniList's real dates with today.
+#[tokio::test]
+async fn tester_unsynced_status_change_does_not_overwrite_anilist_dates() {
+    for (al_status, local_status) in [("CURRENT", "completed")] {
+        let fake = fake_anilist(move |q, _| if q.contains("MediaList(userId") { t_remote_entry(al_status) } else { save_ok() }).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = st.db.insert_or_update_media(&fields(9, "anime"), None).unwrap();
+        st.db.set_anilist_list_entry_id(id, 1009).unwrap();
+        st.db.set_last_synced(id, "2026-01-01T00:00:00+00:00").unwrap();
+        assert!(!st.db.get_media_by_id(id).unwrap().unwrap().dates_synced);
+        st.db.update_status(id, local_status).unwrap();
+        sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+        let sent = fake.calls_containing("SaveMediaListEntry");
+        eprintln!("[{local_status}] sent startedAt={:?} completedAt={:?}", sent[0].get("startedAt"), sent[0].get("completedAt"));
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        eprintln!("[{local_status}] local after = {:?}", m.dates);
+        assert!(sent[0].get("startedAt").is_none() && sent[0].get("completedAt").is_none(),
+            "[{local_status}] overwrote AniList dates: {sent:?}");
+    }
 }

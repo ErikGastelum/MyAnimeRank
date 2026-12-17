@@ -1017,14 +1017,17 @@ impl Db {
     }
 
     /// Backlog idea 36: the first time a title's dates are compared with
-    /// AniList's, any date not known here is taken from AniList, so dates
-    /// this app never had are never pushed as cleared. Not a local edit:
-    /// updated_at stays. Does nothing once the dates have been compared.
+    /// AniList's, AniList's dates win: a date AniList has replaces the one
+    /// here (which, before that first comparison, can only be one this app
+    /// stamped or set without knowing AniList's), and a date AniList lacks
+    /// keeps the one here. So dates this app never had are never pushed as
+    /// cleared or overwritten. Not a local edit: updated_at stays. Does
+    /// nothing once the dates have been compared.
     pub fn backfill_dates(&self, media_id: i64, remote: Option<&ListDates>) -> DbResult<()> {
         let none = ListDates::default();
         let remote = remote.unwrap_or(&none);
         self.conn().execute(
-            "UPDATE media SET started_at = COALESCE(started_at, ?), completed_at = COALESCE(completed_at, ?), dates_synced = 1
+            "UPDATE media SET started_at = COALESCE(?, started_at), completed_at = COALESCE(?, completed_at), dates_synced = 1
              WHERE id = ? AND dates_synced = 0",
             params![remote.started_at, remote.completed_at, media_id],
         )?;
