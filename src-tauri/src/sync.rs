@@ -342,6 +342,17 @@ fn enqueue(st: &Shared, media_id: i64) {
     }
 }
 
+/// FR-26: AniList refused this title's push outright, so it leaves the
+/// retry queue (retrying would fail the same way forever) and the title is
+/// flagged with AniList's reason for the user to see. The local edit stays.
+fn reject(st: &Shared, media_id: i64, e: &AlError) {
+    log::warn!("AniList refused the push for media_id={media_id}; not retrying: {e}");
+    dequeue(st, media_id);
+    if let Err(db) = st.db.set_push_rejected(media_id, Some(&e.to_string())) {
+        log::error!("could not flag media_id={media_id} as refused by AniList: {db}");
+    }
+}
+
 fn dequeue(st: &Shared, media_id: i64) {
     if let Err(e) = st.db.unqueue_push(media_id) {
         log::error!("could not take media_id={media_id} off the retry queue: {e}");
@@ -381,6 +392,10 @@ pub async fn push_now(st: &Shared, media_id: i64, lookup: Option<PushLookup>, pr
         Err(SyncError::AniList(e)) if e.is_network() => {
             log::warn!("push failed for media_id={media_id} (network), queued for retry");
             enqueue(st, media_id);
+            Err(SyncError::AniList(e))
+        }
+        Err(SyncError::AniList(e)) if e.is_rejection() => {
+            reject(st, media_id, &e);
             Err(SyncError::AniList(e))
         }
         other => other,
@@ -431,6 +446,9 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
         st.db.set_anilist_list_entry_id(local.id, entry_id)?;
     }
     dequeue(st, local.id);
+    if local.push_rejected.is_some() {
+        st.db.set_push_rejected(local.id, None)?;
+    }
     Ok(json!({"synced_at": now, "score_format_drift": false}))
 }
 
@@ -465,13 +483,20 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
             enqueue(st, media_id);
             return Err(e.into());
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            if e.is_rejection() {
+                reject(st, media_id, &e);
+            }
+            return Err(e.into());
+        }
     };
     let Some(remote) = remote else {
         // Not on the list: AniList nulled Viewer too, so fetch it alone.
         let options = st.anilist.at(priority).get_viewer(&auth.access_token).await.map_err(|e| {
             if e.is_network() {
                 enqueue(st, media_id);
+            } else if e.is_rejection() {
+                reject(st, media_id, &e);
             }
             SyncError::from(e)
         })?;
@@ -549,7 +574,10 @@ pub async fn retry_pushes(st: &Shared, spacing: Duration) -> usize {
         tried += 1;
         match push_now_guarded(st, media_id, Priority::Background).await {
             Ok(_) => log::info!("retry succeeded for media_id={media_id}"),
-            Err(e) => log::error!("retry failed for media_id={media_id}; still queued: {e}"),
+            Err(e) => {
+                let queued = st.db.queued_pushes().map(|q| q.contains(&media_id)).unwrap_or(true);
+                log::error!("retry failed for media_id={media_id}; {}: {e}", if queued { "still queued" } else { "given up" });
+            }
         }
     }
     tried
