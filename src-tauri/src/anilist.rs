@@ -55,6 +55,22 @@ impl AlError {
     pub fn is_network(&self) -> bool {
         matches!(self, AlError::Network(_))
     }
+
+    /// FR-26: AniList flatly refused the request itself (HTTP 400, a GraphQL
+    /// validation error, a title it doesn't have), so sending the same push
+    /// again can never succeed. Problems with the sign-in (401/403, an
+    /// invalid or expired token) are not counted: those clear once you
+    /// reconnect, and the push should still go out then.
+    pub fn is_rejection(&self) -> bool {
+        match self {
+            AlError::NotFound(_) => true,
+            AlError::Api { message, status } => {
+                let m = message.to_ascii_lowercase();
+                !matches!(status, 401 | 403) && !m.contains("token") && !m.contains("unauthori")
+            }
+            AlError::Network(_) | AlError::Unexpected(_) => false,
+        }
+    }
 }
 
 impl From<reqwest::Error> for AlError {
@@ -1665,6 +1681,7 @@ async fn unwrap_response(response: reqwest::Response) -> AlResult<Value> {
     let text = response.text().await?;
     let body: Value = match serde_json::from_str(&text) {
         Ok(b) => b,
+        Err(_) if refused(status) => return Err(AlError::Api { message: format!("AniList HTTP {status}"), status }),
         Err(_) if status >= 400 => return Err(AlError::Network(format!("AniList HTTP {status}"))),
         Err(_) => return Err(AlError::Api { message: "AniList returned a non-JSON response".into(), status }),
     };
@@ -1679,10 +1696,20 @@ async fn unwrap_response(response: reqwest::Response) -> AlResult<Value> {
         }
         return Err(AlError::Api { message, status });
     }
+    if refused(status) {
+        return Err(AlError::Api { message: format!("AniList HTTP {status}"), status });
+    }
     if status >= 400 {
         return Err(AlError::Network(format!("AniList HTTP {status}")));
     }
     Ok(body["data"].clone())
+}
+
+/// A 4xx that says the request itself was refused, even without a GraphQL
+/// `errors` body: resending it unchanged won't help (FR-26). Sign-in
+/// problems (401/403) and timeouts (408) stay transient, as before.
+fn refused(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 403 | 404 | 408 | 429)
 }
 
 fn al_type(media_type: &str) -> &'static str {

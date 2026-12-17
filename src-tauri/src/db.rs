@@ -29,7 +29,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS media (
     updated_at TEXT,
     last_synced_at TEXT,
     pending_conflict INTEGER NOT NULL DEFAULT 0,
-    popularity INTEGER
+    popularity INTEGER,
+    push_rejected TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rating (
@@ -180,6 +181,16 @@ CREATE TABLE IF NOT EXISTS prediction (
     confidence TEXT NOT NULL,
     basis TEXT NOT NULL DEFAULT '[]',
     made_at TEXT NOT NULL
+);
+
+-- Rewatch re-rate (backlog idea 5): Keep my scores for a title, at the
+-- rewatch count it was chosen for. Saving the same scores writes no score
+-- history, so this is how the library remembers the choice (and a backup
+-- carries it). A deleted title takes it along.
+CREATE TABLE IF NOT EXISTS rerate_kept (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    repeat_count INTEGER NOT NULL,
+    kept_at TEXT NOT NULL
 );
 
 -- FR-26 retry queue (backlog idea 46): titles whose push failed on a
@@ -333,6 +344,10 @@ pub struct Media {
     pub updated_at: Option<String>,
     pub last_synced_at: Option<String>,
     pub pending_conflict: bool,
+    /// FR-26: why AniList refused this title's last push outright (a hard
+    /// rejection, e.g. HTTP 400). Such a push is not retried; the app shows
+    /// this until a push of the title goes through.
+    pub push_rejected: Option<String>,
     pub rating: Option<Rating>,
 }
 
@@ -549,6 +564,7 @@ fn row_to_media(row: &Row) -> DbResult<Media> {
         updated_at: row.get("updated_at")?,
         last_synced_at: row.get("last_synced_at")?,
         pending_conflict: row.get::<_, i64>("pending_conflict")? != 0,
+        push_rejected: row.get("push_rejected")?,
         rating: None,
     })
 }
@@ -1023,6 +1039,13 @@ impl Db {
         ids
     }
 
+    /// FR-26: records (Some) or clears (None) AniList's hard rejection of
+    /// this title's last push.
+    pub fn set_push_rejected(&self, media_id: i64, reason: Option<&str>) -> DbResult<()> {
+        self.conn().execute("UPDATE media SET push_rejected = ? WHERE id = ?", params![reason, media_id])?;
+        Ok(())
+    }
+
     pub fn clear_push_queue(&self) -> DbResult<()> {
         self.conn().execute("DELETE FROM push_queue", [])?;
         Ok(())
@@ -1392,12 +1415,31 @@ impl Db {
              JOIN rating_history h ON h.id = (SELECT MAX(id) FROM rating_history WHERE media_id = m.id)
              WHERE m.repeat_count > h.repeat_count
                AND m.status NOT IN ('rewatching', 'rereading')
+               AND NOT EXISTS (SELECT 1 FROM rerate_kept k WHERE k.media_id = m.id AND k.repeat_count >= m.repeat_count)
              ORDER BY m.updated_at DESC, m.id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(RerateDue { id: r.get(0)?, repeat_count: r.get(1)?, rated_repeat_count: r.get(2)? })
         })?;
         rows.collect()
+    }
+
+    /// Backlog idea 5: "Keep my scores" settles the re-rate for this rewatch
+    /// count (the title's current one when None), so it stops being due until
+    /// the next rewatch. Saved with the library, not per device. Returns the
+    /// count stored, or None when there is no such title.
+    pub fn keep_rerate(&self, media_id: i64, repeat_count: Option<i64>) -> DbResult<Option<i64>> {
+        let conn = self.conn();
+        let current: Option<i64> =
+            conn.query_row("SELECT repeat_count FROM media WHERE id = ?", [media_id], |r| r.get(0)).optional()?;
+        let Some(current) = current else { return Ok(None) };
+        let count = repeat_count.unwrap_or(current);
+        conn.execute(
+            "INSERT INTO rerate_kept (media_id, repeat_count, kept_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(media_id) DO UPDATE SET repeat_count = MAX(repeat_count, ?2), kept_at = ?3",
+            params![media_id, count, now_iso()],
+        )?;
+        Ok(Some(count))
     }
 
     // ----------------------------------------------------- score history ----
@@ -2248,7 +2290,7 @@ fn migrate_existing_media_columns(conn: &Connection) -> DbResult<()> {
     let cols: HashSet<String> = stmt
         .query_map([], |r| r.get::<_, String>("name"))?
         .collect::<DbResult<_>>()?;
-    for col in ["updated_at", "last_synced_at"] {
+    for col in ["updated_at", "last_synced_at", "push_rejected"] {
         if !cols.contains(col) {
             conn.execute_batch(&format!("ALTER TABLE media ADD COLUMN {col} TEXT"))?;
             log::info!("migrated: added media.{col}");

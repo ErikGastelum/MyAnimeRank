@@ -151,6 +151,8 @@ const api={
   authLogout:()=>apiFetch('/auth/logout',{method:'POST'}),
   getLibrary:()=>apiFetch('/library'),
   getRerate:()=>apiFetch('/rerate'),
+  keepRerate:(id,repeatCount)=>apiFetch(`/rerate/${id}/keep`,{method:'POST',body:JSON.stringify(repeatCount==null?{}:{repeat_count:repeatCount})}),
+  pushNow:(id)=>apiFetch(`/sync/push/${id}`,{method:'POST'}),
   getMedia:(id)=>apiFetch(`/media/${id}`),
   putStatus:(id,status)=>pushes(id,apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})})),
   putProgress:(id,progress)=>pushes(id,apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})})),
@@ -355,27 +357,41 @@ async function restoreHistory(id,historyId){
 // the title's rating last changed: GET /rerate gives it for titles that are
 // due, and every other title counts as rated at its current count. A title is
 // due once its count passes that and the rewatch is over. "Keep my scores" is
-// remembered per title and count, since saving the same scores writes no
-// score history for the backend to see.
+// saved with the library (POST /rerate/{id}/keep), so GET /rerate already
+// leaves those titles out, on every device.
 let _ratedRepeat={};
-let _rerateKept=(()=>{try{const v=JSON.parse(localStorage.getItem('mar_rerate_kept')||'{}');return v&&typeof v==='object'?v:{};}catch(e){return {};}})();
 function rewatchWord(it){return it.media_type==='manga'?'reread':'rewatch';}
 function ratedRepeat(it){return _ratedRepeat[it.id]??(it.repeat_count||0);}
 function rerateDue(it){
   return !!(it&&it.rating&&it.status!=='rewatching'&&it.status!=='rereading'
-    &&(it.repeat_count||0)>ratedRepeat(it)&&_rerateKept[it.id]!==(it.repeat_count||0));
+    &&(it.repeat_count||0)>ratedRepeat(it));
+}
+// Earlier builds kept "Keep my scores" in this device's localStorage. Those
+// choices move into the library once, then the local copy is dropped.
+async function moveKeptRerates(){
+  let old=null;
+  try{old=JSON.parse(localStorage.getItem('mar_rerate_kept')||'null');}catch(e){}
+  if(!old||typeof old!=='object'){try{localStorage.removeItem('mar_rerate_kept');}catch(e){}return;}
+  let failed=false;
+  for(const [id,n] of Object.entries(old)){
+    if(!Number.isInteger(+id)||!Number.isInteger(n)||n<0)continue;
+    try{await api.keepRerate(+id,n);}
+    catch(e){if(e.status!==404){failed=true;console.error('moving a kept re-rate failed:',e);}}
+  }
+  if(!failed){try{localStorage.removeItem('mar_rerate_kept');}catch(e){}}
 }
 async function loadRerateDue(){
+  await moveKeptRerates();
   try{
     const resp=await api.getRerate();
     _ratedRepeat={};resp.items.forEach(x=>{_ratedRepeat[x.id]=x.rated_repeat_count;});
   }catch(e){console.error('re-rate list fetch failed:',e);}
 }
 // The rating now stands for the latest rewatch. kept: the scores were kept as
-// they were, which the backend can't see, so it's remembered here.
+// they were, which score history can't show, so the library is told.
 function settleRerate(it,kept){
   _ratedRepeat[it.id]=it.repeat_count||0;
-  if(kept){_rerateKept[it.id]=it.repeat_count||0;try{localStorage.setItem('mar_rerate_kept',JSON.stringify(_rerateKept));}catch(e){}}
+  if(kept)api.keepRerate(it.id,it.repeat_count||0).catch(e=>console.error('saving Keep my scores failed:',e));
 }
 // Opens the stepper on the title's current scores, with each one marked as
 // the score from before the rewatch so it can be adjusted instead of redone.
@@ -763,6 +779,7 @@ function watchPush(id){
     let row=null;
     try{row=await api.getMedia(id);}catch(e){console.error('push check failed:',e);}
     if(row&&row.pending_conflict){_pushChecks.delete(id);showSkippedPush(row);}
+    else if(row&&row.push_rejected){_pushChecks.delete(id);showRefusedPush(row);}
     else if(i+1<PUSH_CHECKS_MS.length)_pushChecks.set(id,setTimeout(()=>check(i+1),PUSH_CHECKS_MS[i+1]-PUSH_CHECKS_MS[i]));
     else _pushChecks.delete(id);
   };
@@ -784,6 +801,22 @@ async function showSkippedPush(row){
   refreshModal('sync-warning',syncWarning);
   refreshModal('modal-profileSettings',profileSettingsModal);
 }
+// FR-26: AniList refused this title's push outright, so it isn't retried.
+// The row carries the reason until a push goes through; Detail shows it.
+function showRefusedPush(row){
+  const it=byId(row.id);if(!it)return;
+  it.push_rejected=row.push_rejected;render();
+}
+H.retryRefusedPush = async (el)=>{
+  const id=+el.dataset.arg;const it=byId(id);if(!it)return;
+  state.pushRetrying=id;render();
+  try{await api.pushNow(id);it.push_rejected=null;}
+  catch(e){
+    console.error('push retry failed:',e);
+    try{const row=await api.getMedia(id);it.push_rejected=row.push_rejected;}catch(_){}
+  }
+  state.pushRetrying=null;render();
+};
 H.hideSyncWarning = ()=>{state.syncWarningHidden=true;refreshModal('sync-warning',syncWarning);};
 
 /* ---- auto-update ----
@@ -2567,7 +2600,10 @@ function libraryView(){
 }
 function emptyRow(){return `<div style="padding:12px 26px;color:var(--t4);font-family:'Overpass Mono',monospace;font-size:11px;">nothing here yet</div>`;}
 // rank: the title's place in your ranked backlog (PRD 4.22), Planning only.
+// rank: the title's place in your ranked backlog (PRD 4.22). Any Planning row
+// looks it up itself, so grouped sub-lists show it as well as the flat list.
 function libRow(it,rank){
+  if(rank==null&&it.status==='planning')rank=backlogRanks(it.media_type)[it.id];
   const rep=it.repeat_count>0;
   // Nothing left to count once a known total is reached; an empty slot of the
   // same width keeps the score badges lined up with rows that still have +1.
@@ -2587,6 +2623,7 @@ function libRow(it,rank){
         ${rank?`<span title="#${rank} in your ranked backlog" style="font-family:'Overpass Mono',monospace;font-size:9.5px;font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:5px;padding:2px 6px;">#${rank}</span>`:''}
         <span style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);">${esc(progressLabel(it))}</span>
         ${rep?`<span style="font-family:'Overpass Mono',monospace;font-size:9.5px;font-weight:700;color:var(--t3);background:var(--s3);border-radius:5px;padding:2px 6px;">${repLabel}</span>`:''}
+        ${it.push_rejected?`<span title="AniList refused the last change: ${esc(it.push_rejected)}" style="font-family:'Overpass Mono',monospace;font-size:9.5px;font-weight:700;color:#e0a24a;background:color-mix(in srgb,#e0a24a 14%,transparent);border-radius:5px;padding:2px 6px;">AniList refused</span>`:''}
       </div>
     </div>
     ${it.rating?`<span style="font-family:'Overpass Mono',monospace;font-size:13px;font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:7px;padding:4px 9px;flex:0 0 auto;">${fmtScore(it.rating.overall)}</span>`:''}
@@ -3755,6 +3792,12 @@ function detailView(){
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#e0a24a" stroke-width="2" style="flex:0 0 auto;"><path d="M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" stroke-linejoin="round"/></svg>
       <span style="font-size:12.5px;color:var(--t2);flex:1;">Couldn't load Relations/Characters/Recommended -- AniList may be temporarily unavailable.</span>
       <div data-act="retryCommunity" data-hover="border-color:#e0a24a;color:var(--t1)" style="padding:7px 14px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:12px;font-weight:700;color:var(--t2);">Retry</div>
+    </div></div>`:''}
+
+    ${inLib&&it.push_rejected?`<div style="max-width:1180px;margin:0 auto;padding:0 38px;"><div id="push-refused-banner" style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,#e0a24a 10%,var(--s1));border:1px solid color-mix(in srgb,#e0a24a 35%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#e0a24a" stroke-width="2" style="flex:0 0 auto;"><path d="M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" stroke-linejoin="round"/></svg>
+      <span style="font-size:12.5px;color:var(--t2);flex:1;">AniList refused your last change to this title, so AniList doesn't have it and it won't be retried on its own. Your change is still saved here. AniList said: <span style="color:var(--t1);">${esc(it.push_rejected)}</span></span>
+      <div data-act="retryRefusedPush" data-arg="${it.id}" data-hover="border-color:#e0a24a;color:var(--t1)" style="padding:7px 14px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:12px;font-weight:700;color:var(--t2);white-space:nowrap;">${state.pushRetrying===it.id?'Sending…':'Try again'}</div>
     </div></div>`:''}
 
     ${inLib&&rerateDue(it)?`<div style="max-width:1180px;margin:0 auto;padding:0 38px;"><div id="rerate-banner" style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,var(--accent) 8%,var(--s1));border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">

@@ -212,6 +212,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/rating/restore", post(restore_rating))
         .route("/history/changes", get(get_score_changes))
         .route("/rerate", get(get_rerate_due))
+        .route("/rerate/{id}/keep", post(keep_rerate))
         .route("/media/{id}/anchors", get(get_anchors))
         .route("/media/{id}/status", put(put_status))
         .route("/media/{id}/progress", put(put_progress))
@@ -497,6 +498,31 @@ async fn restore_rating(State(st): State<Shared>, Id(id): Id, Body(body): Body<R
 /// idea 5, db::Db::rerate_due). The app offers to re-rate them.
 async fn get_rerate_due(State(st): State<Shared>) -> ApiResult {
     ok(json!({"items": st.db.rerate_due()?}))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct KeepRerateBody {
+    /// The rewatch count the choice was made at; the title's current one when
+    /// left out. Lets choices an earlier build saved on the device move over.
+    #[serde(default)]
+    repeat_count: Option<i64>,
+}
+
+/// POST /rerate/{id}/keep: "Keep my scores" (backlog idea 5), saved with the
+/// library so every device, and every backup, remembers it.
+async fn keep_rerate(State(st): State<Shared>, Id(id): Id, body: axum::body::Bytes) -> ApiResult {
+    let body: KeepRerateBody = if body.iter().all(u8::is_ascii_whitespace) {
+        KeepRerateBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::new(422, format!("invalid request body: {e}")))?
+    };
+    if body.repeat_count.is_some_and(|n| n < 0) {
+        return Err(ApiError::new(422, "repeat_count must be 0 or more"));
+    }
+    match st.db.keep_rerate(id, body.repeat_count)? {
+        Some(n) => ok(json!({"id": id, "kept_repeat_count": n})),
+        None => Err(ApiError::new(404, "no such title")),
+    }
 }
 
 /// GET /history/changes?from=&to=[&media_type=]: how overalls moved in
@@ -1040,6 +1066,8 @@ async fn sync_push(State(st): State<Shared>, Id(id): Id) -> ApiResult {
     match sync::push_now(&st, id, None, Priority::Interactive).await {
         Ok(v) => ok(v),
         Err(SyncError::NotFound(m)) => Err(ApiError::new(404, m)),
+        // FR-26: a hard rejection is not queued; the title is flagged instead.
+        Err(SyncError::AniList(e)) if e.is_rejection() => Err(ApiError::new(502, format!("AniList refused this change: {e}"))),
         Err(e) => Err(ApiError::new(502, format!("push failed, queued for retry: {e}"))),
     }
 }

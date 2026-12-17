@@ -1478,6 +1478,103 @@ async fn a_queued_push_survives_a_restart_and_is_sent_by_the_next_run() {
     assert!(st.db.get_media_by_id(id).unwrap().unwrap().last_synced_at.is_some_and(|t| !t.starts_with("2026-01-01")));
 }
 
+/// Tester follow-up to backlog 46: a push AniList flatly refuses (HTTP 400)
+/// leaves the queue instead of being retried every round forever, and the
+/// title is flagged with AniList's reason. The local edit is kept.
+#[tokio::test]
+async fn a_push_anilist_refuses_leaves_the_queue_and_flags_the_title() {
+    let fake = fake_anilist(|q, _| {
+        if q.contains("MediaList(userId") {
+            on_list("POINT_10_DECIMAL", 1_700_000_000)
+        } else {
+            (400, json!({"data": null, "errors": [{"message": "Validation error: progress is too high", "status": 400}]}), None)
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    st.db.queue_push(id).unwrap(); // queued earlier while offline
+    assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 1);
+    assert!(st.db.queued_pushes().unwrap().is_empty(), "a hard rejection is not retried");
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!(m.push_rejected.as_deref(), Some("Validation error: progress is too high"));
+    assert_eq!(m.progress, 12, "the local edit stays");
+    // The next round has nothing left to send.
+    assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 0);
+    assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), 1);
+    let (_, b) = call(&st, "GET", &format!("/media/{id}"), None).await;
+    assert_eq!(b["push_rejected"], json!("Validation error: progress is too high"));
+    // Pushing it by hand says AniList refused it, not that it was queued.
+    let (s, b) = call(&st, "POST", &format!("/sync/push/{id}"), None).await;
+    assert_eq!(s, 502);
+    assert!(b["detail"].as_str().unwrap().starts_with("AniList refused this change"), "{b}");
+    assert!(st.db.queued_pushes().unwrap().is_empty());
+}
+
+/// A 4xx with no GraphQL body is a refusal too, but sign-in trouble (an
+/// invalid token, 401) is not: that push stays queued for after reconnecting.
+#[tokio::test]
+async fn only_hard_rejections_drop_a_queued_push() {
+    let bare_400 = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { (400, json!("nope"), None) }).await;
+    let st = state_with(&bare_400);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    st.db.queue_push(id).unwrap();
+    sync::retry_pushes(&st, Duration::from_millis(10)).await;
+    assert!(st.db.queued_pushes().unwrap().is_empty());
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().push_rejected.as_deref(), Some("AniList HTTP 400"));
+
+    for reply in [
+        (400, json!({"data": null, "errors": [{"message": "Invalid token", "status": 400}]})),
+        (401, json!({"data": null, "errors": [{"message": "Unauthorized.", "status": 401}]})),
+        (401, json!("")),
+    ] {
+        let r = reply.clone();
+        let fake = fake_anilist(move |_, _| (r.0, r.1.clone(), None)).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = synced_then_edited(&st, 9);
+        st.db.queue_push(id).unwrap();
+        sync::retry_pushes(&st, Duration::from_millis(10)).await;
+        assert_eq!(st.db.queued_pushes().unwrap(), vec![id], "{reply:?}");
+        assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().push_rejected, None, "{reply:?}");
+    }
+}
+
+/// A push that goes through clears the flag.
+#[tokio::test]
+async fn a_later_push_that_goes_through_clears_the_refusal() {
+    let fake = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    st.db.set_push_rejected(id, Some("AniList HTTP 400")).unwrap();
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().push_rejected, None);
+}
+
+/// A schema 4 library (before refusals and kept re-rates were saved) gains
+/// both, with its migration backup, on first open.
+#[test]
+fn a_schema_4_library_gains_push_refusals_and_kept_rerates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let id = {
+        let db = Db::open(&path).unwrap();
+        db.insert_or_update_media(&fields(1, "anime"), None).unwrap()
+    };
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE rerate_kept; ALTER TABLE media DROP COLUMN push_rejected; PRAGMA user_version = 4;")
+        .unwrap();
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.get_media_by_id(id).unwrap().unwrap().push_rejected, None);
+    db.set_push_rejected(id, Some("x")).unwrap();
+    assert_eq!(db.keep_rerate(id, None).unwrap(), Some(0));
+    assert_eq!(db.list_backups().unwrap().len(), 1, "a migration backup was taken first");
+}
+
 #[test]
 fn the_saved_push_queue_holds_each_title_once_and_forgets_deleted_ones() {
     let db = Db::open_in_memory().unwrap();
@@ -5418,6 +5515,7 @@ fn duel_media(id: i64, genres: &[&str], story: f64, rest: f64, rated_at: &str, s
         updated_at: None,
         last_synced_at: None,
         pending_conflict: false,
+        push_rejected: None,
         rating: Some(Rating {
             story,
             characters: rest,
@@ -7491,6 +7589,42 @@ async fn rerate_route_lists_titles_due_after_a_rewatch_finishes() {
     assert_eq!(call(&st, "GET", "/rerate", None).await, (200, json!({"items": []})));
 }
 
+/// Tester follow-up to backlog idea 5: "Keep my scores" is saved with the
+/// library (not on the device), so it holds on every device and in backups,
+/// until the next rewatch.
+#[tokio::test]
+async fn keep_my_scores_is_saved_with_the_library_until_the_next_rewatch() {
+    let st = offline_state().await;
+    login(&st);
+    let id = st.db.insert_or_update_media(&fields(7, "anime"), Some("rewatching")).unwrap();
+    st.db.upsert_rating(id, &scores(6.5)).unwrap();
+    call(&st, "PUT", &format!("/media/{id}/progress"), Some(json!({"progress": 12}))).await;
+    assert_eq!(due_ids(&st.db), [id]);
+
+    assert_eq!(call(&st, "POST", &format!("/rerate/{id}/keep"), None).await, (200, json!({"id": id, "kept_repeat_count": 1})));
+    assert_eq!(call(&st, "GET", "/rerate", None).await, (200, json!({"items": []})));
+
+    // Another rewatch makes it due again.
+    st.db.update_status(id, "rewatching").unwrap();
+    st.db.update_progress(id, 0).unwrap();
+    st.db.update_progress(id, 12).unwrap();
+    assert_eq!(due_ids(&st.db), [id]);
+
+    // A choice an earlier build kept on the device moves over at its own
+    // count, and never lowers one already saved.
+    assert_eq!(call(&st, "POST", &format!("/rerate/{id}/keep"), Some(json!({"repeat_count": 1}))).await.0, 200);
+    assert_eq!(due_ids(&st.db), [id], "kept at 1, now at 2");
+    call(&st, "POST", &format!("/rerate/{id}/keep"), Some(json!({"repeat_count": 2}))).await;
+    call(&st, "POST", &format!("/rerate/{id}/keep"), Some(json!({"repeat_count": 1}))).await;
+    assert!(due_ids(&st.db).is_empty());
+
+    assert_eq!(call(&st, "POST", "/rerate/9999/keep", None).await.0, 404);
+    assert_eq!(call(&st, "POST", &format!("/rerate/{id}/keep"), Some(json!({"repeat_count": -1}))).await.0, 422);
+    // Deleting the title takes the choice with it.
+    assert!(st.db.delete_media(id).unwrap());
+    assert_eq!(st.db.keep_rerate(id, None).unwrap(), None);
+}
+
 // ------------------------------------------------------- rank your backlog ----
 
 /// Four Planning anime (anilist 201..204), one Watching anime and one
@@ -8043,7 +8177,6 @@ fn a_friend_entry_table_from_before_criteria_gains_the_column_and_keeps_its_rows
     let entries = db.friend_entries(42, "anime").unwrap();
     assert_eq!((entries.len(), entries[0].score, entries[0].criteria.clone()), (1, Some(8.0), None));
     assert_eq!(user_version(&path), db::SCHEMA_VERSION);
-    assert_eq!(db::SCHEMA_VERSION, 5);
 }
 
 // ------------------------------------- Pick a manga and "something short" (PRD 4.28) ----
