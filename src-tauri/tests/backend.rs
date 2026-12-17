@@ -8286,8 +8286,7 @@ async fn a_push_sends_only_the_dates_that_differ_from_anilists() {
     assert_eq!(sent[1]["completedAt"], json!({"year": null, "month": null, "day": null}));
 }
 
-// ============================ TESTER (PR 24) =====================}
-
+// ============================ TESTER (PR 24) ============================
 
 fn t_remote_entry(status: &str) -> Reply {
     (200, json!({"data": {"Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}},
@@ -8317,7 +8316,8 @@ async fn tester_unsynced_status_change_does_not_overwrite_anilist_dates() {
         assert!(sent[0].get("startedAt").is_none() && sent[0].get("completedAt").is_none(),
             "[{local_status}] overwrote AniList dates: {sent:?}");
     }
-=======
+}
+
 // ------------------------------------------- daily duel and achievements ----
 // PRD 4.28 (backlog ideas 42 and 45).
 
@@ -8554,7 +8554,7 @@ async fn comparison_lines_up_each_criterion_with_the_friends_advanced_scores() {
         entries.push(e);
     }
     // 7: seeded from AniList's overall only, so it has no criteria of yours to compare.
-    st.db.import_remote_entry(&fields(7, "anime"), 1007, "completed", 12, 0, Some(8.0), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
+    st.db.import_remote_entry(&fields(7, "anime"), 1007, "completed", 12, 0, &Default::default(), Some(8.0), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
     let mut seven = their(7, "anime", "completed", Some(2.0), &["Action"]);
     seven.criteria = crit_map(&[("story", 1.0), ("audio", 1.0), ("enjoyment", 1.0)]);
     entries.push(seven);
