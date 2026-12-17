@@ -229,7 +229,7 @@ Compare your list against a friend's. Your friends are the AniList users you fol
 | FR-79 | Friend sync reads the AniList users you follow (`Page.following` for your own user id, 50 per page, every page) without the access token and stores only their id, name and avatar; it fetches no lists (FR-80 does that). It runs after every Pull (FR-23), including the one the page makes right after login, so a login syncs once, and from the "Sync from AniList" button, and records when it last succeeded. A setting chooses who counts: "Everyone I follow" (the default) or "Only mutual follows" (people you follow who follow you back), with a tooltip saying so. For mutual only, the sync reads your own following list with your access token, the one exception to 4.12's no-token rule: a read query only, never a mutation, and for your own following list only, so that AniList fills each user's `isFollower` (whether they follow you) and no followers pages are needed. That answer counts only when the same response's `Viewer` is your account, because without a viewer AniList says false for everyone; if AniList refuses the token or doesn't confirm the viewer, the sync reads your followers (`Page.followers`) without the token instead. The everyone sync, friends' lists and everything else in 4.12 never send the token. Each friend records its source: `anilist` (from sync) or `manual` (added by username). A sync adds new follows, updates names and avatars, and removes `anilist` friends you no longer follow (or who are no longer mutual), with their stored lists. It never removes a `manual` friend, a `manual` friend who is also followed stays `manual`, and hidden friends (FR-70) stay hidden. A sync that fails part-way changes nothing. It costs one request per 50 follows either way, plus one per 50 followers only in the mutual-only fallback; when AniList refuses the token, the refused tokened request is spent too, and the following list is read again without the token. A sync failing after a Pull is logged and never fails it. |
 | FR-80 | Friends' lists are fetched in the background, one friend (two requests, FR-71) at a time, at most one every 12 seconds: at most 5 friends or 10 requests a minute, a cap on top of the shared limiter (FR-86), whose background priority it runs at, so it only ever uses spare budget. Next in line: friends whose list has never been fetched first, then the oldest fetch, among lists older than 24 hours; a private friend waits 7 days after AniList last said so (FR-73); a hidden friend never. A friend whose fetch fails for any reason other than not reaching AniList (say, their account is gone) is skipped for an hour, so they can't hold up everyone behind them. Both waits (the hour and a private friend's 7 days) are stored, so restarting the app doesn't retry anyone early. A turn starts only when the limiter would send a background request at once: no other AniList call queued or in flight, no 429 in the last 60 seconds (longer if Retry-After says so), and room for both requests within the background share of the last minute's budget. A comparison, Refresh or add that needs a friend the queue is fetching joins that fetch and raises it to interactive priority (FR-81), so it never waits behind background work. A 429 during a queue fetch isn't retried: the fetch fails without marking the friend, and a later turn tries again. It runs only while logged in and is idle when every list is fresh. |
 | FR-81 | Opening a comparison first fetches the friend's list, ahead of the queue, if it has never been fetched or is older than 24 hours, unless they're marked private (FR-73). If that fetch fails, the comparison uses the stored copy, or fails with the fetch's error when there isn't one. A private friend with no stored list can't be compared. Only one fetch of a friend's lists runs at a time: a comparison, Refresh or the queue that needs them while one is running waits for it and uses its answer, with no requests of its own (if that fetch is cut off without an answer, the waiting one fetches). A comparison or Refresh that joins a queue fetch raises its remaining requests to interactive priority (FR-86). |
-| FR-82 | Clicking a title in Biggest disagreements, Strongest agreements, or the shared table expands it in place; clicking it again collapses it, and only one title is expanded at a time across the whole page. Expanding keeps the table's sort and the page's scroll position. The two cards are laid out as one grid of rows, so an item growing in one column keeps the other column's rows aligned. The expanded view shows your per-criterion scores, in the rating stepper's labels and order (Story, Characters, Animation, Audio, Enjoyment for anime; Story, Characters, Art, Enjoyment for manga), as mono numbers with small bars, with your highest and lowest criterion marked, plus your overall. A rating that came from AniList (rating.source = 'anilist', §5) has no real category scores, so it shows "Rated on AniList only, no category scores" and a "Rate it now" button that opens the rating stepper for that title and comes back to the refreshed comparison; saving it pushes through the usual sync (FR-24). The view also shows the friend's overall, their status and progress, their category scores when they gave them on AniList (FR-173) or a quiet note that they didn't, and an "Open details" link to the title's detail view. Nothing in an expanded row calls AniList. |
+| FR-82 | Clicking a title in Biggest disagreements, Strongest agreements, or the shared table expands it in place; clicking it again collapses it, and only one title is expanded at a time across the whole page. Expanding keeps the table's sort and the page's scroll position. The two cards are laid out as one grid of rows, so an item growing in one column keeps the other column's rows aligned. The expanded view shows your per-criterion scores, in the rating stepper's labels and order (Story, Characters, Animation, Audio, Enjoyment for anime; Story, Characters, Art, Enjoyment for manga), as mono numbers with small bars, with your highest and lowest criterion marked, plus your overall. A rating that came from AniList (rating.source = 'anilist', §5) has no real category scores, so it shows "Rated on AniList only, no category scores" and a "Rate it now" button that opens the rating stepper for that title and comes back to the refreshed comparison; saving it pushes through the usual sync (FR-24). The view also shows the friend's overall, their status and progress, their category scores when they gave them on AniList (FR-176) or a quiet note that they didn't, and an "Open details" link to the title's detail view. Nothing in an expanded row calls AniList. |
 | FR-83 | The friend has a color of their own, `--friend` (amber, #f2a65a, with `--friend-dim` for gradients), next to your `--accent` blue: their column header and scores in the shared table, their scores in both cards and the completed lists, their overall in an expanded row, their genre bars (the same gradient style as yours), genre numbers and legend dot, and the score on a friend chip on a detail page. Delta green and red stay as they are. |
 
 ## 4.13 Pick an Anime
@@ -404,16 +404,6 @@ Backlog ideas 39 and 41. Both live in Account & Sync (the Profile gear) and save
 | FR-168 | Save bug report saves `myanimerank-bug-report-<time>.zip` holding `about.txt` (app version, OS and architecture, schema version, time), `recent.log` (the in-memory records) and the log files when there are any. Nothing else: no library, no settings, no backups. |
 | FR-169 | The AniList login token never reaches a log record, the log file, the console or a bug report. Every message is redacted as it's logged: the token itself once the app has received or loaded it, any JWT-shaped text, and the value after `Bearer ` or an `access_token` key all become `[redacted]`. A bug report runs the same redaction again over everything it packs, with the stored token. |
 | FR-170 | `GET /export/rankings` and `GET /logs` (§7) serve the export and the log list; `GET /logs/bundle` serves the bug-report zip. `/logs` and `/logs/bundle` work signed out, since a failed login is worth a report too. |
-## 4.28 Criteria vs. Friends
-
-Backlog idea 32. A comparison (4.12) lines up your criteria against the friend's AniList advanced scores, not only the overall: where you two agree and split by Story, Characters, Animation or Art, Audio and Enjoyment. The friend's advanced scores come with the list fetch they already make (same two requests, no token), and are stored on `friend_entry`. The math lives in `db::compare_criteria`. Nothing is written beyond the stored list, nothing is pushed, and friend data stays isolated as in 4.12.
-
-| **ID** | **Requirement** |
-| --- | --- |
-| FR-171 | A friend's list fetch (FR-71) also reads their advanced scores, still in two requests without the token: the user lookup reads their list options (score format, and whether advanced scoring is on for the anime list and the manga list), and the list query reads each entry's `advancedScores`. Advanced scores always arrive in the friend's own format, whatever FR-72 asks for the overall, so they count only when that list has advanced scoring on and the format has it (POINT_100 or POINT_10_DECIMAL). Categories match this app's criteria by name, as FR-23 reads your own (Visuals or Animation is Animation for anime; Visuals or Art is Art for manga; manga's Audio and unknown categories are ignored). Each is kept exact on the 1.0–10.0 scale (POINT_100's 83 is 8.3). Unlike FR-23 it's per criterion: a category left at 0 is "not scored" and left out, and an entry with none scored has no criteria. Stored as `friend_entry.criteria`; lists fetched before this stay without criteria until their next fetch. |
-| FR-172 | The comparison page has a "By category" card, between the completed lists and Genres, for the media type shown. One row per criterion in the stepper's order: how many titles both of you scored on it (yours only from ratings made here, `rating.source = 'app'`, FR-82; theirs from FR-171), both averages over those titles with a bar each (you in `--accent`, the friend in `--friend`, FR-83), a match by FR-74's formula once there are 5 (otherwise "—"; tooltip gives the formula), and the biggest gap ("Biggest gap: Title 9.5 vs 9.0", ties to the title you both scored higher, then AniList id; none when every gap is 0), which opens the title. The subtitle names the criterion you agree on most and least ("You and Mika agree most on Story (98%) and least on Audio (76%)") when at least two criteria have a match and they differ. A friend with no advanced scores in that media type gets "X doesn't use AniList's advanced scores for anime, so only overall scores can be compared"; with some, but none on a title you rated here, the card says where each side's category scores come from. |
-| FR-173 | An expanded row (FR-82) shows the friend's category scores under their overall, in the stepper's order, as amber bars, each with how far yours sits from it (yours − theirs, green up, red down); a category they left blank shows "—". Without any, it says they didn't give that title category scores on AniList (and that they don't use advanced scoring, when that's so). Each shared row carries `their_criteria`. |
-
 ## 4.28 Pick a Manga and "Something Short Tonight"
 
 Backlog idea 27. Pick an anime (4.13) works for manga too, and both pickers get a "Something short tonight" filter. Everything else in FR-84 to FR-86 and FR-147 (sources, no repeats, the 4-request budget, the shared limiter, the top of the backlog) applies unchanged. No schema change.
@@ -424,28 +414,38 @@ Backlog idea 27. Pick an anime (4.13) works for manga too, and both pickers get 
 | FR-172 | A manga sequel you aren't caught up on is never offered: a title is held back by a direct PREQUEL to a manga in Manga or Novel format that isn't Completed or Rereading. One Shot prequels (often a pilot chapter), anime relations and every other relation type never block. The walk back to a next-up, the "You haven't read the prequel. Next up:" card and the "Include sequels I'm not caught up on" toggle work as FR-85. Anime keeps FR-85's rule exactly, and manga relations still never block an anime. |
 | FR-173 | "Something short tonight" (off by default, remembered with the filters) sits at the top of the filters. For anime it caps the whole title's runtime, episodes × episode length, at 30 min, 1 hour, 2 hours (the default) or 3 hours. AniList can't filter on that product, so the request only asks for episodes no longer than the cap (`duration_lesser`), and each fetched page is checked by the app the same way FR-85 checks prequels: a title over the cap, or with an unknown episode count or length, is skipped. A next-up must fit too. For manga it caps the chapter count at 1, 5, 10 (the default) or 25, combined with any chapter range (the lower cap wins); manga with no chapter count yet (still publishing) don't match. The card shows an anime's total runtime ("1h 35m"). |
 
-## 4.28 Daily Duel and Achievements
+## 4.29 Criteria vs. Friends
+
+Backlog idea 32. A comparison (4.12) lines up your criteria against the friend's AniList advanced scores, not only the overall: where you two agree and split by Story, Characters, Animation or Art, Audio and Enjoyment. The friend's advanced scores come with the list fetch they already make (same two requests, no token), and are stored on `friend_entry`. The math lives in `db::compare_criteria`. Nothing is written beyond the stored list, nothing is pushed, and friend data stays isolated as in 4.12.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-174 | A friend's list fetch (FR-71) also reads their advanced scores, still in two requests without the token: the user lookup reads their list options (score format, and whether advanced scoring is on for the anime list and the manga list), and the list query reads each entry's `advancedScores`. Advanced scores always arrive in the friend's own format, whatever FR-72 asks for the overall, so they count only when that list has advanced scoring on and the format has it (POINT_100 or POINT_10_DECIMAL). Categories match this app's criteria by name, as FR-23 reads your own (Visuals or Animation is Animation for anime; Visuals or Art is Art for manga; manga's Audio and unknown categories are ignored). Each is kept exact on the 1.0–10.0 scale (POINT_100's 83 is 8.3). Unlike FR-23 it's per criterion: a category left at 0 is "not scored" and left out, and an entry with none scored has no criteria. Stored as `friend_entry.criteria`; lists fetched before this stay without criteria until their next fetch. |
+| FR-175 | The comparison page has a "By category" card, between the completed lists and Genres, for the media type shown. One row per criterion in the stepper's order: how many titles both of you scored on it (yours only from ratings made here, `rating.source = 'app'`, FR-82; theirs from FR-174), both averages over those titles with a bar each (you in `--accent`, the friend in `--friend`, FR-83), a match by FR-74's formula once there are 5 (otherwise "—"; tooltip gives the formula), and the biggest gap ("Biggest gap: Title 9.5 vs 9.0", ties to the title you both scored higher, then AniList id; none when every gap is 0), which opens the title. The subtitle names the criterion you agree on most and least ("You and Mika agree most on Story (98%) and least on Audio (76%)") when at least two criteria have a match and they differ. A friend with no advanced scores in that media type gets "X doesn't use AniList's advanced scores for anime, so only overall scores can be compared"; with some, but none on a title you rated here, the card says where each side's category scores come from. |
+| FR-176 | An expanded row (FR-82) shows the friend's category scores under their overall, in the stepper's order, as amber bars, each with how far yours sits from it (yours − theirs, green up, red down); a category they left blank shows "—". Without any, it says they didn't give that title category scores on AniList (and that they don't use advanced scoring, when that's so). Each shared row carries `their_criteria`. |
+
+## 4.30 Daily Duel and Achievements
 
 Backlog ideas 42 and 45. A daily duel is one This or That? pick a day (4.15), as a small card on the Anime and Manga tabs; answering it on consecutive days builds a streak. Achievements are badges on Insights computed from counts the library already keeps. The logic lives in `src-tauri/src/daily.rs`; nothing here calls AniList except an accepted score change, which pushes like any This or That? change (FR-93).
 
 | **ID** | **Requirement** |
 | --- | --- |
-| FR-171 | **Daily duel.** Each media type gets one pair a day (the computer's local calendar day), picked by FR-87/FR-88's rules as a round of one: same genre first, then any genre, skipping pairs on the 30-day cooldown. The pair is stored when first shown and stays the same all day; an unanswered pair whose title was deleted or is no longer rated in the app is picked again. The card sits under the library controls of the Anime/Manga tab and asks "Which has the better <criterion>?" with both titles (blind: no scores), Clearly / Way margins (FR-95), About equal and Don't remember. It can be answered once a day; the answer is stored as a This or That? answer (it counts for consistency, calibration health and the cooldown) and gets the same suggested fixes (FR-91), shown on the card with Apply (FR-93, recorded as 'duel' in score history) and Keep my scores. × hides the card until the next day (localStorage). No card shows when no pair is left. |
-| FR-172 | **Streak.** A day counts when at least one media type's daily duel was answered (Don't remember included). The current streak counts back from today, or from yesterday while today isn't answered yet ("Answer today to keep your N-day streak"); the best streak is the longest run ever. Answered days are kept even if their titles are deleted. |
-| FR-173 | **Achievements.** Twelve badges: Rate 10 / 50 / 100 / 250 titles in the app (ratings from the stepper, source 'app'); Both shelves (10 anime and 10 manga); 50 / 250 This or That? picks answered (skips don't count, daily duels do); Dialed in (calibration health 90+ in either media type, FR-137); Queue master (25 Rank your backlog answers, skips excluded); daily duel streaks of 3, 10 and 30 days (best streak). |
-| FR-174 | A badge is earned the first time its count is met (checked when Insights loads and after a daily duel answer) and stays earned with that date, even if the count later drops. Insights shows an Achievements section first: earned count, the streak, and every badge with its progress bar (earned first, then closest to done); a badge earned on that load is marked NEW. A daily duel answer that earns one says so on the card. |
+| FR-177 | **Daily duel.** Each media type gets one pair a day (the computer's local calendar day), picked by FR-87/FR-88's rules as a round of one: same genre first, then any genre, skipping pairs on the 30-day cooldown. The pair is stored when first shown and stays the same all day; an unanswered pair whose title was deleted or is no longer rated in the app is picked again. The card sits under the library controls of the Anime/Manga tab and asks "Which has the better <criterion>?" with both titles (blind: no scores), Clearly / Way margins (FR-95), About equal and Don't remember. It can be answered once a day; the answer is stored as a This or That? answer (it counts for consistency, calibration health and the cooldown) and gets the same suggested fixes (FR-91), shown on the card with Apply (FR-93, recorded as 'duel' in score history) and Keep my scores. × hides the card until the next day (localStorage). No card shows when no pair is left. |
+| FR-178 | **Streak.** A day counts when at least one media type's daily duel was answered (Don't remember included). The current streak counts back from today, or from yesterday while today isn't answered yet ("Answer today to keep your N-day streak"); the best streak is the longest run ever. Answered days are kept even if their titles are deleted. |
+| FR-179 | **Achievements.** Twelve badges: Rate 10 / 50 / 100 / 250 titles in the app (ratings from the stepper, source 'app'); Both shelves (10 anime and 10 manga); 50 / 250 This or That? picks answered (skips don't count, daily duels do); Dialed in (calibration health 90+ in either media type, FR-137); Queue master (25 Rank your backlog answers, skips excluded); daily duel streaks of 3, 10 and 30 days (best streak). |
+| FR-180 | A badge is earned the first time its count is met (checked when Insights loads and after a daily duel answer) and stays earned with that date, even if the count later drops. Insights shows an Achievements section first: earned count, the streak, and every badge with its progress bar (earned first, then closest to done); a badge earned on that load is marked NEW. A daily duel answer that earns one says so on the card. |
 
-## 4.28 Dates and Rewatch Log
+## 4.31 Dates and Rewatch Log
 
 Backlog idea 36. Each title keeps when you started and finished it, synced with AniList's own started and completed dates the same way status is, and each rewatch (or reread) gets a dated entry in a rewatch log on this computer. The log sits with Rewatch Re-rate (4.23): every rewatch shows what its re-rate did. Schema version 5.
 
 | **ID** | **Requirement** |
 | --- | --- |
-| FR-171 | A title stores a start date and a finish date (`media.started_at`, `media.completed_at`), each "YYYY-MM-DD", or "YYYY-MM" / "YYYY" when AniList only knows part of it. Setting the status to Watching/Reading (a status change or adding a title) stamps today, in this computer's time zone, as the start date, and Completed (set by hand or by FR-53 auto-complete) stamps today as the finish date. Progress above 0 while Watching/Reading also stamps the start date. A date is only stamped when the title has none, so later status changes never move one. Finishing a rewatch leaves the title's finish date alone; the rewatch log dates it. The status and progress responses carry both dates. |
-| FR-172 | The dates sync with AniList's `startedAt` / `completedAt` (FuzzyDate) as part of the list entry: Pull reads them with every entry and applies them under FR-23's rules, the same as status (one-sided changes apply, both-sides changes are a conflict whose dialog shows the dates when they differ), and a local change pushes through the guarded push (FR-24, FR-58). A push sends only the dates that differ from AniList's copy, so it never rewrites a date nobody changed; a cleared date is sent as an empty FuzzyDate. Libraries from before this feature have no dates: until a title's dates have been compared once (`media.dates_synced`), a date here can only be one stamped (FR-171) or set without knowing AniList's, so on that first comparison (Pull or the push lookup) AniList's dates win: a date AniList has replaces the one here, and one AniList lacks keeps it. A date this app never had is never sent as cleared, and one stamped before that comparison (say, after the launch Pull failed offline) never overwrites a real AniList date. |
-| FR-173 | The rewatch log keeps the start and finish date of each rewatch, numbered like the rewatch count (#1 is the first time through again). Switching to Rewatching/Rereading opens the next one, started today; finishing it (FR-53) dates its finish today. A rewatch counted on AniList, or raised by hand, is listed without dates. Lowering the rewatch count, or leaving Rewatching before finishing, drops the dates past it. AniList has no rewatch dates, so the log is local only and never pushed; it is in backups like everything else. |
-| FR-174 | Detail shows a Dates card (library titles only): Started and Finished date pickers for the title, then the rewatch log, newest first, each rewatch with its own Started and Finished pickers ("Now" on the one under way, whose finish fills in when it ends). A partial date from AniList shows beside an empty picker. A start after the finish is refused with "The start date can't be after the finish date." Each rewatch says what its re-rate did, from score history: "Re-rated 7.5 → 8.0", "Re-rated, still 8.0", "First rated 8.0", "Kept my scores" (FR-150), or "Not re-rated yet" while it is due. |
-| FR-175 | `PUT /media/{id}/dates`, `GET /media/{id}/rewatches` and `PUT /media/{id}/rewatches` (§7) serve them. |
+| FR-181 | A title stores a start date and a finish date (`media.started_at`, `media.completed_at`), each "YYYY-MM-DD", or "YYYY-MM" / "YYYY" when AniList only knows part of it. Setting the status to Watching/Reading (a status change or adding a title) stamps today, in this computer's time zone, as the start date, and Completed (set by hand or by FR-53 auto-complete) stamps today as the finish date. Progress above 0 while Watching/Reading also stamps the start date. A date is only stamped when the title has none, so later status changes never move one. Finishing a rewatch leaves the title's finish date alone; the rewatch log dates it. The status and progress responses carry both dates. |
+| FR-182 | The dates sync with AniList's `startedAt` / `completedAt` (FuzzyDate) as part of the list entry: Pull reads them with every entry and applies them under FR-23's rules, the same as status (one-sided changes apply, both-sides changes are a conflict whose dialog shows the dates when they differ), and a local change pushes through the guarded push (FR-24, FR-58). A push sends only the dates that differ from AniList's copy, so it never rewrites a date nobody changed; a cleared date is sent as an empty FuzzyDate. Libraries from before this feature have no dates: until a title's dates have been compared once (`media.dates_synced`), a date here can only be one stamped (FR-181) or set without knowing AniList's, so on that first comparison (Pull or the push lookup) AniList's dates win: a date AniList has replaces the one here, and one AniList lacks keeps it. A date this app never had is never sent as cleared, and one stamped before that comparison (say, after the launch Pull failed offline) never overwrites a real AniList date. |
+| FR-183 | The rewatch log keeps the start and finish date of each rewatch, numbered like the rewatch count (#1 is the first time through again). Switching to Rewatching/Rereading opens the next one, started today; finishing it (FR-53) dates its finish today. A rewatch counted on AniList, or raised by hand, is listed without dates. Lowering the rewatch count, or leaving Rewatching before finishing, drops the dates past it. AniList has no rewatch dates, so the log is local only and never pushed; it is in backups like everything else. |
+| FR-184 | Detail shows a Dates card (library titles only): Started and Finished date pickers for the title, then the rewatch log, newest first, each rewatch with its own Started and Finished pickers ("Now" on the one under way, whose finish fills in when it ends). A partial date from AniList shows beside an empty picker. A start after the finish is refused with "The start date can't be after the finish date." Each rewatch says what its re-rate did, from score history: "Re-rated 7.5 → 8.0", "Re-rated, still 8.0", "First rated 8.0", "Kept my scores" (FR-150), or "Not re-rated yet" while it is due. |
+| FR-185 | `PUT /media/{id}/dates`, `GET /media/{id}/rewatches` and `PUT /media/{id}/rewatches` (§7) serve them. |
 
 # 5. Data Model
 
@@ -479,8 +479,8 @@ FR-77 and FR-82 add four columns the same way (ALTER TABLE ADD COLUMN, no existi
 | anilist_list_entry_id | INTEGER | NULL until first synced. AniList's own id for this title's entry on your list — required to push updates instead of creating duplicates. |
 | last_synced_at | TEXT | ISO timestamp of this entry's last successful sync. Compared against local updated_at and AniList's own list-entry updatedAt to detect one-sided vs. two-sided (conflicting) changes per FR-23. |
 | pending_conflict | INTEGER | 0/1, default 0. Set to 1 when an automatic push (FR-58) detects AniList changed independently and skips pushing; cleared by sync/resolve. |
-| started_at / completed_at | TEXT | FR-171: when you started and finished the title, "YYYY-MM-DD" (or AniList's partial "YYYY-MM" / "YYYY"); NULL for none. Synced with AniList's startedAt/completedAt (FR-172) |
-| dates_synced | INTEGER | 0/1, default 0. 1 once the dates have been compared with AniList's (FR-172); until then a NULL date means unknown, not none |
+| started_at / completed_at | TEXT | FR-181: when you started and finished the title, "YYYY-MM-DD" (or AniList's partial "YYYY-MM" / "YYYY"); NULL for none. Synced with AniList's startedAt/completedAt (FR-182) |
+| dates_synced | INTEGER | 0/1, default 0. 1 once the dates have been compared with AniList's (FR-182); until then a NULL date means unknown, not none |
 | popularity | INTEGER | AniList popularity (members with the title on their list), used only to break ties in FR-77. Written when a title is added (`POST /media`, from the same AniList lookup that sets `media_type`, never from the client) or imported by Pull, and refreshed by every Pull for titles already in the library; an AniList answer without it leaves the stored value. NULL for titles added before this column until their next Pull. |
 
 *Deliberately NOT stored on media: relations, this title's cast, community recommendations, favourites, trending, and all-time rankings (popularity is the one exception, kept only as FR-77's tie-break; the detail view's Members count is still fetched live). These are volatile — they change independently of anything the user does — so storing them would just be another staleness surface. They're fetched live via GET /media/{id}/community (Section 7) each time a detail view opens, the same live-pass-through pattern already used for Characters/Staff (FR-38).*
@@ -554,7 +554,7 @@ A friend's public list as of `friend.fetched_at` (FR-71). Replaced wholesale on 
 | genres | TEXT (JSON) | List of genre strings, for FR-78 |
 | progress | INTEGER | Their episode/chapter progress, shown in FR-82; NULL for lists fetched before this column |
 | popularity | INTEGER | The title's AniList popularity, FR-77's tie-break; NULL for lists fetched before this column |
-| criteria | TEXT (JSON) | FR-171: their advanced scores under this app's criterion keys (`{"story": 8.5, "enjoyment": 9.0}`, only the ones they scored), 1.0–10.0; NULL when they gave none, don't use advanced scoring, or for lists fetched before this column (added by ALTER TABLE, schema version 5) |
+| criteria | TEXT (JSON) | FR-174: their advanced scores under this app's criterion keys (`{"story": 8.5, "enjoyment": 9.0}`, only the ones they scored), 1.0–10.0; NULL when they gave none, don't use advanced scoring, or for lists fetched before this column (added by ALTER TABLE, schema version 5) |
 
 ## comparison
 
@@ -624,7 +624,7 @@ FR-130. One row per title, written once, never rewritten. Created on open if mis
 
 ## daily_duel
 
-FR-171/FR-172. One row per day and media type. Created on open if missing; schema version 7.
+FR-177/FR-178. One row per day and media type. Created on open if missing; schema version 7.
 
 | **Field** | **Type** | **Notes** |
 | --- | --- | --- |
@@ -636,7 +636,7 @@ FR-171/FR-172. One row per day and media type. Created on open if missing; schem
 
 ## achievement
 
-FR-174. One row per earned badge. Created on open if missing; schema version 7.
+FR-180. One row per earned badge. Created on open if missing; schema version 7.
 
 | **Field** | **Type** | **Notes** |
 | --- | --- | --- |
@@ -645,7 +645,7 @@ FR-174. One row per earned badge. Created on open if missing; schema version 7.
 
 ## rewatch
 
-FR-173. The rewatch log: one row per rewatch that has a date. Created on open if missing.
+FR-183. The rewatch log: one row per rewatch that has a date. Created on open if missing.
 
 | **Field** | **Type** | **Notes** |
 | --- | --- | --- |
@@ -694,14 +694,14 @@ Response: { "id": number }   // local media.id
 
 ```
 Body: { "status": string }  // one of the FR-17 values for that media_type
-Response: { "status": string, "started_at": string|null, "completed_at": string|null }  // FR-171
+Response: { "status": string, "started_at": string|null, "completed_at": string|null }  // FR-181
 ```
 
 ## PUT /media/{id}/progress
 
 ```
 Body: { "progress": number }
-Response: { "progress": number, "started_at": string|null, "completed_at": string|null }  // FR-171
+Response: { "progress": number, "started_at": string|null, "completed_at": string|null }  // FR-181
 ```
 
 ## PUT /media/{id}/repeat
@@ -717,7 +717,7 @@ Response: { "repeat_count": number }
 ```
 Body: { "started_at": string|null, "completed_at": string|null }  // "YYYY-MM-DD" (or "YYYY-MM" / "YYYY"); null or "" for none
 Response: { "started_at", "completed_at", "changed": bool }
-// FR-171/FR-172. 422 for a bad date or a start after the finish. A change pushes like a status change.
+// FR-181/FR-182. 422 for a bad date or a start after the finish. A change pushes like a status change.
 ```
 
 ## GET /media/{id}/rewatches and PUT /media/{id}/rewatches
@@ -726,7 +726,7 @@ Response: { "started_at", "completed_at", "changed": bool }
 GET response: { items: [ { number, started_at, finished_at, in_progress, overall_before, overall_after } ] }  // newest first
 PUT body: { "number": number, "started_at": string|null, "finished_at": string|null }
 PUT response: the saved item
-// FR-173/FR-174. overall_before: the newest score-history overall before that rewatch; overall_after: the newest
+// FR-183/FR-184. overall_before: the newest score-history overall before that rewatch; overall_after: the newest
 // re-rate at its count. 404 for a rewatch that isn't listed. Local only: nothing is pushed.
 ```
 
@@ -1066,11 +1066,11 @@ Shared = { anilist_id, media_id, media_type, title, title_english, cover_url, yo
            rated_in_app: boolean, your_criteria: Criteria | null, their_criteria: Partial<Criteria> | null, their_status: string, their_progress: number | null }
 Criteria = { story, characters, animation, audio, enjoyment }   // anime; manga has no audio, and animation is Art
 // delta = your_score − their_score. FR-82: your_criteria is null when rated_in_app is false (rating.source = 'anilist').
-// FR-171/FR-173: their_criteria holds only the categories they scored on AniList; null when none.
+// FR-174/FR-176: their_criteria holds only the categories they scored on AniList; null when none.
 CriteriaComparison = { friend_scores_criteria: boolean, closest: key | null, furthest: key | null,
              rows: [ { key, shared, your_avg, their_avg, skew, match: number | null,
                        biggest: { anilist_id, media_id, title, title_english, cover_url, yours, theirs, delta } | null } ] }
-// FR-172, one row per criterion of the media type in the stepper's order. Averages and skew (yours − theirs) are null when shared is 0; match needs 5.
+// FR-175, one row per criterion of the media type in the stepper's order. Averages and skew (yours − theirs) are null when shared is 0; match needs 5.
 // rarely_disagree (FR-75): overlap > 0 and every shared title's gap is at most 0.5.
 // disagreements: the 5 largest gaps whatever their size; agreements: up to 5 of the rest, smallest gap first.
 // they_completed / you_completed: every qualifying title, ordered by that score, then popularity, then anilist_id (FR-77); the frontend shows the first 10.
@@ -1212,7 +1212,7 @@ Response: { "applied": [ { media_id, rating: { ...as in GET /media/{id} }, pushe
 ```
 Response: { media_type, day: "YYYY-MM-DD", eligible, pair: { criterion, a: {...}, b: {...} } | null,
   answered: boolean, result: "a"|"b"|"tie"|"skip"|null, streak: { current, best, today_done } }
-// FR-171. Picks and stores today's pair on first call (titles as in /duel/round, no scores). pair is null when none is left.
+// FR-177. Picks and stores today's pair on first call (titles as in /duel/round, no scores). pair is null when none is left.
 ```
 
 ## POST /daily/answer
@@ -1220,7 +1220,7 @@ Response: { media_type, day: "YYYY-MM-DD", eligible, pair: { criterion, a: {...}
 ```
 Body: { media_type, result: "a"|"b"|"tie"|"skip", margin?: "slightly"|"clearly"|"way" }
 Response: { suggestions: [...as in POST /duel/answers], agreed, total, streak: {...}, unlocked: [ badge ] }
-// FR-171/FR-172. 409 when today's pair wasn't loaded yet or is already answered; 422 as in /duel/answers.
+// FR-177/FR-178. 409 when today's pair wasn't loaded yet or is already answered; 422 as in /duel/answers.
 // Apply suggestions with POST /duel/apply.
 ```
 
@@ -1229,7 +1229,7 @@ Response: { suggestions: [...as in POST /duel/answers], agreed, total, streak: {
 ```
 Response: { badges: [ { id, name, description, target, progress, unlocked, unlocked_at } ], unlocked, total,
   new: [ id ], streak: { current, best, today_done } }
-// FR-173/FR-174. Records newly met badges (listed in new).
+// FR-179/FR-180. Records newly met badges (listed in new).
 ```
 
 ## POST /reorder/suggest
@@ -1454,7 +1454,10 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M21 | Franchise view and adaptation face-off (4.24 and 4.25, FR-153 to FR-160, backlog ideas 16 and 10): the franchise page from Detail, ranking the chain and side entries together, and the anime-beside-manga cards on Story, Characters and Enjoyment; GET /media/{id}/franchise, no schema change. |
 | M22 | Taste leaderboard and friend recommendations (4.26, FR-161 to FR-163, backlog ideas 30 and 26): the "Taste & recs" page and GET /friends/taste; no schema change. |
 | M23 | Export and app logs (4.27, FR-164 to FR-170, backlog ideas 39 and 41): CSV and JSON rankings export, the App logs view and the token-free bug-report zip in Account & Sync; GET /export/rankings, GET /logs and GET /logs/bundle; no schema change. |
-| M24 | Criteria vs. friends (4.28, FR-171 to FR-173, backlog idea 32): friends' advanced scores read with their list, the comparison's "By category" card and both sides' criteria in an expanded row; the additive `friend_entry.criteria` column (schema version 5). |
+| M24 | Pick a manga and "Something short tonight" (4.28, FR-171 to FR-173, backlog idea 27): the manga picker with its own prequel rule and the short-tonight filter on both pickers.
+| M25 | Criteria vs. friends (4.29, FR-174 to FR-176, backlog idea 32): friends' advanced scores read with their list, the comparison's "By category" card and both sides' criteria in an expanded row; the additive `friend_entry.criteria` column (schema version 5). |
+| M26 | Daily duel and achievements (4.30, FR-177 to FR-180, backlog ideas 42 and 45): one This or That pair a day per media type, the streak, and the badges; the `daily_duel` and `achievement` tables (schema version 7).
+| M27 | Dates and rewatch log (4.31, FR-181 to FR-185, backlog idea 36): start and finish dates synced with AniList, a dated rewatch log, and the Detail Dates card (schema version 8).
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

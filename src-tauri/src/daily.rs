@@ -25,7 +25,7 @@ fn parse(day: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
 }
 
-/// FR-172: the streak, from every day with an answered daily duel.
+/// FR-178: the streak, from every day with an answered daily duel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Streak {
     /// Days in a row up to today, or up to yesterday while today isn't
@@ -59,7 +59,7 @@ pub fn streak(days: &[String], today: &str) -> Streak {
 /// An earned badge: its id and when it was first earned.
 pub type Earned = (String, String);
 
-/// What the achievements are measured on (FR-173).
+/// What the achievements are measured on (FR-179).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Counts {
     /// Titles rated in this app's stepper (source 'app'), per media type.
@@ -84,7 +84,7 @@ pub struct Badge {
     progress: fn(&Counts) -> i64,
 }
 
-/// FR-173: every badge, in the order the page shows them.
+/// FR-179: every badge, in the order the page shows them.
 pub const BADGES: &[Badge] = &[
     Badge { id: "rated_10", name: "Getting started", description: "Rate 10 titles in the app", target: 10, progress: |c| c.rated_anime + c.rated_manga },
     Badge { id: "rated_50", name: "Half century", description: "Rate 50 titles in the app", target: 50, progress: |c| c.rated_anime + c.rated_manga },
@@ -105,7 +105,7 @@ pub fn met(counts: &Counts) -> Vec<&'static str> {
     BADGES.iter().filter(|b| (b.progress)(counts) >= b.target).map(|b| b.id).collect()
 }
 
-/// FR-173/FR-174: every badge with its progress. `earned` is each earned
+/// FR-179/FR-180: every badge with its progress. `earned` is each earned
 /// badge's id and when it was first earned; an earned badge stays earned
 /// even if its count later drops. `new` lists ids earned by this call.
 pub fn list(counts: &Counts, earned: &[Earned], new: &[&str]) -> Value {

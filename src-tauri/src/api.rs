@@ -641,7 +641,7 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
     ok(score_duel_answers(&st, &body.media_type, &body.answers, || Ok(()))?)
 }
 
-/// FR-90/FR-91, shared by a round and the daily duel (FR-171): checks the
+/// FR-90/FR-91, shared by a round and the daily duel (FR-177): checks the
 /// answers, runs `before_store` (which may refuse), stores them, and
 /// returns the suggestions with how many picks agreed.
 fn score_duel_answers(
@@ -728,19 +728,19 @@ fn score_duel_answers(
 // type, picked and scored like a round of one; and badges computed from the
 // library's own counts.
 
-/// FR-172: the streak as the page shows it.
+/// FR-178: the streak as the page shows it.
 fn daily_streak(st: &Shared, today: &str) -> Result<Value, ApiError> {
     Ok(to_json(&crate::daily::streak(&st.db.daily_answered_days()?, today)))
 }
 
-/// FR-173/FR-174: every badge, recording any newly earned.
+/// FR-179/FR-180: every badge, recording any newly earned.
 fn achievements_payload(st: &Shared, today: &str) -> Result<Value, ApiError> {
     let counts = st.db.achievement_counts(today)?;
     let (earned, new) = st.db.achievements_update(&counts)?;
     Ok(crate::daily::list(&counts, &earned, &new))
 }
 
-/// FR-171: GET /daily?media_type= today's pair, picked on first view and
+/// FR-177: GET /daily?media_type= today's pair, picked on first view and
 /// kept all day. Same-genre first, then any genre; `pair` is null when no
 /// pair is left (too few titles rated here, or all on cooldown).
 async fn daily_get(State(st): State<Shared>, q: Params) -> ApiResult {
@@ -782,7 +782,7 @@ struct DailyAnswerIn {
     margin: Option<String>,
 }
 
-/// FR-171/FR-172: POST /daily/answer. Answers today's pair once: stored as
+/// FR-177/FR-178: POST /daily/answer. Answers today's pair once: stored as
 /// a This or That? answer, with the same suggestions (applied through
 /// /duel/apply), plus the streak and any badge it earned.
 async fn daily_answer(State(st): State<Shared>, Body(body): Body<DailyAnswerIn>) -> ApiResult {
@@ -813,7 +813,7 @@ async fn daily_answer(State(st): State<Shared>, Body(body): Body<DailyAnswerIn>)
     ok(out)
 }
 
-/// FR-173/FR-174: GET /achievements.
+/// FR-179/FR-180: GET /achievements.
 async fn achievements_get(State(st): State<Shared>) -> ApiResult {
     let today = crate::daily::today();
     let mut out = achievements_payload(&st, &today)?;
