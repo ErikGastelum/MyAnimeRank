@@ -359,6 +359,28 @@ Backlog idea 5. Finishing a rewatch (or reread) of a rated title offers to re-ra
 | FR-151 | Re-rate opens the rating stepper on the current scores, with a "Re-rating after rewatch #N" banner. Each criterion shows "Before rewatch: X" with how far it has moved (green up, red down, or "unchanged"), and the old value is marked with a diamond on the score slider. Under Live Overall, "Before rewatch: X" shows the old overall and the change. For a rating that only copied AniList's overall (FR-82) there are no real criteria before, so only the existing "Previous" overall shows. Finishing saves like any rating (cause `rating`); the Score history row then says "After rewatch" (FR-108). Finishing with every score unchanged counts as keeping them. Back saves nothing and leaves the title due. |
 | FR-152 | `GET /rerate` (§7) lists the titles due, most recently updated first. |
 
+## 4.24 Franchise View
+
+Backlog idea 16. One page that ranks every entry of a franchise together: seasons, movies, OVAs, specials and side stories. It reads the franchise Rate Series already walks (FR-44, FR-69); there is no schema change and nothing is stored.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-153 | A title's franchise page lists its Rate Series chain (FR-44) and its side entries (FR-69: one PARENT, SIDE_STORY, ALTERNATIVE, SPIN_OFF or SUMMARY edge from any chain entry), same `media_type` only, in the library or not. Each row shows the entry's format, start year, whether it is a side entry, and "Not rated yet" or "Not in your library" when that applies. |
+| FR-154 | Rated entries are ranked by your overall, highest first, ties in release order with chain entries before side entries; unrated entries and entries not in the library follow, unranked, in that same order. Each row shows every criterion of its media type and the overall, and when at least two entries have real criteria the best score in each column is highlighted. A rating that only copied AniList's overall (FR-82) shows its overall and ranks by it, with no criteria. |
+| FR-155 | Detail shows a "Franchise" button for a library title that has a chain or side relation of its own media type, or an ADAPTATION or SOURCE relation to the other one. Clicking a row opens that title's Detail, and Back from it returns to the franchise page, reloaded. Back from the franchise page returns to the Detail it was opened from. |
+| FR-156 | The page comes from `GET /media/{id}/franchise` (§7), walked live like `/series` (FR-49). When AniList can't be read for the whole franchise, the page shows what was reached with "Couldn't load the whole franchise" and Retry. |
+
+## 4.25 Adaptation Face-off
+
+Backlog idea 10. Shows an anime beside the manga (or novel) it is linked to, on the criteria both media types have. It is a view only: anime and manga still never anchor against each other (section 3), and nothing here changes a score.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-157 | The franchise page (4.24) has an "Adaptation face-off" section with one card per ADAPTATION or SOURCE edge between a chain entry and a title of the other media type (AniList uses ADAPTATION, and sometimes SOURCE, from both sides, so the edge's direction isn't read). The anime is always on the left. The same walk supplies these edges: adaptations are never part of the chain or the ranking. |
+| FR-158 | When both titles have real criteria (not FR-82 copies), the card compares Story, Characters and Enjoyment, and their average ("Shared avg"); Animation, Art and Audio stay out. The higher score in each row is highlighted. The verdict is "The anime wins by X" or "The manga (novel) wins by X" on the shared average, or "Too close to call" under a 0.25 gap. |
+| FR-159 | Otherwise the card names what's missing on each side ("Not in your library", "Not rated yet", "Only an overall from AniList") and asks to rate both. Comparable cards come first, each group in release order. Clicking either side opens its Detail. |
+| FR-160 | `GET /media/{id}/franchise` returns the adaptations with your library state and one face-off per edge (§7). |
+
 ## 4.26 Taste Leaderboard and Friend Recommendations
 
 Backlog ideas 30 and 26. One page ranks every friend by how close their taste is to yours, and merges what each of them finished and loved that you haven't seen into one list, where a closer taste counts for more. The math lives in `src-tauri/src/circle.rs` and reads only your library and friends' stored lists (4.12): it fetches no list and makes no AniList request, and nothing it computes is written or pushed. It's about you and all your friends; Group consensus (4.20) stays the tool for a group you pick for one watch.
@@ -368,6 +390,20 @@ Backlog ideas 30 and 26. One page ranks every friend by how close their taste is
 | FR-161 | Profile's Friends section has a "Taste & recs" button (shown once you have a friend) that opens the page, one media type at a time (Anime/Manga toggle, never mixed). **Taste leaderboard:** every visible friend whose list has been fetched, with FR-74's overlap, taste match and skew against you, ranked by taste match, then more shared titles, then name. Each row shows rank, avatar, name, shared count, how much harsher or kinder they score than you (skew; "scores like you" under 0.05), a bar and the match; clicking it opens the comparison (FR-74) for that media type, and Back from there returns to this page. A friend under 5 shared rated titles has no match and is left off the board, listed in one line under it with their shared count; friends whose lists haven't been fetched yet are counted in the same line. Hidden friends never appear. The leaderboard heading's tooltip repeats FR-74's formula. |
 | FR-162 | **Recommended by friends:** the union of every visible friend's FR-77 "They've completed, you haven't" list for that media type: titles they have Completed or Rewatching/Rereading with a score of 8.0 or higher that aren't in your library or are only on your Planning list. Each title appears once, with every friend who put it there. |
 | FR-163 | Each recommendation's fit = (Σ weight × score + 0.5 × your average) ÷ (Σ weight + 0.5) over its friends. A friend's weight is their taste match squared ((match ÷ 100)², so 90% counts about twice 65%), or 0.25 (as a 50% match) when their match isn't known yet. A friend with a known match has their score read on your scale (score + skew, clamped to 1.0–10.0); otherwise their score as given. Your average is your mean overall of that media type (7.0 when you've rated none) and counts as half a vote, pulling every fit toward it, the more so the less weight is behind a title. Ordered by fit, then more friends, then the more popular title (unknown least), then AniList id; rounded to 0.1. Shown as covers with the fit, up to 3 friends' avatars, their names ("Mika, Jonas +1"), and "On your Planning" where it applies; the first 24 show, with "Show all (N)". A title's tooltip lists each friend's own score and match, and clicking it opens its detail view (Back returns to the page). `GET /friends/taste?media_type=` (§7) serves the page. Friend data stays isolated as in 4.12. |
+
+## 4.27 Export and App Logs
+
+Backlog ideas 39 and 41. Both live in Account & Sync (the Profile gear) and save a file. The desktop app opens a native save dialog from Rust and writes the file there; browser dev mode (`--serve`) downloads the same content from the routes below. No schema change and no AniList call.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-164 | Export rankings saves every rated title as CSV or JSON, for All, Anime or Manga. Each title has its rank, AniList id, media type, title and English title, status, progress, length (episodes for anime, chapters for manga), the five criteria and the overall (two decimals at most), rewatch count, where the scores came from (`app` or `anilist`, FR-82) and when it was rated. The rows are `/rankings` sorted by overall. Ranks count within a media type, since anime and manga are never ranked against each other (FR-60): an All export lists the anime, then the manga, each from #1. Unrated titles aren't ranked, so they aren't exported. |
+| FR-165 | The CSV starts with a UTF-8 byte order mark so Excel shows Japanese titles correctly, uses CRLF line ends, and quotes fields as RFC 4180 does. Text that starts with `=`, `+`, `-` or `@` gets a leading apostrophe so a spreadsheet never runs it as a formula. The JSON is `{ app, app_version, exported_at, media_type, count, rankings: [...] }`, with the criteria under `scores`. Files are named `myanimerank-<all|anime|manga>-rankings-<date>.<csv|json>`. |
+| FR-166 | The backend keeps the newest 1,000 log records at Info and above in memory, and the desktop app also appends them to `myanimerank.log` in the app's log folder. That file rolls over to `myanimerank.old.log` past 1 MB, so two at most are kept. A panic is logged before the app exits, so a crash is in the file. `RUST_LOG` still controls the console as before. |
+| FR-167 | App logs in Account & Sync lists the in-memory records newest first, with level, local time, source and message, filtered to Everything or Warnings & errors, with Refresh. The log folder's path is shown under the list. |
+| FR-168 | Save bug report saves `myanimerank-bug-report-<time>.zip` holding `about.txt` (app version, OS and architecture, schema version, time), `recent.log` (the in-memory records) and the log files when there are any. Nothing else: no library, no settings, no backups. |
+| FR-169 | The AniList login token never reaches a log record, the log file, the console or a bug report. Every message is redacted as it's logged: the token itself once the app has received or loaded it, any JWT-shaped text, and the value after `Bearer ` or an `access_token` key all become `[redacted]`. A bug report runs the same redaction again over everything it packs, with the stored token. |
+| FR-170 | `GET /export/rankings` and `GET /logs` (§7) serve the export and the log list; `GET /logs/bundle` serves the bug-report zip. `/logs` and `/logs/bundle` work signed out, since a failed login is worth a report too. |
 
 # 5. Data Model
 
@@ -635,6 +671,14 @@ Response: { relations: [ { anilist_id, type, title, title_english, cover_url, fo
 Response: { entries: [ { anilist_id, media_id: number|null, media_type, title, title_english, cover_url, format, start_date: { year, month, day }, in_library, score: number|null } ], side_anilist_ids: [number], partial: boolean, error: string|null }
 // The title's franchise (FR-44, FR-69), the same from every entry in it. Walked live over PREQUEL and SEQUEL edges in both directions, following every candidate, same media_type only; never persisted (FR-49). entries are sorted by start date (FR-44). side_anilist_ids are the same-media_type titles one PARENT, SIDE_STORY, ALTERNATIVE, SPIN_OFF or SUMMARY edge from any entry, in the library or not.
 // A failed AniList request still answers 200: partial: true, error says why, and entries are what was reached before it. The server keeps nothing between calls, so asking again walks the whole series again. 404 if {id} isn't a library title.
+```
+
+## GET /media/{id}/franchise
+
+```
+Response: { media_type, anilist_id, entries: [ entry & { part: "main"|"side", rank: number|null } ], adaptations: [ entry ], faceoffs: [ { anime_anilist_id, manga_anilist_id, criteria: [ { criterion, anime, manga, diff } ]|null, anime_shared: number|null, manga_shared: number|null, winner: "anime"|"manga"|"draw"|null } ], partial: boolean, error: string|null }
+// entry = { anilist_id, media_id: number|null, media_type, title, title_english, cover_url, format, start_date: { year, month, day }, in_library, status: string|null, rating: { story, characters, animation, audio, enjoyment, overall, source }|null }
+// Ideas 16 and 10 (FR-153 to FR-160). The same live walk as /series (FR-49), never persisted; partial and error as there. entries: the chain and its side entries, same media_type, ranked by overall (ties in release order, chain before side), then the unrated ones. adaptations: the other media type's titles one ADAPTATION or SOURCE edge from a chain entry, in release order. faceoffs: one per such edge, anime first; criteria are Story, Characters, Enjoyment, and null unless both have app-rated criteria. winner is "draw" under a 0.25 gap in the shared average. 404 if {id} isn't a library title.
 ```
 
 ## DELETE /media/{id}
@@ -1184,6 +1228,29 @@ Response: same as GET /backups (now including the "restore" backup of the replac
 // FR-105. 404 for any name that isn't one of the folder's backups; 500 (library unchanged) for a file that isn't a readable library.
 ```
 
+## GET /export/rankings?format=csv|json&media_type=anime|manga
+
+```
+Response: the file itself (Content-Type text/csv; charset=utf-8 or application/json, Content-Disposition attachment
+          with the FR-165 file name). format defaults to csv; media_type left out (or "all") exports both.
+// FR-164/FR-165. 400 for any other format or media_type.
+```
+
+## GET /logs?level=info|warn|error&limit=
+
+```
+Response: { "entries": [ { "at": ISO (UTC, ms), "level": "ERROR"|"WARN"|"INFO", "target": string, "message": string } ],  // oldest first
+            "capacity": 1000,
+            "folder": string | null }   // the log file's folder; null when no file is written (browser dev mode, tests)
+// FR-166/FR-167. level is the least severe level listed (default info); limit 1 to 1000 (default 1000). Works signed out.
+```
+
+## GET /logs/bundle
+
+```
+Response: the FR-168 zip (application/zip, attachment). Works signed out. Never holds the token (FR-169).
+```
+
 ## GET /debug/rate-limit
 
 ```
@@ -1256,7 +1323,9 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M18 | Calibration health and cross-genre anchors (4.21, FR-137 to FR-140, backlog ideas 11 and 12): the Insights card, the stepper's marked other-genre anchors, and `value` on the anchors route; no schema change. |
 | M19 | Rank your backlog (4.22, FR-143 to FR-148, backlog idea 25): This or That over the Planning list, the backlog page and ranks on Planning rows, and Pick an anime's "Only the top of my backlog"; the additive `backlog_comparison` table (schema version 4) and the /backlog routes. |
 | M20 | Rewatch re-rate (4.23, FR-149 to FR-152, backlog idea 5): the dialog when a rewatch finishes, the Detail banner, the stepper's before-rewatch marks, and GET /rerate; no schema change. |
+| M21 | Franchise view and adaptation face-off (4.24 and 4.25, FR-153 to FR-160, backlog ideas 16 and 10): the franchise page from Detail, ranking the chain and side entries together, and the anime-beside-manga cards on Story, Characters and Enjoyment; GET /media/{id}/franchise, no schema change. |
 | M22 | Taste leaderboard and friend recommendations (4.26, FR-161 to FR-163, backlog ideas 30 and 26): the "Taste & recs" page and GET /friends/taste; no schema change. |
+| M23 | Export and app logs (4.27, FR-164 to FR-170, backlog ideas 39 and 41): CSV and JSON rankings export, the App logs view and the token-free bug-report zip in Account & Sync; GET /export/rankings, GET /logs and GET /logs/bundle; no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
