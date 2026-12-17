@@ -159,7 +159,9 @@ pub fn build(media_type: &str, yours: &[Media], friends: &[(Friend, Vec<FriendEn
         "your_average": (!rated.is_empty()).then(|| round1(prior)),
         "leaderboard": leaderboard,
         "below_threshold": below,
-        "not_fetched": friends.len() - fetched.len(),
+        // A private list that was never fetched isn't waiting on a fetch.
+        "private": friends.iter().filter(|(f, _)| f.fetched_at.is_none() && f.list_status == "private").count(),
+        "not_fetched": friends.iter().filter(|(f, _)| f.fetched_at.is_none() && f.list_status != "private").count(),
         "recs": recs.into_iter().map(|r| r.4).collect::<Vec<_>>(),
     })
 }

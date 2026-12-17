@@ -410,7 +410,7 @@ function rewatchRerateNote(it,e){
   if(a!=null&&b!=null)return tag(`Re-rated, still ${fmtScore(a)}`,'var(--t3)');
   if(a!=null)return tag(`First rated ${fmtScore(a)}`,'var(--t3)');
   if(e.in_progress)return '';
-  if(_rerateKept[it.id]===e.number)return tag('Kept my scores','var(--t3)');
+  if(e.kept)return tag('Kept my scores','var(--t3)');
   if(b!=null&&e.number===(it.repeat_count||0)&&rerateDue(it))return tag('Not re-rated yet','var(--accent)');
   return '';
 }
@@ -498,7 +498,11 @@ async function loadRerateDue(){
 // they were, which score history can't show, so the library is told.
 function settleRerate(it,kept){
   _ratedRepeat[it.id]=it.repeat_count||0;
-  if(kept)api.keepRerate(it.id,it.repeat_count||0).catch(e=>console.error('saving Keep my scores failed:',e));
+  // The rewatch log is asked for again, so its row shows the re-rate or the
+  // kept scores (once the library has saved them).
+  const relog=()=>{delete _rewatches[it.id];if(state.view==='detail'&&state.current&&state.current.item.id===it.id)render();};
+  if(!kept){relog();return;}
+  api.keepRerate(it.id,it.repeat_count||0).then(relog,e=>console.error('saving Keep my scores failed:',e));
 }
 // Opens the stepper on the title's current scores, with each one marked as
 // the score from before the rewatch so it can be adjusted instead of redone.
@@ -2592,8 +2596,7 @@ function bottomNav(){
 function libraryView(){
   const mt=state.mediaType;
   const label=mt==='anime'?'anime':'manga';
-  const critSortOpts=[['story','By Story'],['characters','By Characters'],['animation','By Animation'],['audio','By Audio'],['enjoyment','By Enjoyment']]
-    .filter(o=>!(mt==='manga'&&o[0]==='audio'));
+  const critSortOpts=crits(mt).map(c=>[c.key,`By ${c.label}`]);
   const sortOpts=[['score','By Score'],['title','By Title'],['progress','By Progress'],['updated','Last Updated'],...critSortOpts];
   const tabItems=library.filter(x=>x.media_type===mt);
   const unratedCount=unratedQueue(mt).length;
@@ -4044,7 +4047,7 @@ function insightsView(){
       const w=r==null?0:Math.max(0,r)*100;
       return `<div style="display:grid;grid-template-columns:90px minmax(0,1fr) 44px;align-items:center;gap:10px;"><span style="font-size:12.5px;color:${c.criterion===t.top?'var(--t1)':'var(--t3)'};">${esc(duelCritLabel(mt,c.criterion))}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${w.toFixed(0)}%;background:${c.criterion===t.top?'var(--accent)':'color-mix(in srgb,var(--accent) 45%,var(--s3))'};border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);text-align:right;">${r==null?'—':r.toFixed(2)}</span></div>`;
     }).join('');
-    return card(`${cardLabel(label)}<div style="font-size:20px;font-weight:700;margin-bottom:4px;">You're a ${esc(top)} person</div><div style="font-size:12px;color:var(--t4);margin-bottom:16px;">How closely each criterion moves with the rest of your scores, across ${t.count} titles you rated here.</div><div style="display:flex;flex-direction:column;gap:9px;">${bars}</div>`);
+    return card(`${cardLabel(label)}<div style="font-size:20px;font-weight:700;margin-bottom:4px;">You're ${/^[aeiou]/i.test(top)?'an':'a'} ${esc(top)} person</div><div style="font-size:12px;color:var(--t4);margin-bottom:16px;">How closely each criterion moves with the rest of your scores, across ${t.count} titles you rated here.</div><div style="display:flex;flex-direction:column;gap:9px;">${bars}</div>`);
   };
 
   // 20: studio affinity (anime only; staff comes later).
@@ -5279,7 +5282,7 @@ function dailyCard(mt){
       body=`<div style="margin-top:8px;font-size:12.5px;color:var(--t2);">Your pick disagrees with your scores. Suggested:</div>`+sug.map(s=>`<div style="margin-top:6px;display:flex;align-items:center;gap:10px;font-size:12.5px;"><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--t1);font-weight:600;">${esc(displayTitle(s.title))}</span><span style="font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t2);">${esc(duelCritLabel(mt,s.criterion))} <span style="color:var(--t4);">${fmtScore(s.from)}</span> &rarr; <span style="color:${s.to>s.from?'#6bd08a':'#e57373'};font-weight:700;">${fmtScore(s.to)}</span></span></div>`).join('')
         +`<div style="display:flex;gap:8px;margin-top:10px;"><span data-act="dailyApply" data-arg="${mt}" data-hover="filter:brightness(1.1)" style="padding:6px 12px;border-radius:8px;background:var(--accent);color:#04121d;font-size:12px;font-weight:700;cursor:pointer;">${d.applying?'Applying…':'Apply'}</span><span data-act="dailyKeep" data-arg="${mt}" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:6px 12px;border-radius:8px;border:1px solid var(--line);font-size:12px;font-weight:700;color:var(--t3);cursor:pointer;">Keep my scores</span></div>`
         +(d.error?`<div style="margin-top:6px;font-size:12px;color:#e57373;">${esc(d.error)}</div>`:'');
-    } else body=`<div style="margin-top:8px;font-size:12.5px;color:var(--t3);">${o.total?(o.agreed?'Your pick matches your scores.':'Noted. Not far enough off to suggest a change.'):'Skipped. Come back tomorrow.'}</div>`;
+    } else body=`<div style="margin-top:8px;font-size:12.5px;color:var(--t3);">${o.total?(o.agreed?'Your pick matches your scores.':'Noted. No score change fits both this pick and your earlier ones, so nothing is suggested.'):'Skipped. Come back tomorrow.'}</div>`;
     return shell(head()+body+unlocked);
   }
   const tile=(t,side)=>`<div data-act="dailyPick" data-arg="${mt}:${side}" data-hover="border-color:var(--accent)" style="flex:1;min-width:0;display:flex;align-items:center;gap:10px;padding:8px;border-radius:10px;border:1px solid var(--line);background:var(--s2,var(--s1));cursor:pointer;">
@@ -6281,6 +6284,7 @@ function tasteView(){
     <div style="flex:0 0 52px;text-align:right;font-family:'Overpass Mono',monospace;font-size:16px;font-weight:700;color:var(--t1);">${f.taste_match}%</div></div>`;
   const below=T.below_threshold,extra=[];
   if(below.length)extra.push(`${below.length} friend${below.length===1?'':'s'} under ${T.min_overlap} shared rated ${mt}: ${below.map(f=>`${esc(f.name)} (${f.overlap})`).join(', ')}.`);
+  if(T.private)extra.push(`${T.private} friend${T.private===1?"'s list is":"s' lists are"} private.`);
   if(T.not_fetched)extra.push(`${T.not_fetched} friend${T.not_fetched===1?"'s list hasn't":"s' lists haven't"} been fetched yet.`);
   const board=`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:6px;">${T.leaderboard.length?T.leaderboard.map(boardRow).join(''):empty(`No friend shares ${T.min_overlap} rated ${mt} with you yet.`)}</div>
     ${extra.length?`<div style="font-size:12px;color:var(--t4);margin-top:10px;line-height:1.6;">${extra.join(' ')}</div>`:''}`;
