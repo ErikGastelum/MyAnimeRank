@@ -7,6 +7,7 @@
 
 pub mod anilist;
 pub mod api;
+pub mod applog;
 pub mod backlog;
 pub mod backup;
 pub mod cache;
@@ -15,6 +16,7 @@ pub mod circle;
 pub mod config;
 pub mod db;
 pub mod duel;
+pub mod export;
 pub mod franchise;
 pub mod group;
 pub mod reorder;
@@ -67,7 +69,7 @@ impl AppState {
 }
 
 fn init_logging() {
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
+    applog::init();
 }
 
 // ------------------------------------------------------------- Tauri bridge ----
@@ -98,6 +100,67 @@ async fn api(
     let status = response.status().as_u16();
     let bytes = response.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
     Ok(ApiReply { status, body: String::from_utf8_lossy(&bytes).into_owned() })
+}
+
+/// Opens a save dialog for `default_name` and writes `bytes` there. None
+/// when the user cancels.
+async fn save_with_dialog(
+    app: &tauri::AppHandle,
+    default_name: &str,
+    filter: (&str, &[&str]),
+    bytes: Vec<u8>,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_file_name(default_name)
+        .add_filter(filter.0, filter.1)
+        .save_file(move |path| {
+            let _ = tx.send(path);
+        });
+    let Some(path) = rx.await.map_err(|e| e.to_string())? else { return Ok(None) };
+    let path = path.into_path().map_err(|e| e.to_string())?;
+    tokio::fs::write(&path, bytes).await.map_err(|e| {
+        log::error!("couldn't save {}: {e}", path.display());
+        e.to_string()
+    })?;
+    Ok(Some(path.display().to_string()))
+}
+
+#[derive(serde::Serialize)]
+struct Saved {
+    path: String,
+    count: usize,
+}
+
+/// Idea 39: saves `/export/rankings`' content through a save dialog.
+#[tauri::command]
+async fn export_rankings(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Shared>,
+    format: String,
+    media_type: Option<String>,
+) -> Result<Option<Saved>, String> {
+    let format = export::Format::parse(&format).ok_or("format must be 'csv' or 'json'")?;
+    let media_type = media_type.filter(|m| m == "anime" || m == "manga");
+    let export = export::rankings(&state.db, format, media_type.as_deref()).map_err(|e| e.to_string())?;
+    let filter = match format {
+        export::Format::Csv => ("CSV", &["csv"][..]),
+        export::Format::Json => ("JSON", &["json"][..]),
+    };
+    let saved = save_with_dialog(&app, &export.file_name, filter, export.content.into_bytes()).await?;
+    if saved.is_some() {
+        log::info!("exported {} ranked titles as {}", export.count, format.extension());
+    }
+    Ok(saved.map(|path| Saved { path, count: export.count }))
+}
+
+/// Idea 41: saves the bug-report zip through a save dialog.
+#[tauri::command]
+async fn save_bug_report(app: tauri::AppHandle, state: tauri::State<'_, Shared>) -> Result<Option<String>, String> {
+    let bytes = api::bug_report(state.inner());
+    save_with_dialog(&app, &applog::bug_report_name(), ("Zip", &["zip"]), bytes).await
 }
 
 /// Login opens AniList in the user's real browser (where they're likely
@@ -142,6 +205,10 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updater::PendingUpdate::default())
         .setup(|app| {
+            if let Ok(dir) = app.path().app_log_dir() {
+                applog::set_file_dir(&dir);
+            }
+            log::info!("MyAnimeRank {} starting", env!("CARGO_PKG_VERSION"));
             let db_path = database_path(app)?;
             log::info!("library database: {}", db_path.display());
             let db = match db::Db::open(&db_path) {
@@ -162,7 +229,7 @@ pub fn run() {
             tauri::async_runtime::spawn(sync::friend_queue_loop(state, sync::FRIEND_QUEUE_SPACING));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api, start_login, updater::check_update, updater::install_update])
+        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, updater::check_update, updater::install_update])
         .run(tauri::generate_context!())
         .expect("error while running MyAnimeRank");
 }

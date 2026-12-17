@@ -391,6 +391,20 @@ Backlog ideas 30 and 26. One page ranks every friend by how close their taste is
 | FR-162 | **Recommended by friends:** the union of every visible friend's FR-77 "They've completed, you haven't" list for that media type: titles they have Completed or Rewatching/Rereading with a score of 8.0 or higher that aren't in your library or are only on your Planning list. Each title appears once, with every friend who put it there. |
 | FR-163 | Each recommendation's fit = (Σ weight × score + 0.5 × your average) ÷ (Σ weight + 0.5) over its friends. A friend's weight is their taste match squared ((match ÷ 100)², so 90% counts about twice 65%), or 0.25 (as a 50% match) when their match isn't known yet. A friend with a known match has their score read on your scale (score + skew, clamped to 1.0–10.0); otherwise their score as given. Your average is your mean overall of that media type (7.0 when you've rated none) and counts as half a vote, pulling every fit toward it, the more so the less weight is behind a title. Ordered by fit, then more friends, then the more popular title (unknown least), then AniList id; rounded to 0.1. Shown as covers with the fit, up to 3 friends' avatars, their names ("Mika, Jonas +1"), and "On your Planning" where it applies; the first 24 show, with "Show all (N)". A title's tooltip lists each friend's own score and match, and clicking it opens its detail view (Back returns to the page). `GET /friends/taste?media_type=` (§7) serves the page. Friend data stays isolated as in 4.12. |
 
+## 4.27 Export and App Logs
+
+Backlog ideas 39 and 41. Both live in Account & Sync (the Profile gear) and save a file. The desktop app opens a native save dialog from Rust and writes the file there; browser dev mode (`--serve`) downloads the same content from the routes below. No schema change and no AniList call.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-164 | Export rankings saves every rated title as CSV or JSON, for All, Anime or Manga. Each title has its rank, AniList id, media type, title and English title, status, progress, length (episodes for anime, chapters for manga), the five criteria and the overall (two decimals at most), rewatch count, where the scores came from (`app` or `anilist`, FR-82) and when it was rated. The rows are `/rankings` sorted by overall. Ranks count within a media type, since anime and manga are never ranked against each other (FR-60): an All export lists the anime, then the manga, each from #1. Unrated titles aren't ranked, so they aren't exported. |
+| FR-165 | The CSV starts with a UTF-8 byte order mark so Excel shows Japanese titles correctly, uses CRLF line ends, and quotes fields as RFC 4180 does. Text that starts with `=`, `+`, `-` or `@` gets a leading apostrophe so a spreadsheet never runs it as a formula. The JSON is `{ app, app_version, exported_at, media_type, count, rankings: [...] }`, with the criteria under `scores`. Files are named `myanimerank-<all|anime|manga>-rankings-<date>.<csv|json>`. |
+| FR-166 | The backend keeps the newest 1,000 log records at Info and above in memory, and the desktop app also appends them to `myanimerank.log` in the app's log folder. That file rolls over to `myanimerank.old.log` past 1 MB, so two at most are kept. A panic is logged before the app exits, so a crash is in the file. `RUST_LOG` still controls the console as before. |
+| FR-167 | App logs in Account & Sync lists the in-memory records newest first, with level, local time, source and message, filtered to Everything or Warnings & errors, with Refresh. The log folder's path is shown under the list. |
+| FR-168 | Save bug report saves `myanimerank-bug-report-<time>.zip` holding `about.txt` (app version, OS and architecture, schema version, time), `recent.log` (the in-memory records) and the log files when there are any. Nothing else: no library, no settings, no backups. |
+| FR-169 | The AniList login token never reaches a log record, the log file, the console or a bug report. Every message is redacted as it's logged: the token itself once the app has received or loaded it, any JWT-shaped text, and the value after `Bearer ` or an `access_token` key all become `[redacted]`. A bug report runs the same redaction again over everything it packs, with the stored token. |
+| FR-170 | `GET /export/rankings` and `GET /logs` (§7) serve the export and the log list; `GET /logs/bundle` serves the bug-report zip. `/logs` and `/logs/bundle` work signed out, since a failed login is worth a report too. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1194,6 +1208,29 @@ Response: same as GET /backups (now including the "restore" backup of the replac
 // FR-105. 404 for any name that isn't one of the folder's backups; 500 (library unchanged) for a file that isn't a readable library.
 ```
 
+## GET /export/rankings?format=csv|json&media_type=anime|manga
+
+```
+Response: the file itself (Content-Type text/csv; charset=utf-8 or application/json, Content-Disposition attachment
+          with the FR-165 file name). format defaults to csv; media_type left out (or "all") exports both.
+// FR-164/FR-165. 400 for any other format or media_type.
+```
+
+## GET /logs?level=info|warn|error&limit=
+
+```
+Response: { "entries": [ { "at": ISO (UTC, ms), "level": "ERROR"|"WARN"|"INFO", "target": string, "message": string } ],  // oldest first
+            "capacity": 1000,
+            "folder": string | null }   // the log file's folder; null when no file is written (browser dev mode, tests)
+// FR-166/FR-167. level is the least severe level listed (default info); limit 1 to 1000 (default 1000). Works signed out.
+```
+
+## GET /logs/bundle
+
+```
+Response: the FR-168 zip (application/zip, attachment). Works signed out. Never holds the token (FR-169).
+```
+
 ## GET /debug/rate-limit
 
 ```
@@ -1268,6 +1305,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M20 | Rewatch re-rate (4.23, FR-149 to FR-152, backlog idea 5): the dialog when a rewatch finishes, the Detail banner, the stepper's before-rewatch marks, and GET /rerate; no schema change. |
 | M21 | Franchise view and adaptation face-off (4.24 and 4.25, FR-153 to FR-160, backlog ideas 16 and 10): the franchise page from Detail, ranking the chain and side entries together, and the anime-beside-manga cards on Story, Characters and Enjoyment; GET /media/{id}/franchise, no schema change. |
 | M22 | Taste leaderboard and friend recommendations (4.26, FR-161 to FR-163, backlog ideas 30 and 26): the "Taste & recs" page and GET /friends/taste; no schema change. |
+| M23 | Export and app logs (4.27, FR-164 to FR-170, backlog ideas 39 and 41): CSV and JSON rankings export, the App logs view and the token-free bug-report zip in Account & Sync; GET /export/rankings, GET /logs and GET /logs/bundle; no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

@@ -212,6 +212,7 @@ const api={
   getBackups:()=>apiFetch('/backups'),
   createBackup:()=>apiFetch('/backups',{method:'POST'}),
   restoreBackup:(name)=>apiFetch(`/backups/${encodeURIComponent(name)}/restore`,{method:'POST'}),
+  getLogs:(level)=>apiFetch(`/logs?level=${level||'info'}`),
 };
 let _communityCache={};
 // it.id is a real local media_id for in-library items, or a synthetic locally-
@@ -665,6 +666,9 @@ const state = {
   // Backups (backlog 38), opened from Account & Sync. backups: the /backups
   // payload once loaded; backupBusy: 'create' | a backup name being restored.
   backupsOpen:false, backups:null, backupBusy:null, backupConfirm:null, backupError:null, backupNotice:null,
+  // Export (backlog 39) and app logs (backlog 41), also from Account & Sync.
+  exportOpen:false, exportFormat:'csv', exportMedia:'all', exportBusy:false, exportNotice:null, exportError:null,
+  logsOpen:false, logs:null, logsLevel:'info', logsBusy:false, logsNotice:null, logsError:null,
   // auto-update (desktop only): checked once at launch and from Account & Sync
   appVersion:null, update:null, updateHidden:false, updateBusy:false, updateError:null,
   updateCheck:null,          // Account & Sync's manual check: null|'checking'|'latest'|'error'
@@ -2205,7 +2209,7 @@ function render(){
 function view(){
   if(state.backendUnreachable)return backendDownView();
   if(state.booting)return bootView();
-  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + rewatchDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning() + updateBanner();
+  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -3155,6 +3159,10 @@ function profileSettingsModal(){
       ${state.pendingConflicts&&state.pendingConflicts.length?`<div data-act="openConflicts" data-hover="border-color:#e0a24a" style="margin-top:10px;padding:10px 12px;border-radius:10px;cursor:pointer;background:color-mix(in srgb,#e0a24a 12%,transparent);border:1px solid color-mix(in srgb,#e0a24a 35%,transparent);color:#e0a24a;font-size:12px;font-weight:600;text-align:center;">${state.pendingConflicts.length} conflict(s) need review &rarr;</div>`:''}
       ${state.criteriaConflicts&&state.criteriaConflicts.length?`<div data-act="openCriteriaConflicts" data-hover="border-color:#e0a24a" style="margin-top:10px;padding:10px 12px;border-radius:10px;cursor:pointer;background:color-mix(in srgb,#e0a24a 12%,transparent);border:1px solid color-mix(in srgb,#e0a24a 35%,transparent);color:#e0a24a;font-size:12px;font-weight:600;text-align:center;">${state.criteriaConflicts.length} rating(s) differ from AniList &rarr;</div>`:''}
       <div data-act="openBackups" data-hover="border-color:var(--accent)" style="margin-top:10px;padding:12px;border-radius:10px;text-align:center;cursor:pointer;font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">Backups &amp; restore</div>
+      <div style="display:flex;gap:10px;margin-top:10px;">
+        <div data-act="openExport" data-hover="border-color:var(--accent)" style="flex:1;padding:12px;border-radius:10px;text-align:center;cursor:pointer;font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">Export rankings</div>
+        <div data-act="openLogs" data-hover="border-color:var(--accent)" style="flex:1;padding:12px;border-radius:10px;text-align:center;cursor:pointer;font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">App logs</div>
+      </div>
       ${updateSettingsRow()}
     </div>
   </div>`;
@@ -3243,6 +3251,123 @@ function backupsModal(){
       ${state.backupError?`<div role="alert" style="font-size:12px;color:#e57373;margin-bottom:8px;">${esc(state.backupError)}</div>`:''}
       <div style="overflow-y:auto;min-height:0;background:var(--s2);border:1px solid var(--line2);border-radius:11px;">${body}</div>
       ${data&&data.folder?`<div style="font-size:10.5px;color:var(--t4);margin-top:10px;word-break:break-all;font-family:'Overpass Mono',monospace;">${esc(data.folder)}</div>`:''}
+    </div>
+  </div>`;
+}
+
+/* ---- export (backlog 39) and app logs (backlog 41) ----
+   Both save a file. The desktop app asks Rust to open a save dialog and write
+   it (export_rankings / save_bug_report commands); browser dev mode fetches
+   the same route and downloads it. The bug report holds the recent logs and
+   the app version only, and the backend cuts the AniList token out of every
+   log line before it's kept anywhere. */
+async function browserDownload(path){
+  const resp=await fetch(API_BASE+path);
+  if(!resp.ok){ let d='';try{d=(await resp.json()).detail||'';}catch(e){} const err=new Error(`${path} failed: ${resp.status}`);err.detail=d;throw err; }
+  const name=((resp.headers.get('content-disposition')||'').match(/filename="([^"]+)"/)||[])[1]||'download';
+  const url=URL.createObjectURL(await resp.blob());
+  const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+  return name;
+}
+function refreshExport(){refreshModal('modal-export',exportModal);}
+H.openExport = ()=>{
+  state.profileSettingsOpen=false;setMenuOpen('modal-profileSettings',false);
+  state.exportOpen=true;state.exportNotice=null;state.exportError=null;refreshExport();
+};
+H.closeExport = ()=>{ if(state.exportBusy)return; state.exportOpen=false;setMenuOpen('modal-export',false); };
+H.setExportFormat = (el)=>{ if(state.exportBusy)return; state.exportFormat=el.dataset.arg;state.exportNotice=null;refreshExport(); };
+H.setExportMedia = (el)=>{ if(state.exportBusy)return; state.exportMedia=el.dataset.arg;state.exportNotice=null;refreshExport(); };
+H.saveExport = async ()=>{
+  if(state.exportBusy)return;
+  state.exportBusy=true;state.exportNotice=null;state.exportError=null;refreshExport();
+  const fmt=state.exportFormat, mt=state.exportMedia;
+  try{
+    if(TAURI){
+      const saved=await TAURI.core.invoke('export_rankings',{format:fmt,mediaType:mt==='all'?null:mt});
+      if(saved) state.exportNotice=`Saved ${saved.count} ranked title${saved.count===1?'':'s'} to ${saved.path}`;
+    }else{
+      const name=await browserDownload(`/export/rankings?format=${fmt}${mt==='all'?'':'&media_type='+mt}`);
+      state.exportNotice=`Downloaded ${name}`;
+    }
+  }catch(e){ console.error('export failed:',e); state.exportError=`Export failed${(e&&e.detail)?': '+e.detail:(typeof e==='string'?': '+e:'.')}`; }
+  state.exportBusy=false;refreshExport();
+};
+function segmented(act,value,options){
+  return `<div style="display:flex;gap:4px;padding:3px;background:var(--s2);border:1px solid var(--line2);border-radius:9px;">${options.map(([v,label])=>`<div data-act="${act}" data-arg="${v}" style="flex:1;padding:7px 10px;border-radius:7px;text-align:center;cursor:pointer;font-size:12.5px;font-weight:600;${v===value?'background:var(--s3);color:var(--t1);box-shadow:0 0 0 1px var(--line);':'color:var(--t3);'}">${label}</div>`).join('')}</div>`;
+}
+function exportModal(){
+  const open=state.exportOpen, busy=state.exportBusy;
+  return `<div id="modal-export" data-act="closeExport" style="position:fixed;inset:0;z-index:72;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(4,5,7,.78);backdrop-filter:blur(4px);opacity:${open?'1':'0'};pointer-events:${open?'auto':'none'};">
+    <div data-act="stop" style="width:400px;max-width:100%;background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 30px 80px rgba(0,0,0,.6);">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+        <span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:600;letter-spacing:.3px;color:var(--accent);">Export rankings</span>
+        <div data-act="closeExport" data-hover="background:var(--s3);color:var(--t1)" style="width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
+      </div>
+      <p style="font-size:12px;color:var(--t3);line-height:1.5;margin-bottom:14px;">Every rated title with each criterion, the overall, status, progress and media type, ranked best first. Anime and manga are ranked separately.</p>
+      <div style="font-size:11px;color:var(--t4);font-weight:600;margin-bottom:6px;">Format</div>
+      ${segmented('setExportFormat',state.exportFormat,[['csv','CSV (spreadsheet)'],['json','JSON']])}
+      <div style="font-size:11px;color:var(--t4);font-weight:600;margin:12px 0 6px;">Titles</div>
+      ${segmented('setExportMedia',state.exportMedia,[['all','All'],['anime','Anime'],['manga','Manga']])}
+      <div data-act="saveExport" style="margin-top:16px;padding:12px;border-radius:10px;text-align:center;cursor:${busy?'default':'pointer'};font-weight:700;font-size:13px;background:var(--accent);color:#04121d;opacity:${busy?'.6':'1'};">${busy?'Saving…':(TAURI?'Save…':'Download')}</div>
+      ${state.exportNotice?`<div role="status" style="font-size:12px;color:#6bd08a;margin-top:10px;word-break:break-all;">${esc(state.exportNotice)}</div>`:''}
+      ${state.exportError?`<div role="alert" style="font-size:12px;color:#e57373;margin-top:10px;">${esc(state.exportError)}</div>`:''}
+    </div>
+  </div>`;
+}
+
+function refreshLogs(){refreshModal('modal-logs',logsModal);}
+async function loadLogs(){
+  try{ state.logs=await api.getLogs(state.logsLevel); state.logsError=null; }
+  catch(e){ console.error('logs load failed:',e); state.logsError="Couldn't load the logs."; }
+  refreshLogs();
+}
+H.openLogs = ()=>{
+  state.profileSettingsOpen=false;setMenuOpen('modal-profileSettings',false);
+  state.logsOpen=true;state.logsNotice=null;state.logsError=null;refreshLogs();loadLogs();
+};
+H.closeLogs = ()=>{ if(state.logsBusy)return; state.logsOpen=false;setMenuOpen('modal-logs',false); };
+H.setLogsLevel = (el)=>{ state.logsLevel=el.dataset.arg;loadLogs(); };
+H.refreshLogs = ()=>{ loadLogs(); };
+H.saveBugReport = async ()=>{
+  if(state.logsBusy)return;
+  state.logsBusy=true;state.logsNotice=null;state.logsError=null;refreshLogs();
+  try{
+    if(TAURI){
+      const path=await TAURI.core.invoke('save_bug_report');
+      if(path) state.logsNotice=`Bug report saved to ${path}`;
+    }else{
+      state.logsNotice=`Downloaded ${await browserDownload('/logs/bundle')}`;
+    }
+  }catch(e){ console.error('bug report failed:',e); state.logsError=`Couldn't save the bug report${typeof e==='string'?': '+e:'.'}`; }
+  state.logsBusy=false;refreshLogs();
+};
+const LOG_COLOR={ERROR:'#e57373',WARN:'#e0a24a',INFO:'var(--t4)'};
+function logsModal(){
+  const open=state.logsOpen, data=state.logs, busy=state.logsBusy;
+  const entries=((data&&data.entries)||[]).slice().reverse(); // newest first
+  const rows=entries.map(e=>`<div style="padding:7px 12px;border-top:1px solid var(--line2);font-family:'Overpass Mono',monospace;font-size:11px;line-height:1.5;">
+      <div style="display:flex;gap:8px;color:var(--t4);"><span style="color:${LOG_COLOR[e.level]||'var(--t4)'};font-weight:700;">${esc(e.level)}</span><span title="${esc(e.at)}">${esc(new Date(e.at).toLocaleString())}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${esc(e.target)}</span></div>
+      <div style="color:var(--t2);white-space:pre-wrap;word-break:break-word;">${esc(e.message)}</div></div>`).join('');
+  const body=!data?`<div style="padding:18px;text-align:center;color:var(--t4);font-size:12.5px;">${state.logsError?'':'Loading…'}</div>`
+    :entries.length?rows
+    :`<div style="padding:18px;text-align:center;color:var(--t4);font-size:12.5px;">${state.logsLevel==='info'?'Nothing logged yet.':'No warnings or errors since the app started.'}</div>`;
+  return `<div id="modal-logs" data-act="closeLogs" style="position:fixed;inset:0;z-index:72;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(4,5,7,.78);backdrop-filter:blur(4px);opacity:${open?'1':'0'};pointer-events:${open?'auto':'none'};">
+    <div data-act="stop" style="width:620px;max-width:100%;max-height:calc(100vh - 40px);display:flex;flex-direction:column;background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 30px 80px rgba(0,0,0,.6);">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+        <span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:600;letter-spacing:.3px;color:var(--accent);">App logs</span>
+        <div data-act="closeLogs" data-hover="background:var(--s3);color:var(--t1)" style="width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
+      </div>
+      <p style="font-size:12px;color:var(--t3);line-height:1.5;margin-bottom:12px;">What the app has logged recently, newest first. A bug report is a zip of these logs and the app version. It never contains your library or your AniList login.</p>
+      <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;">
+        <div style="flex:1;">${segmented('setLogsLevel',state.logsLevel,[['info','Everything'],['warn','Warnings & errors']])}</div>
+        <div data-act="refreshLogs" data-hover="border-color:var(--accent)" style="padding:8px 12px;border-radius:9px;cursor:pointer;font-weight:600;font-size:12.5px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">Refresh</div>
+      </div>
+      ${state.logsNotice?`<div role="status" style="font-size:12px;color:#6bd08a;margin-bottom:8px;word-break:break-all;">${esc(state.logsNotice)}</div>`:''}
+      ${state.logsError?`<div role="alert" style="font-size:12px;color:#e57373;margin-bottom:8px;">${esc(state.logsError)}</div>`:''}
+      <div style="overflow-y:auto;min-height:120px;flex:1 1 auto;background:var(--s2);border:1px solid var(--line2);border-radius:11px;">${body}</div>
+      <div data-act="saveBugReport" style="margin-top:12px;padding:12px;border-radius:10px;text-align:center;cursor:${busy?'default':'pointer'};font-weight:700;font-size:13px;background:var(--accent);color:#04121d;opacity:${busy?'.6':'1'};">${busy?'Saving…':'Save bug report…'}</div>
+      ${data&&data.folder?`<div style="font-size:10.5px;color:var(--t4);margin-top:10px;word-break:break-all;font-family:'Overpass Mono',monospace;">Log files: ${esc(data.folder)}</div>`:''}
     </div>
   </div>`;
 }
