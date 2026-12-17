@@ -29,6 +29,7 @@ pub mod review;
 pub mod scoring;
 pub mod sync;
 pub mod updater;
+pub mod wrap;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -164,6 +165,21 @@ async fn save_bug_report(app: tauri::AppHandle, state: tauri::State<'_, Shared>)
     save_with_dialog(&app, &applog::bug_report_name(), ("Zip", &["zip"]), bytes).await
 }
 
+/// FR-190: saves the wrap's share image (PNG bytes, sent raw from the page)
+/// through a save dialog. None when the user cancels.
+#[tauri::command]
+async fn save_share_image(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<Option<String>, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("expected the image's bytes".into());
+    };
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("not a PNG image".into());
+    }
+    let name = request.headers().get("x-file-name").and_then(|v| v.to_str().ok()).map(wrap::share_file_name);
+    let name = name.unwrap_or_else(|| wrap::share_file_name(""));
+    save_with_dialog(&app, &name, ("PNG image", &["png"]), bytes.clone()).await
+}
+
 /// Login opens AniList in the user's real browser (where they're likely
 /// already signed in); the one-shot listener catches the callback.
 #[tauri::command]
@@ -230,7 +246,7 @@ pub fn run() {
             tauri::async_runtime::spawn(sync::friend_queue_loop(state, sync::FRIEND_QUEUE_SPACING));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, updater::check_update, updater::install_update])
+        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, save_share_image, updater::check_update, updater::install_update])
         .run(tauri::generate_context!())
         .expect("error while running MyAnimeRank");
 }

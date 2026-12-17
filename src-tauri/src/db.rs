@@ -2522,6 +2522,42 @@ impl Db {
         Ok(crate::review::build(&rated, year, current_year, self.year_review_risers(year)?))
     }
 
+    /// Anime Wrap (PRD 4.32) for one calendar year. `group_ids` is the Group
+    /// Consensus group as the page keeps it (FR-189); ids that are no longer
+    /// visible friends are left out, and with none left there's no friend
+    /// card. Stored data only: nothing is fetched from AniList.
+    pub fn get_wrap(&self, year: i32, current_month: Option<u32>, group_ids: &[i64]) -> DbResult<Value> {
+        let rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
+        let mut ids = Vec::new();
+        for &id in group_ids {
+            if !ids.contains(&id) && self.get_friend(id)?.is_some() {
+                ids.push(id);
+            }
+        }
+        let group = if ids.is_empty() {
+            None
+        } else {
+            let mut friends = Vec::new();
+            for &id in &ids {
+                if let Some(f) = self.get_friend(id)? {
+                    friends.push((f, self.friend_entries(id, "anime")?));
+                }
+            }
+            let yours = self.get_library(Some("anime"), None, "overall")?;
+            let year_ids: std::collections::HashSet<i64> = rated
+                .iter()
+                .filter(|m| m.fields.media_type == "anime")
+                .filter(|m| crate::review::counted(m).and_then(|(ts, _)| crate::review::local_year(ts)) == Some(year))
+                .map(|m| m.id)
+                .collect();
+            match self.group_consensus(&ids, "anime")? {
+                Some(consensus) => crate::wrap::group_card(&yours, &friends, &consensus, &year_ids),
+                None => None,
+            }
+        };
+        Ok(crate::wrap::build(&rated, year, current_month, self.year_review_risers(year)?, group))
+    }
+
     /// The review's "biggest risers": titles whose overall climbed most during
     /// the year, from score history. The year runs from local midnight on
     /// January 1 to the next one, as UTC text like `changed_at`. Titles first

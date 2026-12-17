@@ -40,12 +40,12 @@ pub fn local_year_start_utc(year: i32) -> Option<String> {
         .map(|t| t.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Micros, false))
 }
 
-fn local_month(ts: &str) -> Option<u32> {
+pub(crate) fn local_month(ts: &str) -> Option<u32> {
     DateTime::parse_from_rfc3339(ts).ok().map(|t| t.with_timezone(&Local).month())
 }
 
 /// Ratings that count for a review: rated in this app, with a readable time.
-fn counted(m: &Media) -> Option<(&str, f64)> {
+pub(crate) fn counted(m: &Media) -> Option<(&str, f64)> {
     let r = m.rating.as_ref()?;
     (r.source == "app").then_some((r.updated_at.as_str(), r.overall))
 }
@@ -58,7 +58,7 @@ pub fn years(rated: &[Media], current: i32) -> Vec<i32> {
     set.into_iter().rev().collect()
 }
 
-fn entry(m: &Media) -> Value {
+pub(crate) fn entry(m: &Media) -> Value {
     let overall = m.rating.as_ref().map(|r| r.overall).unwrap_or(0.0);
     json!({
         "media_id": m.id, "anilist_id": m.fields.anilist_id, "media_type": m.fields.media_type,
@@ -68,11 +68,11 @@ fn entry(m: &Media) -> Value {
     })
 }
 
-fn overall(m: &Media) -> f64 {
+pub(crate) fn overall(m: &Media) -> f64 {
     m.rating.as_ref().map(|r| r.overall).unwrap_or(0.0)
 }
 
-fn display_title(m: &Media) -> String {
+pub(crate) fn display_title(m: &Media) -> String {
     m.fields.title_english.clone().or_else(|| m.fields.title.clone()).unwrap_or_default().to_lowercase()
 }
 
@@ -98,7 +98,7 @@ fn hot_takes(subset: &[&Media]) -> Value {
 
 /// Most-watched genres: how many of the year's titles carry each genre, with
 /// your average for them. Count first, then average, then name.
-fn genres(subset: &[&Media]) -> Vec<Value> {
+pub(crate) fn genres(subset: &[&Media]) -> Vec<Value> {
     let mut groups: HashMap<&str, Vec<f64>> = HashMap::new();
     for m in subset {
         for g in &m.fields.genres {
@@ -112,7 +112,7 @@ fn genres(subset: &[&Media]) -> Vec<Value> {
 }
 
 /// The criterion you scored highest on average this year.
-fn favorite_criterion(subset: &[&Media], media_type: &str) -> Value {
+pub(crate) fn favorite_criterion(subset: &[&Media], media_type: &str) -> Value {
     if subset.is_empty() {
         return Value::Null;
     }

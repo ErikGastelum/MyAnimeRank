@@ -255,6 +255,8 @@ pub fn router(st: Shared) -> Router {
         .route("/library", get(get_library))
         .route("/insights", get(get_insights))
         .route("/year-review", get(get_year_review))
+        .route("/wrap", get(get_wrap))
+        .route("/wrap/cover", get(get_wrap_cover))
         .route("/rankings", get(get_rankings))
         .route("/profile/stats", get(profile_stats))
         .route("/friends", get(friends_list).post(friends_add))
@@ -1465,6 +1467,37 @@ async fn get_year_review(State(st): State<Shared>, q: Params) -> ApiResult {
         Some(_) => return Err(ApiError::new(422, "query parameter 'year' is out of range")),
     };
     ok(st.db.get_year_review(year, current)?)
+}
+
+/// Anime Wrap (PRD 4.32): `year` defaults to the current local year;
+/// `group` is the Group Consensus group's friend ids, comma-separated, as the
+/// page keeps them (FR-189). Stored data only.
+async fn get_wrap(State(st): State<Shared>, q: Params) -> ApiResult {
+    let now = chrono::Local::now();
+    let current = chrono::Datelike::year(&now);
+    let year = match optional_int(&q, "year")? {
+        None => current,
+        Some(y) if (1900..=9999).contains(&y) => y as i32,
+        Some(_) => return Err(ApiError::new(422, "query parameter 'year' is out of range")),
+    };
+    let mut ids: Vec<i64> = Vec::new();
+    for part in q.get("group").map(String::as_str).unwrap_or("").split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        ids.push(part.parse().map_err(|_| ApiError::new(422, "group must be comma-separated integers"))?);
+    }
+    ids.truncate(group::MAX_FRIENDS);
+    let current_month = (year == current).then(|| chrono::Datelike::month(&now));
+    ok(st.db.get_wrap(year, current_month, &ids)?)
+}
+
+/// FR-190: a cover image as a data URL, so the share image can draw it
+/// without tainting its canvas. AniList's image hosts only.
+async fn get_wrap_cover(State(st): State<Shared>, q: Params) -> ApiResult {
+    let url = required(&q, "url")?;
+    if !crate::wrap::cover_url_allowed(url) {
+        return Err(ApiError::new(400, "only AniList cover images can be fetched"));
+    }
+    let (kind, bytes) = st.anilist.fetch_image(url, crate::wrap::MAX_COVER_BYTES).await?;
+    ok(json!({"data_url": format!("data:{kind};base64,{}", crate::wrap::base64(&bytes))}))
 }
 
 async fn get_rankings(State(st): State<Shared>, q: Params) -> ApiResult {
