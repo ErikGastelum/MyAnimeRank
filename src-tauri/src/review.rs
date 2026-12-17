@@ -199,6 +199,7 @@ mod tests {
             updated_at: None,
             last_synced_at: None,
             pending_conflict: false,
+            push_rejected: None,
             rating: Some(Rating {
                 story: overall,
                 characters: overall + 1.0,

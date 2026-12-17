@@ -1478,6 +1478,103 @@ async fn a_queued_push_survives_a_restart_and_is_sent_by_the_next_run() {
     assert!(st.db.get_media_by_id(id).unwrap().unwrap().last_synced_at.is_some_and(|t| !t.starts_with("2026-01-01")));
 }
 
+/// Tester follow-up to backlog 46: a push AniList flatly refuses (HTTP 400)
+/// leaves the queue instead of being retried every round forever, and the
+/// title is flagged with AniList's reason. The local edit is kept.
+#[tokio::test]
+async fn a_push_anilist_refuses_leaves_the_queue_and_flags_the_title() {
+    let fake = fake_anilist(|q, _| {
+        if q.contains("MediaList(userId") {
+            on_list("POINT_10_DECIMAL", 1_700_000_000)
+        } else {
+            (400, json!({"data": null, "errors": [{"message": "Validation error: progress is too high", "status": 400}]}), None)
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    st.db.queue_push(id).unwrap(); // queued earlier while offline
+    assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 1);
+    assert!(st.db.queued_pushes().unwrap().is_empty(), "a hard rejection is not retried");
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!(m.push_rejected.as_deref(), Some("Validation error: progress is too high"));
+    assert_eq!(m.progress, 12, "the local edit stays");
+    // The next round has nothing left to send.
+    assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 0);
+    assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), 1);
+    let (_, b) = call(&st, "GET", &format!("/media/{id}"), None).await;
+    assert_eq!(b["push_rejected"], json!("Validation error: progress is too high"));
+    // Pushing it by hand says AniList refused it, not that it was queued.
+    let (s, b) = call(&st, "POST", &format!("/sync/push/{id}"), None).await;
+    assert_eq!(s, 502);
+    assert!(b["detail"].as_str().unwrap().starts_with("AniList refused this change"), "{b}");
+    assert!(st.db.queued_pushes().unwrap().is_empty());
+}
+
+/// A 4xx with no GraphQL body is a refusal too, but sign-in trouble (an
+/// invalid token, 401) is not: that push stays queued for after reconnecting.
+#[tokio::test]
+async fn only_hard_rejections_drop_a_queued_push() {
+    let bare_400 = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { (400, json!("nope"), None) }).await;
+    let st = state_with(&bare_400);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    st.db.queue_push(id).unwrap();
+    sync::retry_pushes(&st, Duration::from_millis(10)).await;
+    assert!(st.db.queued_pushes().unwrap().is_empty());
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().push_rejected.as_deref(), Some("AniList HTTP 400"));
+
+    for reply in [
+        (400, json!({"data": null, "errors": [{"message": "Invalid token", "status": 400}]})),
+        (401, json!({"data": null, "errors": [{"message": "Unauthorized.", "status": 401}]})),
+        (401, json!("")),
+    ] {
+        let r = reply.clone();
+        let fake = fake_anilist(move |_, _| (r.0, r.1.clone(), None)).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = synced_then_edited(&st, 9);
+        st.db.queue_push(id).unwrap();
+        sync::retry_pushes(&st, Duration::from_millis(10)).await;
+        assert_eq!(st.db.queued_pushes().unwrap(), vec![id], "{reply:?}");
+        assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().push_rejected, None, "{reply:?}");
+    }
+}
+
+/// A push that goes through clears the flag.
+#[tokio::test]
+async fn a_later_push_that_goes_through_clears_the_refusal() {
+    let fake = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    st.db.set_push_rejected(id, Some("AniList HTTP 400")).unwrap();
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().push_rejected, None);
+}
+
+/// A schema 4 library (before refusals and kept re-rates were saved) gains
+/// both, with its migration backup, on first open.
+#[test]
+fn a_schema_4_library_gains_push_refusals_and_kept_rerates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let id = {
+        let db = Db::open(&path).unwrap();
+        db.insert_or_update_media(&fields(1, "anime"), None).unwrap()
+    };
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE rerate_kept; ALTER TABLE media DROP COLUMN push_rejected; PRAGMA user_version = 4;")
+        .unwrap();
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.get_media_by_id(id).unwrap().unwrap().push_rejected, None);
+    db.set_push_rejected(id, Some("x")).unwrap();
+    assert_eq!(db.keep_rerate(id, None).unwrap(), Some(0));
+    assert_eq!(db.list_backups().unwrap().len(), 1, "a migration backup was taken first");
+}
+
 #[test]
 fn the_saved_push_queue_holds_each_title_once_and_forgets_deleted_ones() {
     let db = Db::open_in_memory().unwrap();
@@ -2043,6 +2140,7 @@ fn their(anilist_id: i64, media_type: &str, status: &str, score: Option<f64>, ge
         genres: genres.iter().map(|g| g.to_string()).collect(),
         popularity: None,
         progress: None,
+        criteria: None,
     }
 }
 
@@ -2173,7 +2271,7 @@ async fn compare_rows_carry_your_criteria_and_whether_you_rated_in_the_app() {
     // PRD §7 Shared, with FR-82's fields.
     let keys: Vec<String> = row(1).as_object().unwrap().keys().cloned().collect();
     for key in ["anilist_id", "media_id", "media_type", "title", "title_english", "cover_url", "your_score", "their_score", "delta",
-        "rated_in_app", "your_criteria", "their_status", "their_progress"] {
+        "rated_in_app", "your_criteria", "their_criteria", "their_status", "their_progress"] {
         assert!(keys.contains(&key.to_string()), "shared row missing {key}: {keys:?}");
     }
     assert_eq!(
@@ -2514,8 +2612,9 @@ fn a_friend_table_from_before_friend_sync_is_migrated_without_changing_a_value()
     let tables = ["media", "rating", "anilist_auth", "friend_entry"];
     let mut before: Vec<_> = tables.iter().map(|t| dump(&conn, t)).collect();
     drop(conn);
-    // friend_entry gains popularity and progress (FR-77, FR-82): every old value stays, NULL after them.
-    before[3] = before[3].iter().map(|r| format!("{r}|Null|Null")).collect();
+    // friend_entry gains popularity and progress (FR-77, FR-82) and criteria
+    // (criteria vs. friends): every old value stays, NULL after them.
+    before[3] = before[3].iter().map(|r| format!("{r}|Null|Null|Null")).collect();
 
     type Row = (i64, String, Option<String>, String, String, Option<String>, Option<String>, i64, Option<String>);
     for _ in 0..2 {
@@ -5416,6 +5515,7 @@ fn duel_media(id: i64, genres: &[&str], story: f64, rest: f64, rated_at: &str, s
         updated_at: None,
         last_synced_at: None,
         pending_conflict: false,
+        push_rejected: None,
         rating: Some(Rating {
             story,
             characters: rest,
@@ -7489,6 +7589,42 @@ async fn rerate_route_lists_titles_due_after_a_rewatch_finishes() {
     assert_eq!(call(&st, "GET", "/rerate", None).await, (200, json!({"items": []})));
 }
 
+/// Tester follow-up to backlog idea 5: "Keep my scores" is saved with the
+/// library (not on the device), so it holds on every device and in backups,
+/// until the next rewatch.
+#[tokio::test]
+async fn keep_my_scores_is_saved_with_the_library_until_the_next_rewatch() {
+    let st = offline_state().await;
+    login(&st);
+    let id = st.db.insert_or_update_media(&fields(7, "anime"), Some("rewatching")).unwrap();
+    st.db.upsert_rating(id, &scores(6.5)).unwrap();
+    call(&st, "PUT", &format!("/media/{id}/progress"), Some(json!({"progress": 12}))).await;
+    assert_eq!(due_ids(&st.db), [id]);
+
+    assert_eq!(call(&st, "POST", &format!("/rerate/{id}/keep"), None).await, (200, json!({"id": id, "kept_repeat_count": 1})));
+    assert_eq!(call(&st, "GET", "/rerate", None).await, (200, json!({"items": []})));
+
+    // Another rewatch makes it due again.
+    st.db.update_status(id, "rewatching").unwrap();
+    st.db.update_progress(id, 0).unwrap();
+    st.db.update_progress(id, 12).unwrap();
+    assert_eq!(due_ids(&st.db), [id]);
+
+    // A choice an earlier build kept on the device moves over at its own
+    // count, and never lowers one already saved.
+    assert_eq!(call(&st, "POST", &format!("/rerate/{id}/keep"), Some(json!({"repeat_count": 1}))).await.0, 200);
+    assert_eq!(due_ids(&st.db), [id], "kept at 1, now at 2");
+    call(&st, "POST", &format!("/rerate/{id}/keep"), Some(json!({"repeat_count": 2}))).await;
+    call(&st, "POST", &format!("/rerate/{id}/keep"), Some(json!({"repeat_count": 1}))).await;
+    assert!(due_ids(&st.db).is_empty());
+
+    assert_eq!(call(&st, "POST", "/rerate/9999/keep", None).await.0, 404);
+    assert_eq!(call(&st, "POST", &format!("/rerate/{id}/keep"), Some(json!({"repeat_count": -1}))).await.0, 422);
+    // Deleting the title takes the choice with it.
+    assert!(st.db.delete_media(id).unwrap());
+    assert_eq!(st.db.keep_rerate(id, None).unwrap(), None);
+}
+
 // ------------------------------------------------------- rank your backlog ----
 
 /// Four Planning anime (anilist 201..204), one Watching anime and one
@@ -8010,4 +8146,352 @@ async fn streaks_and_achievements_are_earned_once_and_kept() {
     assert_eq!(badge(&kept, "rated_10")["progress"], 9);
     // ...nor the answered days.
     assert_eq!(kept["streak"]["best"], 3);
+}
+
+// ------------------------------------------------------- criteria vs. friends ----
+
+/// A friend who scores in `format` with advanced scoring set as given, and a
+/// list whose entries carry `advancedScores` in that format, as AniList sends
+/// them (POINT_100 stays 0-100; Visuals is the default name for Animation/Art).
+async fn critic_anilist(format: &'static str, anime_on: bool, manga_on: bool) -> Fake {
+    fake_anilist_seeing_auth(move |q, v, auth| {
+        assert!(auth.is_none(), "friend fetches never send the token");
+        if q.contains("User(") {
+            let cats = json!(["Story", "Characters", "Visuals", "Audio", "Enjoyment"]);
+            let user = json!({"id": 300, "name": "critic", "avatar": {"large": null}, "mediaListOptions": {"scoreFormat": format,
+                "animeList": {"advancedScoringEnabled": anime_on, "advancedScoring": cats},
+                "mangaList": {"advancedScoringEnabled": manga_on, "advancedScoring": cats}}});
+            return (200, json!({"data": {"User": user}}), None);
+        }
+        assert_eq!(v["userId"], 300);
+        let scale = if format == "POINT_100" { 10.0 } else { 1.0 };
+        let adv = |pairs: &[(&str, f64)]| Value::Object(pairs.iter().map(|(k, x)| (k.to_string(), json!(x * scale))).collect());
+        let entry = |id: i64, t: &str, score: f64, a: Value| {
+            let mut n = friend_node(id, t, "COMPLETED", json!(score));
+            n["advancedScores"] = a;
+            n
+        };
+        let anime = json!({"lists": [{"entries": [
+            entry(1, "ANIME", 8.0, adv(&[("Story", 8.5), ("Characters", 7.0), ("Visuals", 9.0), ("Audio", 6.5), ("Enjoyment", 8.3)])),
+            // Only some categories scored: the rest are 0 and left out.
+            entry(2, "ANIME", 7.0, adv(&[("Story", 6.0), ("Characters", 0.0), ("Visuals", 0.0), ("Audio", 0.0), ("Enjoyment", 7.5)])),
+            // Nothing scored by category.
+            entry(3, "ANIME", 6.0, adv(&[("Story", 0.0), ("Characters", 0.0), ("Visuals", 0.0), ("Audio", 0.0), ("Enjoyment", 0.0)])),
+        ]}]});
+        let manga = json!({"lists": [{"entries": [
+            // Manga has no Audio here: Visuals is Art.
+            entry(10, "MANGA", 9.0, adv(&[("Story", 9.0), ("Characters", 8.0), ("Visuals", 7.0), ("Audio", 5.0), ("Enjoyment", 9.5)])),
+        ]}]});
+        (200, json!({"data": {"anime": anime, "manga": manga}}), None)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_friend_fetch_reads_advanced_scores_in_the_same_two_requests() {
+    let fake = critic_anilist("POINT_100", true, true).await;
+    let st = state_with(&fake);
+    login(&st);
+    let (s, b) = call(&st, "POST", "/friends", Some(json!({"username": "critic"}))).await;
+    assert_eq!(s, 200, "{b}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2, "still two requests");
+    assert!(calls[0].0.contains("advancedScoringEnabled"), "the lookup brings the list options");
+    assert!(calls[1].0.contains("advancedScores"), "the lists bring the advanced scores");
+
+    let crit = |t: &str| st.db.friend_entries(300, t).unwrap().into_iter().map(|e| (e.anilist_id, e.criteria)).collect::<Vec<_>>();
+    let m = |pairs: &[(&str, f64)]| Some(pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect::<std::collections::BTreeMap<_, _>>());
+    assert_eq!(crit("anime"), vec![
+        // POINT_100's 85 is 8.5, and 83 stays 8.3 (kept exact, not snapped).
+        (1, m(&[("story", 8.5), ("characters", 7.0), ("animation", 9.0), ("audio", 6.5), ("enjoyment", 8.3)])),
+        (2, m(&[("story", 6.0), ("enjoyment", 7.5)])),
+        (3, None),
+    ]);
+    assert_eq!(crit("manga"), vec![(10, m(&[("story", 9.0), ("characters", 8.0), ("animation", 7.0), ("enjoyment", 9.5)]))]);
+}
+
+#[tokio::test]
+async fn advanced_scores_count_only_where_the_friend_has_advanced_scoring_on() {
+    // Anime off, manga on.
+    let fake = critic_anilist("POINT_10_DECIMAL", false, true).await;
+    let st = state_with(&fake);
+    login(&st);
+    assert_eq!(call(&st, "POST", "/friends", Some(json!({"username": "critic"}))).await.0, 200);
+    assert!(st.db.friend_entries(300, "anime").unwrap().iter().all(|e| e.criteria.is_none()));
+    assert_eq!(st.db.friend_entries(300, "manga").unwrap()[0].criteria.as_ref().unwrap()["story"], 9.0);
+
+    // A format with no advanced scoring at all (POINT_10) reads none, even switched on.
+    let fake = critic_anilist("POINT_10", true, true).await;
+    let st = state_with(&fake);
+    login(&st);
+    assert_eq!(call(&st, "POST", "/friends", Some(json!({"username": "critic"}))).await.0, 200);
+    assert!(["anime", "manga"].iter().flat_map(|t| st.db.friend_entries(300, t).unwrap()).all(|e| e.criteria.is_none()));
+}
+
+fn crit_map(pairs: &[(&str, f64)]) -> Option<std::collections::BTreeMap<String, f64>> {
+    Some(pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect())
+}
+
+#[tokio::test]
+async fn comparison_lines_up_each_criterion_with_the_friends_advanced_scores() {
+    let st = offline_state().await;
+    login(&st);
+    // Titles 1-6 rated here. Story: you're 1.0 above them on every title.
+    // Audio: 0.0 gap on 1-5, and a 4.0 gap on 6. Characters: only 3 have theirs.
+    let mut entries = Vec::new();
+    for id in 1..=6 {
+        let media = st.db.insert_or_update_media(&fields(id, "anime"), Some("completed")).unwrap();
+        let audio_gap = if id == 6 { 4.0 } else { 0.0 };
+        st.db.upsert_rating(media, &Scores { story: 8.0, characters: 7.0, animation: 7.0, audio: 9.0, enjoyment: 8.0 }).unwrap();
+        let mut e = their(id, "anime", "completed", Some(7.0), &["Action"]);
+        let mut c = vec![("story", 7.0), ("audio", 9.0 - audio_gap), ("enjoyment", 8.0), ("animation", 7.5)];
+        if id <= 3 {
+            c.push(("characters", 7.0));
+        }
+        e.criteria = crit_map(&c);
+        entries.push(e);
+    }
+    // 7: seeded from AniList's overall only, so it has no criteria of yours to compare.
+    st.db.import_remote_entry(&fields(7, "anime"), 1007, "completed", 12, 0, Some(8.0), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
+    let mut seven = their(7, "anime", "completed", Some(2.0), &["Action"]);
+    seven.criteria = crit_map(&[("story", 1.0), ("audio", 1.0), ("enjoyment", 1.0)]);
+    entries.push(seven);
+    st.db.replace_friend_list(&friend_list(42, "Pal", entries), "2026-01-01T00:00:00+00:00").unwrap();
+
+    let (s, b) = call(&st, "GET", "/friends/42/compare?media_type=anime", None).await;
+    assert_eq!(s, 200, "{b}");
+    let c = &b["criteria"];
+    assert_eq!(c["friend_scores_criteria"], true);
+    let row = |k: &str| c["rows"].as_array().unwrap().iter().find(|r| r["key"] == k).unwrap().clone();
+    let keys: Vec<&str> = c["rows"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["story", "characters", "animation", "audio", "enjoyment"], "the stepper's order");
+
+    let story = row("story");
+    assert_eq!((&story["shared"], &story["your_avg"], &story["their_avg"], &story["skew"], &story["match"]),
+        (&json!(6), &json!(8.0), &json!(7.0), &json!(1.0), &json!(89)), "7 is left out: {story}");
+    // Every gap is 1.0: the tie goes to the title you both liked more (all equal), then the lowest id.
+    assert_eq!(story["biggest"]["anilist_id"], 1);
+    assert_eq!((&story["biggest"]["yours"], &story["biggest"]["theirs"], &story["biggest"]["delta"]), (&json!(8.0), &json!(7.0), &json!(1.0)));
+
+    // Under 5 titles: no match yet. All equal: no biggest gap.
+    let characters = row("characters");
+    assert_eq!((&characters["shared"], &characters["match"], &characters["biggest"]), (&json!(3), &Value::Null, &Value::Null));
+
+    let audio = row("audio");
+    assert_eq!((&audio["match"], &audio["biggest"]["anilist_id"], &audio["biggest"]["delta"]), (&json!(93), &json!(6), &json!(4.0)));
+    assert_eq!(row("enjoyment")["match"], 100);
+    assert_eq!(row("animation")["skew"], -0.5);
+    assert_eq!((&c["closest"], &c["furthest"]), (&json!("enjoyment"), &json!("story")));
+
+    // The shared row carries their criteria for the expanded view.
+    let shared_one = b["shared"].as_array().unwrap().iter().find(|r| r["anilist_id"] == 1).unwrap().clone();
+    assert_eq!(shared_one["their_criteria"], json!({"story": 7.0, "audio": 9.0, "enjoyment": 8.0, "animation": 7.5, "characters": 7.0}));
+
+    // Manga: nothing of theirs carries criteria.
+    let (_, m) = call(&st, "GET", "/friends/42/compare?media_type=manga", None).await;
+    assert_eq!(m["criteria"]["friend_scores_criteria"], false);
+    let manga_keys: Vec<&str> = m["criteria"]["rows"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap()).collect();
+    assert_eq!(manga_keys, ["story", "characters", "animation", "enjoyment"]);
+    assert!(m["criteria"]["rows"].as_array().unwrap().iter().all(|r| r["shared"] == 0 && r["your_avg"].is_null()));
+}
+
+#[test]
+fn a_friend_entry_table_from_before_criteria_gains_the_column_and_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let db = Db::open(&path).unwrap();
+    db.replace_friend_list(&friend_list(42, "Pal", vec![their(1, "anime", "completed", Some(8.0), &["Action"])]), "2026-01-01T00:00:00+00:00").unwrap();
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("ALTER TABLE friend_entry DROP COLUMN criteria; PRAGMA user_version = 4;").unwrap();
+    drop(conn);
+    let db = Db::open(&path).unwrap();
+    let entries = db.friend_entries(42, "anime").unwrap();
+    assert_eq!((entries.len(), entries[0].score, entries[0].criteria.clone()), (1, Some(8.0), None));
+    assert_eq!(user_version(&path), db::SCHEMA_VERSION);
+}
+
+// ------------------------------------- Pick a manga and "something short" (PRD 4.28) ----
+
+/// A manga with `relations`: (relationType, related id, its format, its type).
+fn related_manga(id: i64, relations: &[(&str, i64, &str, &str)]) -> Value {
+    let mut node = related(id, relations);
+    node["type"] = json!("MANGA");
+    node["format"] = json!("MANGA");
+    node["episodes"] = Value::Null;
+    node["chapters"] = json!(40);
+    node
+}
+
+/// An anime of `episodes` episodes, `minutes` long each.
+fn sized(id: i64, episodes: Option<i64>, minutes: Option<i64>) -> Value {
+    let mut node = related(id, &[]);
+    node["episodes"] = json!(episodes);
+    node["duration"] = json!(minutes);
+    node
+}
+
+fn add_manga(st: &Shared, anilist_id: i64, status: &str) {
+    st.db.insert_or_update_media(&fields(anilist_id, "manga"), Some(status)).unwrap();
+}
+
+#[tokio::test]
+async fn pick_a_manga_asks_anilist_for_manga_with_chapter_bounds() {
+    let fake = fake_anilist(|q, v| pool_reply(3, q, v)).await;
+    let st = state_with(&fake);
+    login(&st);
+    let filters = json!({"formats": ["MANGA", "ONE_SHOT"], "chapters_min": 1, "chapters_max": 10, "statuses": ["FINISHED"]});
+    let (s, _) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5, "filters": filters}))).await;
+    assert_eq!(s, 200);
+    let (q, v) = fake.calls()[0].clone();
+    assert!(q.contains("media(type: MANGA,"), "{q}");
+    assert!(!q.contains("type: ANIME"), "{q}");
+    for (arg, want) in [("format_in", json!(["MANGA", "ONE_SHOT"])), ("chapters_greater", json!(0)), ("chapters_lesser", json!(11)), ("status_in", json!(["FINISHED"]))] {
+        assert_eq!(pick_arg(&q, &v, arg), Some(want), "{arg}");
+    }
+    assert_eq!(pick_arg(&q, &v, "episodes_lesser"), None);
+    // No media_type is still Pick an anime.
+    call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5}))).await;
+    assert!(fake.calls()[1].0.contains("media(type: ANIME,"));
+}
+
+#[tokio::test]
+async fn pick_a_manga_rejects_anime_only_filters_and_the_other_way_round() {
+    let st = offline_state().await;
+    login(&st);
+    let with = |media_type: &str, filters: Value| json!({"media_type": media_type, "source": "planning", "roll": 0.5, "filters": filters});
+    let bad = [
+        json!({"media_type": "novel", "source": "planning", "roll": 0.5}),
+        with("manga", json!({"formats": ["TV"]})),
+        with("manga", json!({"season": "FALL"})),
+        with("manga", json!({"episodes_max": 13})),
+        with("manga", json!({"runtime_max": 120})),
+        with("manga", json!({"chapters_min": 10, "chapters_max": 5})),
+        with("manga", json!({"chapters_min": -1})),
+        with("anime", json!({"formats": ["MANGA"]})),
+        with("anime", json!({"chapters_max": 10})),
+        with("anime", json!({"runtime_max": 0})),
+    ];
+    for body in bad {
+        let (s, b) = call(&st, "POST", "/pick", Some(body.clone())).await;
+        assert_eq!(s, 422, "{body} -> {b}");
+    }
+    let ok = with("manga", json!({"formats": ["NOVEL"], "chapters_max": 5, "year_min": 2000}));
+    assert_eq!(call(&st, "POST", "/pick", Some(ok)).await.0, 200);
+}
+
+#[tokio::test]
+async fn pick_a_manga_draws_from_planning_manga_or_manga_not_in_the_library() {
+    let fake = fake_anilist(|q, v| pool_reply(3, q, v)).await;
+    let st = state_with(&fake);
+    login(&st);
+    for (anilist_id, media_type, status) in [(1, "manga", "planning"), (2, "manga", "planning"), (3, "manga", "reading"), (4, "anime", "planning")] {
+        st.db.insert_or_update_media(&fields(anilist_id, media_type), Some(status)).unwrap();
+    }
+    call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "planning", "roll": 0.5, "exclude": [2]}))).await;
+    call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5}))).await;
+    let calls = fake.calls();
+    assert_eq!(sorted_ids(pick_arg(&calls[0].0, &calls[0].1, "id_in")), [1]);
+    assert_eq!(sorted_ids(pick_arg(&calls[1].0, &calls[1].1, "id_not_in")), [1, 2, 3]);
+    // No Planning manga left: no AniList call.
+    let (s, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "planning", "roll": 0.5, "exclude": [1, 2]}))).await;
+    assert_eq!((s, &body["exhausted"], fake.calls().len()), (200, &json!(true), 2));
+}
+
+#[tokio::test]
+async fn a_manga_sequel_waits_for_its_manga_or_novel_prequel() {
+    for format in ["MANGA", "NOVEL"] {
+        let catalog = vec![related_manga(20, &[]), related_manga(21, &[("PREQUEL", 99, format, "MANGA")])];
+        let (_, st) = catalog_state(catalog, &[20, 21]).await;
+        for i in 0..10 {
+            let (s, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": i as f64 / 10.0}))).await;
+            assert_eq!((s, body["result"]["anilist_id"].as_i64()), (200, Some(20)), "{format} {body}");
+        }
+    }
+    // Read (Completed or Rereading) lets it through; Reading doesn't.
+    let catalog = vec![related_manga(21, &[("PREQUEL", 99, "MANGA", "MANGA")])];
+    for (status, offered) in [("completed", true), ("rereading", true), ("reading", false), ("planning", false)] {
+        let (_, st) = catalog_state(catalog.clone(), &[21]).await;
+        add_manga(&st, 99, status);
+        let (_, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5}))).await;
+        assert_eq!(body["result"]["anilist_id"].as_i64() == Some(21), offered, "prequel {status}: {body}");
+    }
+    // An anime prequel marked Completed doesn't count for a manga's manga prequel of the same id.
+    let (_, st) = catalog_state(catalog, &[21]).await;
+    add(&st, 99, "completed");
+    let (_, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5}))).await;
+    assert_eq!(body["blocked"], true, "{body}");
+}
+
+#[tokio::test]
+async fn one_shot_and_anime_prequels_never_hold_a_manga_back() {
+    let catalog = vec![related_manga(
+        30,
+        &[("PREQUEL", 31, "ONE_SHOT", "MANGA"), ("PREQUEL", 32, "TV", "ANIME"), ("SIDE_STORY", 33, "MANGA", "MANGA"), ("PARENT", 34, "MANGA", "MANGA")],
+    )];
+    let (fake, st) = catalog_state(catalog, &[30]).await;
+    let (_, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5}))).await;
+    assert_eq!((body["result"]["anilist_id"].as_i64(), &body["next_up_for"]), (Some(30), &Value::Null));
+    assert!(lookups(&fake).is_empty());
+    // And a manga prequel never holds an anime back (FR-85 is unchanged).
+    let catalog = vec![related(40, &[("PREQUEL", 41, "MANGA", "MANGA")])];
+    let (_, st) = catalog_state(catalog, &[40]).await;
+    let (_, body) = call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5}))).await;
+    assert_eq!(body["result"]["anilist_id"], 40);
+}
+
+#[tokio::test]
+async fn a_manga_next_up_walks_back_the_manga_chain() {
+    let chain = vec![
+        related_manga(10, &[("SEQUEL", 11, "MANGA", "MANGA")]),
+        related_manga(11, &[("PREQUEL", 10, "MANGA", "MANGA"), ("SEQUEL", 12, "MANGA", "MANGA")]),
+        related_manga(12, &[("PREQUEL", 11, "MANGA", "MANGA")]),
+    ];
+    let (fake, st) = catalog_state(chain, &[12]).await;
+    add_manga(&st, 10, "completed");
+    let (_, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5}))).await;
+    assert_eq!((body["result"]["anilist_id"].as_i64(), &body["next_up_for"]["anilist_id"]), (Some(11), &json!(12)), "{body}");
+    let lookup = fake.calls().into_iter().find(|(q, _)| q.contains("Media(id: $id")).unwrap().0;
+    assert!(lookup.contains("Media(id: $id, type: MANGA)"), "{lookup}");
+}
+
+#[tokio::test]
+async fn something_short_offers_only_titles_whose_whole_runtime_fits() {
+    // 50: 12 x 24 min (288). 51: a 100-minute movie. 52: 4 x 25 (100). 53: unknown length. 54: 3 x 40 (120).
+    let catalog = vec![sized(50, Some(12), Some(24)), sized(51, Some(1), Some(100)), sized(52, Some(4), Some(25)), sized(53, None, Some(24)), sized(54, Some(3), Some(40))];
+    let (fake, st) = catalog_state(catalog, &[50, 51, 52, 53, 54]).await;
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..20 {
+        let body = json!({"source": "not_planning", "roll": i as f64 / 20.0, "filters": {"runtime_max": 120}});
+        let (s, picked) = call(&st, "POST", "/pick", Some(body)).await;
+        assert_eq!(s, 200, "{picked}");
+        seen.insert(picked["result"]["anilist_id"].as_i64().unwrap());
+    }
+    assert_eq!(seen, std::collections::HashSet::from([51, 52, 54]));
+    // AniList narrows by episode length: no episode can run longer than the whole limit.
+    let (q, v) = fake.calls()[0].clone();
+    assert_eq!(pick_arg(&q, &v, "duration_lesser"), Some(json!(121)));
+    // Nothing short enough: no result, and not "blocked".
+    let (_, st) = catalog_state(vec![sized(50, Some(12), Some(24))], &[50]).await;
+    let (_, picked) = call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5, "filters": {"runtime_max": 60}}))).await;
+    assert_eq!((&picked["result"], &picked["blocked"]), (&Value::Null, &json!(false)));
+}
+
+#[tokio::test]
+async fn something_short_never_offers_a_long_next_up() {
+    let mut chain = three_seasons();
+    for node in chain.iter_mut() {
+        node["duration"] = json!(24);
+    }
+    // S2 runs 12 x 24 = 288 minutes; S3 is a 2-episode special run.
+    chain[2]["episodes"] = json!(2);
+    let (_, st) = catalog_state(chain.clone(), &[12]).await;
+    add(&st, 10, "completed");
+    let (_, picked) = call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5, "filters": {"runtime_max": 60}}))).await;
+    assert_eq!((&picked["result"], &picked["blocked"]), (&Value::Null, &json!(true)), "{picked}");
+    // With room for S2 it's the next-up.
+    let (_, st) = catalog_state(chain, &[12]).await;
+    add(&st, 10, "completed");
+    let (_, picked) = call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5, "filters": {"runtime_max": 300}}))).await;
+    assert_eq!(picked["result"]["anilist_id"], 11, "{picked}");
 }

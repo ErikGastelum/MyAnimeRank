@@ -151,6 +151,8 @@ const api={
   authLogout:()=>apiFetch('/auth/logout',{method:'POST'}),
   getLibrary:()=>apiFetch('/library'),
   getRerate:()=>apiFetch('/rerate'),
+  keepRerate:(id,repeatCount)=>apiFetch(`/rerate/${id}/keep`,{method:'POST',body:JSON.stringify(repeatCount==null?{}:{repeat_count:repeatCount})}),
+  pushNow:(id)=>apiFetch(`/sync/push/${id}`,{method:'POST'}),
   getMedia:(id)=>apiFetch(`/media/${id}`),
   putStatus:(id,status)=>pushes(id,apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})})),
   putProgress:(id,progress)=>pushes(id,apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})})),
@@ -362,27 +364,41 @@ async function restoreHistory(id,historyId){
 // the title's rating last changed: GET /rerate gives it for titles that are
 // due, and every other title counts as rated at its current count. A title is
 // due once its count passes that and the rewatch is over. "Keep my scores" is
-// remembered per title and count, since saving the same scores writes no
-// score history for the backend to see.
+// saved with the library (POST /rerate/{id}/keep), so GET /rerate already
+// leaves those titles out, on every device.
 let _ratedRepeat={};
-let _rerateKept=(()=>{try{const v=JSON.parse(localStorage.getItem('mar_rerate_kept')||'{}');return v&&typeof v==='object'?v:{};}catch(e){return {};}})();
 function rewatchWord(it){return it.media_type==='manga'?'reread':'rewatch';}
 function ratedRepeat(it){return _ratedRepeat[it.id]??(it.repeat_count||0);}
 function rerateDue(it){
   return !!(it&&it.rating&&it.status!=='rewatching'&&it.status!=='rereading'
-    &&(it.repeat_count||0)>ratedRepeat(it)&&_rerateKept[it.id]!==(it.repeat_count||0));
+    &&(it.repeat_count||0)>ratedRepeat(it));
+}
+// Earlier builds kept "Keep my scores" in this device's localStorage. Those
+// choices move into the library once, then the local copy is dropped.
+async function moveKeptRerates(){
+  let old=null;
+  try{old=JSON.parse(localStorage.getItem('mar_rerate_kept')||'null');}catch(e){}
+  if(!old||typeof old!=='object'){try{localStorage.removeItem('mar_rerate_kept');}catch(e){}return;}
+  let failed=false;
+  for(const [id,n] of Object.entries(old)){
+    if(!Number.isInteger(+id)||!Number.isInteger(n)||n<0)continue;
+    try{await api.keepRerate(+id,n);}
+    catch(e){if(e.status!==404){failed=true;console.error('moving a kept re-rate failed:',e);}}
+  }
+  if(!failed){try{localStorage.removeItem('mar_rerate_kept');}catch(e){}}
 }
 async function loadRerateDue(){
+  await moveKeptRerates();
   try{
     const resp=await api.getRerate();
     _ratedRepeat={};resp.items.forEach(x=>{_ratedRepeat[x.id]=x.rated_repeat_count;});
   }catch(e){console.error('re-rate list fetch failed:',e);}
 }
 // The rating now stands for the latest rewatch. kept: the scores were kept as
-// they were, which the backend can't see, so it's remembered here.
+// they were, which score history can't show, so the library is told.
 function settleRerate(it,kept){
   _ratedRepeat[it.id]=it.repeat_count||0;
-  if(kept){_rerateKept[it.id]=it.repeat_count||0;try{localStorage.setItem('mar_rerate_kept',JSON.stringify(_rerateKept));}catch(e){}}
+  if(kept)api.keepRerate(it.id,it.repeat_count||0).catch(e=>console.error('saving Keep my scores failed:',e));
 }
 // Opens the stepper on the title's current scores, with each one marked as
 // the score from before the rewatch so it can be adjusted instead of redone.
@@ -618,25 +634,34 @@ function mk(o){
 // placeholder underneath shows through on a null URL or a failed load.
 function povr(url,label){ return url?`<img src="${esc(url)}" alt="${esc(label||'')}" loading="lazy" onerror="this.remove()" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;">`:''; }
 
-/* ---- pick an anime (FR-84): remembered source + filters ---- */
+/* ---- pick an anime (FR-84) / pick a manga (PRD 4.28): remembered source + filters, per media type ---- */
 const PICK_POP={gem:{label:'Hidden gem',hint:'<10k',max:9999},niche:{label:'Niche',hint:'10k–50k',min:10000,max:49999},
   popular:{label:'Popular',hint:'50k–200k',min:50000,max:199999},mainstream:{label:'Mainstream',hint:'200k+',min:200000}};
 const PICK_EPS={short:{label:'≤13',max:13},standard:{label:'14–49',min:14,max:49},long:{label:'50+',min:50}};
-const PICK_FORMATS=['TV','TV_SHORT','MOVIE','OVA','ONA','SPECIAL'];
+const PICK_FORMATS={anime:['TV','TV_SHORT','MOVIE','OVA','ONA','SPECIAL'],manga:['MANGA','NOVEL','ONE_SHOT']};
+const PICK_CHS={short:{label:'≤30',max:30},standard:{label:'31–100',min:31,max:100},long:{label:'100+',min:101}};
+// "Something short tonight": the most a whole anime may run (minutes), or a manga's chapters.
+const PICK_SHORT={anime:[[30,'30 min'],[60,'1 hour'],[120,'2 hours'],[180,'3 hours']],manga:[[1,'1 chapter'],[5,'5 chapters'],[10,'10 chapters'],[25,'25 chapters']]};
+const PICK_SHORT_DEFAULT={anime:120,manga:10};
+const PICK_NOUN={anime:{one:'anime',many:'anime',verb:'watch',start:'Start watching',active:'watching',activeLabel:'Watching',seen:'seen'},
+  manga:{one:'manga',many:'manga',verb:'read',start:'Start reading',active:'reading',activeLabel:'Reading',seen:'read'}};
 const PICK_AIRING={FINISHED:'Finished',RELEASING:'Releasing',NOT_YET_RELEASED:'Not yet released'};
 const PICK_SEASONS=['WINTER','SPRING','SUMMER','FALL'];
 // GenreCollection carries no adult flag; this is its one adult genre.
 const PICK_ADULT_GENRES=['Hentai'];
 function pickDefaults(){
   return {source:'not_planning',genres:{},tags:{},pop:null,popMin:null,popMax:null,scoreMin:null,formats:[],
-    yearMin:null,yearMax:null,season:null,eps:null,epsMin:null,epsMax:null,statuses:[],adult:false,spoilers:false,sequels:false,backlogTop:false};
+    yearMin:null,yearMax:null,season:null,eps:null,epsMin:null,epsMax:null,chs:null,chsMin:null,chsMax:null,short:null,
+    statuses:[],adult:false,spoilers:false,sequels:false,backlogTop:false};
 }
+// Anime keeps its original key, so filters saved before Pick a manga still load.
+function pickPrefsKey(mt){return mt==='manga'?'mar_pick_manga':'mar_pick';}
 // Last-used source and filters survive restarts; anything unreadable falls
 // back to the defaults, key by key.
-function loadPickPrefs(){
+function loadPickPrefs(mt){
   const p=pickDefaults();
   let saved={};
-  try{ saved=JSON.parse(localStorage.getItem('mar_pick')||'{}')||{}; }catch(e){}
+  try{ saved=JSON.parse(localStorage.getItem(pickPrefsKey(mt))||'{}')||{}; }catch(e){}
   for(const k in p){
     const v=saved[k],d=p[k];
     if(v===undefined)continue;
@@ -644,7 +669,7 @@ function loadPickPrefs(){
   }
   return p;
 }
-function savePickPrefs(){ try{ localStorage.setItem('mar_pick',JSON.stringify(state.pick)); }catch(e){} }
+function savePickPrefs(){ try{ localStorage.setItem(pickPrefsKey(state.pickType),JSON.stringify(state.pick)); }catch(e){} }
 
 /* ============================================================= state */
 const state = {
@@ -668,7 +693,8 @@ const state = {
   importItem:null, importStatus:'planning',
   // pick an anime (FR-84): pick holds the remembered source + filters
   pickOpen:false, pickJustOpened:false, pickBusy:false, pickError:null, pickResult:null, pickTagQuery:'',
-  pick:loadPickPrefs(),
+  pickType:'anime',           // PRD 4.28: which media type the picker is for
+  pick:loadPickPrefs('anime'),
   profileSettingsOpen:false, pulling:false, backendUnreachable:false,
   // Backups (backlog 38), opened from Account & Sync. backups: the /backups
   // payload once loaded; backupBusy: 'create' | a backup name being restored.
@@ -760,6 +786,7 @@ function watchPush(id){
     let row=null;
     try{row=await api.getMedia(id);}catch(e){console.error('push check failed:',e);}
     if(row&&row.pending_conflict){_pushChecks.delete(id);showSkippedPush(row);}
+    else if(row&&row.push_rejected){_pushChecks.delete(id);showRefusedPush(row);}
     else if(i+1<PUSH_CHECKS_MS.length)_pushChecks.set(id,setTimeout(()=>check(i+1),PUSH_CHECKS_MS[i+1]-PUSH_CHECKS_MS[i]));
     else _pushChecks.delete(id);
   };
@@ -781,6 +808,22 @@ async function showSkippedPush(row){
   refreshModal('sync-warning',syncWarning);
   refreshModal('modal-profileSettings',profileSettingsModal);
 }
+// FR-26: AniList refused this title's push outright, so it isn't retried.
+// The row carries the reason until a push goes through; Detail shows it.
+function showRefusedPush(row){
+  const it=byId(row.id);if(!it)return;
+  it.push_rejected=row.push_rejected;render();
+}
+H.retryRefusedPush = async (el)=>{
+  const id=+el.dataset.arg;const it=byId(id);if(!it)return;
+  state.pushRetrying=id;render();
+  try{await api.pushNow(id);it.push_rejected=null;}
+  catch(e){
+    console.error('push retry failed:',e);
+    try{const row=await api.getMedia(id);it.push_rejected=row.push_rejected;}catch(_){}
+  }
+  state.pushRetrying=null;render();
+};
 H.hideSyncWarning = ()=>{state.syncWarningHidden=true;refreshModal('sync-warning',syncWarning);};
 
 /* ---- auto-update ----
@@ -1012,16 +1055,24 @@ function pickCooldown(){
     if(pickWaitMs()<=0||!state.pickOpen){clearInterval(_pickTimer);_pickTimer=null;}
   },250);
 }
-function pickFilters(p){
+function pickFilters(p,mt){
   const f={}, picked=(o,v)=>Object.keys(o).filter(k=>o[k]===v);
   const lists={genres_in:picked(p.genres,'in'),genres_not_in:picked(p.genres,'out'),tags_in:picked(p.tags,'in'),
     tags_not_in:picked(p.tags,'out'),formats:p.formats,statuses:p.statuses};
   for(const k in lists)if(lists[k].length)f[k]=lists[k];
   const pop=p.pop==='custom'?{min:p.popMin,max:p.popMax}:PICK_POP[p.pop]||{};
-  const eps=p.eps==='custom'?{min:p.epsMin,max:p.epsMax}:PICK_EPS[p.eps]||{};
-  const nums={popularity_min:pop.min,popularity_max:pop.max,score_min:p.scoreMin,year_min:p.yearMin,year_max:p.yearMax,episodes_min:eps.min,episodes_max:eps.max};
+  const nums={popularity_min:pop.min,popularity_max:pop.max,score_min:p.scoreMin,year_min:p.yearMin,year_max:p.yearMax};
+  if(mt==='manga'){
+    // "Something short" caps the chapter count, on top of any chapter range.
+    const chs=p.chs==='custom'?{min:p.chsMin,max:p.chsMax}:PICK_CHS[p.chs]||{};
+    const caps=[chs.max,p.short].filter(n=>n!=null);
+    Object.assign(nums,{chapters_min:chs.min,chapters_max:caps.length?Math.min(...caps):null});
+  }else{
+    const eps=p.eps==='custom'?{min:p.epsMin,max:p.epsMax}:PICK_EPS[p.eps]||{};
+    Object.assign(nums,{episodes_min:eps.min,episodes_max:eps.max,runtime_max:p.short});
+    if(p.season)f.season=p.season;
+  }
   for(const k in nums)if(nums[k]!=null)f[k]=nums[k];
-  if(p.season)f.season=p.season;
   if(p.adult)f.include_adult=true;
   if(p.sequels)f.include_unwatched_sequels=true;
   return f;
@@ -1040,11 +1091,11 @@ async function loadPickOptions(){
 async function runPick(){
   if(state.pickBusy)return;
   if(pickWaitMs()>0){render();pickCooldown();return;}
-  const p=state.pick, filters=pickFilters(p), top=pickBacklogTop(), key=JSON.stringify([p.source,filters,top]);
+  const mt=state.pickType, p=state.pick, filters=pickFilters(p,mt), top=pickBacklogTop(), key=JSON.stringify([mt,p.source,filters,top]);
   const seen=_pickSeen[key]||(_pickSeen[key]={ids:[],size:null});
-  const ask=()=>api.pick({source:p.source,roll:Math.random(),exclude:seen.ids,filters,...(seen.size?{size:seen.size}:{}),...(top?{backlog_top:true}:{})});
+  const ask=()=>api.pick({media_type:mt,source:p.source,roll:Math.random(),exclude:seen.ids,filters,...(seen.size?{size:seen.size}:{}),...(top?{backlog_top:true}:{})});
   // The server rejects these too; catching them here keeps the wording plain.
-  const backwards=[['year','The start year “From”','“To”'],['popularity','Minimum members','maximum members'],['episodes','Minimum episodes','maximum episodes']]
+  const backwards=[['year','The start year “From”','“To”'],['popularity','Minimum members','maximum members'],['episodes','Minimum episodes','maximum episodes'],['chapters','Minimum chapters','maximum chapters']]
     .find(([k])=>filters[k+'_min']!=null&&filters[k+'_max']!=null&&filters[k+'_min']>filters[k+'_max']);
   const problem=backwards?`${backwards[1]} can’t be more than ${backwards[2]}.`
     :filters.score_min!=null&&(filters.score_min<1||filters.score_min>10)?'The minimum score has to be between 1 and 10.':null;
@@ -1061,7 +1112,7 @@ async function runPick(){
     if(resp.result)seen.ids.push(resp.result.anilist_id);
     // Everything that matched: what's left (pool, this pick included) plus what was shown before.
     const total=resp.result?resp.pool+seen.ids.length-1:0;
-    state.pickResult={item:resp.result,total,exact:resp.pool_exact,capped:!resp.pool_exact&&resp.pool>=5000,source:p.source,top,usedUp,fresh:true,
+    state.pickResult={mt,item:resp.result,total,exact:resp.pool_exact,capped:!resp.pool_exact&&resp.pool>=5000,source:p.source,top,usedUp,fresh:true,
       nextUpFor:resp.next_up_for,blocked:resp.blocked};
   }catch(e){
     // Not yet: nothing was sent; the button counts down the limiter's wait.
@@ -1076,14 +1127,19 @@ async function runPick(){
   if(state.pickResult)state.pickResult.fresh=false;
   pickCooldown();
 }
+// "Something short tonight": a whole title's runtime, as 45 min or 1h 40m.
+function fmtRunTotal(min){return min<60?min+' min':Math.floor(min/60)+'h'+(min%60?' '+(min%60)+'m':'');}
 function pickLibItem(r){return r?library.find(x=>x.anilist_id===r.anilist_id):null;}
 // FR-147: "Top of my backlog" applies only on Planning, once something is ranked.
 const PICK_BACKLOG_TOP=10;
-function pickRankedCount(){return Object.keys(backlogRanks('anime')).length;}
+function pickRankedCount(){return Object.keys(backlogRanks(state.pickType)).length;}
 function pickBacklogTop(){return state.pick.source==='planning'&&state.pick.backlogTop&&pickRankedCount()>0;}
 H.togglePickBacklogTop=()=>{if(state.pickBusy)return;state.pick.backlogTop=!state.pick.backlogTop;savePickPrefs();runPick();};
-H.openPick = ()=>{
-  loadBacklogOrder('anime',true);
+H.openPick = (el)=>{
+  const mt=el&&el.dataset.arg==='manga'?'manga':'anime';
+  // Each media type keeps its own filters; the last result belongs to the type it was picked for.
+  if(mt!==state.pickType){state.pickType=mt;state.pick=loadPickPrefs(mt);state.pickResult=null;state.pickError=null;state.pickTagQuery='';}
+  loadBacklogOrder(mt,true);
   state.pickOpen=true;state.pickJustOpened=true;loadPickOptions();render();state.pickJustOpened=false;
   if(!state.pickResult)runPick();
   else if(pickWaitMs()>0)pickCooldown();
@@ -1102,6 +1158,9 @@ H.cyclePickTag = (el)=>setPick(p=>{const t=el.dataset.arg;p.tags[t]=p.tags[t]===
 H.removePickTag = (el)=>setPick(p=>{delete p.tags[el.dataset.arg];});
 H.setPickPop = (el)=>setPick(p=>{p.pop=el.dataset.arg||null;});
 H.setPickEps = (el)=>setPick(p=>{p.eps=el.dataset.arg||null;});
+H.setPickChs = (el)=>setPick(p=>{p.chs=el.dataset.arg||null;});
+H.togglePickShort = ()=>setPick(p=>{p.short=p.short==null?PICK_SHORT_DEFAULT[state.pickType]:null;});
+H.setPickShort = (el)=>setPick(p=>{p.short=Number(el.dataset.arg);});
 H.setPickSeason = (el)=>setPick(p=>{p.season=el.dataset.arg||null;});
 H.togglePickFormat = (el)=>setPick(p=>{const f=el.dataset.arg;p.formats=p.formats.includes(f)?p.formats.filter(x=>x!==f):[...p.formats,f];});
 H.togglePickAiring = (el)=>setPick(p=>{const s=el.dataset.arg;p.statuses=p.statuses.includes(s)?p.statuses.filter(x=>x!==s):[...p.statuses,s];});
@@ -1133,12 +1192,12 @@ async function pickToLibrary(status){
     else{ const {popularity,airing_status,start_year,tags_ranked,...fields}=r; await importToLibrary(fields,status); }
   }catch(e){
     console.error('pick add failed:',e);
-    state.pickError=status==='watching'?'Couldn’t start this one. Try again.':'Couldn’t add this to Planning. Try again.';
+    state.pickError=status!=='planning'?'Couldn’t start this one. Try again.':'Couldn’t add this to Planning. Try again.';
   }
   render();
 }
 H.pickAdd = ()=>pickToLibrary('planning');
-H.pickWatch = ()=>pickToLibrary('watching');
+H.pickWatch = ()=>pickToLibrary(PICK_NOUN[state.pickType].active);
 H.pickDetails = ()=>{const r=state.pickResult&&state.pickResult.item;if(!r)return;state.pickOpen=false;openTitleByAnilistId(r.anilist_id);};
 
 /* feed */
@@ -2459,7 +2518,7 @@ function libraryView(){
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" style="position:absolute;left:13px;top:50%;transform:translateY(-50%);color:var(--t4);"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         <input id="in-libSearch" data-input="libSearch" value="${esc(state.libSearch)}" placeholder="Search your ${label}&hellip;" style="width:100%;height:42px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:0 14px 0 38px;font-size:13px;color:var(--t1);outline:none;" />
       </div>
-      ${mt==='anime'?`<div data-act="openPick" title="Pick a random anime to watch next" style="flex:0 0 auto;height:42px;padding:0 15px;border-radius:10px;background:var(--accent);color:#04121d;display:flex;align-items:center;gap:7px;cursor:pointer;font-weight:700;font-size:13px;white-space:nowrap;box-shadow:0 6px 22px color-mix(in srgb,var(--accent) 25%,transparent);"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><circle cx="8.5" cy="8.5" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15.5" cy="15.5" r="1.4" fill="currentColor" stroke="none"/></svg>Pick an anime</div>`:''}
+      ${mt==='anime'||mt==='manga'?`<div data-act="openPick" data-arg="${mt}" title="Pick a random ${mt} to ${mt==='manga'?'read':'watch'} next" style="flex:0 0 auto;height:42px;padding:0 15px;border-radius:10px;background:var(--accent);color:#04121d;display:flex;align-items:center;gap:7px;cursor:pointer;font-weight:700;font-size:13px;white-space:nowrap;box-shadow:0 6px 22px color-mix(in srgb,var(--accent) 25%,transparent);"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><circle cx="8.5" cy="8.5" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15.5" cy="15.5" r="1.4" fill="currentColor" stroke="none"/></svg>${mt==='manga'?'Pick a manga':'Pick an anime'}</div>`:''}
       ${unratedCount?`<div data-act="startUnratedQueue" title="Rate the ${label} you've started but not rated" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 auto;height:42px;padding:0 14px;border-radius:10px;background:color-mix(in srgb,var(--accent) 12%,var(--s1));border:1px solid color-mix(in srgb,var(--accent) 35%,var(--line));display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--accent);font-weight:700;font-size:13px;white-space:nowrap;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg>Rate ${unratedCount} unrated</div>`:''}
       <div style="position:relative;flex:0 0 auto;">
         <div data-act="openSearch" title="Search AniList to import" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);">
@@ -2549,7 +2608,10 @@ function libraryView(){
 }
 function emptyRow(){return `<div style="padding:12px 26px;color:var(--t4);font-family:'Overpass Mono',monospace;font-size:11px;">nothing here yet</div>`;}
 // rank: the title's place in your ranked backlog (PRD 4.22), Planning only.
+// rank: the title's place in your ranked backlog (PRD 4.22). Any Planning row
+// looks it up itself, so grouped sub-lists show it as well as the flat list.
 function libRow(it,rank){
+  if(rank==null&&it.status==='planning')rank=backlogRanks(it.media_type)[it.id];
   const rep=it.repeat_count>0;
   // Nothing left to count once a known total is reached; an empty slot of the
   // same width keeps the score badges lined up with rows that still have +1.
@@ -2569,6 +2631,7 @@ function libRow(it,rank){
         ${rank?`<span title="#${rank} in your ranked backlog" style="font-family:'Overpass Mono',monospace;font-size:9.5px;font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:5px;padding:2px 6px;">#${rank}</span>`:''}
         <span style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);">${esc(progressLabel(it))}</span>
         ${rep?`<span style="font-family:'Overpass Mono',monospace;font-size:9.5px;font-weight:700;color:var(--t3);background:var(--s3);border-radius:5px;padding:2px 6px;">${repLabel}</span>`:''}
+        ${it.push_rejected?`<span title="AniList refused the last change: ${esc(it.push_rejected)}" style="font-family:'Overpass Mono',monospace;font-size:9.5px;font-weight:700;color:#e0a24a;background:color-mix(in srgb,#e0a24a 14%,transparent);border-radius:5px;padding:2px 6px;">AniList refused</span>`:''}
       </div>
     </div>
     ${it.rating?`<span style="font-family:'Overpass Mono',monospace;font-size:13px;font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:7px;padding:4px 9px;flex:0 0 auto;">${fmtScore(it.rating.overall)}</span>`:''}
@@ -2726,8 +2789,8 @@ function discoverSearchModal(){
 /* ---- pick an anime (FR-84) ---- */
 function pickModal(){
   if(!state.pickOpen)return '';
-  const p=state.pick, opts=_pickOptions, anim=state.pickJustOpened;
-  const planningCount=library.filter(x=>x.media_type==='anime'&&x.status==='planning').length;
+  const p=state.pick, opts=_pickOptions, anim=state.pickJustOpened, mt=state.pickType, noun=PICK_NOUN[mt], manga=mt==='manga';
+  const planningCount=library.filter(x=>x.media_type===mt&&x.status==='planning').length;
   const seg=(v,lbl)=>{const on=p.source===v;return `<div data-act="setPickSource" data-arg="${v}" style="padding:7px 14px;border-radius:7px;cursor:pointer;font-weight:600;font-size:12.5px;background:${on?'var(--accent)':'transparent'};color:${on?'#04121d':'var(--t3)'};">${lbl}</div>`;};
   const label=(text,extra='')=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:18px 0 8px;"><span style="font-family:'Overpass Mono',monospace;font-size:11px;font-weight:600;color:var(--t3);">${text}</span>${extra}</div>`;
   const chip=(on,act,arg,text,title)=>`<div data-act="${act}" data-arg="${esc(arg)}"${title?` title="${esc(title)}"`:''} style="padding:6px 11px;border-radius:8px;cursor:pointer;font-size:12.5px;font-weight:600;white-space:nowrap;background:${on?'color-mix(in srgb,var(--accent) 16%,transparent)':'var(--s2)'};color:${on?'var(--accent)':'var(--t2)'};border:1px solid ${on?'color-mix(in srgb,var(--accent) 40%,transparent)':'var(--line2)'};">${text}</div>`;
@@ -2750,7 +2813,10 @@ function pickModal(){
   const filters=_pickOptionsError&&!opts
     ?`<div style="padding:30px 10px;color:#e0a24a;font-size:13px;line-height:1.5;">${esc(_pickOptionsError)}</div>`
     :!opts?`<div style="padding:30px 10px;color:var(--t4);font-family:'Overpass Mono',monospace;font-size:12px;">Loading genres and tags…</div>`
-    :`${label('Genres','<span style="font-size:11px;color:var(--t4);">click to include, again to exclude</span>')}
+    :`${label('Something short tonight',toggle(p.short!=null,'togglePickShort',p.short!=null?'On':'Off'))}
+      ${p.short!=null?`${row(PICK_SHORT[mt].map(([n,l])=>chip(p.short===n,'setPickShort',n,'Up to '+l)).join(''))}
+        <div style="margin-top:6px;font-size:11.5px;color:var(--t4);line-height:1.5;">${manga?'Counts chapters, so manga still publishing (no chapter count yet) are left out.':'The whole show, every episode added up. Titles with an unknown length are left out.'}</div>`:''}
+      ${label('Genres','<span style="font-size:11px;color:var(--t4);">click to include, again to exclude</span>')}
       ${row(genres.map(g=>triChip(p.genres[g],'cyclePickGenre',g,g)).join(''))}
       ${label('Tags',toggle(p.spoilers,'togglePickSpoilers','Show spoiler tags'))}
       ${Object.keys(p.tags).length?`<div style="margin-bottom:8px;">${row(Object.keys(p.tags).map(t=>triChip(p.tags[t],'cyclePickTag',t,t,removeX(t))).join(''))}</div>`:''}
@@ -2765,15 +2831,18 @@ function pickModal(){
       ${label('Minimum average score')}
       <div style="display:flex;align-items:center;gap:8px;">${num('scoreMin','Any','min="1" max="10" step="0.5"')}<span style="font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t4);">/ 10</span></div>
       ${label('Format')}
-      ${row(PICK_FORMATS.map(f=>chip(p.formats.includes(f),'togglePickFormat',f,esc(FORMAT_LABEL[f]))).join(''))}
-      ${label('Start year and season')}
+      ${row(PICK_FORMATS[mt].map(f=>chip(p.formats.includes(f),'togglePickFormat',f,esc(FORMAT_LABEL[f]))).join(''))}
+      ${label(manga?'Start year':'Start year and season')}
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">${num('yearMin','From','min="1900" max="2100"')}<span style="color:var(--t4);">to</span>${num('yearMax','To','min="1900" max="2100"')}</div>
-      ${row(chip(!p.season,'setPickSeason','','Any season')+PICK_SEASONS.map(x=>chip(p.season===x,'setPickSeason',x,esc(enumLabel(x)))).join(''))}
-      ${label('Episodes')}
+      ${manga?'':row(chip(!p.season,'setPickSeason','','Any season')+PICK_SEASONS.map(x=>chip(p.season===x,'setPickSeason',x,esc(enumLabel(x)))).join(''))}
+      ${manga?`${label('Chapters')}
+      ${row(chip(!p.chs,'setPickChs','','Any')+Object.entries(PICK_CHS).map(([k,v])=>chip(p.chs===k,'setPickChs',k,v.label)).join('')+chip(p.chs==='custom','setPickChs','custom','Custom'))}
+      ${p.chs==='custom'?`<div style="display:flex;align-items:center;gap:8px;margin-top:8px;">${num('chsMin','Min','min="0"')}<span style="color:var(--t4);">to</span>${num('chsMax','Max','min="0"')}</div>`:''}`
+      :`${label('Episodes')}
       ${row(chip(!p.eps,'setPickEps','','Any')+Object.entries(PICK_EPS).map(([k,v])=>chip(p.eps===k,'setPickEps',k,v.label)).join('')+chip(p.eps==='custom','setPickEps','custom','Custom'))}
-      ${p.eps==='custom'?`<div style="display:flex;align-items:center;gap:8px;margin-top:8px;">${num('epsMin','Min','min="0"')}<span style="color:var(--t4);">to</span>${num('epsMax','Max','min="0"')}</div>`:''}
-      ${label('Airing status')}
-      ${row(Object.entries(PICK_AIRING).map(([k,v])=>chip(p.statuses.includes(k),'togglePickAiring',k,v)).join(''))}
+      ${p.eps==='custom'?`<div style="display:flex;align-items:center;gap:8px;margin-top:8px;">${num('epsMin','Min','min="0"')}<span style="color:var(--t4);">to</span>${num('epsMax','Max','min="0"')}</div>`:''}`}
+      ${label(manga?'Publishing status':'Airing status')}
+      ${row(Object.entries(PICK_AIRING).map(([k,v])=>chip(p.statuses.includes(k),'togglePickAiring',k,manga&&k==='RELEASING'?'Publishing':v)).join(''))}
       <div style="margin-top:20px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
         <div style="display:flex;flex-direction:column;gap:10px;">
           ${toggle(p.sequels,'togglePickSequels','Include sequels I\'m not caught up on')}
@@ -2784,7 +2853,7 @@ function pickModal(){
 
   // ---- result ----
   const res=state.pickResult, r=res&&res.item, inLib=pickLibItem(r), busy=state.pickBusy;
-  const watching=inLib&&inLib.status==='watching', onPlanning=inLib&&inLib.status==='planning';
+  const watching=inLib&&inLib.status===noun.active, onPlanning=inLib&&inLib.status==='planning';
   const rerollBtn=rerollButton();
   const quietBtn=(act,text,done)=>`<div ${done?'':`data-act="${act}" data-hover="border-color:var(--accent)"`} style="flex:1 1 120px;padding:12px;border-radius:11px;text-align:center;font-weight:600;font-size:13.5px;background:var(--s3);border:1px solid var(--line);color:${done?'var(--t4)':'var(--t1)'};cursor:${done?'default':'pointer'};">${text}</div>`;
   const msg=(html)=>`<div style="background:var(--s2);border:1px solid var(--line2);border-radius:14px;padding:26px 22px;text-align:center;color:var(--t3);font-size:13.5px;line-height:1.6;">${html}</div>`;
@@ -2801,17 +2870,20 @@ function pickModal(){
       </div>`);
   else if(!r&&res.top)result=msg(`<div style="font-weight:700;color:var(--t1);margin-bottom:6px;">None of your top ${PICK_BACKLOG_TOP} match these filters</div>
       Loosen a filter, or turn off “Only the top of my backlog” to pick from your whole Planning list.`);
-  else if(!r)result=msg(`<div style="font-weight:700;color:var(--t1);margin-bottom:6px;">${res.source==='planning'&&!planningCount?'Your Planning list has no anime':'Nothing matches these filters'}</div>
-      ${res.source==='planning'&&!planningCount?'Add some from Search or Discover, or pick from anime not on your list.':'Try loosening a filter: fewer tags or genres, a wider year or popularity range, or another format.'}
+  else if(!r)result=msg(`<div style="font-weight:700;color:var(--t1);margin-bottom:6px;">${res.source==='planning'&&!planningCount?`Your Planning list has no ${noun.many}`:'Nothing matches these filters'}</div>
+      ${res.source==='planning'&&!planningCount?`Add some from Search or Discover, or pick from ${noun.many} not on your list.`:`Try loosening a filter: ${p.short!=null?'a longer “Something short tonight”, ':''}fewer tags or genres, a wider year or popularity range, or another format.`}
       ${res.source==='planning'&&!planningCount?'':`<div style="display:flex;justify-content:center;margin-top:16px;"><div data-act="resetPickFilters" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:9px 16px;border-radius:9px;background:var(--s3);border:1px solid var(--line);color:var(--t2);font-weight:600;font-size:13px;cursor:pointer;">Reset filters</div></div>`}`);
   else{
     const tags=(r.tags_ranked||[]).filter(t=>(p.spoilers||!t.is_spoiler)&&(p.adult||!t.is_adult)).slice(0,5);
-    const meta=joinMeta([r.year??r.start_year,enumLabel(r.format),r.episodes!=null?r.episodes+(r.episodes===1?' ep':' eps'):null,r.popularity!=null?fmtCount(r.popularity)+' members':null,PICK_AIRING[r.airing_status]||enumLabel(r.airing_status)]);
+    const length=manga?[r.chapters!=null?r.chapters+' ch':null,r.volumes!=null?r.volumes+(r.volumes===1?' vol':' vols'):null]
+      :[r.episodes!=null?r.episodes+(r.episodes===1?' ep':' eps'):null,r.episodes!=null&&r.runtime_minutes!=null?fmtRunTotal(r.episodes*r.runtime_minutes):null];
+    const status=manga&&r.airing_status==='RELEASING'?'Publishing':PICK_AIRING[r.airing_status]||enumLabel(r.airing_status);
+    const meta=joinMeta([r.year??r.start_year,enumLabel(r.format),...length,r.popularity!=null?fmtCount(r.popularity)+' members':null,status]);
     const count=res.capped?'One of over 5,000 matches':`One of ${fmtCount(res.total)}${res.exact?'':'+'} ${res.total===1&&res.exact?'match':'matches'}${res.source==='planning'?' on your Planning list':''}`;
     // FR-85: the pick landed on a sequel you're not caught up on; this is where to start.
     const via=res.nextUpFor;
     result=`${via?`<div style="margin-bottom:10px;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,var(--accent) 10%,transparent);border:1px solid color-mix(in srgb,var(--accent) 25%,transparent);font-size:12.5px;line-height:1.5;">
-      <div style="color:var(--t1);font-weight:600;">You haven't seen the prequel. Next up: ${esc(displayTitle(r))}</div>
+      <div style="color:var(--t1);font-weight:600;">You haven't ${noun.seen} the prequel. Next up: ${esc(displayTitle(r))}</div>
       <div style="color:var(--t3);margin-top:2px;">Picked: ${esc(displayTitle(via))}</div></div>`:''}
     <div style="background:var(--s2);border:1px solid var(--line2);border-radius:14px;overflow:hidden;${res.fresh?'animation:rk-pop .2s ease;':''}">
       <div style="display:flex;gap:16px;padding:16px;">
@@ -2823,7 +2895,7 @@ function pickModal(){
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span style="font-family:'Overpass Mono',monospace;font-size:13px;font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:7px;padding:4px 9px;">⭐ ${fmtScore(r.avg_score)}</span>
             ${inLib?`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;font-weight:600;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:5px;padding:3px 8px;">${STATUS_LABEL[inLib.status]}</span>`:''}
-            ${inLib&&inLib.status==='planning'&&backlogRanks('anime')[inLib.id]?`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;font-weight:600;color:var(--t2);background:var(--s3);border-radius:5px;padding:3px 8px;">#${backlogRanks('anime')[inLib.id]} in your backlog</span>`:''}
+            ${inLib&&inLib.status==='planning'&&backlogRanks(mt)[inLib.id]?`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;font-weight:600;color:var(--t2);background:var(--s3);border-radius:5px;padding:3px 8px;">#${backlogRanks(mt)[inLib.id]} in your backlog</span>`:''}
           </div>
           ${r.genres.length?`<div style="display:flex;flex-wrap:wrap;gap:5px;">${r.genres.map(g=>`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t2);background:var(--s3);border-radius:5px;padding:3px 7px;">${esc(g)}</span>`).join('')}</div>`:''}
           ${tags.length?`<div style="display:flex;flex-wrap:wrap;gap:5px;">${tags.map(t=>`<span title="${esc(t.name)}: ${t.rank}% of voters" style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t3);border:1px solid var(--line);border-radius:5px;padding:2px 7px;">${esc(t.name)} <span style="color:var(--t4);">${t.rank}%</span></span>`).join('')}</div>`:''}
@@ -2836,19 +2908,19 @@ function pickModal(){
   }
   const actions=`<div style="display:flex;margin-top:12px;">${rerollBtn}</div>${r?`<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
         ${res.source==='not_planning'||res.nextUpFor?quietBtn('pickAdd',onPlanning?'On your Planning list':inLib?'In your library':'Add to Planning',!!inLib):''}
-        ${quietBtn('pickWatch',watching?'Watching':'Start watching',watching)}
+        ${quietBtn('pickWatch',watching?noun.activeLabel:noun.start,watching)}
         ${quietBtn('pickDetails','Open details',false)}</div>`:''}`;
   const error=state.pickError?`<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--s2);border:1px solid color-mix(in srgb,#e0a24a 40%,var(--line2));color:#e0a24a;font-size:12.5px;line-height:1.5;">${esc(state.pickError)}</div>`:'';
 
   return `<div id="modal-pick" data-act="closePick" data-keep-scroll style="position:fixed;inset:0;z-index:70;display:flex;align-items:flex-start;justify-content:center;padding:40px 20px;background:rgba(4,5,7,.78);backdrop-filter:blur(4px);${anim?'animation:rk-fade .18s ease;':''}overflow-y:auto;">
     <div data-act="stop" style="width:1000px;max-width:100%;background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 30px 80px rgba(0,0,0,.6);${anim?'animation:rk-pop .2s ease;':''}">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;gap:14px;">
-        <span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:600;letter-spacing:.3px;color:var(--accent);">Pick an anime</span>
+        <span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:600;letter-spacing:.3px;color:var(--accent);">Pick ${manga?'a manga':'an anime'}</span>
         <div data-act="closePick" data-hover="background:var(--s3);color:var(--t1)" style="width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
       </div>
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px;">
         <div style="display:flex;background:var(--s2);border:1px solid var(--line);border-radius:10px;padding:3px;gap:3px;flex:0 0 auto;">${seg('planning','On Planning')}${seg('not_planning','Not on Planning')}</div>
-        <span style="font-size:12.5px;color:var(--t4);">${p.source==='planning'?(pickBacklogTop()?`From the top ${Math.min(PICK_BACKLOG_TOP,pickRankedCount())} of your ranked backlog`:`From the ${planningCount} anime on your Planning list`):'From AniList anime that aren’t in your library'}</span>
+        <span style="font-size:12.5px;color:var(--t4);">${p.source==='planning'?(pickBacklogTop()?`From the top ${Math.min(PICK_BACKLOG_TOP,pickRankedCount())} of your ranked backlog`:`From the ${planningCount} ${noun.many} on your Planning list`):`From AniList ${noun.many} that aren’t in your library`}</span>
         ${p.source==='planning'&&pickRankedCount()>0?`<span style="margin-left:auto;">${toggle(p.backlogTop,'togglePickBacklogTop','Only the top of my backlog')}</span>`:''}
       </div>
       <!-- Result first, reversed: filters sit on the left when both fit, and the result tops a narrow window. -->
@@ -3728,6 +3800,12 @@ function detailView(){
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#e0a24a" stroke-width="2" style="flex:0 0 auto;"><path d="M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" stroke-linejoin="round"/></svg>
       <span style="font-size:12.5px;color:var(--t2);flex:1;">Couldn't load Relations/Characters/Recommended -- AniList may be temporarily unavailable.</span>
       <div data-act="retryCommunity" data-hover="border-color:#e0a24a;color:var(--t1)" style="padding:7px 14px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:12px;font-weight:700;color:var(--t2);">Retry</div>
+    </div></div>`:''}
+
+    ${inLib&&it.push_rejected?`<div style="max-width:1180px;margin:0 auto;padding:0 38px;"><div id="push-refused-banner" style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,#e0a24a 10%,var(--s1));border:1px solid color-mix(in srgb,#e0a24a 35%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#e0a24a" stroke-width="2" style="flex:0 0 auto;"><path d="M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" stroke-linejoin="round"/></svg>
+      <span style="font-size:12.5px;color:var(--t2);flex:1;">AniList refused your last change to this title, so AniList doesn't have it and it won't be retried on its own. Your change is still saved here. AniList said: <span style="color:var(--t1);">${esc(it.push_rejected)}</span></span>
+      <div data-act="retryRefusedPush" data-arg="${it.id}" data-hover="border-color:#e0a24a;color:var(--t1)" style="padding:7px 14px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:12px;font-weight:700;color:var(--t2);white-space:nowrap;">${state.pushRetrying===it.id?'Sending…':'Try again'}</div>
     </div></div>`:''}
 
     ${inLib&&rerateDue(it)?`<div style="max-width:1180px;margin:0 auto;padding:0 38px;"><div id="rerate-banner" style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,var(--accent) 8%,var(--s1));border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
@@ -5094,6 +5172,7 @@ function predictionCard(it,inLib){
 }
 
 // FR-74: what the Taste match tooltip says.
+const CRITERIA_MATCH_HELP="Same formula as taste match, one category at a time: 100 × (1 − average gap ÷ 9) over the titles where you both gave that category a score. Their category scores are AniList's advanced scores; yours count only for titles you rated in this app. Shown once 5 titles have both.";
 const TASTE_MATCH_HELP='Taste match = 100 × (1 − average gap ÷ 9). The gap is how far apart your two scores are on a title you both rated, averaged over all of them; 9 is the widest gap a 1–10 scale allows. 100% means you scored every shared title the same, 0% means 9 points apart every time. Shown once you share 5 rated titles.';
 
 // FR-74 to FR-78: you vs one friend, one media type at a time.
@@ -5155,13 +5234,22 @@ function compareView(){
     }
     const unit=mt==='anime'?['episode','episodes']:['chapter','chapters'];
     const prog=s.their_progress?` · ${s.their_progress} ${unit[s.their_progress===1?0:1]}`:'';
+    // Criteria vs. friends: their AniList advanced scores, each with how far
+    // yours sits from it. A category they left blank shows "—".
+    const tc=s.their_criteria;
+    const theirs=tc?cs.map(k=>{const v=tc[k.key],d=(v!=null&&c&&c[k.key]!=null)?Math.round((c[k.key]-v)*10)/10:null;return `<div style="display:grid;grid-template-columns:96px minmax(0,1fr) 38px 38px;align-items:center;gap:10px;">
+        <span style="font-size:12px;color:var(--t3);white-space:nowrap;">${k.label}</span>
+        <div style="height:5px;border-radius:3px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${v==null?'0%':pct(v,10)};background:linear-gradient(90deg,var(--friend-dim),var(--friend));border-radius:3px;"></div></div>
+        <span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;text-align:right;color:${v==null?'var(--t4)':'var(--friend)'};">${fmtScore(v)}</span>
+        <span title="Yours minus theirs" style="font-family:'Overpass Mono',monospace;font-size:11px;text-align:right;color:${d==null?'var(--t4)':deltaColor(d)};">${d==null?'':fmtDelta(d)}</span></div>`;}).join('')
+      :`<div style="font-size:11.5px;color:var(--t4);line-height:1.5;">${esc(name)} didn't give this title category scores on AniList${C.criteria&&!C.criteria.friend_scores_criteria?' (they don\'t use advanced scoring)':''}.</div>`;
     return `<div style="margin:2px 4px 8px;padding:14px;background:var(--bg1);border:1px solid var(--line2);border-radius:11px;cursor:default;">
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px 24px;">
         <div><div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px;"><span style="font-size:12px;color:var(--t4);">You</span><span style="font-family:'Overpass Mono',monospace;font-size:20px;font-weight:700;color:var(--accent);">${fmtScore(s.your_score)}</span></div>
           <div style="display:flex;flex-direction:column;gap:7px;">${mine}</div></div>
         <div><div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px;"><span style="font-size:12px;color:var(--t4);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(name)}</span><span style="font-family:'Overpass Mono',monospace;font-size:20px;font-weight:700;color:var(--friend);">${fmtScore(s.their_score)}</span></div>
-          <div style="font-size:12.5px;color:var(--t2);">${esc(STATUS_LABEL[s.their_status]||s.their_status||'')}${prog}</div>
-          <div style="font-size:11.5px;color:var(--t4);margin-top:8px;line-height:1.5;">AniList only shares ${esc(name)}'s overall score, not category scores.</div></div>
+          <div style="font-size:12.5px;color:var(--t2);margin-bottom:10px;">${esc(STATUS_LABEL[s.their_status]||s.their_status||'')}${prog}</div>
+          <div style="display:flex;flex-direction:column;gap:7px;">${theirs}</div></div>
       </div>
       <div data-act="openRelation" data-arg="${s.anilist_id}" data-hover="color:var(--t1)" style="display:inline-flex;margin-top:12px;cursor:pointer;font-size:12px;font-weight:600;color:var(--accent);">Open details</div>
     </div>`;
@@ -5222,6 +5310,35 @@ function compareView(){
     ${C.genres.length?`<div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px 28px;">${C.genres.map(genreRow).join('')}</div>`:empty('No rated titles to compare yet.')}
   </div>`;
 
+  // Criteria vs. friends: one row per category, both averages over the
+  // titles where both of you scored it, the match, and the biggest gap.
+  const CR=C.criteria,critLabel=(key)=>(crits(mt).find(k=>k.key===key)||{label:key}).label;
+  const critRow=(r)=>{
+    const b=r.biggest;
+    const gap=b?`<div data-act="openRelation" data-arg="${b.anilist_id}" data-hover="color:var(--t1)" style="font-size:11.5px;color:var(--t3);margin-top:6px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Biggest gap: ${esc(displayTitle(b))} <span style="font-family:'Overpass Mono',monospace;"><span style="color:var(--accent);">${fmtScore(b.yours)}</span> vs <span style="color:var(--friend);">${fmtScore(b.theirs)}</span></span></div>`:'';
+    return `<div style="padding:12px 0;border-top:1px solid var(--line2);">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;">
+        <span style="font-size:13.5px;font-weight:600;color:var(--t1);">${esc(critLabel(r.key))}<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);font-weight:400;"> · ${r.shared} title${r.shared===1?'':'s'}</span></span>
+        <span style="font-family:'Overpass Mono',monospace;font-size:11.5px;white-space:nowrap;">${r.shared?`<span style="color:var(--accent);font-weight:700;">${fmtScore(r.your_avg)}</span><span style="color:var(--t4);"> · </span><span style="color:var(--friend);font-weight:700;">${fmtScore(r.their_avg)}</span><span style="color:var(--t4);"> · </span><span title="${esc(CRITERIA_MATCH_HELP)}" style="cursor:help;color:${r.match!=null?'var(--t1)':'var(--t4)'};font-weight:700;">${r.match!=null?r.match+'%':'—'}</span>`:'<span style="color:var(--t4);">— (0)</span>'}</span></div>
+      ${bar(r.your_avg,'linear-gradient(90deg,color-mix(in srgb,var(--accent) 45%,#000),var(--accent))')}${bar(r.their_avg,friendBar)}
+      ${gap}</div>`;
+  };
+  let critSub='Your category scores against their AniList advanced scores, over the titles where both of you scored that category.';
+  let critBody;
+  if(!CR||!CR.friend_scores_criteria){
+    critBody=empty(`${esc(name)} doesn't use AniList's advanced scores for ${mt}, so only overall scores can be compared.`);
+  }else if(!CR.rows.some(r=>r.shared)){
+    critBody=empty(`None of the titles you both rated have category scores on both sides yet. Yours come from rating a title here; ${esc(name)}'s from AniList's advanced scores.`);
+  }else{
+    if(CR.closest&&CR.furthest){const m=(k)=>CR.rows.find(r=>r.key===k).match;critSub=`You and ${esc(name)} agree most on ${esc(critLabel(CR.closest))} (${m(CR.closest)}%) and least on ${esc(critLabel(CR.furthest))} (${m(CR.furthest)}%).`;}
+    critBody=`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:8px 20px 8px;">
+      <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--t3);padding:8px 0 12px;">
+        <span style="display:flex;align-items:center;gap:6px;">${swatch('var(--accent)')}You</span><span style="display:flex;align-items:center;gap:6px;">${swatch('var(--friend)')}${esc(name)}</span>
+        <span title="${esc(CRITERIA_MATCH_HELP)}" style="margin-left:auto;color:var(--t4);cursor:help;display:flex;align-items:center;gap:6px;">Averages and match${info}</span></div>
+      ${CR.rows.map(critRow).join('')}</div>`;
+  }
+  const byCriteria=`${h2('By category',critSub)}${critBody}`;
+
   const s=state.compareSort;
   const rows=C.shared.slice().sort((a,b)=>(a[s.key]-b[s.key])*s.dir||b.your_score-a.your_score||displayTitle(a).localeCompare(displayTitle(b)));
   // The friend's column is always theirs in amber (FR-83); the sorted one is bold.
@@ -5238,9 +5355,10 @@ function compareView(){
     ${pickGrid('they',C.they_completed,'their_score','your_status','On your Planning list',"Nothing they've finished and rated 8.0+ is missing from your list.",'var(--friend)')}
     ${h2("You've completed, they haven't",`You rated these 8.0 or higher. They're not on ${esc(name)}'s list, or only on their Planning list.`)}
     ${pickGrid('you',C.you_completed,'your_score','their_status','On their Planning list',`${esc(name)} has everything you rated 8.0+ on their list.`,'var(--accent)')}
+    ${byCriteria}
     ${h2('Genres')}
     ${genres}
-    ${h2('Every title you both rated',`${n} ${mt}. Click a column to sort, or a title to see your category scores.`)}
+    ${h2('Every title you both rated',`${n} ${mt}. Click a column to sort, or a title to see both sides' category scores.`)}
     ${table}`);
 }
 

@@ -55,6 +55,22 @@ impl AlError {
     pub fn is_network(&self) -> bool {
         matches!(self, AlError::Network(_))
     }
+
+    /// FR-26: AniList flatly refused the request itself (HTTP 400, a GraphQL
+    /// validation error, a title it doesn't have), so sending the same push
+    /// again can never succeed. Problems with the sign-in (401/403, an
+    /// invalid or expired token) are not counted: those clear once you
+    /// reconnect, and the push should still go out then.
+    pub fn is_rejection(&self) -> bool {
+        match self {
+            AlError::NotFound(_) => true,
+            AlError::Api { message, status } => {
+                let m = message.to_ascii_lowercase();
+                !matches!(status, 401 | 403) && !m.contains("token") && !m.contains("unauthori")
+            }
+            AlError::Network(_) | AlError::Unexpected(_) => false,
+        }
+    }
 }
 
 impl From<reqwest::Error> for AlError {
@@ -634,12 +650,14 @@ impl AniList {
     /// here can act as, or for, anyone. Looks them up by id when known (a
     /// refresh), since usernames can change.
     pub async fn get_friend_list(&self, name: &str, id: Option<i64>) -> AlResult<FriendLookup> {
-        let q = "query ($id: Int, $name: String) { User(id: $id, name: $name) { id name avatar { large } mediaListOptions { scoreFormat } } }";
+        // Criteria vs. friends: the list options (format and whether each list
+        // uses advanced scoring) come with the same lookup, no extra request.
+        let q = format!("query ($id: Int, $name: String) {{ User(id: $id, name: $name) {{ id name avatar {{ large }} {} }} }}", LIST_OPTIONS_FIELDS);
         let vars = match id {
             Some(id) => json!({"id": id}),
             None => json!({"name": name}),
         };
-        let user = match self.graphql(q, Some(vars.clone()), None, 15).await {
+        let user = match self.graphql(&q, Some(vars.clone()), None, 15).await {
             // The lookup says "Not Found." for a private user exactly as for a
             // missing one; only the list query tells them apart ("Private
             // User" vs "User not found"), still two requests in all.
@@ -664,6 +682,9 @@ impl AniList {
             Some("POINT_3") => "POINT_3",
             _ => "POINT_10_DECIMAL",
         };
+        // Advanced scores always come in the friend's own format, whatever
+        // `$format` says for the overall.
+        let options = ListOptions::from_json(&user["mediaListOptions"]);
 
         let q = format!(
             "query ($userId: Int, $format: ScoreFormat) {{
@@ -691,7 +712,6 @@ impl AniList {
                 entries.push(FriendEntry {
                     anilist_id,
                     status: local_status_from_al(e["status"].as_str().unwrap_or_default(), &media_type),
-                    media_type,
                     score: normalize_score(e["score"].as_f64(), format),
                     title: pick_title(&media["title"]),
                     title_english: str_of(&media["title"]["english"]),
@@ -699,6 +719,9 @@ impl AniList {
                     genres: arr(&media["genres"]).iter().filter_map(str_of).collect(),
                     popularity: media["popularity"].as_i64(),
                     progress: e["progress"].as_i64(),
+                    criteria: scoring::parse_advanced_scores(&e["advancedScores"])
+                        .and_then(|raw| scoring::friend_criteria(&media_type, &raw, &options)),
+                    media_type,
                 });
             }
         }
@@ -937,8 +960,9 @@ impl AniList {
         Ok(json!({"genres": genres, "tags": tags}))
     }
 
-    /// FR-84/FR-85: one random anime from everything the filters match in
-    /// `pool`, never a sequel you aren't caught up on unless `check` is None,
+    /// FR-84/FR-85: one random anime (or manga, PRD 4.28) from everything the
+    /// filters match in `pool`, never a sequel you aren't caught up on unless
+    /// `check` is None, and never longer than "something short" allows,
     /// in at most PICK_BUDGET requests to AniList, 429 retries included.
     ///
     /// Page 1 comes first, alone: a pool that fits on it is counted exactly
@@ -950,10 +974,10 @@ impl AniList {
     /// titles shown since: it skips straight to pick_pages(). `roll` comes
     /// from the client (0 <= roll < 1) and seeds every draw, so this stays
     /// deterministic.
-    pub async fn pick(&self, filters: &PickFilters, pool: &PickPool, roll: f64, known: Option<PickSize>, check: Option<&PickCheck>) -> AlResult<Picked> {
+    pub async fn pick(&self, kind: PickKind, filters: &PickFilters, pool: &PickPool, roll: f64, known: Option<PickSize>, check: Option<&PickCheck>) -> AlResult<Picked> {
         let mut vars = pick_variables(filters, pool);
         vars["sort"] = json!(["ID"]);
-        let mut run = PickRun { vars, filters, check, draws: Draws::new(roll), budget: PICK_BUDGET };
+        let mut run = PickRun { kind, vars, filters, check, draws: Draws::new(roll), budget: PICK_BUDGET };
         let mut picked = self.pick_within(&mut run, known).await?;
         picked.requests = PICK_BUDGET - run.budget;
         Ok(picked)
@@ -976,7 +1000,7 @@ impl AniList {
         };
         let (size, exact) = if more {
             let probes = pick_probes();
-            let pages: String = probes.iter().map(|i| pick_probe(*i)).collect();
+            let pages: String = probes.iter().map(|i| pick_probe(*i, run.kind)).collect();
             match self.pick_request(run, &format!("query ({PICK_VARS}) {{{pages} }}"), None).await? {
                 Some(data) => {
                     let exists = |i: &&usize| !arr(&data[format!("at{i}")]["media"]).is_empty();
@@ -1026,10 +1050,14 @@ impl AniList {
                 order.swap(i, (run.draws.next() * (i + 1) as f64) as usize);
             }
             for node in order.into_iter().map(|i| &items[i]) {
+                // PRD 4.28: too long for "something short", or of unknown length.
+                if !fits_runtime(node, run.filters) {
+                    continue;
+                }
                 let Some(check) = run.check else {
                     return Ok(Some(Picked::found(node, None, size.lo, exact, size_hint)?));
                 };
-                let Some(prequel) = blocking_prequel(node, &check.watched) else {
+                let Some(prequel) = blocking_prequel(node, &check.watched, run.kind) else {
                     return Ok(Some(Picked::found(node, None, size.lo, exact, size_hint)?));
                 };
                 blocked = true;
@@ -1071,9 +1099,10 @@ impl AniList {
     /// One whole page of the pool, aliased `page{n}`: its titles, and whether
     /// more follow. None when the pick is out of requests.
     async fn pick_fetch(&self, run: &mut PickRun<'_>, page: usize) -> AlResult<Option<(Vec<Value>, bool)>> {
+        let args = pick_args(run.kind);
         let q = format!(
             "query ({PICK_VARS}) {{ page{page}: Page(page: {page}, perPage: {PICK_PAGE}) {{ pageInfo {{ hasNextPage }}
-               media({PICK_ARGS}) {{ {MEDIA_FIELDS} {PICK_FIELDS} }} }} }}"
+               media({args}) {{ {MEDIA_FIELDS} {PICK_FIELDS} }} }} }}"
         );
         Ok(self.pick_request(run, &q, None).await?.map(|data| {
             let found = &data[format!("page{page}")];
@@ -1090,9 +1119,10 @@ impl AniList {
     /// ends on an entry the filters rule out or already shown: the next-up is
     /// only ever a bonus, so a failed lookup never fails the pick.
     async fn next_up(&self, run: &mut PickRun<'_>, node: &Value, prequel: i64) -> Option<Value> {
-        let (filters, check) = (run.filters, run.check?);
+        let (filters, check, kind) = (run.filters, run.check?, run.kind);
+        let al_type = kind.al_type();
         let q = format!(
-            "query ($id: Int) {{ Media(id: $id, type: ANIME) {{ {MEDIA_FIELDS} {PICK_FIELDS}
+            "query ($id: Int) {{ Media(id: $id, type: {al_type}) {{ {MEDIA_FIELDS} {PICK_FIELDS}
                relations {{ edges {{ node {{ {MEDIA_FIELDS} {PICK_FIELDS} }} }} }} }} }}"
         );
         let mut visited: HashSet<i64> = node["id"].as_i64().into_iter().collect();
@@ -1112,7 +1142,7 @@ impl AniList {
             if entry.is_null() {
                 return None;
             }
-            let Some(earlier) = blocking_prequel(&entry, &check.watched) else {
+            let Some(earlier) = blocking_prequel(&entry, &check.watched, kind) else {
                 return next_up_allowed(&entry, filters, &check.shown).then_some(entry);
             };
             // The prequel came along in full. Only trust it with its own
@@ -1125,7 +1155,7 @@ impl AniList {
             if !visited.insert(earlier) {
                 return None;
             }
-            match blocking_prequel(&prequel, &check.watched) {
+            match blocking_prequel(&prequel, &check.watched, kind) {
                 Some(further) => id = further,
                 None => return next_up_allowed(&prequel, filters, &check.shown).then_some(prequel),
             }
@@ -1270,6 +1300,13 @@ pub struct PickFilters {
     pub season: Option<String>,
     pub episodes_min: Option<i64>,
     pub episodes_max: Option<i64>,
+    /// PRD 4.28, manga only: chapter count, inclusive.
+    pub chapters_min: Option<i64>,
+    pub chapters_max: Option<i64>,
+    /// PRD 4.28, anime only ("something short tonight"): the most minutes the
+    /// whole title may run, episodes x episode length. Checked by the app on
+    /// each fetched page; AniList only narrows by episode length.
+    pub runtime_max: Option<i64>,
     #[serde(default)]
     pub statuses: Vec<String>,
     #[serde(default)]
@@ -1279,9 +1316,64 @@ pub struct PickFilters {
     pub include_unwatched_sequels: bool,
 }
 
+/// Which media type a pick is for: Pick an anime (FR-84) or Pick a manga (PRD 4.28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickKind {
+    Anime,
+    Manga,
+}
+
+impl PickKind {
+    pub fn parse(media_type: &str) -> Option<Self> {
+        match media_type {
+            "anime" => Some(PickKind::Anime),
+            "manga" => Some(PickKind::Manga),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PickKind::Anime => "anime",
+            PickKind::Manga => "manga",
+        }
+    }
+
+    fn al_type(self) -> &'static str {
+        match self {
+            PickKind::Anime => "ANIME",
+            PickKind::Manga => "MANGA",
+        }
+    }
+
+    pub fn formats(self) -> &'static [&'static str] {
+        match self {
+            PickKind::Anime => &PICK_FORMATS,
+            PickKind::Manga => &PICK_MANGA_FORMATS,
+        }
+    }
+
+    /// FR-85 / PRD 4.28: the prequel formats that hold a title back.
+    fn prequel_formats(self) -> &'static [&'static str] {
+        match self {
+            PickKind::Anime => &PREQUEL_FORMATS,
+            PickKind::Manga => &MANGA_PREQUEL_FORMATS,
+        }
+    }
+
+    /// The library statuses that count a prequel as seen (or read).
+    pub fn seen_statuses(self) -> [&'static str; 2] {
+        match self {
+            PickKind::Anime => ["completed", "rewatching"],
+            PickKind::Manga => ["completed", "rereading"],
+        }
+    }
+}
+
 /// What FR-85's prequel check needs from the library.
 pub struct PickCheck {
-    /// Anime that are Completed or Rewatching.
+    /// Titles of the pick's media type that are Completed or Rewatching
+    /// (Rereading for manga).
     pub watched: HashSet<i64>,
     /// Titles already shown this session, never offered again as a next-up.
     pub shown: HashSet<i64>,
@@ -1325,6 +1417,7 @@ impl Picked {
 
 /// What every request of one pick shares.
 struct PickRun<'a> {
+    kind: PickKind,
     vars: Value,
     filters: &'a PickFilters,
     check: Option<&'a PickCheck>,
@@ -1369,6 +1462,8 @@ pub struct PickSize {
 
 pub const PICK_FORMATS: [&str; 6] = ["TV", "TV_SHORT", "MOVIE", "OVA", "ONA", "SPECIAL"];
 pub const PICK_STATUSES: [&str; 3] = ["FINISHED", "RELEASING", "NOT_YET_RELEASED"];
+/// PRD 4.28: Pick a manga's formats.
+pub const PICK_MANGA_FORMATS: [&str; 3] = ["MANGA", "NOVEL", "ONE_SHOT"];
 
 /// AniList won't page past its first 5000 matches (notes #20).
 pub const PICK_DEPTH: usize = 5000;
@@ -1379,19 +1474,29 @@ const PICK_PAGE: usize = 50;
 pub const PICK_BUDGET: usize = 4;
 /// FR-85: the prequel formats that count.
 const PREQUEL_FORMATS: [&str; 4] = ["TV", "TV_SHORT", "MOVIE", "ONA"];
+/// PRD 4.28: a manga's Manga and Novel prequels count; a One Shot (often the
+/// pilot chapter listed as a prequel) never blocks.
+const MANGA_PREQUEL_FORMATS: [&str; 2] = ["MANGA", "NOVEL"];
 
 const PICK_VARS: &str = "$idIn: [Int], $idNotIn: [Int], $genreIn: [String], $genreNotIn: [String],
     $tagIn: [String], $tagNotIn: [String], $popularityGreater: Int, $popularityLesser: Int,
     $scoreGreater: Int, $formatIn: [MediaFormat], $startGreater: FuzzyDateInt, $startLesser: FuzzyDateInt,
     $season: MediaSeason, $episodesGreater: Int, $episodesLesser: Int, $statusIn: [MediaStatus],
+    $chaptersGreater: Int, $chaptersLesser: Int, $durationLesser: Int,
     $isAdult: Boolean, $sort: [MediaSort]";
 
-const PICK_ARGS: &str = "type: ANIME, id_in: $idIn, id_not_in: $idNotIn, genre_in: $genreIn,
+/// PICK_ARGS for one media type: `type: ANIME, ...` or `type: MANGA, ...`.
+fn pick_args(kind: PickKind) -> String {
+    format!("type: {}, {PICK_ARGS}", kind.al_type())
+}
+
+const PICK_ARGS: &str = "id_in: $idIn, id_not_in: $idNotIn, genre_in: $genreIn,
     genre_not_in: $genreNotIn, tag_in: $tagIn, tag_not_in: $tagNotIn,
     popularity_greater: $popularityGreater, popularity_lesser: $popularityLesser,
     averageScore_greater: $scoreGreater, format_in: $formatIn, startDate_greater: $startGreater,
     startDate_lesser: $startLesser, season: $season, episodes_greater: $episodesGreater,
-    episodes_lesser: $episodesLesser, status_in: $statusIn, isAdult: $isAdult, sort: $sort";
+    episodes_lesser: $episodesLesser, chapters_greater: $chaptersGreater, chapters_lesser: $chaptersLesser,
+    duration_lesser: $durationLesser, status_in: $statusIn, isAdult: $isAdult, sort: $sort";
 
 /// On top of MEDIA_FIELDS (GraphQL merges the two `tags` selections).
 /// Relations are for FR-85's prequel check.
@@ -1425,6 +1530,10 @@ fn pick_variables(f: &PickFilters, pool: &PickPool) -> Value {
         ("popularityLesser", f.popularity_max.map(|n| n + 1)),
         ("episodesGreater", f.episodes_min.map(|n| n - 1)),
         ("episodesLesser", f.episodes_max.map(|n| n + 1)),
+        ("chaptersGreater", f.chapters_min.map(|n| n - 1)),
+        ("chaptersLesser", f.chapters_max.map(|n| n + 1)),
+        // No single episode runs longer than the whole title may (strict bound).
+        ("durationLesser", f.runtime_max.map(|n| n + 1)),
         ("scoreGreater", f.score_min.map(|s| (s * 10.0).round() as i64)),
         ("startGreater", f.year_min.map(|y| y * 10000 - 1)),
         ("startLesser", f.year_max.map(|y| y * 10000 + 9999)),
@@ -1457,25 +1566,38 @@ fn pick_probes() -> Vec<usize> {
 }
 
 /// Whether the pool has an entry at `index`, aliased `at{index}`.
-fn pick_probe(index: usize) -> String {
-    format!(" at{index}: Page(page: {}, perPage: 1) {{ media({PICK_ARGS}) {{ id }} }}", index + 1)
+fn pick_probe(index: usize, kind: PickKind) -> String {
+    format!(" at{index}: Page(page: {}, perPage: 1) {{ media({}) {{ id }} }}", index + 1, pick_args(kind))
 }
 
 /// FR-85: the prequel holding `node` back, if any: a direct PREQUEL to an
 /// anime in a format you'd watch first (TV, TV Short, Movie, ONA) that isn't
 /// Completed or Rewatching. A series entry comes before a movie when several do.
-fn blocking_prequel(node: &Value, watched: &HashSet<i64>) -> Option<i64> {
+/// PRD 4.28, for manga: a direct PREQUEL to a manga in Manga or Novel format
+/// that isn't Completed or Rereading. Relations to the other media type never block.
+fn blocking_prequel(node: &Value, watched: &HashSet<i64>, kind: PickKind) -> Option<i64> {
     arr(&node["relations"]["edges"])
         .iter()
-        .filter(|e| e["relationType"] == "PREQUEL" && e["node"]["type"] == "ANIME")
+        .filter(|e| e["relationType"] == "PREQUEL" && e["node"]["type"] == kind.al_type())
         .filter_map(|e| Some((e["node"]["id"].as_i64()?, e["node"]["format"].as_str()?.to_string())))
-        .filter(|(id, format)| PREQUEL_FORMATS.contains(&format.as_str()) && !watched.contains(id))
+        .filter(|(id, format)| kind.prequel_formats().contains(&format.as_str()) && !watched.contains(id))
         .min_by_key(|(_, format)| format == "MOVIE")
         .map(|(id, _)| id)
 }
 
+/// PRD 4.28: with "something short" on, a title fits when its episode count
+/// and episode length are both known and multiply to no more than the limit.
+/// Anything goes with it off.
+pub fn fits_runtime(node: &Value, f: &PickFilters) -> bool {
+    let Some(limit) = f.runtime_max else { return true };
+    match (node["episodes"].as_i64(), node["duration"].as_i64()) {
+        (Some(episodes), Some(minutes)) if episodes > 0 && minutes > 0 => episodes.saturating_mul(minutes) <= limit,
+        _ => false,
+    }
+}
+
 /// FR-85: a next-up is offered only within the adult setting and the genre
-/// and tag filters, and never twice in a session.
+/// and tag filters (and "something short", PRD 4.28), and never twice in a session.
 fn next_up_allowed(entry: &Value, f: &PickFilters, shown: &HashSet<i64>) -> bool {
     let genres: Vec<String> = arr(&entry["genres"]).iter().filter_map(str_of).collect();
     let tags: Vec<String> = arr(&entry["tags"]).iter().filter_map(|t| str_of(&t["name"])).collect();
@@ -1484,6 +1606,7 @@ fn next_up_allowed(entry: &Value, f: &PickFilters, shown: &HashSet<i64>) -> bool
         && (f.include_adult || entry["isAdult"] != true)
         && fits(&f.genres_in, &f.genres_not_in, &genres)
         && fits(&f.tags_in, &f.tags_not_in, &tags)
+        && fits_runtime(entry, f)
 }
 
 /// A search result (map_media) plus what the picker's card shows on top.
@@ -1524,7 +1647,7 @@ const FAVOURITES_FIELDS: &str = "favourites {
 
 /// FR-72: scores in `$format` (see get_friend_list). A bare `score` isn't
 /// reliably in any one format, so the format is always named.
-const FRIEND_LIST_FIELDS: &str = "lists { entries { status progress score(format: $format)
+const FRIEND_LIST_FIELDS: &str = "lists { entries { status progress score(format: $format) advancedScores
     media { id type title { romaji english native } coverImage { large } genres popularity } } }";
 
 fn unexpected(msg: &str) -> AlError {
@@ -1558,6 +1681,7 @@ async fn unwrap_response(response: reqwest::Response) -> AlResult<Value> {
     let text = response.text().await?;
     let body: Value = match serde_json::from_str(&text) {
         Ok(b) => b,
+        Err(_) if refused(status) => return Err(AlError::Api { message: format!("AniList HTTP {status}"), status }),
         Err(_) if status >= 400 => return Err(AlError::Network(format!("AniList HTTP {status}"))),
         Err(_) => return Err(AlError::Api { message: "AniList returned a non-JSON response".into(), status }),
     };
@@ -1572,10 +1696,20 @@ async fn unwrap_response(response: reqwest::Response) -> AlResult<Value> {
         }
         return Err(AlError::Api { message, status });
     }
+    if refused(status) {
+        return Err(AlError::Api { message: format!("AniList HTTP {status}"), status });
+    }
     if status >= 400 {
         return Err(AlError::Network(format!("AniList HTTP {status}")));
     }
     Ok(body["data"].clone())
+}
+
+/// A 4xx that says the request itself was refused, even without a GraphQL
+/// `errors` body: resending it unchanged won't help (FR-26). Sign-in
+/// problems (401/403) and timeouts (408) stay transient, as before.
+fn refused(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 403 | 404 | 408 | 429)
 }
 
 fn al_type(media_type: &str) -> &'static str {

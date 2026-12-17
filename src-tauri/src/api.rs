@@ -22,7 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
+use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickKind, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
 use crate::db::{self, AnchorError, Auth, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
 use crate::backlog;
 use crate::duel::{self, Answer, Margin, Outcome};
@@ -212,6 +212,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/rating/restore", post(restore_rating))
         .route("/history/changes", get(get_score_changes))
         .route("/rerate", get(get_rerate_due))
+        .route("/rerate/{id}/keep", post(keep_rerate))
         .route("/media/{id}/anchors", get(get_anchors))
         .route("/media/{id}/status", put(put_status))
         .route("/media/{id}/progress", put(put_progress))
@@ -500,6 +501,31 @@ async fn restore_rating(State(st): State<Shared>, Id(id): Id, Body(body): Body<R
 /// idea 5, db::Db::rerate_due). The app offers to re-rate them.
 async fn get_rerate_due(State(st): State<Shared>) -> ApiResult {
     ok(json!({"items": st.db.rerate_due()?}))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct KeepRerateBody {
+    /// The rewatch count the choice was made at; the title's current one when
+    /// left out. Lets choices an earlier build saved on the device move over.
+    #[serde(default)]
+    repeat_count: Option<i64>,
+}
+
+/// POST /rerate/{id}/keep: "Keep my scores" (backlog idea 5), saved with the
+/// library so every device, and every backup, remembers it.
+async fn keep_rerate(State(st): State<Shared>, Id(id): Id, body: axum::body::Bytes) -> ApiResult {
+    let body: KeepRerateBody = if body.iter().all(u8::is_ascii_whitespace) {
+        KeepRerateBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::new(422, format!("invalid request body: {e}")))?
+    };
+    if body.repeat_count.is_some_and(|n| n < 0) {
+        return Err(ApiError::new(422, "repeat_count must be 0 or more"));
+    }
+    match st.db.keep_rerate(id, body.repeat_count)? {
+        Some(n) => ok(json!({"id": id, "kept_repeat_count": n})),
+        None => Err(ApiError::new(404, "no such title")),
+    }
 }
 
 /// GET /history/changes?from=&to=[&media_type=]: how overalls moved in
@@ -1154,6 +1180,8 @@ async fn sync_push(State(st): State<Shared>, Id(id): Id) -> ApiResult {
     match sync::push_now(&st, id, None, Priority::Interactive).await {
         Ok(v) => ok(v),
         Err(SyncError::NotFound(m)) => Err(ApiError::new(404, m)),
+        // FR-26: a hard rejection is not queued; the title is flagged instead.
+        Err(SyncError::AniList(e)) if e.is_rejection() => Err(ApiError::new(502, format!("AniList refused this change: {e}"))),
         Err(e) => Err(ApiError::new(502, format!("push failed, queued for retry: {e}"))),
     }
 }
@@ -1561,6 +1589,9 @@ async fn pick_options(State(st): State<Shared>) -> ApiResult {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PickIn {
+    /// PRD 4.28: "anime" (the default, FR-84) or "manga" (Pick a manga).
+    #[serde(default = "default_pick_media_type")]
+    media_type: String,
     source: String,
     roll: f64,
     /// Titles already shown for this source and filters.
@@ -1575,6 +1606,10 @@ struct PickIn {
     backlog_top: bool,
 }
 
+fn default_pick_media_type() -> String {
+    "anime".into()
+}
+
 /// A pool's measured size, and how many titles `exclude` held then.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1584,8 +1619,11 @@ struct SizeHint {
     shown: usize,
 }
 
-fn validate_pick(p: &PickIn) -> Result<(), ApiError> {
+fn validate_pick(p: &PickIn) -> Result<PickKind, ApiError> {
     let fail = |detail: String| Err(ApiError::new(422, detail));
+    let Some(kind) = PickKind::parse(&p.media_type) else {
+        return fail("media_type must be 'anime' or 'manga'".into());
+    };
     if !matches!(p.source.as_str(), "planning" | "not_planning") {
         return fail("source must be 'planning' or 'not_planning'".into());
     }
@@ -1596,7 +1634,23 @@ fn validate_pick(p: &PickIn) -> Result<(), ApiError> {
         return fail("roll must be at least 0 and less than 1".into());
     }
     let f = &p.filters;
-    for (field, values, allowed) in [("formats", &f.formats, &anilist::PICK_FORMATS[..]), ("statuses", &f.statuses, &anilist::PICK_STATUSES[..])] {
+    // PRD 4.28: seasons and episodes are anime-only, chapters manga-only.
+    let wrong_type = match kind {
+        PickKind::Anime => [("chapters_min", f.chapters_min.is_some()), ("chapters_max", f.chapters_max.is_some())].into_iter().find(|(_, set)| *set),
+        PickKind::Manga => [
+            ("season", f.season.is_some()), ("episodes_min", f.episodes_min.is_some()),
+            ("episodes_max", f.episodes_max.is_some()), ("runtime_max", f.runtime_max.is_some()),
+        ]
+        .into_iter()
+        .find(|(_, set)| *set),
+    };
+    if let Some((field, _)) = wrong_type {
+        return fail(format!("{field} doesn't apply to {}", kind.as_str()));
+    }
+    if f.runtime_max.is_some_and(|m| m < 1) {
+        return fail("runtime_max must be at least 1 minute".into());
+    }
+    for (field, values, allowed) in [("formats", &f.formats, kind.formats()), ("statuses", &f.statuses, &anilist::PICK_STATUSES[..])] {
         if let Some(v) = values.iter().find(|v| !allowed.contains(&v.as_str())) {
             return fail(format!("{field} can't include {v:?}; use {allowed:?}"));
         }
@@ -1607,7 +1661,10 @@ fn validate_pick(p: &PickIn) -> Result<(), ApiError> {
     if f.score_min.is_some_and(|s| !(1.0..=10.0).contains(&s)) {
         return fail("score_min must be between 1 and 10".into());
     }
-    let ranges = [("popularity", f.popularity_min, f.popularity_max), ("episodes", f.episodes_min, f.episodes_max), ("year", f.year_min, f.year_max)];
+    let ranges = [
+        ("popularity", f.popularity_min, f.popularity_max), ("episodes", f.episodes_min, f.episodes_max),
+        ("chapters", f.chapters_min, f.chapters_max), ("year", f.year_min, f.year_max),
+    ];
     for (name, min, max) in ranges {
         if min.into_iter().chain(max).any(|n| n < 0) {
             return fail(format!("{name} can't be negative"));
@@ -1621,26 +1678,28 @@ fn validate_pick(p: &PickIn) -> Result<(), ApiError> {
     if f.year_min.into_iter().chain(f.year_max).any(|y| !(1900..=2100).contains(&y)) {
         return fail("years must be between 1900 and 2100".into());
     }
-    Ok(())
+    Ok(kind)
 }
 
 fn millis(d: Duration) -> u64 {
     d.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
-/// FR-84. Anime only, from either source; nothing here writes anything.
+/// FR-84, and Pick a manga (PRD 4.28) with media_type "manga". Either
+/// source; nothing here writes anything.
 /// FR-86: a pick starts only when all PICK_BUDGET of its requests could go
 /// now, and every answer says how long until the next one could.
 async fn pick(State(st): State<Shared>, Body(body): Body<PickIn>) -> Result<Response, ApiError> {
-    validate_pick(&body)?;
+    let kind = validate_pick(&body)?;
+    let media_type = kind.as_str();
     let shown: HashSet<i64> = body.exclude.iter().copied().collect();
-    let library = st.db.get_library(Some("anime"), None, "overall")?;
+    let library = st.db.get_library(Some(media_type), None, "overall")?;
     let pool = if body.source == "planning" {
         let mut planning: Vec<i64> = library.iter().filter(|m| m.status == "planning").map(|m| m.fields.anilist_id).collect();
         if body.backlog_top {
-            // FR-147: the PICK_TOP best-ranked Planning anime, by AniList id.
-            let ids: Vec<i64> = st.db.backlog_titles("anime")?.iter().map(|m| m.id).collect();
-            let (ranked, _) = backlog::order(&ids, &backlog::standings(&st.db.backlog_answers("anime")?));
+            // FR-147: the PICK_TOP best-ranked Planning titles, by AniList id.
+            let ids: Vec<i64> = st.db.backlog_titles(media_type)?.iter().map(|m| m.id).collect();
+            let (ranked, _) = backlog::order(&ids, &backlog::standings(&st.db.backlog_answers(media_type)?));
             let anilist: HashMap<i64, i64> = library.iter().map(|m| (m.id, m.fields.anilist_id)).collect();
             planning = ranked.iter().take(backlog::PICK_TOP).filter_map(|s| anilist.get(&s.media_id).copied()).collect();
         }
@@ -1660,9 +1719,10 @@ async fn pick(State(st): State<Shared>, Body(body): Body<PickIn>) -> Result<Resp
         let since = if s.lo >= PICK_DEPTH { 0 } else { body.exclude.len() - s.shown };
         PickSize { lo: s.lo.saturating_sub(since), hi: s.hi.saturating_sub(since) }
     });
-    // FR-85: a prequel counts as seen when it's Completed or Rewatching.
+    // FR-85: a prequel counts as seen when it's Completed or Rewatching
+    // (Rereading for manga, PRD 4.28).
     let check = (!body.filters.include_unwatched_sequels).then(|| PickCheck {
-        watched: library.iter().filter(|m| matches!(m.status.as_str(), "completed" | "rewatching")).map(|m| m.fields.anilist_id).collect(),
+        watched: library.iter().filter(|m| kind.seen_statuses().contains(&m.status.as_str())).map(|m| m.fields.anilist_id).collect(),
         shown: shown.clone(),
     });
     let wait = st.anilist.limiter().wait_for(PICK_BUDGET);
@@ -1671,7 +1731,7 @@ async fn pick(State(st): State<Shared>, Body(body): Body<PickIn>) -> Result<Resp
         let retry_after = [(axum::http::header::RETRY_AFTER, wait.as_secs_f64().ceil().to_string())];
         return Ok((StatusCode::TOO_MANY_REQUESTS, retry_after, Json(json!({"detail": detail, "wait_ms": millis(wait)}))).into_response());
     }
-    let picked = st.anilist.pick(&body.filters, &pool, body.roll, known, check.as_ref()).await?;
+    let picked = st.anilist.pick(kind, &body.filters, &pool, body.roll, known, check.as_ref()).await?;
     // Nothing, with titles already shown: the client clears `exclude` and
     // tries once more, which tells "seen them all" from "nothing usable".
     let exhausted = picked.result.is_none() && !shown.is_empty();
