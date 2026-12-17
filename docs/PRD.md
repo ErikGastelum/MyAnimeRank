@@ -405,6 +405,16 @@ Backlog ideas 39 and 41. Both live in Account & Sync (the Profile gear) and save
 | FR-169 | The AniList login token never reaches a log record, the log file, the console or a bug report. Every message is redacted as it's logged: the token itself once the app has received or loaded it, any JWT-shaped text, and the value after `Bearer ` or an `access_token` key all become `[redacted]`. A bug report runs the same redaction again over everything it packs, with the stored token. |
 | FR-170 | `GET /export/rankings` and `GET /logs` (§7) serve the export and the log list; `GET /logs/bundle` serves the bug-report zip. `/logs` and `/logs/bundle` work signed out, since a failed login is worth a report too. |
 
+## 4.28 Pick a Manga and "Something Short Tonight"
+
+Backlog idea 27. Pick an anime (4.13) works for manga too, and both pickers get a "Something short tonight" filter. Everything else in FR-84 to FR-86 and FR-147 (sources, no repeats, the 4-request budget, the shared limiter, the top of the backlog) applies unchanged. No schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-171 | "Pick a manga": the Manga tab's Library header has the same button as the Anime tab, opening the same picker for manga. On Planning draws from the library's Planning manga, Not on Planning from AniList manga not in the library under any status, and "Only the top of my backlog" uses the manga backlog. The filters are FR-84's, with Format offering Manga, Novel and One Shot, no season, a Chapters range (≤30, 31–100, 100+ or custom) in place of Episodes, and "Publishing" for Releasing. The card shows chapters and volumes, and its buttons are Add to Planning, Start reading and Open details. Each media type remembers its own source and filters. `POST /pick` takes `media_type` ("anime" by default); season, episodes and runtime_max with manga, chapters with anime, or the other type's formats are 422. |
+| FR-172 | A manga sequel you aren't caught up on is never offered: a title is held back by a direct PREQUEL to a manga in Manga or Novel format that isn't Completed or Rereading. One Shot prequels (often a pilot chapter), anime relations and every other relation type never block. The walk back to a next-up, the "You haven't read the prequel. Next up:" card and the "Include sequels I'm not caught up on" toggle work as FR-85. Anime keeps FR-85's rule exactly, and manga relations still never block an anime. |
+| FR-173 | "Something short tonight" (off by default, remembered with the filters) sits at the top of the filters. For anime it caps the whole title's runtime, episodes × episode length, at 30 min, 1 hour, 2 hours (the default) or 3 hours. AniList can't filter on that product, so the request only asks for episodes no longer than the cap (`duration_lesser`), and each fetched page is checked by the app the same way FR-85 checks prequels: a title over the cap, or with an unknown episode count or length, is skipped. A next-up must fit too. For manga it caps the chapter count at 1, 5, 10 (the default) or 25, combined with any chapter range (the lower cap wins); manga with no chapter count yet (still publishing) don't match. The card shows an anime's total runtime ("1h 35m"). |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1017,6 +1027,7 @@ Response: { "genres": [string], "tags": [ { name, category, is_spoiler, is_adult
 
 ```
 Body: {
+  media_type: "anime" | "manga",   // optional, default "anime"; "manga" is Pick a manga (FR-171)
   source: "planning" | "not_planning",
   roll: number,                    // the client's Math.random(), 0 <= roll < 1
   exclude: [anilist_id],           // titles already shown for this source + filters (FR-84)
@@ -1026,9 +1037,11 @@ Body: {
     genres_in, genres_not_in, tags_in, tags_not_in: [string],
     popularity_min, popularity_max: number,      // AniList members, inclusive
     score_min: number,                           // 1.0-10.0, inclusive
-    formats: ["TV"|"TV_SHORT"|"MOVIE"|"OVA"|"ONA"|"SPECIAL"],
+    formats: ["TV"|"TV_SHORT"|"MOVIE"|"OVA"|"ONA"|"SPECIAL"],   // manga: ["MANGA"|"NOVEL"|"ONE_SHOT"]
     year_min, year_max: number, season: "WINTER"|"SPRING"|"SUMMER"|"FALL",
-    episodes_min, episodes_max: number,          // inclusive
+    episodes_min, episodes_max: number,          // inclusive; anime only
+    chapters_min, chapters_max: number,          // inclusive; manga only (FR-171, FR-173)
+    runtime_max: number,                         // anime only: whole-title minutes, episodes x length (FR-173)
     statuses: ["FINISHED"|"RELEASING"|"NOT_YET_RELEASED"],
     include_adult: boolean,                      // default false
     include_unwatched_sequels: boolean           // default false: skip the FR-85 prequel check
@@ -1046,7 +1059,7 @@ Response: {
   "exhausted": boolean,    // result is null only because of `exclude`: clear it and start over
   "size": { lo, hi, shown } | null   // more than 50 matches: the pool holds lo to hi titles
 }
-// FR-84. Anime only. 422 on invalid input. An On Planning pick with no Planning titles left makes no AniList call.
+// FR-84, and manga with media_type "manga" (FR-171). 422 on invalid input. An On Planning pick with no Planning titles left makes no AniList call.
 // 429 { "detail": string, "wait_ms": number } (with a Retry-After header, in seconds) when the shared limiter (FR-86)
 // couldn't send this pick's 4 requests now: nothing was sent; try again after wait_ms.
 // AniList's pageInfo.total isn't a count, so a pool bigger than one page is measured with probe requests;

@@ -7879,3 +7879,188 @@ async fn friend_taste_checks_its_input() {
     let (s, b) = call(&st, "GET", "/friends/taste?media_type=anime", None).await;
     assert_eq!((s, &b["leaderboard"], &b["recs"], &b["your_average"]), (200, &json!([]), &json!([]), &Value::Null));
 }
+
+// ------------------------------------- Pick a manga and "something short" (PRD 4.28) ----
+
+/// A manga with `relations`: (relationType, related id, its format, its type).
+fn related_manga(id: i64, relations: &[(&str, i64, &str, &str)]) -> Value {
+    let mut node = related(id, relations);
+    node["type"] = json!("MANGA");
+    node["format"] = json!("MANGA");
+    node["episodes"] = Value::Null;
+    node["chapters"] = json!(40);
+    node
+}
+
+/// An anime of `episodes` episodes, `minutes` long each.
+fn sized(id: i64, episodes: Option<i64>, minutes: Option<i64>) -> Value {
+    let mut node = related(id, &[]);
+    node["episodes"] = json!(episodes);
+    node["duration"] = json!(minutes);
+    node
+}
+
+fn add_manga(st: &Shared, anilist_id: i64, status: &str) {
+    st.db.insert_or_update_media(&fields(anilist_id, "manga"), Some(status)).unwrap();
+}
+
+#[tokio::test]
+async fn pick_a_manga_asks_anilist_for_manga_with_chapter_bounds() {
+    let fake = fake_anilist(|q, v| pool_reply(3, q, v)).await;
+    let st = state_with(&fake);
+    login(&st);
+    let filters = json!({"formats": ["MANGA", "ONE_SHOT"], "chapters_min": 1, "chapters_max": 10, "statuses": ["FINISHED"]});
+    let (s, _) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5, "filters": filters}))).await;
+    assert_eq!(s, 200);
+    let (q, v) = fake.calls()[0].clone();
+    assert!(q.contains("media(type: MANGA,"), "{q}");
+    assert!(!q.contains("type: ANIME"), "{q}");
+    for (arg, want) in [("format_in", json!(["MANGA", "ONE_SHOT"])), ("chapters_greater", json!(0)), ("chapters_lesser", json!(11)), ("status_in", json!(["FINISHED"]))] {
+        assert_eq!(pick_arg(&q, &v, arg), Some(want), "{arg}");
+    }
+    assert_eq!(pick_arg(&q, &v, "episodes_lesser"), None);
+    // No media_type is still Pick an anime.
+    call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5}))).await;
+    assert!(fake.calls()[1].0.contains("media(type: ANIME,"));
+}
+
+#[tokio::test]
+async fn pick_a_manga_rejects_anime_only_filters_and_the_other_way_round() {
+    let st = offline_state().await;
+    login(&st);
+    let with = |media_type: &str, filters: Value| json!({"media_type": media_type, "source": "planning", "roll": 0.5, "filters": filters});
+    let bad = [
+        json!({"media_type": "novel", "source": "planning", "roll": 0.5}),
+        with("manga", json!({"formats": ["TV"]})),
+        with("manga", json!({"season": "FALL"})),
+        with("manga", json!({"episodes_max": 13})),
+        with("manga", json!({"runtime_max": 120})),
+        with("manga", json!({"chapters_min": 10, "chapters_max": 5})),
+        with("manga", json!({"chapters_min": -1})),
+        with("anime", json!({"formats": ["MANGA"]})),
+        with("anime", json!({"chapters_max": 10})),
+        with("anime", json!({"runtime_max": 0})),
+    ];
+    for body in bad {
+        let (s, b) = call(&st, "POST", "/pick", Some(body.clone())).await;
+        assert_eq!(s, 422, "{body} -> {b}");
+    }
+    let ok = with("manga", json!({"formats": ["NOVEL"], "chapters_max": 5, "year_min": 2000}));
+    assert_eq!(call(&st, "POST", "/pick", Some(ok)).await.0, 200);
+}
+
+#[tokio::test]
+async fn pick_a_manga_draws_from_planning_manga_or_manga_not_in_the_library() {
+    let fake = fake_anilist(|q, v| pool_reply(3, q, v)).await;
+    let st = state_with(&fake);
+    login(&st);
+    for (anilist_id, media_type, status) in [(1, "manga", "planning"), (2, "manga", "planning"), (3, "manga", "reading"), (4, "anime", "planning")] {
+        st.db.insert_or_update_media(&fields(anilist_id, media_type), Some(status)).unwrap();
+    }
+    call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "planning", "roll": 0.5, "exclude": [2]}))).await;
+    call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5}))).await;
+    let calls = fake.calls();
+    assert_eq!(sorted_ids(pick_arg(&calls[0].0, &calls[0].1, "id_in")), [1]);
+    assert_eq!(sorted_ids(pick_arg(&calls[1].0, &calls[1].1, "id_not_in")), [1, 2, 3]);
+    // No Planning manga left: no AniList call.
+    let (s, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "planning", "roll": 0.5, "exclude": [1, 2]}))).await;
+    assert_eq!((s, &body["exhausted"], fake.calls().len()), (200, &json!(true), 2));
+}
+
+#[tokio::test]
+async fn a_manga_sequel_waits_for_its_manga_or_novel_prequel() {
+    for format in ["MANGA", "NOVEL"] {
+        let catalog = vec![related_manga(20, &[]), related_manga(21, &[("PREQUEL", 99, format, "MANGA")])];
+        let (_, st) = catalog_state(catalog, &[20, 21]).await;
+        for i in 0..10 {
+            let (s, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": i as f64 / 10.0}))).await;
+            assert_eq!((s, body["result"]["anilist_id"].as_i64()), (200, Some(20)), "{format} {body}");
+        }
+    }
+    // Read (Completed or Rereading) lets it through; Reading doesn't.
+    let catalog = vec![related_manga(21, &[("PREQUEL", 99, "MANGA", "MANGA")])];
+    for (status, offered) in [("completed", true), ("rereading", true), ("reading", false), ("planning", false)] {
+        let (_, st) = catalog_state(catalog.clone(), &[21]).await;
+        add_manga(&st, 99, status);
+        let (_, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5}))).await;
+        assert_eq!(body["result"]["anilist_id"].as_i64() == Some(21), offered, "prequel {status}: {body}");
+    }
+    // An anime prequel marked Completed doesn't count for a manga's manga prequel of the same id.
+    let (_, st) = catalog_state(catalog, &[21]).await;
+    add(&st, 99, "completed");
+    let (_, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5}))).await;
+    assert_eq!(body["blocked"], true, "{body}");
+}
+
+#[tokio::test]
+async fn one_shot_and_anime_prequels_never_hold_a_manga_back() {
+    let catalog = vec![related_manga(
+        30,
+        &[("PREQUEL", 31, "ONE_SHOT", "MANGA"), ("PREQUEL", 32, "TV", "ANIME"), ("SIDE_STORY", 33, "MANGA", "MANGA"), ("PARENT", 34, "MANGA", "MANGA")],
+    )];
+    let (fake, st) = catalog_state(catalog, &[30]).await;
+    let (_, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5}))).await;
+    assert_eq!((body["result"]["anilist_id"].as_i64(), &body["next_up_for"]), (Some(30), &Value::Null));
+    assert!(lookups(&fake).is_empty());
+    // And a manga prequel never holds an anime back (FR-85 is unchanged).
+    let catalog = vec![related(40, &[("PREQUEL", 41, "MANGA", "MANGA")])];
+    let (_, st) = catalog_state(catalog, &[40]).await;
+    let (_, body) = call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5}))).await;
+    assert_eq!(body["result"]["anilist_id"], 40);
+}
+
+#[tokio::test]
+async fn a_manga_next_up_walks_back_the_manga_chain() {
+    let chain = vec![
+        related_manga(10, &[("SEQUEL", 11, "MANGA", "MANGA")]),
+        related_manga(11, &[("PREQUEL", 10, "MANGA", "MANGA"), ("SEQUEL", 12, "MANGA", "MANGA")]),
+        related_manga(12, &[("PREQUEL", 11, "MANGA", "MANGA")]),
+    ];
+    let (fake, st) = catalog_state(chain, &[12]).await;
+    add_manga(&st, 10, "completed");
+    let (_, body) = call(&st, "POST", "/pick", Some(json!({"media_type": "manga", "source": "not_planning", "roll": 0.5}))).await;
+    assert_eq!((body["result"]["anilist_id"].as_i64(), &body["next_up_for"]["anilist_id"]), (Some(11), &json!(12)), "{body}");
+    let lookup = fake.calls().into_iter().find(|(q, _)| q.contains("Media(id: $id")).unwrap().0;
+    assert!(lookup.contains("Media(id: $id, type: MANGA)"), "{lookup}");
+}
+
+#[tokio::test]
+async fn something_short_offers_only_titles_whose_whole_runtime_fits() {
+    // 50: 12 x 24 min (288). 51: a 100-minute movie. 52: 4 x 25 (100). 53: unknown length. 54: 3 x 40 (120).
+    let catalog = vec![sized(50, Some(12), Some(24)), sized(51, Some(1), Some(100)), sized(52, Some(4), Some(25)), sized(53, None, Some(24)), sized(54, Some(3), Some(40))];
+    let (fake, st) = catalog_state(catalog, &[50, 51, 52, 53, 54]).await;
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..20 {
+        let body = json!({"source": "not_planning", "roll": i as f64 / 20.0, "filters": {"runtime_max": 120}});
+        let (s, picked) = call(&st, "POST", "/pick", Some(body)).await;
+        assert_eq!(s, 200, "{picked}");
+        seen.insert(picked["result"]["anilist_id"].as_i64().unwrap());
+    }
+    assert_eq!(seen, std::collections::HashSet::from([51, 52, 54]));
+    // AniList narrows by episode length: no episode can run longer than the whole limit.
+    let (q, v) = fake.calls()[0].clone();
+    assert_eq!(pick_arg(&q, &v, "duration_lesser"), Some(json!(121)));
+    // Nothing short enough: no result, and not "blocked".
+    let (_, st) = catalog_state(vec![sized(50, Some(12), Some(24))], &[50]).await;
+    let (_, picked) = call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5, "filters": {"runtime_max": 60}}))).await;
+    assert_eq!((&picked["result"], &picked["blocked"]), (&Value::Null, &json!(false)));
+}
+
+#[tokio::test]
+async fn something_short_never_offers_a_long_next_up() {
+    let mut chain = three_seasons();
+    for node in chain.iter_mut() {
+        node["duration"] = json!(24);
+    }
+    // S2 runs 12 x 24 = 288 minutes; S3 is a 2-episode special run.
+    chain[2]["episodes"] = json!(2);
+    let (_, st) = catalog_state(chain.clone(), &[12]).await;
+    add(&st, 10, "completed");
+    let (_, picked) = call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5, "filters": {"runtime_max": 60}}))).await;
+    assert_eq!((&picked["result"], &picked["blocked"]), (&Value::Null, &json!(true)), "{picked}");
+    // With room for S2 it's the next-up.
+    let (_, st) = catalog_state(chain, &[12]).await;
+    add(&st, 10, "completed");
+    let (_, picked) = call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5, "filters": {"runtime_max": 300}}))).await;
+    assert_eq!(picked["result"]["anilist_id"], 11, "{picked}");
+}
