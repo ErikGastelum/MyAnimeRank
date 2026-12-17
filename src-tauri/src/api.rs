@@ -245,6 +245,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/community", get(media_community))
         .route("/media/by-anilist/{id}/community", get(media_community_by_anilist))
         .route("/media/{id}/series", get(media_series))
+        .route("/media/{id}/franchise", get(media_franchise))
         .route("/library", get(get_library))
         .route("/insights", get(get_insights))
         .route("/year-review", get(get_year_review))
@@ -254,6 +255,7 @@ pub fn router(st: Shared) -> Router {
         .route("/friends/sync", post(friends_sync))
         .route("/friends/settings", put(friends_settings))
         .route("/friends/group", get(friends_group))
+        .route("/friends/taste", get(friends_taste))
         .route("/friends/{id}", delete(friends_delete))
         .route("/friends/{id}/refresh", post(friends_refresh))
         .route("/friends/{id}/unhide", post(friends_unhide))
@@ -1178,6 +1180,24 @@ async fn media_series(State(st): State<Shared>, Id(id): Id) -> ApiResult {
     }))
 }
 
+/// Ideas 16 and 10 (PRD 4.24, 4.25): the franchise ranked, and its
+/// adaptations face to face. The same live walk as /series (FR-49), so a
+/// failed AniList request is `partial` in a 200 too.
+async fn media_franchise(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    let local = st.db.get_media_by_id(id)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+    let (anilist_id, media_type) = (local.fields.anilist_id, local.fields.media_type);
+    let series = st.anilist.get_series(anilist_id, &media_type).await;
+    let mut rows = std::collections::HashMap::new();
+    for entry in series.entries.iter().chain(&series.side_entries).chain(&series.adaptations) {
+        if let Some(aid) = entry["anilist_id"].as_i64() {
+            if let Some(m) = st.db.get_media_by_anilist_id(aid)? {
+                rows.insert(aid, m);
+            }
+        }
+    }
+    ok(crate::franchise::build(&media_type, anilist_id, series, &rows))
+}
+
 // -------------------------------------------------- library / rankings / profile ----
 
 async fn get_library(State(st): State<Shared>, q: Params) -> ApiResult {
@@ -1663,4 +1683,13 @@ pub fn bug_report(st: &Shared) -> Vec<u8> {
 
 async fn logs_bundle(State(st): State<Shared>) -> Response {
     file_response("application/zip", &crate::applog::bug_report_name(), bug_report(&st))
+}
+
+/// PRD 4.26: every visible friend ranked by taste match, and what they've
+/// finished and loved that you haven't. Reads the stored lists only: no
+/// friend's list is fetched for it, so a list not fetched yet is just counted.
+async fn friends_taste(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    ok(st.db.friend_circle(media_type)?)
 }

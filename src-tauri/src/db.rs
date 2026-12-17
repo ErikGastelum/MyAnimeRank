@@ -1819,6 +1819,19 @@ impl Db {
         Ok(Some(crate::group::build(media_type, &yours, &friends, &outsiders)))
     }
 
+    /// Taste leaderboard and friend recommendations (PRD 4.26) for one media
+    /// type, from stored data only: your library and every visible friend's
+    /// stored list.
+    pub fn friend_circle(&self, media_type: &str) -> DbResult<Value> {
+        let yours = self.get_library(Some(media_type), None, "overall")?;
+        let mut friends = Vec::new();
+        for f in self.get_friends()? {
+            let list = self.friend_entries(f.anilist_user_id, media_type)?;
+            friends.push((f, list));
+        }
+        Ok(crate::circle::build(media_type, &yours, &friends))
+    }
+
     // ------------------------------------------------- predicted score ----
 
     /// Backlog idea 24: the live guess for `target` (in the library or not),
@@ -2462,13 +2475,13 @@ pub fn friend_list_is_stale(fetched_at: Option<&str>) -> bool {
 }
 
 /// FR-77: statuses that mean you've finished a title at least once.
-const FINISHED: [&str; 3] = ["completed", "rewatching", "rereading"];
+pub const FINISHED: [&str; 3] = ["completed", "rewatching", "rereading"];
 /// FR-77: "rated highly".
-const HIGHLY_RATED: f64 = 8.0;
+pub const HIGHLY_RATED: f64 = 8.0;
 /// FR-75: every gap at most this, and the two of you rarely disagree.
 const CLOSE_GAP: f64 = 0.5;
 /// FR-74: under this many shared titles a taste match is noise, so it's hidden.
-const MIN_OVERLAP_FOR_MATCH: usize = 5;
+pub const MIN_OVERLAP_FOR_MATCH: usize = 5;
 
 /// A title both of you rated.
 struct SharedTitle {
