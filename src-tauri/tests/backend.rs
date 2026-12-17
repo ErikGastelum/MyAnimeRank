@@ -7418,3 +7418,112 @@ async fn pick_top_of_backlog_offers_only_the_best_ranked_planning_anime() {
     let bad = json!({"source": "not_planning", "roll": 0.5, "backlog_top": true});
     assert_eq!(call(&st, "POST", "/pick", Some(bad)).await.0, 422);
 }
+
+// ------------------------------------- taste leaderboard and friend recs ----
+
+/// You rate 1-5 at 8 and 7 at 9, and plan 6. Amy (42) scores like you, Ben
+/// (43) three points lower, Cal (44) shares only two titles, and Dan (45) is
+/// followed but not fetched yet.
+async fn taste_fixture() -> (Fake, Shared) {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let st = state_with(&fake);
+    login(&st);
+    for id in 1..=5 {
+        mine(&st, id, "anime", "completed", Some(8.0), &["Action"]);
+    }
+    mine(&st, 6, "anime", "planning", None, &["Drama"]);
+    mine(&st, 7, "anime", "completed", Some(9.0), &["Drama"]);
+    let shared = |v: f64, n: i64| (1..=n).map(|id| their(id, "anime", "completed", Some(v), &["Action"])).collect::<Vec<_>>();
+    let mut amy = shared(8.0, 5);
+    amy.extend([
+        their(10, "anime", "completed", Some(9.0), &["Drama"]),
+        their(6, "anime", "completed", Some(10.0), &["Drama"]), // on your Planning list
+        their(7, "anime", "completed", Some(9.0), &["Drama"]),  // you've seen it (and agree)
+        their(11, "anime", "dropped", Some(9.0), &["Drama"]),   // not finished
+        their(12, "anime", "completed", Some(7.5), &["Drama"]), // under 8
+        their(50, "manga", "completed", Some(10.0), &["Drama"]), // other media type
+    ]);
+    let mut ben = shared(5.0, 5);
+    ben.extend([their(10, "anime", "rewatching", Some(8.0), &["Drama"]), their(13, "anime", "completed", Some(9.0), &["Drama"])]);
+    let mut cal = shared(8.0, 2);
+    cal.push(their(14, "anime", "completed", Some(10.0), &["Drama"]));
+    st.db.replace_friend_list(&friend_list(42, "Amy", amy), &fresh()).unwrap();
+    st.db.replace_friend_list(&friend_list(43, "Ben", ben), &fresh()).unwrap();
+    st.db.replace_friend_list(&friend_list(44, "Cal", cal), &fresh()).unwrap();
+    let dan = db::FollowedUser { anilist_user_id: 45, name: "Dan".into(), avatar_url: None };
+    st.db.sync_followed(&[dan], &fresh()).unwrap();
+    (fake, st)
+}
+
+#[tokio::test]
+async fn taste_leaderboard_ranks_friends_by_taste_match() {
+    let (fake, st) = taste_fixture().await;
+    let (s, b) = call(&st, "GET", "/friends/taste?media_type=anime", None).await;
+    assert_eq!(s, 200, "{b}");
+    assert!(fake.calls().is_empty()); // stored lists only, even with Dan never fetched
+
+    let board = b["leaderboard"].as_array().unwrap();
+    let names: Vec<&str> = board.iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Amy", "Ben"]);
+    assert_eq!((board[0]["rank"].as_i64(), board[0]["taste_match"].as_i64(), board[0]["overlap"].as_i64()), (Some(1), Some(100), Some(6)));
+    // Three points apart on every shared title: 100 × (1 − 3/9) = 67%, and you score higher.
+    assert_eq!((board[1]["taste_match"].as_i64(), board[1]["skew"].as_f64(), board[1]["rated"].as_i64()), (Some(67), Some(3.0), Some(7)));
+    // Under 5 shared titles: listed apart, without a match.
+    assert_eq!(b["below_threshold"].as_array().unwrap().len(), 1);
+    assert_eq!((b["below_threshold"][0]["name"].as_str(), b["below_threshold"][0]["overlap"].as_i64()), (Some("Cal"), Some(2)));
+    assert_eq!(b["below_threshold"][0]["taste_match"], Value::Null);
+    assert_eq!(b["not_fetched"], json!(1));
+    assert_eq!((b["min_overlap"].as_i64(), b["your_rated"].as_i64()), (Some(5), Some(6)));
+
+    // Manga is its own pool: Amy's one manga shares nothing with you.
+    let (_, m) = call(&st, "GET", "/friends/taste?media_type=manga", None).await;
+    assert_eq!(m["leaderboard"], json!([]));
+    assert_eq!(m["below_threshold"].as_array().unwrap().len(), 3);
+    assert_eq!(ids(&m["recs"]), [50]);
+}
+
+#[tokio::test]
+async fn friend_recs_merge_every_friends_picks_weighted_by_taste_match() {
+    let (_, st) = taste_fixture().await;
+    let (_, b) = call(&st, "GET", "/friends/taste?media_type=anime", None).await;
+    let r = &b["recs"];
+    // Your average is 49 / 6 = 8.17, worth half a vote. Amy weighs 1 (100%),
+    // Ben 0.67² = 0.45 with his scores lifted by his skew of 3 (capped at 10),
+    // Cal 0.25 (no match yet), his score as given.
+    // 6: (10 + 0.5 × 8.17) / 1.5 = 9.39.  13: (0.45 × 10 + 4.08) / 0.95 = 9.03.
+    // 10: (9 + 0.45 × 10 + 4.08) / 1.95 = 9.02.  14: (0.25 × 10 + 4.08) / 0.75 = 8.78.
+    assert_eq!(ids(r), [6, 13, 10, 14]);
+    let fits: Vec<f64> = r.as_array().unwrap().iter().map(|x| x["fit"].as_f64().unwrap()).collect();
+    assert_eq!(fits, [9.4, 9.0, 9.0, 8.8]);
+    // On your Planning list: it says so and opens your copy.
+    assert_eq!(r[0]["planned"], json!(true));
+    assert!(r[0]["media_id"].is_i64());
+    assert_eq!((r[1]["planned"].clone(), r[1]["media_id"].clone()), (json!(false), Value::Null));
+    // Who vouches for it: the closest taste first, with their own score.
+    let rec10: Vec<(&str, f64, Option<i64>)> = r[2]["recommenders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| (x["name"].as_str().unwrap(), x["score"].as_f64().unwrap(), x["taste_match"].as_i64()))
+        .collect();
+    assert_eq!(rec10, [("Amy", 9.0, Some(100)), ("Ben", 8.0, Some(67))]);
+    assert_eq!(r[3]["recommenders"][0]["taste_match"], Value::Null);
+
+    // A friend you remove takes their picks with them.
+    call(&st, "DELETE", "/friends/44", None).await;
+    let (_, b) = call(&st, "GET", "/friends/taste?media_type=anime", None).await;
+    assert_eq!(ids(&b["recs"]), [6, 13, 10]);
+    assert_eq!(b["below_threshold"], json!([]));
+}
+
+#[tokio::test]
+async fn friend_taste_checks_its_input() {
+    let (_, st) = taste_fixture().await;
+    assert_eq!(call(&st, "GET", "/friends/taste", None).await.0, 422);
+    assert_eq!(call(&st, "GET", "/friends/taste?media_type=movie", None).await.0, 400);
+    // No friends at all: empty, not an error.
+    let st = offline_state().await;
+    login(&st);
+    let (s, b) = call(&st, "GET", "/friends/taste?media_type=anime", None).await;
+    assert_eq!((s, &b["leaderboard"], &b["recs"], &b["your_average"]), (200, &json!([]), &json!([]), &Value::Null));
+}
