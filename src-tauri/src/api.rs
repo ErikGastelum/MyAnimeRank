@@ -219,6 +219,9 @@ pub fn router(st: Shared) -> Router {
         .route("/duel/round", get(duel_round))
         .route("/duel/answers", post(duel_answers))
         .route("/duel/apply", post(duel_apply))
+        .route("/daily", get(daily_get))
+        .route("/daily/answer", post(daily_answer))
+        .route("/achievements", get(achievements_get))
         .route("/backlog", get(backlog_get).delete(backlog_clear))
         .route("/backlog/round", get(backlog_round))
         .route("/backlog/answers", post(backlog_answers))
@@ -607,15 +610,27 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
     if body.answers.is_empty() || body.answers.len() > duel::MAX_ROUND {
         return Err(ApiError::new(422, format!("answers must hold 1 to {} entries", duel::MAX_ROUND)));
     }
-    let titles = st.db.duel_titles(&body.media_type)?;
+    ok(score_duel_answers(&st, &body.media_type, &body.answers, || Ok(()))?)
+}
+
+/// FR-90/FR-91, shared by a round and the daily duel (FR-171): checks the
+/// answers, runs `before_store` (which may refuse), stores them, and
+/// returns the suggestions with how many picks agreed.
+fn score_duel_answers(
+    st: &Shared,
+    media_type: &str,
+    body_answers: &[DuelAnswerIn],
+    before_store: impl FnOnce() -> Result<(), ApiError>,
+) -> Result<Value, ApiError> {
+    let titles = st.db.duel_titles(media_type)?;
     let by_id: HashMap<i64, &Media> = titles.iter().map(|m| (m.id, m)).collect();
-    let criteria = db::criteria_for(&body.media_type);
+    let criteria = db::criteria_for(media_type);
     let mut answers = Vec::new();
     let mut rows = Vec::new();
-    for a in &body.answers {
+    for a in body_answers {
         let outcome = Outcome::parse(&a.result).ok_or_else(|| ApiError::new(422, "result must be 'a', 'b', 'tie' or 'skip'"))?;
         if !criteria.contains(&a.criterion.as_str()) {
-            return Err(ApiError::new(422, format!("invalid criterion for {}: '{}'", body.media_type, a.criterion)));
+            return Err(ApiError::new(422, format!("invalid criterion for {}: '{}'", media_type, a.criterion)));
         }
         let score = |id: i64| {
             by_id.get(&id).and_then(|m| m.rating.as_ref()).and_then(|r| r.criterion(&a.criterion))
@@ -637,9 +652,10 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
         rows.push((ans.clone(), sa, sb));
         answers.push(ans);
     }
-    let history = st.db.duel_wins(&body.media_type)?;
+    let history = st.db.duel_wins(media_type)?;
     let suggestions = duel::suggest(&by_id, &history, &answers);
-    st.db.record_comparisons(&body.media_type, &rows)?;
+    before_store()?;
+    st.db.record_comparisons(media_type, &rows)?;
 
     let (mut agreed, mut total) = (0, 0);
     for (ans, sa, sb) in &rows {
@@ -676,7 +692,105 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
             v
         })
         .collect();
-    ok(json!({"suggestions": out, "agreed": agreed, "total": total}))
+    Ok(json!({"suggestions": out, "agreed": agreed, "total": total}))
+}
+
+// ------------------------------------------------ daily duel, achievements ----
+// PRD 4.28 (backlog ideas 42 and 45). One This or That? pick a day per media
+// type, picked and scored like a round of one; and badges computed from the
+// library's own counts.
+
+/// FR-172: the streak as the page shows it.
+fn daily_streak(st: &Shared, today: &str) -> Result<Value, ApiError> {
+    Ok(to_json(&crate::daily::streak(&st.db.daily_answered_days()?, today)))
+}
+
+/// FR-173/FR-174: every badge, recording any newly earned.
+fn achievements_payload(st: &Shared, today: &str) -> Result<Value, ApiError> {
+    let counts = st.db.achievement_counts(today)?;
+    let (earned, new) = st.db.achievements_update(&counts)?;
+    Ok(crate::daily::list(&counts, &earned, &new))
+}
+
+/// FR-171: GET /daily?media_type= today's pair, picked on first view and
+/// kept all day. Same-genre first, then any genre; `pair` is null when no
+/// pair is left (too few titles rated here, or all on cooldown).
+async fn daily_get(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    let today = crate::daily::today();
+    let titles = st.db.duel_titles(media_type)?;
+    let by_id: HashMap<i64, &Media> = titles.iter().map(|m| (m.id, m)).collect();
+    let mut stored = st.db.daily_get(&today, media_type)?;
+    // An unanswered pair whose titles were deleted or un-rated is picked again.
+    if stored.as_ref().is_some_and(|(p, r)| r.is_none() && !(by_id.contains_key(&p.a) && by_id.contains_key(&p.b))) {
+        stored = None;
+    }
+    if stored.is_none() {
+        let since = (chrono::Utc::now() - chrono::Duration::days(duel::COOLDOWN_DAYS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+        let cooldown = st.db.duel_recent_pairs(media_type, &since)?;
+        let pair = ["genre", "all"].iter().find_map(|scope| duel::pick_pairs(&titles, scope, &cooldown, 1).into_iter().next());
+        if let Some(p) = pair {
+            st.db.daily_set_pair(&today, media_type, &p)?;
+            stored = st.db.daily_get(&today, media_type)?;
+        }
+    }
+    let side = |id: i64| by_id.get(&id).map(|m| duel_title(m)).unwrap_or(Value::Null);
+    let pair = stored.as_ref().map(|(p, _)| json!({"criterion": p.criterion, "a": side(p.a), "b": side(p.b)}));
+    let result = stored.and_then(|(_, r)| r);
+    ok(json!({
+        "media_type": media_type, "day": today, "eligible": titles.len(),
+        "pair": pair, "answered": result.is_some(), "result": result,
+        "streak": daily_streak(&st, &today)?,
+    }))
+}
+
+#[derive(Deserialize)]
+struct DailyAnswerIn {
+    media_type: String,
+    result: String,
+    #[serde(default)]
+    margin: Option<String>,
+}
+
+/// FR-171/FR-172: POST /daily/answer. Answers today's pair once: stored as
+/// a This or That? answer, with the same suggestions (applied through
+/// /duel/apply), plus the streak and any badge it earned.
+async fn daily_answer(State(st): State<Shared>, Body(body): Body<DailyAnswerIn>) -> ApiResult {
+    check_media_type(Some(&body.media_type), "media_type")?;
+    let today = crate::daily::today();
+    let Some((pair, answered)) = st.db.daily_get(&today, &body.media_type)? else {
+        return Err(ApiError::new(409, "there is no daily duel today yet: load it first"));
+    };
+    if answered.is_some() {
+        return Err(ApiError::new(409, "today's daily duel is already answered"));
+    }
+    let answer = DuelAnswerIn { a_id: pair.a, b_id: pair.b, criterion: pair.criterion.clone(), result: body.result.clone(), margin: body.margin.clone() };
+    let mut out = score_duel_answers(&st, &body.media_type, std::slice::from_ref(&answer), || {
+        // Marked in the same step that stores the answer, so a double
+        // submit can't store it twice.
+        if st.db.daily_mark_answered(&today, &body.media_type, &body.result)? {
+            Ok(())
+        } else {
+            Err(ApiError::new(409, "today's daily duel is already answered"))
+        }
+    })?;
+    out["streak"] = daily_streak(&st, &today)?;
+    let achievements = achievements_payload(&st, &today)?;
+    out["unlocked"] = json!(achievements["badges"]
+        .as_array()
+        .map(|b| b.iter().filter(|x| achievements["new"].as_array().is_some_and(|n| n.contains(&x["id"]))).cloned().collect::<Vec<_>>())
+        .unwrap_or_default());
+    ok(out)
+}
+
+/// FR-173/FR-174: GET /achievements.
+async fn achievements_get(State(st): State<Shared>) -> ApiResult {
+    let today = crate::daily::today();
+    let mut out = achievements_payload(&st, &today)?;
+    out["streak"] = daily_streak(&st, &today)?;
+    ok(out)
 }
 
 // ------------------------------------------------------- rank your backlog ----

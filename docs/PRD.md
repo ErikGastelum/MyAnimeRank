@@ -404,6 +404,16 @@ Backlog ideas 39 and 41. Both live in Account & Sync (the Profile gear) and save
 | FR-168 | Save bug report saves `myanimerank-bug-report-<time>.zip` holding `about.txt` (app version, OS and architecture, schema version, time), `recent.log` (the in-memory records) and the log files when there are any. Nothing else: no library, no settings, no backups. |
 | FR-169 | The AniList login token never reaches a log record, the log file, the console or a bug report. Every message is redacted as it's logged: the token itself once the app has received or loaded it, any JWT-shaped text, and the value after `Bearer ` or an `access_token` key all become `[redacted]`. A bug report runs the same redaction again over everything it packs, with the stored token. |
 | FR-170 | `GET /export/rankings` and `GET /logs` (§7) serve the export and the log list; `GET /logs/bundle` serves the bug-report zip. `/logs` and `/logs/bundle` work signed out, since a failed login is worth a report too. |
+## 4.28 Daily Duel and Achievements
+
+Backlog ideas 42 and 45. A daily duel is one This or That? pick a day (4.15), as a small card on the Anime and Manga tabs; answering it on consecutive days builds a streak. Achievements are badges on Insights computed from counts the library already keeps. The logic lives in `src-tauri/src/daily.rs`; nothing here calls AniList except an accepted score change, which pushes like any This or That? change (FR-93).
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-171 | **Daily duel.** Each media type gets one pair a day (the computer's local calendar day), picked by FR-87/FR-88's rules as a round of one: same genre first, then any genre, skipping pairs on the 30-day cooldown. The pair is stored when first shown and stays the same all day; an unanswered pair whose title was deleted or is no longer rated in the app is picked again. The card sits under the library controls of the Anime/Manga tab and asks "Which has the better <criterion>?" with both titles (blind: no scores), Clearly / Way margins (FR-95), About equal and Don't remember. It can be answered once a day; the answer is stored as a This or That? answer (it counts for consistency, calibration health and the cooldown) and gets the same suggested fixes (FR-91), shown on the card with Apply (FR-93, recorded as 'duel' in score history) and Keep my scores. × hides the card until the next day (localStorage). No card shows when no pair is left. |
+| FR-172 | **Streak.** A day counts when at least one media type's daily duel was answered (Don't remember included). The current streak counts back from today, or from yesterday while today isn't answered yet ("Answer today to keep your N-day streak"); the best streak is the longest run ever. Answered days are kept even if their titles are deleted. |
+| FR-173 | **Achievements.** Twelve badges: Rate 10 / 50 / 100 / 250 titles in the app (ratings from the stepper, source 'app'); Both shelves (10 anime and 10 manga); 50 / 250 This or That? picks answered (skips don't count, daily duels do); Dialed in (calibration health 90+ in either media type, FR-137); Queue master (25 Rank your backlog answers, skips excluded); daily duel streaks of 3, 10 and 30 days (best streak). |
+| FR-174 | A badge is earned the first time its count is met (checked when Insights loads and after a daily duel answer) and stays earned with that date, even if the count later drops. Insights shows an Achievements section first: earned count, the streak, and every badge with its progress bar (earned first, then closest to done); a badge earned on that load is marked NEW. A daily duel answer that earns one says so on the card. |
 
 # 5. Data Model
 
@@ -565,9 +575,30 @@ FR-130. One row per title, written once, never rewritten. Created on open if mis
 | basis | TEXT | The signals at that moment, as JSON (the same shape as GET /media/{id}/prediction's signals) |
 | made_at | TEXT | ISO timestamp (UTC); the first rating_history snapshot at or after it is the score it is judged against |
 
+## daily_duel
+
+FR-171/FR-172. One row per day and media type. Created on open if missing; schema version 5.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| day | TEXT | Local calendar day, YYYY-MM-DD; PK with media_type |
+| media_type | TEXT | 'anime' \| 'manga', CHECK |
+| criterion / a_id / b_id | TEXT / INTEGER | The pair as shown. No foreign keys, so a deleted title never takes an answered day with it |
+| result | TEXT | NULL until answered, then 'a' \| 'b' \| 'tie' \| 'skip' (the answer itself is also a `comparison` row) |
+| answered_at | TEXT | ISO timestamp (UTC) |
+
+## achievement
+
+FR-174. One row per earned badge. Created on open if missing; schema version 5.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| id | TEXT PK | Badge id (`daily::BADGES`) |
+| unlocked_at | TEXT | ISO timestamp (UTC) of the first time it was met |
+
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 2: version 2 added `prediction`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 5: version 2 added `prediction`, version 5 `daily_duel` and `achievement`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -1090,6 +1121,31 @@ Response: { "applied": [ { media_id, rating: { ...as in GET /media/{id} }, pushe
 // FR-92/FR-93. Per title, all or nothing: skipped (with a reason) when the title is gone, its rating came from AniList,
 // any change's `from` no longer matches (compared in tenths), a `to` is off the 0.5 grid, or the rating wouldn't validate.
 // One skipped title never fails the others. pushed = the overall changed or the title's criteria are on AniList, so a background push was queued.
+```
+
+## GET /daily?media_type=anime|manga
+
+```
+Response: { media_type, day: "YYYY-MM-DD", eligible, pair: { criterion, a: {...}, b: {...} } | null,
+  answered: boolean, result: "a"|"b"|"tie"|"skip"|null, streak: { current, best, today_done } }
+// FR-171. Picks and stores today's pair on first call (titles as in /duel/round, no scores). pair is null when none is left.
+```
+
+## POST /daily/answer
+
+```
+Body: { media_type, result: "a"|"b"|"tie"|"skip", margin?: "slightly"|"clearly"|"way" }
+Response: { suggestions: [...as in POST /duel/answers], agreed, total, streak: {...}, unlocked: [ badge ] }
+// FR-171/FR-172. 409 when today's pair wasn't loaded yet or is already answered; 422 as in /duel/answers.
+// Apply suggestions with POST /duel/apply.
+```
+
+## GET /achievements
+
+```
+Response: { badges: [ { id, name, description, target, progress, unlocked, unlocked_at } ], unlocked, total,
+  new: [ id ], streak: { current, best, today_done } }
+// FR-173/FR-174. Records newly met badges (listed in new).
 ```
 
 ## POST /reorder/suggest

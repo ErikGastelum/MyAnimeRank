@@ -29,7 +29,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -215,6 +215,30 @@ CREATE TABLE IF NOT EXISTS backlog_comparison (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS backlog_comparison_type ON backlog_comparison (media_type, id);
+
+-- Daily duel (backlog idea 42): one This or That? pair a day per media type,
+-- kept from the moment it is first shown so it stays the same all day.
+-- `day` is the local calendar day (YYYY-MM-DD). The answer itself is also a
+-- row in `comparison`; `result` here only marks the day as answered, which
+-- is what the streak counts. No foreign keys: a deleted title must not take
+-- an answered day (and the streak) with it.
+CREATE TABLE IF NOT EXISTS daily_duel (
+    day TEXT NOT NULL,
+    media_type TEXT NOT NULL CHECK (media_type IN ('anime','manga')),
+    criterion TEXT NOT NULL,
+    a_id INTEGER NOT NULL,
+    b_id INTEGER NOT NULL,
+    result TEXT CHECK (result IN ('a','b','tie','skip')),
+    answered_at TEXT,
+    PRIMARY KEY (day, media_type)
+);
+
+-- Achievements (backlog idea 45): when each badge was first earned. Badges
+-- are computed from counts; a row here keeps one earned for good.
+CREATE TABLE IF NOT EXISTS achievement (
+    id TEXT PRIMARY KEY,
+    unlocked_at TEXT NOT NULL
+);
 ";
 
 pub const ANIME_CRITERIA: [&str; 5] = ["story", "characters", "animation", "audio", "enjoyment"];
@@ -2012,6 +2036,101 @@ impl Db {
             )?;
         }
         tx.commit()
+    }
+
+    // ---------------------------------------------------------- daily duel ----
+
+    /// FR-171: the daily duel of one media type on `day`, if one was picked:
+    /// (pair, result if answered).
+    pub fn daily_get(&self, day: &str, media_type: &str) -> DbResult<Option<(crate::duel::Pair, Option<String>)>> {
+        self.conn()
+            .query_row(
+                "SELECT criterion, a_id, b_id, result FROM daily_duel WHERE day = ? AND media_type = ?",
+                params![day, media_type],
+                |r| Ok((crate::duel::Pair { criterion: r.get(0)?, a: r.get(1)?, b: r.get(2)? }, r.get(3)?)),
+            )
+            .optional()
+    }
+
+    /// FR-171: keeps `pair` as the daily duel of `day`, replacing an
+    /// unanswered one (whose titles went away). An answered day is kept.
+    pub fn daily_set_pair(&self, day: &str, media_type: &str, pair: &crate::duel::Pair) -> DbResult<()> {
+        self.conn().execute(
+            "INSERT INTO daily_duel (day, media_type, criterion, a_id, b_id) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (day, media_type) DO UPDATE SET criterion = excluded.criterion, a_id = excluded.a_id, b_id = excluded.b_id
+             WHERE daily_duel.result IS NULL",
+            params![day, media_type, pair.criterion, pair.a, pair.b],
+        )?;
+        Ok(())
+    }
+
+    /// FR-171: marks the day answered. False if there was no unanswered
+    /// daily duel to mark.
+    pub fn daily_mark_answered(&self, day: &str, media_type: &str, result: &str) -> DbResult<bool> {
+        let n = self.conn().execute(
+            "UPDATE daily_duel SET result = ?, answered_at = ? WHERE day = ? AND media_type = ? AND result IS NULL",
+            params![result, now_iso(), day, media_type],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// FR-172: every day with at least one answered daily duel, oldest first.
+    pub fn daily_answered_days(&self) -> DbResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT DISTINCT day FROM daily_duel WHERE result IS NOT NULL ORDER BY day")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    // -------------------------------------------------------- achievements ----
+
+    /// FR-173: the counts the badges are measured on.
+    pub fn achievement_counts(&self, today: &str) -> DbResult<crate::daily::Counts> {
+        let (rated_anime, rated_manga, duel_picks, backlog_picks) = {
+            let conn = self.conn();
+            let rated = |mt: &str| -> DbResult<i64> {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM rating r JOIN media m ON m.id = r.media_id WHERE r.source = 'app' AND m.media_type = ?",
+                    [mt],
+                    |r| r.get(0),
+                )
+            };
+            (
+                rated("anime")?,
+                rated("manga")?,
+                conn.query_row("SELECT COUNT(*) FROM comparison WHERE result != 'skip'", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM backlog_comparison WHERE result != 'skip'", [], |r| r.get(0))?,
+            )
+        };
+        let mut calibration: Option<i64> = None;
+        for mt in ["anime", "manga"] {
+            if let Some(s) = self.calibration_health(mt)?["score"].as_i64() {
+                calibration = Some(calibration.map_or(s, |c| c.max(s)));
+            }
+        }
+        let best_streak = crate::daily::streak(&self.daily_answered_days()?, today).best;
+        Ok(crate::daily::Counts { rated_anime, rated_manga, duel_picks, backlog_picks, calibration, best_streak })
+    }
+
+    /// FR-174: records every badge `counts` meets that wasn't earned yet,
+    /// and returns (every earned badge with when, the ids earned just now).
+    pub fn achievements_update(&self, counts: &crate::daily::Counts) -> DbResult<(Vec<crate::daily::Earned>, Vec<&'static str>)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        let mut new = Vec::new();
+        for id in crate::daily::met(counts) {
+            if tx.execute("INSERT OR IGNORE INTO achievement (id, unlocked_at) VALUES (?, ?)", params![id, now])? == 1 {
+                new.push(id);
+            }
+        }
+        let earned = {
+            let mut stmt = tx.prepare("SELECT id, unlocked_at FROM achievement ORDER BY unlocked_at, id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<DbResult<Vec<(String, String)>>>()?
+        };
+        tx.commit()?;
+        Ok((earned, new))
     }
 
     // ------------------------------------------------- rank your backlog ----
