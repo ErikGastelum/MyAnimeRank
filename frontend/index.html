@@ -4720,6 +4720,7 @@ function predictionCard(it,inLib){
 }
 
 // FR-74: what the Taste match tooltip says.
+const CRITERIA_MATCH_HELP="Same formula as taste match, one category at a time: 100 × (1 − average gap ÷ 9) over the titles where you both gave that category a score. Their category scores are AniList's advanced scores; yours count only for titles you rated in this app. Shown once 5 titles have both.";
 const TASTE_MATCH_HELP='Taste match = 100 × (1 − average gap ÷ 9). The gap is how far apart your two scores are on a title you both rated, averaged over all of them; 9 is the widest gap a 1–10 scale allows. 100% means you scored every shared title the same, 0% means 9 points apart every time. Shown once you share 5 rated titles.';
 
 // FR-74 to FR-78: you vs one friend, one media type at a time.
@@ -4781,13 +4782,22 @@ function compareView(){
     }
     const unit=mt==='anime'?['episode','episodes']:['chapter','chapters'];
     const prog=s.their_progress?` · ${s.their_progress} ${unit[s.their_progress===1?0:1]}`:'';
+    // Criteria vs. friends: their AniList advanced scores, each with how far
+    // yours sits from it. A category they left blank shows "—".
+    const tc=s.their_criteria;
+    const theirs=tc?cs.map(k=>{const v=tc[k.key],d=(v!=null&&c&&c[k.key]!=null)?Math.round((c[k.key]-v)*10)/10:null;return `<div style="display:grid;grid-template-columns:96px minmax(0,1fr) 38px 38px;align-items:center;gap:10px;">
+        <span style="font-size:12px;color:var(--t3);white-space:nowrap;">${k.label}</span>
+        <div style="height:5px;border-radius:3px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${v==null?'0%':pct(v,10)};background:linear-gradient(90deg,var(--friend-dim),var(--friend));border-radius:3px;"></div></div>
+        <span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;text-align:right;color:${v==null?'var(--t4)':'var(--friend)'};">${fmtScore(v)}</span>
+        <span title="Yours minus theirs" style="font-family:'Overpass Mono',monospace;font-size:11px;text-align:right;color:${d==null?'var(--t4)':deltaColor(d)};">${d==null?'':fmtDelta(d)}</span></div>`;}).join('')
+      :`<div style="font-size:11.5px;color:var(--t4);line-height:1.5;">${esc(name)} didn't give this title category scores on AniList${C.criteria&&!C.criteria.friend_scores_criteria?' (they don\'t use advanced scoring)':''}.</div>`;
     return `<div style="margin:2px 4px 8px;padding:14px;background:var(--bg1);border:1px solid var(--line2);border-radius:11px;cursor:default;">
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px 24px;">
         <div><div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px;"><span style="font-size:12px;color:var(--t4);">You</span><span style="font-family:'Overpass Mono',monospace;font-size:20px;font-weight:700;color:var(--accent);">${fmtScore(s.your_score)}</span></div>
           <div style="display:flex;flex-direction:column;gap:7px;">${mine}</div></div>
         <div><div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px;"><span style="font-size:12px;color:var(--t4);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(name)}</span><span style="font-family:'Overpass Mono',monospace;font-size:20px;font-weight:700;color:var(--friend);">${fmtScore(s.their_score)}</span></div>
-          <div style="font-size:12.5px;color:var(--t2);">${esc(STATUS_LABEL[s.their_status]||s.their_status||'')}${prog}</div>
-          <div style="font-size:11.5px;color:var(--t4);margin-top:8px;line-height:1.5;">AniList only shares ${esc(name)}'s overall score, not category scores.</div></div>
+          <div style="font-size:12.5px;color:var(--t2);margin-bottom:10px;">${esc(STATUS_LABEL[s.their_status]||s.their_status||'')}${prog}</div>
+          <div style="display:flex;flex-direction:column;gap:7px;">${theirs}</div></div>
       </div>
       <div data-act="openRelation" data-arg="${s.anilist_id}" data-hover="color:var(--t1)" style="display:inline-flex;margin-top:12px;cursor:pointer;font-size:12px;font-weight:600;color:var(--accent);">Open details</div>
     </div>`;
@@ -4848,6 +4858,35 @@ function compareView(){
     ${C.genres.length?`<div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px 28px;">${C.genres.map(genreRow).join('')}</div>`:empty('No rated titles to compare yet.')}
   </div>`;
 
+  // Criteria vs. friends: one row per category, both averages over the
+  // titles where both of you scored it, the match, and the biggest gap.
+  const CR=C.criteria,critLabel=(key)=>(crits(mt).find(k=>k.key===key)||{label:key}).label;
+  const critRow=(r)=>{
+    const b=r.biggest;
+    const gap=b?`<div data-act="openRelation" data-arg="${b.anilist_id}" data-hover="color:var(--t1)" style="font-size:11.5px;color:var(--t3);margin-top:6px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Biggest gap: ${esc(displayTitle(b))} <span style="font-family:'Overpass Mono',monospace;"><span style="color:var(--accent);">${fmtScore(b.yours)}</span> vs <span style="color:var(--friend);">${fmtScore(b.theirs)}</span></span></div>`:'';
+    return `<div style="padding:12px 0;border-top:1px solid var(--line2);">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;">
+        <span style="font-size:13.5px;font-weight:600;color:var(--t1);">${esc(critLabel(r.key))}<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);font-weight:400;"> · ${r.shared} title${r.shared===1?'':'s'}</span></span>
+        <span style="font-family:'Overpass Mono',monospace;font-size:11.5px;white-space:nowrap;">${r.shared?`<span style="color:var(--accent);font-weight:700;">${fmtScore(r.your_avg)}</span><span style="color:var(--t4);"> · </span><span style="color:var(--friend);font-weight:700;">${fmtScore(r.their_avg)}</span><span style="color:var(--t4);"> · </span><span title="${esc(CRITERIA_MATCH_HELP)}" style="cursor:help;color:${r.match!=null?'var(--t1)':'var(--t4)'};font-weight:700;">${r.match!=null?r.match+'%':'—'}</span>`:'<span style="color:var(--t4);">— (0)</span>'}</span></div>
+      ${bar(r.your_avg,'linear-gradient(90deg,color-mix(in srgb,var(--accent) 45%,#000),var(--accent))')}${bar(r.their_avg,friendBar)}
+      ${gap}</div>`;
+  };
+  let critSub='Your category scores against their AniList advanced scores, over the titles where both of you scored that category.';
+  let critBody;
+  if(!CR||!CR.friend_scores_criteria){
+    critBody=empty(`${esc(name)} doesn't use AniList's advanced scores for ${mt}, so only overall scores can be compared.`);
+  }else if(!CR.rows.some(r=>r.shared)){
+    critBody=empty(`None of the titles you both rated have category scores on both sides yet. Yours come from rating a title here; ${esc(name)}'s from AniList's advanced scores.`);
+  }else{
+    if(CR.closest&&CR.furthest){const m=(k)=>CR.rows.find(r=>r.key===k).match;critSub=`You and ${esc(name)} agree most on ${esc(critLabel(CR.closest))} (${m(CR.closest)}%) and least on ${esc(critLabel(CR.furthest))} (${m(CR.furthest)}%).`;}
+    critBody=`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:8px 20px 8px;">
+      <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--t3);padding:8px 0 12px;">
+        <span style="display:flex;align-items:center;gap:6px;">${swatch('var(--accent)')}You</span><span style="display:flex;align-items:center;gap:6px;">${swatch('var(--friend)')}${esc(name)}</span>
+        <span title="${esc(CRITERIA_MATCH_HELP)}" style="margin-left:auto;color:var(--t4);cursor:help;display:flex;align-items:center;gap:6px;">Averages and match${info}</span></div>
+      ${CR.rows.map(critRow).join('')}</div>`;
+  }
+  const byCriteria=`${h2('By category',critSub)}${critBody}`;
+
   const s=state.compareSort;
   const rows=C.shared.slice().sort((a,b)=>(a[s.key]-b[s.key])*s.dir||b.your_score-a.your_score||displayTitle(a).localeCompare(displayTitle(b)));
   // The friend's column is always theirs in amber (FR-83); the sorted one is bold.
@@ -4864,9 +4903,10 @@ function compareView(){
     ${pickGrid('they',C.they_completed,'their_score','your_status','On your Planning list',"Nothing they've finished and rated 8.0+ is missing from your list.",'var(--friend)')}
     ${h2("You've completed, they haven't",`You rated these 8.0 or higher. They're not on ${esc(name)}'s list, or only on their Planning list.`)}
     ${pickGrid('you',C.you_completed,'your_score','their_status','On their Planning list',`${esc(name)} has everything you rated 8.0+ on their list.`,'var(--accent)')}
+    ${byCriteria}
     ${h2('Genres')}
     ${genres}
-    ${h2('Every title you both rated',`${n} ${mt}. Click a column to sort, or a title to see your category scores.`)}
+    ${h2('Every title you both rated',`${n} ${mt}. Click a column to sort, or a title to see both sides' category scores.`)}
     ${table}`);
 }
 

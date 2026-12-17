@@ -11,7 +11,7 @@
 //! created, so an existing `library.db` opens here unchanged; the friend
 //! tables are simply created on open if they're missing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -29,7 +29,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS friend_entry (
     genres TEXT,
     popularity INTEGER,
     progress INTEGER,
+    criteria TEXT,
     PRIMARY KEY (friend_id, anilist_id)
 );
 
@@ -361,6 +362,10 @@ pub struct FriendEntry {
     pub popularity: Option<i64>,
     /// Their episode/chapter progress, FR-82.
     pub progress: Option<i64>,
+    /// Criteria vs. friends: their AniList advanced scores under this app's
+    /// criterion keys, 1.0-10.0 (scoring::friend_criteria); None when they
+    /// gave none or don't use advanced scoring.
+    pub criteria: Option<BTreeMap<String, f64>>,
 }
 
 /// A friend's anime and manga lists, as fetched from AniList.
@@ -1724,7 +1729,7 @@ impl Db {
     pub fn friend_entries(&self, anilist_user_id: i64, media_type: &str) -> DbResult<Vec<FriendEntry>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT anilist_id, media_type, status, score, title, title_english, cover_url, genres, popularity, progress
+            "SELECT anilist_id, media_type, status, score, title, title_english, cover_url, genres, popularity, progress, criteria
              FROM friend_entry WHERE friend_id = ? AND media_type = ? ORDER BY rowid",
         )?;
         let entries = stmt
@@ -1740,6 +1745,7 @@ impl Db {
                     genres: json_list(r.get(7)?),
                     popularity: r.get(8)?,
                     progress: r.get(9)?,
+                    criteria: r.get::<_, Option<String>>(10)?.and_then(|c| serde_json::from_str(&c).ok()),
                 })
             })?
             .collect::<DbResult<Vec<_>>>()?;
@@ -1774,6 +1780,7 @@ impl Db {
         let yours = self.get_library(Some(media_type), None, "overall")?;
         let theirs = self.friend_entries(anilist_user_id, media_type)?;
         let mut out = compare_lists(&yours, &theirs);
+        out["criteria"] = compare_criteria(media_type, &yours, &theirs);
         out["friend"] = json!(friend);
         out["media_type"] = json!(media_type);
         Ok(Some(out))
@@ -1808,6 +1815,8 @@ impl Db {
                     genres: json_list(r.get(8)?),
                     popularity: r.get(9)?,
                     progress: r.get(10)?,
+                    // Group consensus reads overall scores only.
+                    criteria: None,
                 }))
             })?;
             rows.filter(|r| r.as_ref().map_or(true, |(fid, _)| !friend_ids.contains(fid)))
@@ -2275,6 +2284,11 @@ fn migrate_friend_table(conn: &Connection) -> DbResult<()> {
             log::info!("migrated: added friend_entry.{col}");
         }
     }
+    // Criteria vs. friends: NULL until that friend's next list fetch.
+    if !entry_has("criteria")? {
+        conn.execute_batch("ALTER TABLE friend_entry ADD COLUMN criteria TEXT")?;
+        log::info!("migrated: added friend_entry.criteria");
+    }
     Ok(())
 }
 
@@ -2446,14 +2460,15 @@ fn row_to_friend(r: &Row) -> DbResult<Friend> {
 fn write_friend_entries(tx: &rusqlite::Transaction, list: &FriendList) -> DbResult<()> {
     tx.execute("DELETE FROM friend_entry WHERE friend_id = ?", [list.anilist_user_id])?;
     let mut stmt = tx.prepare(
-        "INSERT INTO friend_entry (friend_id, anilist_id, media_type, status, score, title, title_english, cover_url, genres, popularity, progress)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO friend_entry (friend_id, anilist_id, media_type, status, score, title, title_english, cover_url, genres, popularity, progress, criteria)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
     for e in &list.entries {
         let genres = serde_json::to_string(&e.genres).unwrap_or_else(|_| "[]".into());
+        let criteria = e.criteria.as_ref().and_then(|c| serde_json::to_string(c).ok());
         stmt.execute(params![
             list.anilist_user_id, e.anilist_id, e.media_type, e.status, e.score,
-            e.title, e.title_english, e.cover_url, genres, e.popularity, e.progress,
+            e.title, e.title_english, e.cover_url, genres, e.popularity, e.progress, criteria,
         ])?;
     }
     Ok(())
@@ -2539,7 +2554,7 @@ pub fn compare_lists(yours: &[Media], theirs: &[FriendEntry]) -> Value {
                     "cover_url": m.fields.cover_url.as_ref().or(t.cover_url.as_ref()),
                     "your_score": mine, "their_score": other, "delta": round1(mine - other),
                     "rated_in_app": rated_in_app(m), "your_criteria": your_criteria(m),
-                    "their_status": t.status, "their_progress": t.progress,
+                    "their_criteria": t.criteria, "their_status": t.status, "their_progress": t.progress,
                 }),
             })
         })
@@ -2614,6 +2629,70 @@ pub fn compare_lists(yours: &[Media], theirs: &[FriendEntry]) -> Value {
             yours.iter().filter_map(|m| Some((&m.fields.genres, your_score(m)?))),
             theirs.iter().filter_map(|e| Some((&e.genres, e.score?))),
         ),
+    })
+}
+
+/// (yours, theirs, your title, their entry) for one title both of you
+/// scored on one criterion.
+type CriterionPair<'a> = (f64, f64, &'a Media, &'a FriendEntry);
+
+/// Criteria vs. friends: for each criterion of this media type, the titles
+/// where you have real criteria (rated in the app, FR-82) and they gave that
+/// category an advanced score on AniList. Per criterion: how many, both
+/// averages, skew (yours − theirs), a match by FR-74's formula once there
+/// are 5, and the single biggest gap (ties to the title you both liked
+/// more, then id). `closest` / `furthest` name the criteria with the highest
+/// and lowest match. `friend_scores_criteria` says whether any entry of
+/// theirs in this media type carries advanced scores at all.
+pub fn compare_criteria(media_type: &str, yours: &[Media], theirs: &[FriendEntry]) -> Value {
+    let their_by_id: HashMap<i64, &FriendEntry> = theirs.iter().map(|e| (e.anilist_id, e)).collect();
+    let mut rows = Vec::new();
+    for key in criteria_for(media_type) {
+        let mut pairs: Vec<CriterionPair> = yours
+            .iter()
+            .filter(|m| rated_in_app(m))
+            .filter_map(|m| {
+                let mine = m.rating.as_ref()?.criterion(key)?;
+                let t = their_by_id.get(&m.fields.anilist_id)?;
+                let other = *t.criteria.as_ref()?.get(*key)?;
+                Some((mine, other, m, *t))
+            })
+            .collect();
+        pairs.sort_by_key(|p| p.2.fields.anilist_id);
+        let n = pairs.len();
+        let gap = |p: &CriterionPair| round1(p.0 - p.1).abs();
+        let avg = |f: &dyn Fn(&CriterionPair) -> f64| (n > 0).then(|| round1(pairs.iter().map(f).sum::<f64>() / n as f64));
+        let matched = (n >= MIN_OVERLAP_FOR_MATCH).then(|| {
+            let mean_gap = pairs.iter().map(gap).sum::<f64>() / n as f64;
+            (100.0 * (1.0 - mean_gap / 9.0)).round() as i64
+        });
+        let biggest = pairs
+            .iter()
+            .max_by(|a, b| gap(a).total_cmp(&gap(b)).then((a.0 + a.1).total_cmp(&(b.0 + b.1))).then(b.2.fields.anilist_id.cmp(&a.2.fields.anilist_id)))
+            .filter(|p| gap(p) > 0.0)
+            .map(|(mine, other, m, t)| json!({
+                "anilist_id": m.fields.anilist_id, "media_id": m.id,
+                "title": m.fields.title, "title_english": m.fields.title_english,
+                "cover_url": m.fields.cover_url.as_ref().or(t.cover_url.as_ref()),
+                "yours": mine, "theirs": other, "delta": round1(mine - other),
+            }));
+        rows.push(json!({
+            "key": key, "shared": n,
+            "your_avg": avg(&|p| p.0), "their_avg": avg(&|p| p.1),
+            "skew": avg(&|p| p.0 - p.1),
+            "match": matched, "biggest": biggest,
+        }));
+    }
+    let ranked: Vec<(&str, i64)> = rows.iter().filter_map(|r| Some((r["key"].as_str()?, r["match"].as_i64()?))).collect();
+    // Ties go to the criterion that comes first in the stepper's order.
+    let closest = ranked.iter().fold(None, |best: Option<(&str, i64)>, &(k, m)| match best { Some((_, b)) if b >= m => best, _ => Some((k, m)) });
+    let furthest = ranked.iter().fold(None, |best: Option<(&str, i64)>, &(k, m)| match best { Some((_, b)) if b <= m => best, _ => Some((k, m)) });
+    let distinct = ranked.len() >= 2 && closest.map(|c| c.1) != furthest.map(|f| f.1);
+    json!({
+        "friend_scores_criteria": theirs.iter().any(|e| e.criteria.is_some()),
+        "rows": rows,
+        "closest": closest.filter(|_| distinct).map(|c| c.0),
+        "furthest": furthest.filter(|_| distinct).map(|f| f.0),
     })
 }
 

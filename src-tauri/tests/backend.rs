@@ -2035,6 +2035,7 @@ fn their(anilist_id: i64, media_type: &str, status: &str, score: Option<f64>, ge
         genres: genres.iter().map(|g| g.to_string()).collect(),
         popularity: None,
         progress: None,
+        criteria: None,
     }
 }
 
@@ -2165,7 +2166,7 @@ async fn compare_rows_carry_your_criteria_and_whether_you_rated_in_the_app() {
     // PRD §7 Shared, with FR-82's fields.
     let keys: Vec<String> = row(1).as_object().unwrap().keys().cloned().collect();
     for key in ["anilist_id", "media_id", "media_type", "title", "title_english", "cover_url", "your_score", "their_score", "delta",
-        "rated_in_app", "your_criteria", "their_status", "their_progress"] {
+        "rated_in_app", "your_criteria", "their_criteria", "their_status", "their_progress"] {
         assert!(keys.contains(&key.to_string()), "shared row missing {key}: {keys:?}");
     }
     assert_eq!(
@@ -2506,8 +2507,9 @@ fn a_friend_table_from_before_friend_sync_is_migrated_without_changing_a_value()
     let tables = ["media", "rating", "anilist_auth", "friend_entry"];
     let mut before: Vec<_> = tables.iter().map(|t| dump(&conn, t)).collect();
     drop(conn);
-    // friend_entry gains popularity and progress (FR-77, FR-82): every old value stays, NULL after them.
-    before[3] = before[3].iter().map(|r| format!("{r}|Null|Null")).collect();
+    // friend_entry gains popularity and progress (FR-77, FR-82) and criteria
+    // (criteria vs. friends): every old value stays, NULL after them.
+    before[3] = before[3].iter().map(|r| format!("{r}|Null|Null|Null")).collect();
 
     type Row = (i64, String, Option<String>, String, String, Option<String>, Option<String>, i64, Option<String>);
     for _ in 0..2 {
@@ -7526,4 +7528,168 @@ async fn friend_taste_checks_its_input() {
     login(&st);
     let (s, b) = call(&st, "GET", "/friends/taste?media_type=anime", None).await;
     assert_eq!((s, &b["leaderboard"], &b["recs"], &b["your_average"]), (200, &json!([]), &json!([]), &Value::Null));
+}
+
+// ------------------------------------------------------- criteria vs. friends ----
+
+/// A friend who scores in `format` with advanced scoring set as given, and a
+/// list whose entries carry `advancedScores` in that format, as AniList sends
+/// them (POINT_100 stays 0-100; Visuals is the default name for Animation/Art).
+async fn critic_anilist(format: &'static str, anime_on: bool, manga_on: bool) -> Fake {
+    fake_anilist_seeing_auth(move |q, v, auth| {
+        assert!(auth.is_none(), "friend fetches never send the token");
+        if q.contains("User(") {
+            let cats = json!(["Story", "Characters", "Visuals", "Audio", "Enjoyment"]);
+            let user = json!({"id": 300, "name": "critic", "avatar": {"large": null}, "mediaListOptions": {"scoreFormat": format,
+                "animeList": {"advancedScoringEnabled": anime_on, "advancedScoring": cats},
+                "mangaList": {"advancedScoringEnabled": manga_on, "advancedScoring": cats}}});
+            return (200, json!({"data": {"User": user}}), None);
+        }
+        assert_eq!(v["userId"], 300);
+        let scale = if format == "POINT_100" { 10.0 } else { 1.0 };
+        let adv = |pairs: &[(&str, f64)]| Value::Object(pairs.iter().map(|(k, x)| (k.to_string(), json!(x * scale))).collect());
+        let entry = |id: i64, t: &str, score: f64, a: Value| {
+            let mut n = friend_node(id, t, "COMPLETED", json!(score));
+            n["advancedScores"] = a;
+            n
+        };
+        let anime = json!({"lists": [{"entries": [
+            entry(1, "ANIME", 8.0, adv(&[("Story", 8.5), ("Characters", 7.0), ("Visuals", 9.0), ("Audio", 6.5), ("Enjoyment", 8.3)])),
+            // Only some categories scored: the rest are 0 and left out.
+            entry(2, "ANIME", 7.0, adv(&[("Story", 6.0), ("Characters", 0.0), ("Visuals", 0.0), ("Audio", 0.0), ("Enjoyment", 7.5)])),
+            // Nothing scored by category.
+            entry(3, "ANIME", 6.0, adv(&[("Story", 0.0), ("Characters", 0.0), ("Visuals", 0.0), ("Audio", 0.0), ("Enjoyment", 0.0)])),
+        ]}]});
+        let manga = json!({"lists": [{"entries": [
+            // Manga has no Audio here: Visuals is Art.
+            entry(10, "MANGA", 9.0, adv(&[("Story", 9.0), ("Characters", 8.0), ("Visuals", 7.0), ("Audio", 5.0), ("Enjoyment", 9.5)])),
+        ]}]});
+        (200, json!({"data": {"anime": anime, "manga": manga}}), None)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_friend_fetch_reads_advanced_scores_in_the_same_two_requests() {
+    let fake = critic_anilist("POINT_100", true, true).await;
+    let st = state_with(&fake);
+    login(&st);
+    let (s, b) = call(&st, "POST", "/friends", Some(json!({"username": "critic"}))).await;
+    assert_eq!(s, 200, "{b}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2, "still two requests");
+    assert!(calls[0].0.contains("advancedScoringEnabled"), "the lookup brings the list options");
+    assert!(calls[1].0.contains("advancedScores"), "the lists bring the advanced scores");
+
+    let crit = |t: &str| st.db.friend_entries(300, t).unwrap().into_iter().map(|e| (e.anilist_id, e.criteria)).collect::<Vec<_>>();
+    let m = |pairs: &[(&str, f64)]| Some(pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect::<std::collections::BTreeMap<_, _>>());
+    assert_eq!(crit("anime"), vec![
+        // POINT_100's 85 is 8.5, and 83 stays 8.3 (kept exact, not snapped).
+        (1, m(&[("story", 8.5), ("characters", 7.0), ("animation", 9.0), ("audio", 6.5), ("enjoyment", 8.3)])),
+        (2, m(&[("story", 6.0), ("enjoyment", 7.5)])),
+        (3, None),
+    ]);
+    assert_eq!(crit("manga"), vec![(10, m(&[("story", 9.0), ("characters", 8.0), ("animation", 7.0), ("enjoyment", 9.5)]))]);
+}
+
+#[tokio::test]
+async fn advanced_scores_count_only_where_the_friend_has_advanced_scoring_on() {
+    // Anime off, manga on.
+    let fake = critic_anilist("POINT_10_DECIMAL", false, true).await;
+    let st = state_with(&fake);
+    login(&st);
+    assert_eq!(call(&st, "POST", "/friends", Some(json!({"username": "critic"}))).await.0, 200);
+    assert!(st.db.friend_entries(300, "anime").unwrap().iter().all(|e| e.criteria.is_none()));
+    assert_eq!(st.db.friend_entries(300, "manga").unwrap()[0].criteria.as_ref().unwrap()["story"], 9.0);
+
+    // A format with no advanced scoring at all (POINT_10) reads none, even switched on.
+    let fake = critic_anilist("POINT_10", true, true).await;
+    let st = state_with(&fake);
+    login(&st);
+    assert_eq!(call(&st, "POST", "/friends", Some(json!({"username": "critic"}))).await.0, 200);
+    assert!(["anime", "manga"].iter().flat_map(|t| st.db.friend_entries(300, t).unwrap()).all(|e| e.criteria.is_none()));
+}
+
+fn crit_map(pairs: &[(&str, f64)]) -> Option<std::collections::BTreeMap<String, f64>> {
+    Some(pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect())
+}
+
+#[tokio::test]
+async fn comparison_lines_up_each_criterion_with_the_friends_advanced_scores() {
+    let st = offline_state().await;
+    login(&st);
+    // Titles 1-6 rated here. Story: you're 1.0 above them on every title.
+    // Audio: 0.0 gap on 1-5, and a 4.0 gap on 6. Characters: only 3 have theirs.
+    let mut entries = Vec::new();
+    for id in 1..=6 {
+        let media = st.db.insert_or_update_media(&fields(id, "anime"), Some("completed")).unwrap();
+        let audio_gap = if id == 6 { 4.0 } else { 0.0 };
+        st.db.upsert_rating(media, &Scores { story: 8.0, characters: 7.0, animation: 7.0, audio: 9.0, enjoyment: 8.0 }).unwrap();
+        let mut e = their(id, "anime", "completed", Some(7.0), &["Action"]);
+        let mut c = vec![("story", 7.0), ("audio", 9.0 - audio_gap), ("enjoyment", 8.0), ("animation", 7.5)];
+        if id <= 3 {
+            c.push(("characters", 7.0));
+        }
+        e.criteria = crit_map(&c);
+        entries.push(e);
+    }
+    // 7: seeded from AniList's overall only, so it has no criteria of yours to compare.
+    st.db.import_remote_entry(&fields(7, "anime"), 1007, "completed", 12, 0, Some(8.0), None, "2026-01-01T00:00:00.000000+00:00").unwrap();
+    let mut seven = their(7, "anime", "completed", Some(2.0), &["Action"]);
+    seven.criteria = crit_map(&[("story", 1.0), ("audio", 1.0), ("enjoyment", 1.0)]);
+    entries.push(seven);
+    st.db.replace_friend_list(&friend_list(42, "Pal", entries), "2026-01-01T00:00:00+00:00").unwrap();
+
+    let (s, b) = call(&st, "GET", "/friends/42/compare?media_type=anime", None).await;
+    assert_eq!(s, 200, "{b}");
+    let c = &b["criteria"];
+    assert_eq!(c["friend_scores_criteria"], true);
+    let row = |k: &str| c["rows"].as_array().unwrap().iter().find(|r| r["key"] == k).unwrap().clone();
+    let keys: Vec<&str> = c["rows"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["story", "characters", "animation", "audio", "enjoyment"], "the stepper's order");
+
+    let story = row("story");
+    assert_eq!((&story["shared"], &story["your_avg"], &story["their_avg"], &story["skew"], &story["match"]),
+        (&json!(6), &json!(8.0), &json!(7.0), &json!(1.0), &json!(89)), "7 is left out: {story}");
+    // Every gap is 1.0: the tie goes to the title you both liked more (all equal), then the lowest id.
+    assert_eq!(story["biggest"]["anilist_id"], 1);
+    assert_eq!((&story["biggest"]["yours"], &story["biggest"]["theirs"], &story["biggest"]["delta"]), (&json!(8.0), &json!(7.0), &json!(1.0)));
+
+    // Under 5 titles: no match yet. All equal: no biggest gap.
+    let characters = row("characters");
+    assert_eq!((&characters["shared"], &characters["match"], &characters["biggest"]), (&json!(3), &Value::Null, &Value::Null));
+
+    let audio = row("audio");
+    assert_eq!((&audio["match"], &audio["biggest"]["anilist_id"], &audio["biggest"]["delta"]), (&json!(93), &json!(6), &json!(4.0)));
+    assert_eq!(row("enjoyment")["match"], 100);
+    assert_eq!(row("animation")["skew"], -0.5);
+    assert_eq!((&c["closest"], &c["furthest"]), (&json!("enjoyment"), &json!("story")));
+
+    // The shared row carries their criteria for the expanded view.
+    let shared_one = b["shared"].as_array().unwrap().iter().find(|r| r["anilist_id"] == 1).unwrap().clone();
+    assert_eq!(shared_one["their_criteria"], json!({"story": 7.0, "audio": 9.0, "enjoyment": 8.0, "animation": 7.5, "characters": 7.0}));
+
+    // Manga: nothing of theirs carries criteria.
+    let (_, m) = call(&st, "GET", "/friends/42/compare?media_type=manga", None).await;
+    assert_eq!(m["criteria"]["friend_scores_criteria"], false);
+    let manga_keys: Vec<&str> = m["criteria"]["rows"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap()).collect();
+    assert_eq!(manga_keys, ["story", "characters", "animation", "enjoyment"]);
+    assert!(m["criteria"]["rows"].as_array().unwrap().iter().all(|r| r["shared"] == 0 && r["your_avg"].is_null()));
+}
+
+#[test]
+fn a_friend_entry_table_from_before_criteria_gains_the_column_and_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let db = Db::open(&path).unwrap();
+    db.replace_friend_list(&friend_list(42, "Pal", vec![their(1, "anime", "completed", Some(8.0), &["Action"])]), "2026-01-01T00:00:00+00:00").unwrap();
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("ALTER TABLE friend_entry DROP COLUMN criteria; PRAGMA user_version = 4;").unwrap();
+    drop(conn);
+    let db = Db::open(&path).unwrap();
+    let entries = db.friend_entries(42, "anime").unwrap();
+    assert_eq!((entries.len(), entries[0].score, entries[0].criteria.clone()), (1, Some(8.0), None));
+    assert_eq!(user_version(&path), db::SCHEMA_VERSION);
+    assert_eq!(db::SCHEMA_VERSION, 5);
 }
