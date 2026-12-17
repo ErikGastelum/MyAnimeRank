@@ -216,6 +216,8 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/status", put(put_status))
         .route("/media/{id}/progress", put(put_progress))
         .route("/media/{id}/repeat", put(put_repeat))
+        .route("/media/{id}/dates", put(put_dates))
+        .route("/media/{id}/rewatches", get(get_rewatches).put(put_rewatch))
         .route("/duel/round", get(duel_round))
         .route("/duel/answers", post(duel_answers))
         .route("/duel/apply", post(duel_apply))
@@ -965,7 +967,19 @@ async fn put_status(State(st): State<Shared>, Id(id): Id, Body(body): Body<Statu
         keep_prediction(&st, id);
     }
     sync::spawn_push(&st, id);
-    ok(json!({"status": status}))
+    let mut out = json!({"status": status});
+    with_dates(&st, id, &mut out)?;
+    ok(out)
+}
+
+/// Backlog idea 36: a status or progress change can stamp a start or
+/// finish date, so the response carries the title's dates as they are now.
+fn with_dates(st: &Shared, id: i64, out: &mut Value) -> Result<(), ApiError> {
+    if let Some(m) = st.db.get_media_by_id(id)? {
+        out["started_at"] = json!(m.dates.started_at);
+        out["completed_at"] = json!(m.dates.completed_at);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -976,7 +990,9 @@ struct ProgressIn {
 async fn put_progress(State(st): State<Shared>, Id(id): Id, Body(body): Body<ProgressIn>) -> ApiResult {
     let progress = st.db.update_progress(id, body.progress)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
     sync::spawn_push(&st, id);
-    ok(json!({"progress": progress}))
+    let mut out = json!({"progress": progress});
+    with_dates(&st, id, &mut out)?;
+    ok(out)
 }
 
 #[derive(Deserialize)]
@@ -988,6 +1004,77 @@ async fn put_repeat(State(st): State<Shared>, Id(id): Id, Body(body): Body<Repea
     let repeat_count = st.db.update_repeat_count(id, body.repeat_count)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
     sync::spawn_push(&st, id);
     ok(json!({"repeat_count": repeat_count}))
+}
+
+// ------------------------------------------ dates and rewatch log (36) ----
+
+/// A start and finish pair from the page: each "YYYY-MM-DD" (or AniList's
+/// partial "YYYY-MM" / "YYYY"), null or empty for none, and the start no
+/// later than the finish.
+fn validate_date_pair(start: Option<String>, end: Option<String>, end_name: &str) -> Result<(Option<String>, Option<String>), ApiError> {
+    let clean = |d: Option<String>, name: &str| -> Result<Option<String>, ApiError> {
+        match d.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()) {
+            None => Ok(None),
+            Some(d) if db::valid_list_date(&d) => Ok(Some(d)),
+            Some(_) => Err(ApiError::new(422, format!("{name} must be a date like 2026-12-17"))),
+        }
+    };
+    let (start, end) = (clean(start, "started_at")?, clean(end, end_name)?);
+    if let (Some(s), Some(e)) = (&start, &end) {
+        // Same-length dates compare as text; a partial date is only checked
+        // against the same part of the other.
+        let n = s.len().min(e.len());
+        if s[..n] > e[..n] {
+            return Err(ApiError::new(422, format!("started_at can't be after {end_name}")));
+        }
+    }
+    Ok((start, end))
+}
+
+#[derive(Deserialize)]
+struct DatesIn {
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+}
+
+/// PUT /media/{id}/dates: the title's start and finish dates. A change
+/// pushes to AniList like a status change (FR-24, guarded by FR-58).
+async fn put_dates(State(st): State<Shared>, Id(id): Id, Body(body): Body<DatesIn>) -> ApiResult {
+    let (started_at, completed_at) = validate_date_pair(body.started_at, body.completed_at, "completed_at")?;
+    let dates = db::ListDates { started_at, completed_at };
+    let changed = st.db.set_dates(id, &dates)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+    if changed {
+        sync::spawn_push(&st, id);
+    }
+    ok(json!({"started_at": dates.started_at, "completed_at": dates.completed_at, "changed": changed}))
+}
+
+/// GET /media/{id}/rewatches: the rewatch log, newest first.
+async fn get_rewatches(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    let items = st.db.rewatch_log(id)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+    ok(json!({"items": items}))
+}
+
+#[derive(Deserialize)]
+struct RewatchIn {
+    number: i64,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    finished_at: Option<String>,
+}
+
+/// PUT /media/{id}/rewatches: one rewatch's dates. Kept on this computer
+/// only (AniList has no rewatch dates), so nothing is pushed.
+async fn put_rewatch(State(st): State<Shared>, Id(id): Id, Body(body): Body<RewatchIn>) -> ApiResult {
+    let (started_at, finished_at) = validate_date_pair(body.started_at, body.finished_at, "finished_at")?;
+    match st.db.set_rewatch_dates(id, body.number, started_at.as_deref(), finished_at.as_deref())? {
+        db::RewatchEdit::NoMedia => Err(ApiError::new(404, "media not found")),
+        db::RewatchEdit::NoSuchRewatch => Err(ApiError::new(404, format!("no rewatch #{} for this title", body.number))),
+        db::RewatchEdit::Saved(entry) => ok(json!(entry)),
+    }
 }
 
 // --------------------------------------------------------------------- sync ----

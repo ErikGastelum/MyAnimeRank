@@ -152,9 +152,12 @@ const api={
   getLibrary:()=>apiFetch('/library'),
   getRerate:()=>apiFetch('/rerate'),
   getMedia:(id)=>apiFetch(`/media/${id}`),
-  putStatus:(id,status)=>pushes(id,apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})})),
-  putProgress:(id,progress)=>pushes(id,apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})})),
-  putRepeat:(id,repeat_count)=>pushes(id,apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})})),
+  putStatus:(id,status)=>pushes(id,apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})}).then(r=>takeDates(id,r))),
+  putProgress:(id,progress)=>pushes(id,apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})}).then(r=>takeDates(id,r))),
+  putRepeat:(id,repeat_count)=>pushes(id,apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})}).then(r=>takeDates(id,r))),
+  putDates:(id,dates)=>pushes(id,apiFetch(`/media/${id}/dates`,{method:'PUT',body:JSON.stringify(dates)})),
+  getRewatches:(id)=>apiFetch(`/media/${id}/rewatches`),
+  putRewatch:(id,body)=>apiFetch(`/media/${id}/rewatches`,{method:'PUT',body:JSON.stringify(body)}),
   deleteMedia:(id)=>apiFetch(`/media/${id}`,{method:'DELETE'}).then(r=>{invalidateInsights();return r;}),
   search:(q,type)=>apiFetch(`/search?q=${encodeURIComponent(q)}&type=${type}`),
   searchCharacters:(q)=>apiFetch(`/characters/search?q=${encodeURIComponent(q)}`),
@@ -240,8 +243,9 @@ async function loadInsights(){
 // Insights are computed from the local library, so the cached copy goes stale
 // on every rating save, status or progress edit, import, delete or library
 // reload; refetch at once if it's on screen.
-// Score history goes stale the same way, so it's dropped here too.
-function invalidateInsights(){ _insights=null; _history={}; _prediction={}; if(state.view==='insights')loadInsights(); invalidateReview(); }
+// Score history and the rewatch log (whose re-rates read it) go stale the
+// same way, so they're dropped here too.
+function invalidateInsights(){ _insights=null; _history={}; _rewatches={}; _prediction={}; if(state.view==='insights')loadInsights(); invalidateReview(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -348,6 +352,100 @@ async function restoreHistory(id,historyId){
   }
   state.historyBusy=null;
   await loadHistory(id);
+}
+// Dates and rewatch log (backlog idea 36). Starting, finishing and rewatching
+// stamp dates on the backend, so a status/progress/repeat answer brings the
+// title's dates back, and the rewatch log is asked for again on the next look.
+// _rewatches[media_id]: undefined = not asked yet, null = in flight, false =
+// failed, array = the log, newest first.
+let _rewatches={};
+function takeDates(id,r){
+  const it=byId(id);
+  if(it&&r&&'started_at' in r){it.started_at=r.started_at;it.completed_at=r.completed_at;}
+  delete _rewatches[id];
+  if(state.view==='detail'&&state.current&&state.current.item.id===id)render();
+  return r;
+}
+async function loadRewatches(id){
+  _rewatches[id]=null;
+  try{ _rewatches[id]=(await api.getRewatches(id)).items; }
+  catch(e){ console.error('rewatch log fetch failed:',e); _rewatches[id]=false; }
+  if(state.view==='detail')render();
+}
+// A full date reads as "Mar 7, 2026"; AniList's partial ones as "Mar 2026" or "2026".
+function fmtListDate(d){
+  if(!d)return '';
+  const [y,m,day]=d.split('-').map(Number);
+  if(!m)return String(y);
+  const dt=new Date(y,m-1,day||1);
+  return day?dt.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'}):dt.toLocaleDateString(undefined,{year:'numeric',month:'short'});
+}
+const isFullDate=d=>!!d&&/^\d{4}-\d{2}-\d{2}$/.test(d);
+// A date field: the picker holds a full date; a partial date from AniList
+// shows beside an empty picker until a full one is picked.
+function dateField(label,value,act,arg,busy){
+  return `<label style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
+    <span style="font-family:'Overpass Mono',monospace;font-size:8.5px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;">${label}${value&&!isFullDate(value)?` &middot; <span title="AniList only has part of this date" style="color:var(--t3);">${esc(fmtListDate(value))}</span>`:''}</span>
+    <input type="date" data-change="${act}" data-arg="${arg}" value="${isFullDate(value)?value:''}" max="${new Date().toISOString().slice(0,10)}" ${busy?'disabled':''} style="height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 8px;font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t1);color-scheme:dark;outline:none;min-width:0;" />
+  </label>`;
+}
+// What the overall did around one rewatch (ties into backlog idea 5).
+function rewatchRerateNote(it,e){
+  const b=e.overall_before,a=e.overall_after;
+  const tag=(txt,color)=>`<span style="font-family:'Overpass Mono',monospace;font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;color:${color};background:var(--s3);border-radius:5px;padding:2px 7px;">${txt}</span>`;
+  if(a!=null&&b!=null&&a!==b)return tag(`Re-rated ${fmtScore(b)} → <span style="color:${a>b?'#6bd08a':'#e57373'};font-weight:700;">${fmtScore(a)}</span>`,'var(--t3)');
+  if(a!=null&&b!=null)return tag(`Re-rated, still ${fmtScore(a)}`,'var(--t3)');
+  if(a!=null)return tag(`First rated ${fmtScore(a)}`,'var(--t3)');
+  if(e.in_progress)return '';
+  if(_rerateKept[it.id]===e.number)return tag('Kept my scores','var(--t3)');
+  if(b!=null&&e.number===(it.repeat_count||0)&&rerateDue(it))return tag('Not re-rated yet','var(--accent)');
+  return '';
+}
+function watchDatesHtml(it){
+  const w=rewatchWord(it);const W=w==='reread'?'Reread':'Rewatch';
+  const log=_rewatches[it.id];
+  if(log===undefined)loadRewatches(it.id);
+  const busy=state.datesBusy===it.id;
+  const rows=Array.isArray(log)?log.map(e=>`<div style="padding:10px 0;border-top:1px solid var(--line2);">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+        <span style="font-size:12.5px;font-weight:700;color:var(--t2);">${W} #${e.number}</span>
+        ${e.in_progress?`<span style="font-family:'Overpass Mono',monospace;font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);border-radius:5px;padding:2px 7px;">Now</span>`:''}
+        ${rewatchRerateNote(it,e)}
+      </div>
+      <div style="display:flex;gap:10px;">${dateField('Started',e.started_at,'setRewatchStart',e.number,busy)}${dateField('Finished',e.finished_at,'setRewatchEnd',e.number,busy||e.in_progress)}</div>
+    </div>`).join(''):'';
+  return `<div id="watch-dates" style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;">
+    <div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">Dates</div>
+    <div style="display:flex;gap:10px;">${dateField('Started',it.started_at,'setStartedAt','',busy)}${dateField('Finished',it.completed_at,'setCompletedAt','',busy)}</div>
+    ${state.datesError&&state.datesError.id===it.id?`<div style="font-size:12px;color:#e57373;margin-top:8px;">${esc(state.datesError.message)}</div>`:''}
+    ${Array.isArray(log)&&log.length?`<div style="font-family:'Overpass Mono',monospace;font-size:10px;letter-spacing:1.2px;color:var(--t4);text-transform:uppercase;margin:16px 0 2px;">${W} log</div>${rows}`
+      :log===false?`<div style="font-size:12px;color:var(--t4);margin-top:12px;">Couldn't load the ${w} log.</div>`:''}
+  </div>`;
+}
+// Saves the title's dates (pushed to AniList) or one rewatch's (kept here).
+// A date the server refuses (say, a start after the finish) is put back.
+async function saveDates(it,fn){
+  state.datesBusy=it.id;state.datesError=null;render();
+  try{ await fn(); }
+  catch(e){
+    console.error('date save failed:',e);
+    state.datesError={id:it.id,message:/can't be after/.test(e.detail||'')?"The start date can't be after the finish date.":"Couldn't save the date. Try again."};
+  }
+  state.datesBusy=null;render();
+}
+function setTitleDate(el,key){
+  const it=state.current&&state.current.item;if(!it)return;
+  const dates={started_at:it.started_at||null,completed_at:it.completed_at||null};
+  dates[key]=el.value||null;
+  saveDates(it,async()=>{const r=await api.putDates(it.id,dates);it.started_at=r.started_at;it.completed_at=r.completed_at;it.updated_at=new Date().toISOString();});
+}
+function setRewatchDate(el,key){
+  const it=state.current&&state.current.item;if(!it)return;
+  const log=_rewatches[it.id];const n=+el.dataset.arg;
+  const e=Array.isArray(log)&&log.find(x=>x.number===n);if(!e)return;
+  const body={number:n,started_at:e.started_at||null,finished_at:e.finished_at||null};
+  body[key]=el.value||null;
+  saveDates(it,async()=>{const r=await api.putRewatch(it.id,body);Object.assign(e,r);});
 }
 // Rewatch re-rate (backlog idea 5). _ratedRepeat[id] is the rewatch count when
 // the title's rating last changed: GET /rerate gives it for titles that are
@@ -1288,6 +1386,11 @@ H.rerateLater = ()=>{closeRerateOffer();};
 // Score history on Detail (scoreHistoryHtml).
 H.undoHistory=()=>{const it=state.current&&state.current.item;if(it)restoreHistory(it.id,null);};
 H.restoreHistory=(el)=>{const it=state.current&&state.current.item;if(it)restoreHistory(it.id,+el.dataset.arg);};
+// Dates and rewatch log on Detail (watchDatesHtml).
+H.setStartedAt=(el)=>setTitleDate(el,'started_at');
+H.setCompletedAt=(el)=>setTitleDate(el,'completed_at');
+H.setRewatchStart=(el)=>setRewatchDate(el,'started_at');
+H.setRewatchEnd=(el)=>setRewatchDate(el,'finished_at');
 H.toggleHistoryAll=()=>{const it=state.current&&state.current.item;if(!it)return;state.historyAll=state.historyAll===it.id?null:it.id;render();};
 // FR-44/FR-69: a title's franchise comes from GET /media/{id}/series. A complete
 // answer is the same from every entry in it, so it serves all of them for the
@@ -2239,6 +2342,12 @@ function criteriaConflictDialog(){
     </div>
   </div>`;
 }
+// Backlog idea 36: the dates show only when the two sides' differ.
+function conflictDatesHtml(c,side){
+  const l=c.local||{},r=c.remote||{},x=c[side]||{};
+  const line=(label,key)=>(l[key]||null)!==(r[key]||null)?`<div style="font-size:12px;color:var(--t3);margin-top:2px;">${label}: ${x[key]?esc(fmtListDate(x[key])):'none'}</div>`:'';
+  return line('Started','started_at')+line('Finished','completed_at');
+}
 function conflictDialog(){
   // Always rendered (see profileSettingsModal's convention) -- open/closed is
   // a pure opacity/pointer-events flip via setMenuOpen, never a render().
@@ -2263,12 +2372,12 @@ function conflictDialog(){
         <div style="flex:1;background:var(--s2);border:1px solid var(--line2);border-radius:11px;padding:12px;">
           <div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;margin-bottom:6px;">This app</div>
           <div style="font-size:13px;font-weight:600;">${esc(STATUS_LABEL[c.local.status]||c.local.status)}</div>
-          <div style="font-size:12px;color:var(--t3);margin-top:2px;">Progress: ${esc(c.local.progress)}</div>
+          <div style="font-size:12px;color:var(--t3);margin-top:2px;">Progress: ${esc(c.local.progress)}</div>${conflictDatesHtml(c,'local')}
         </div>
         <div style="flex:1;background:var(--s2);border:1px solid var(--line2);border-radius:11px;padding:12px;">
           <div style="font-family:'Overpass Mono',monospace;font-size:9px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;margin-bottom:6px;">AniList</div>
           <div style="font-size:13px;font-weight:600;">${esc(STATUS_LABEL[c.remote.status]||c.remote.status)}</div>
-          <div style="font-size:12px;color:var(--t3);margin-top:2px;">Progress: ${esc(c.remote.progress)}</div>
+          <div style="font-size:12px;color:var(--t3);margin-top:2px;">Progress: ${esc(c.remote.progress)}</div>${conflictDatesHtml(c,'remote')}
         </div>
       </div>
       <div style="display:flex;gap:10px;">
@@ -3615,6 +3724,7 @@ function detailView(){
         ${it.tags&&it.tags.length?`<div style="margin-top:22px;"><div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">Tags</div><div style="display:flex;flex-wrap:wrap;gap:7px;">${it.tags.map(t=>`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t3);background:var(--s2);border:1px solid var(--line2);border-radius:6px;padding:5px 10px;">${esc(t)}</span>`).join('')}</div></div>`:''}
       </div>
       <div style="display:flex;flex-direction:column;gap:16px;">
+        ${inLib?watchDatesHtml(it):''}
         <div style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;"><div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:14px;">Series info</div>${seriesInfo.map(m=>`<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--line2);"><span style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t4);text-transform:uppercase;letter-spacing:.5px;">${esc(m[0])}</span><span style="font-size:13px;color:var(--t2);font-weight:500;text-align:right;">${esc(m[1])}</span></div>`).join('')}</div>
         ${it.producers&&it.producers.length?`<div style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;"><div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">Producers</div><div style="display:flex;flex-wrap:wrap;gap:7px;">${it.producers.map(p=>`<span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t2);background:var(--s3);border-radius:6px;padding:5px 10px;">${esc(p)}</span>`).join('')}</div></div>`:''}
         ${hasDivergence?`<div style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;"><div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:16px;">Community divergence</div><div style="display:flex;align-items:center;justify-content:space-between;"><div style="text-align:center;"><div style="font-family:'Overpass Mono',monospace;font-size:26px;font-weight:700;color:var(--t2);">${fmtScore(it.avg_score)}</div><div style="font-family:'Overpass Mono',monospace;font-size:9px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin-top:3px;">community</div></div><div style="flex:1;text-align:center;color:${divergence>=0?'#6bd08a':'#e57373'};"><div style="font-family:'Overpass Mono',monospace;font-size:18px;font-weight:700;">${divergence>=0?'+':''}${divergence.toFixed(1)}</div><div style="font-family:'Overpass Mono',monospace;font-size:9px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin-top:3px;">your delta</div></div><div style="text-align:center;"><div style="font-family:'Overpass Mono',monospace;font-size:26px;font-weight:700;color:var(--accent);">${fmtScore(it.rating.overall)}</div><div style="font-family:'Overpass Mono',monospace;font-size:9px;color:var(--t4);text-transform:uppercase;letter-spacing:1px;margin-top:3px;">you</div></div></div></div>`:''}

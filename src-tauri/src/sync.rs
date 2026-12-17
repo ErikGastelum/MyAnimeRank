@@ -9,8 +9,8 @@ use tokio::sync::watch;
 
 use serde_json::{json, Value};
 
-use crate::anilist::{AlError, AniList, FriendLookup, ListEntry};
-use crate::db::{detect_conflict, now_iso, HistoryCause, Media, Scores, SyncOutcome};
+use crate::anilist::{AlError, AniList, DateChanges, FriendLookup, ListEntry};
+use crate::db::{detect_conflict, now_iso, HistoryCause, ListDates, Media, Scores, SyncOutcome};
 use crate::limiter::{Lane, Priority};
 use crate::scoring::{self, ListOptions};
 use crate::Shared;
@@ -64,16 +64,24 @@ fn local(st: &Shared, media_id: i64) -> SyncResult<Media> {
     st.db.get_media_by_id(media_id)?.ok_or_else(|| SyncError::NotFound("media not found".into()))
 }
 
-fn conflict_entry(local: &Media, remote: Option<(&str, i64, Option<&str>)>) -> Value {
+fn conflict_entry(local: &Media, remote: Option<&ListEntry>) -> Value {
     json!({
         "media_id": local.id,
         "title": local.fields.title,
         "title_english": local.fields.title_english,
-        "local": {"status": local.status, "progress": local.progress, "updated_at": local.updated_at},
+        "local": {
+            "status": local.status,
+            "progress": local.progress,
+            "updated_at": local.updated_at,
+            "started_at": local.dates.started_at,
+            "completed_at": local.dates.completed_at,
+        },
         "remote": {
-            "status": remote.map(|r| r.0),
-            "progress": remote.map(|r| r.1),
-            "updatedAt": remote.and_then(|r| r.2),
+            "status": remote.map(|r| &r.status),
+            "progress": remote.map(|r| r.progress),
+            "updatedAt": remote.and_then(|r| r.updated_at.as_deref()),
+            "started_at": remote.and_then(|r| r.dates.started_at.as_deref()),
+            "completed_at": remote.and_then(|r| r.dates.completed_at.as_deref()),
         },
     })
 }
@@ -204,11 +212,20 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
             &entry.status,
             entry.progress,
             entry.repeat_count,
+            &entry.dates,
             entry.score,
             entry.criteria.as_ref(),
             now,
         )?;
         return Ok(Pulled::Imported);
+    };
+    // Backlog idea 36: dates this app never had are taken from AniList the
+    // first time they're compared, whichever side changed since.
+    let local = if local.dates_synced {
+        local
+    } else {
+        st.db.backfill_dates(local.id, Some(&entry.dates))?;
+        self::local(st, local.id)?
     };
 
     // Backfill for rows imported before anilist_list_entry_id existed.
@@ -239,7 +256,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
                 CriteriaStep::Leave if entry.criteria.is_some() => (None, None),
                 CriteriaStep::Leave | CriteriaStep::Agree(_) => (remote_score(&local, entry.score, format), None),
             };
-            st.db.apply_remote_entry(local.id, &entry.status, entry.progress, entry.repeat_count, score, criteria, now)?;
+            st.db.apply_remote_entry(local.id, &entry.status, entry.progress, entry.repeat_count, &entry.dates, score, criteria, now)?;
             Pulled::Updated
         }
         other => {
@@ -256,7 +273,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
                 SyncOutcome::Conflict => {
                     // FR-58: same flag push_now_guarded() sets.
                     st.db.set_pending_conflict(local.id, true)?;
-                    Pulled::Conflict(conflict_entry(&local, Some((&entry.status, entry.progress, entry.updated_at.as_deref()))))
+                    Pulled::Conflict(conflict_entry(&local, Some(entry)))
                 }
                 // Local wins but is pushed separately (FR-24); just mark seen.
                 SyncOutcome::Local => {
@@ -312,6 +329,7 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
             &remote.status,
             remote.progress,
             remote.repeat_count,
+            &remote.dates,
             score,
             remote.criteria.as_ref(),
             &now,
@@ -356,6 +374,24 @@ pub struct PushLookup {
     pub options: ListOptions,
     /// The entry's advanced scores as AniList has them now, if it's on the list.
     pub remote_advanced: Option<std::collections::BTreeMap<String, f64>>,
+    /// Backlog idea 36: the entry's dates on AniList now; None when it isn't
+    /// on the list.
+    pub remote_dates: Option<ListDates>,
+}
+
+/// Backlog idea 36: only the dates that differ from AniList's are sent, so
+/// a push never rewrites a date nobody changed. Off the list, every known
+/// date is sent.
+fn date_changes(local: &ListDates, remote: Option<&ListDates>) -> DateChanges {
+    let change = |mine: &Option<String>, theirs: Option<&Option<String>>| match theirs {
+        Some(theirs) if theirs == mine => None,
+        Some(_) => Some(mine.clone()),
+        None => mine.clone().map(Some),
+    };
+    DateChanges {
+        started_at: change(&local.started_at, remote.map(|r| &r.started_at)),
+        completed_at: change(&local.completed_at, remote.map(|r| &r.completed_at)),
+    }
 }
 
 async fn lookup(anilist: &AniList, auth: &crate::db::Auth, local: &Media) -> SyncResult<PushLookup> {
@@ -367,7 +403,11 @@ async fn lookup(anilist: &AniList, auth: &crate::db::Auth, local: &Media) -> Syn
         // AniList nulls Viewer when the title isn't on the list.
         None => anilist.get_viewer(&auth.access_token).await?.options,
     };
-    Ok(PushLookup { options, remote_advanced: remote.and_then(|r| r.advanced_scores) })
+    Ok(PushLookup {
+        options,
+        remote_dates: remote.as_ref().map(|r| r.dates.clone()),
+        remote_advanced: remote.and_then(|r| r.advanced_scores),
+    })
 }
 
 /// FR-24/FR-25/FR-28. Transient network failures are queued for retry
@@ -392,6 +432,17 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
         Some(l) => l,
         None => self::lookup(anilist, auth, local).await?,
     };
+    // Backlog idea 36: dates this app never had are taken from AniList
+    // before pushing, so they aren't sent as cleared.
+    let backfilled;
+    let local = if local.dates_synced {
+        local
+    } else {
+        st.db.backfill_dates(local.id, lookup.remote_dates.as_ref())?;
+        backfilled = self::local(st, local.id)?;
+        &backfilled
+    };
+    let dates = date_changes(&local.dates, lookup.remote_dates.as_ref());
     let score_format = lookup.options.score_format.as_deref();
     if auth.score_format.as_deref() != score_format {
         st.db.update_score_format(score_format)?;
@@ -416,6 +467,7 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
             &local.status,
             local.progress,
             local.repeat_count,
+            &dates,
             score,
             advanced.as_deref(),
         )
@@ -475,7 +527,8 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
             }
             SyncError::from(e)
         })?;
-        return push_now(st, media_id, Some(PushLookup { options: options.options, remote_advanced: None }), priority).await;
+        let lookup = PushLookup { options: options.options, remote_advanced: None, remote_dates: None };
+        return push_now(st, media_id, Some(lookup), priority).await;
     };
     if detect_conflict(local.updated_at.as_deref(), remote.updated_at.as_deref(), local.last_synced_at.as_deref())
         == SyncOutcome::Conflict
@@ -486,7 +539,11 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
         log::warn!("automatic push skipped for media_id={media_id}: conflict with remote change");
         return Ok(json!({"synced_at": null, "score_format_drift": false, "conflict": true}));
     }
-    let lookup = PushLookup { options: options.unwrap_or_default(), remote_advanced: remote.advanced_scores };
+    let lookup = PushLookup {
+        options: options.unwrap_or_default(),
+        remote_dates: Some(remote.dates),
+        remote_advanced: remote.advanced_scores,
+    };
     push_now(st, media_id, Some(lookup), priority).await
 }
 
@@ -568,10 +625,7 @@ pub async fn get_pending_conflicts(st: &Shared) -> SyncResult<Vec<Value>> {
             by_type.insert(mt.clone(), entries);
         }
         let remote = by_type[&mt].iter().find(|e| e.media.anilist_id == local.fields.anilist_id);
-        conflicts.push(conflict_entry(
-            &local,
-            remote.map(|r| (r.status.as_str(), r.progress, r.updated_at.as_deref())),
-        ));
+        conflicts.push(conflict_entry(&local, remote));
     }
     Ok(conflicts)
 }

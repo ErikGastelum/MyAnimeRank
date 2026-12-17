@@ -12,7 +12,7 @@ use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::db::{normalize_score, round1, FollowedUser, FriendEntry, FriendList, MediaFields, Scores};
+use crate::db::{normalize_score, round1, FollowedUser, FriendEntry, FriendList, ListDates, MediaFields, Scores};
 use crate::limiter::{Lane, Limiter, Priority, MAX_PAUSE_WAIT};
 use crate::scoring::{self, ListOptions, LIST_OPTIONS_FIELDS};
 
@@ -82,6 +82,8 @@ pub struct ListEntry {
     pub status: String,
     pub progress: i64,
     pub repeat_count: i64,
+    /// Backlog idea 36: startedAt/completedAt.
+    pub dates: ListDates,
     pub score: Option<f64>,
     pub updated_at: Option<String>,
     pub media: MediaFields,
@@ -97,6 +99,8 @@ pub struct EntryState {
     pub status: String,
     pub progress: i64,
     pub repeat_count: i64,
+    /// Backlog idea 36: startedAt/completedAt.
+    pub dates: ListDates,
     pub score: Option<f64>,
     pub updated_at: Option<String>,
     /// `MediaList.advancedScores` as AniList has them (category -> score,
@@ -263,7 +267,7 @@ impl AniList {
         let q = format!(
             "query ($userId: Int, $type: MediaType) {{ MediaListCollection(userId: $userId, type: $type) {{
                user {{ {LIST_OPTIONS_FIELDS} }}
-               lists {{ entries {{ id status progress repeat score(format: POINT_10_DECIMAL) advancedScores updatedAt
+               lists {{ entries {{ id status progress repeat score(format: POINT_10_DECIMAL) advancedScores updatedAt {LIST_DATES_FIELDS}
                  media {{ {MEDIA_FIELDS} }} }} }} }} }}"
         );
         let vars = json!({"userId": user_id, "type": al_type(media_type)});
@@ -280,6 +284,7 @@ impl AniList {
                     status: state.status,
                     progress: state.progress,
                     repeat_count: state.repeat_count,
+                    dates: state.dates,
                     score: state.score,
                     updated_at: state.updated_at,
                     media: map_media(&e["media"])?,
@@ -298,7 +303,7 @@ impl AniList {
         let q = format!(
             "query ($userId: Int, $mediaId: Int) {{
             Viewer {{ {LIST_OPTIONS_FIELDS} }}
-            MediaList(userId: $userId, mediaId: $mediaId) {{ id status progress repeat score(format: POINT_10_DECIMAL) advancedScores updatedAt }} }}"
+            MediaList(userId: $userId, mediaId: $mediaId) {{ id status progress repeat score(format: POINT_10_DECIMAL) advancedScores updatedAt {LIST_DATES_FIELDS} }} }}"
         );
         match self.graphql(&q, Some(json!({"userId": user_id, "mediaId": anilist_id})), Some(token), 15).await {
             Err(AlError::NotFound(_)) => Ok((None, None)),
@@ -320,7 +325,9 @@ impl AniList {
     /// order (scoring::advanced_scores). Each is omitted entirely when
     /// there's nothing to send: AniList rejects an explicit `score: null`
     /// but accepts the key absent, and an absent `advancedScores` leaves
-    /// AniList's as they are.
+    /// AniList's as they are. `dates` (backlog idea 36) are only the dates
+    /// to change: Some(Some(d)) sets one, Some(None) clears it (a FuzzyDate
+    /// of nulls), None leaves AniList's as it is.
     #[allow(clippy::too_many_arguments)]
     pub async fn push_list_entry(
         &self,
@@ -329,11 +336,14 @@ impl AniList {
         local_status: &str,
         progress: i64,
         repeat_count: i64,
+        dates: &DateChanges,
         score: Option<f64>,
         advanced_scores: Option<&[f64]>,
     ) -> AlResult<i64> {
-        let q = "mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $repeat: Int, $score: Float, $advancedScores: [Float]) {
-            SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, repeat: $repeat, score: $score, advancedScores: $advancedScores) {
+        let q = "mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $repeat: Int, $score: Float, $advancedScores: [Float],
+            $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
+            SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, repeat: $repeat, score: $score, advancedScores: $advancedScores,
+              startedAt: $startedAt, completedAt: $completedAt) {
               id status progress updatedAt } }";
         let mut vars = json!({
             "mediaId": anilist_id,
@@ -346,6 +356,12 @@ impl AniList {
         }
         if let Some(advanced) = advanced_scores {
             vars["advancedScores"] = json!(advanced);
+        }
+        if let Some(d) = &dates.started_at {
+            vars["startedAt"] = fuzzy_date_input(d.as_deref());
+        }
+        if let Some(d) = &dates.completed_at {
+            vars["completedAt"] = fuzzy_date_input(d.as_deref());
         }
         let data = self.graphql(q, Some(vars), Some(token), 15).await?;
         data["SaveMediaListEntry"]["id"].as_i64().ok_or_else(|| unexpected("SaveMediaListEntry.id missing"))
@@ -1663,10 +1679,42 @@ fn list_entry(e: &Value, media_type: &str) -> EntryState {
         status: local_status_from_al(e["status"].as_str().unwrap_or_default(), media_type),
         progress: e["progress"].as_i64().unwrap_or(0),
         repeat_count: e["repeat"].as_i64().unwrap_or(0),
+        dates: ListDates { started_at: fuzzy_date(&e["startedAt"]), completed_at: fuzzy_date(&e["completedAt"]) },
         score: e["score"].as_f64(),
         updated_at: e["updatedAt"].as_i64().filter(|t| *t != 0).map(iso_from_unix),
         advanced_scores: None,
     }
+}
+
+/// Backlog idea 36: the list-entry date fields read with every entry.
+const LIST_DATES_FIELDS: &str = "startedAt { year month day } completedAt { year month day }";
+
+/// Which of a list entry's dates a push changes (AniList::push_list_entry):
+/// None leaves AniList's alone, Some(None) clears it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DateChanges {
+    pub started_at: Option<Option<String>>,
+    pub completed_at: Option<Option<String>>,
+}
+
+/// AniList's FuzzyDate as this app stores it: "YYYY-MM-DD", or "YYYY-MM" /
+/// "YYYY" when only part is known. No year (AniList's empty date) is None,
+/// and a day without a month is dropped.
+pub fn fuzzy_date(v: &Value) -> Option<String> {
+    let y = v["year"].as_i64()?;
+    Some(match (v["month"].as_i64(), v["day"].as_i64()) {
+        (Some(m), Some(d)) => format!("{y:04}-{m:02}-{d:02}"),
+        (Some(m), None) => format!("{y:04}-{m:02}"),
+        _ => format!("{y:04}"),
+    })
+}
+
+/// The FuzzyDateInput for a stored date; None is all nulls, which clears
+/// the date on AniList.
+pub fn fuzzy_date_input(d: Option<&str>) -> Value {
+    let mut parts = d.unwrap_or_default().split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (parts.next().flatten(), parts.next().flatten(), parts.next().flatten());
+    json!({"year": y, "month": m, "day": day})
 }
 
 fn person(n: &Value) -> Value {

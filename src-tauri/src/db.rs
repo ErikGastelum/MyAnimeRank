@@ -29,7 +29,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -59,7 +59,10 @@ CREATE TABLE IF NOT EXISTS media (
     updated_at TEXT,
     last_synced_at TEXT,
     pending_conflict INTEGER NOT NULL DEFAULT 0,
-    popularity INTEGER
+    popularity INTEGER,
+    started_at TEXT,
+    completed_at TEXT,
+    dates_synced INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS rating (
@@ -168,6 +171,18 @@ CREATE TABLE IF NOT EXISTS rating_history (
 );
 CREATE INDEX IF NOT EXISTS rating_history_media ON rating_history (media_id, id);
 CREATE INDEX IF NOT EXISTS rating_history_changed ON rating_history (changed_at);
+
+-- Rewatch log (backlog idea 36): the dates of each rewatch (or reread),
+-- numbered like repeat_count (rewatch #1 is the first time through again).
+-- AniList keeps only the count, so these stay on this computer. A rewatch
+-- with no row here simply has no dates yet.
+CREATE TABLE IF NOT EXISTS rewatch (
+    media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    PRIMARY KEY (media_id, number)
+);
 
 -- Predicted score (backlog idea 24): the guess shown for a title, kept
 -- the moment you start it (or first rate it, if that comes first) so it can
@@ -332,7 +347,71 @@ pub struct Media {
     pub updated_at: Option<String>,
     pub last_synced_at: Option<String>,
     pub pending_conflict: bool,
+    /// Backlog idea 36: when you started and finished the title.
+    #[serde(flatten)]
+    pub dates: ListDates,
+    /// Whether these dates have been compared with AniList's yet. Until
+    /// they have, a missing date means "not known here", not "none".
+    #[serde(skip)]
+    pub dates_synced: bool,
     pub rating: Option<Rating>,
+}
+
+/// Backlog idea 36: a list entry's start and finish dates, as AniList's
+/// FuzzyDate keeps them: "YYYY-MM-DD", or "YYYY-MM" / "YYYY" when only part
+/// of the date is known.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ListDates {
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+/// A date this app stores: "YYYY", "YYYY-MM" or "YYYY-MM-DD", a real
+/// calendar date, year 1900 to 9999.
+pub fn valid_list_date(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    let num = |p: &str, len: usize| (p.len() == len && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse::<u32>().ok()).flatten();
+    match parts.as_slice() {
+        [y] => num(y, 4).is_some_and(|y| (1900..=9999).contains(&y)),
+        [y, m] => num(y, 4).is_some_and(|y| (1900..=9999).contains(&y)) && num(m, 2).is_some_and(|m| (1..=12).contains(&m)),
+        [y, m, d] => match (num(y, 4), num(m, 2), num(d, 2)) {
+            (Some(y), Some(m), Some(d)) if (1900..=9999).contains(&y) => chrono::NaiveDate::from_ymd_opt(y as i32, m, d).is_some(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Today's date on this computer, "YYYY-MM-DD": the day you started or
+/// finished something is your own calendar day, not UTC's.
+pub fn today() -> String {
+    chrono::Local::now().date_naive().format("%Y-%m-%d").to_string()
+}
+
+/// One rewatch (or reread) in a title's rewatch log (Db::rewatch_log).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RewatchEntry {
+    /// 1 for the first rewatch, like repeat_count.
+    pub number: i64,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    /// The rewatch happening now (status Rewatching/Rereading).
+    pub in_progress: bool,
+    /// Overall from the newest score-history snapshot before this rewatch.
+    pub overall_before: Option<f64>,
+    /// Overall from the newest rating change made at this rewatch's count
+    /// (a re-rate after it), if any.
+    pub overall_after: Option<f64>,
+}
+
+/// What setting a rewatch's dates did (Db::set_rewatch_dates).
+#[derive(Debug, PartialEq)]
+pub enum RewatchEdit {
+    NoMedia,
+    /// No such rewatch: numbers run from 1 to the rewatch count (one more
+    /// while a rewatch is under way).
+    NoSuchRewatch,
+    Saved(RewatchEntry),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -544,6 +623,8 @@ fn row_to_media(row: &Row) -> DbResult<Media> {
         updated_at: row.get("updated_at")?,
         last_synced_at: row.get("last_synced_at")?,
         pending_conflict: row.get::<_, i64>("pending_conflict")? != 0,
+        dates: ListDates { started_at: row.get("started_at")?, completed_at: row.get("completed_at")? },
+        dates_synced: row.get::<_, i64>("dates_synced")? != 0,
         rating: None,
     })
 }
@@ -692,7 +773,14 @@ impl Db {
     /// media_type is written on insert only, never changed afterwards.
     /// `status` is None for Pull imports (status lands via apply_remote_entry).
     pub fn insert_or_update_media(&self, f: &MediaFields, status: Option<&str>) -> DbResult<i64> {
-        Self::upsert_media(&self.conn(), f, status)
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let id = Self::upsert_media(&tx, f, status)?;
+        if let Some(status) = status {
+            stamp_status_dates(&tx, id, status)?;
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     fn upsert_media(conn: &Connection, f: &MediaFields, status: Option<&str>) -> DbResult<i64> {
@@ -809,11 +897,19 @@ impl Db {
     }
 
     pub fn update_status(&self, media_id: i64, status: &str) -> DbResult<Option<String>> {
-        let n = self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
             "UPDATE media SET status = ?, updated_at = ? WHERE id = ?",
             params![status, now_iso(), media_id],
         )?;
-        Ok((n > 0).then(|| status.to_string()))
+        if n == 0 {
+            return Ok(None);
+        }
+        stamp_status_dates(&tx, media_id, status)?;
+        prune_rewatches(&tx, media_id)?;
+        tx.commit()?;
+        Ok(Some(status.to_string()))
     }
 
     /// FR-53 auto-complete + FR-57 null-total exception: clamp only when a
@@ -845,31 +941,158 @@ impl Db {
         if let Some(t) = total {
             p = p.min(t);
         }
+        // Backlog idea 36: what this change finished, for the dates.
+        let (mut finished, mut finished_rewatch) = (false, false);
         if let Some(t) = total {
             if t != 0 && p == t && old != t {
                 match status.as_str() {
-                    "watching" | "reading" => status = "completed".into(),
+                    "watching" | "reading" => {
+                        status = "completed".into();
+                        finished = true;
+                    }
                     "rewatching" | "rereading" => {
                         repeat_count += 1;
                         status = "completed".into();
+                        finished_rewatch = true;
                     }
                     _ => {}
                 }
             }
         }
-        conn.execute(
+        let mut conn = conn;
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE media SET progress = ?, status = ?, repeat_count = ?, updated_at = ? WHERE id = ?",
             params![p, status, repeat_count, now_iso(), media_id],
         )?;
+        let today = today();
+        // Watching with progress means it has started, even if the status
+        // was set before dates were kept.
+        if p > 0 && matches!(status.as_str(), "watching" | "reading") {
+            tx.execute("UPDATE media SET started_at = COALESCE(started_at, ?) WHERE id = ?", params![today, media_id])?;
+        }
+        if finished {
+            tx.execute("UPDATE media SET completed_at = COALESCE(completed_at, ?) WHERE id = ?", params![today, media_id])?;
+        }
+        if finished_rewatch {
+            tx.execute(
+                "INSERT INTO rewatch (media_id, number, finished_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(media_id, number) DO UPDATE SET finished_at = COALESCE(finished_at, excluded.finished_at)",
+                params![media_id, repeat_count, today],
+            )?;
+        }
+        prune_rewatches(&tx, media_id)?;
+        tx.commit()?;
         Ok(Some(p))
     }
 
     pub fn update_repeat_count(&self, media_id: i64, repeat_count: i64) -> DbResult<Option<i64>> {
-        let n = self.conn().execute(
+        let conn = self.conn();
+        let n = conn.execute(
             "UPDATE media SET repeat_count = ?, updated_at = ? WHERE id = ?",
             params![repeat_count, now_iso(), media_id],
         )?;
+        prune_rewatches(&conn, media_id)?;
         Ok((n > 0).then_some(repeat_count))
+    }
+
+    // ------------------------------------------- dates and rewatch log ----
+
+    /// Backlog idea 36: sets the title's start and finish dates (None clears
+    /// one). A change is a local edit, so it bumps updated_at and pushes
+    /// like status does. Ok(None) = no such media; Ok(Some(false)) = nothing
+    /// changed.
+    pub fn set_dates(&self, media_id: i64, dates: &ListDates) -> DbResult<Option<bool>> {
+        let conn = self.conn();
+        let n = conn.execute(
+            "UPDATE media SET started_at = ?1, completed_at = ?2, updated_at = ?3
+             WHERE id = ?4 AND (started_at IS NOT ?1 OR completed_at IS NOT ?2)",
+            params![dates.started_at, dates.completed_at, now_iso(), media_id],
+        )?;
+        if n > 0 {
+            return Ok(Some(true));
+        }
+        let exists = conn.query_row("SELECT 1 FROM media WHERE id = ?", [media_id], |_| Ok(())).optional()?.is_some();
+        Ok(exists.then_some(false))
+    }
+
+    /// Backlog idea 36: the first time a title's dates are compared with
+    /// AniList's, any date not known here is taken from AniList, so dates
+    /// this app never had are never pushed as cleared. Not a local edit:
+    /// updated_at stays. Does nothing once the dates have been compared.
+    pub fn backfill_dates(&self, media_id: i64, remote: Option<&ListDates>) -> DbResult<()> {
+        let none = ListDates::default();
+        let remote = remote.unwrap_or(&none);
+        self.conn().execute(
+            "UPDATE media SET started_at = COALESCE(started_at, ?), completed_at = COALESCE(completed_at, ?), dates_synced = 1
+             WHERE id = ? AND dates_synced = 0",
+            params![remote.started_at, remote.completed_at, media_id],
+        )?;
+        Ok(())
+    }
+
+    /// Backlog idea 36: every rewatch of the title, newest first: rewatch
+    /// #1 up to the rewatch count, plus the one under way while the title is
+    /// Rewatching/Rereading. Dates come from the rewatch table (none when
+    /// the rewatch happened before dates were kept, or on AniList), and each
+    /// says what the overall was before it and after a re-rate at its count.
+    pub fn rewatch_log(&self, media_id: i64) -> DbResult<Option<Vec<RewatchEntry>>> {
+        let conn = self.conn();
+        Self::rewatch_log_in(&conn, media_id)
+    }
+
+    fn rewatch_log_in(conn: &Connection, media_id: i64) -> DbResult<Option<Vec<RewatchEntry>>> {
+        let row: Option<(i64, String)> = conn
+            .query_row("SELECT repeat_count, status FROM media WHERE id = ?", [media_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((repeat_count, status)) = row else { return Ok(None) };
+        let rewatching = matches!(status.as_str(), "rewatching" | "rereading");
+        let last = repeat_count + i64::from(rewatching);
+        let mut dates: HashMap<i64, (Option<String>, Option<String>)> = HashMap::new();
+        let mut stmt = conn.prepare("SELECT number, started_at, finished_at FROM rewatch WHERE media_id = ?")?;
+        for r in stmt.query_map([media_id], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)))? {
+            let (n, s, f) = r?;
+            dates.insert(n, (s, f));
+        }
+        let overall_at = |sql: &str, n: i64| -> DbResult<Option<f64>> {
+            conn.query_row(sql, params![media_id, n], |r| r.get(0)).optional()
+        };
+        let mut out = Vec::new();
+        for n in (1..=last).rev() {
+            let (started_at, finished_at) = dates.remove(&n).unwrap_or_default();
+            out.push(RewatchEntry {
+                number: n,
+                started_at,
+                finished_at,
+                in_progress: rewatching && n == last,
+                overall_before: overall_at(
+                    "SELECT overall FROM rating_history WHERE media_id = ? AND repeat_count < ? ORDER BY id DESC LIMIT 1",
+                    n,
+                )?,
+                overall_after: overall_at(
+                    "SELECT overall FROM rating_history WHERE media_id = ? AND repeat_count = ? AND cause <> 'baseline' ORDER BY id DESC LIMIT 1",
+                    n,
+                )?,
+            });
+        }
+        Ok(Some(out))
+    }
+
+    /// Backlog idea 36: sets one rewatch's dates (None clears one). Local
+    /// only: AniList has no rewatch dates, so nothing is pushed.
+    pub fn set_rewatch_dates(&self, media_id: i64, number: i64, started_at: Option<&str>, finished_at: Option<&str>) -> DbResult<RewatchEdit> {
+        let conn = self.conn();
+        let Some(log) = Self::rewatch_log_in(&conn, media_id)? else { return Ok(RewatchEdit::NoMedia) };
+        if !log.iter().any(|e| e.number == number) {
+            return Ok(RewatchEdit::NoSuchRewatch);
+        }
+        conn.execute(
+            "INSERT INTO rewatch (media_id, number, started_at, finished_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(media_id, number) DO UPDATE SET started_at = excluded.started_at, finished_at = excluded.finished_at",
+            params![media_id, number, started_at, finished_at],
+        )?;
+        let log = Self::rewatch_log_in(&conn, media_id)?.unwrap_or_default();
+        Ok(log.into_iter().find(|e| e.number == number).map_or(RewatchEdit::NoSuchRewatch, RewatchEdit::Saved))
     }
 
     /// FR-8. `criterion` selects a SQL column, so it is whitelisted before
@@ -1052,6 +1275,7 @@ impl Db {
         status: &str,
         progress: i64,
         repeat_count: i64,
+        dates: &ListDates,
         score: Option<f64>,
         criteria: Option<&Scores>,
         ts: &str,
@@ -1059,7 +1283,7 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let media_id = Self::upsert_media(&tx, f, None)?;
-        Self::apply_remote(&tx, media_id, status, progress, repeat_count, score, criteria, ts, HistoryCause::Pull)?;
+        Self::apply_remote(&tx, media_id, status, progress, repeat_count, dates, score, criteria, ts, HistoryCause::Pull)?;
         Self::set_list_entry_id(&tx, media_id, list_entry_id)?;
         tx.commit()?;
         Ok(media_id)
@@ -1080,11 +1304,12 @@ impl Db {
         status: &str,
         progress: i64,
         repeat_count: i64,
+        dates: &ListDates,
         score: Option<f64>,
         criteria: Option<&Scores>,
         ts: &str,
     ) -> DbResult<()> {
-        self.apply_remote_entry_as(media_id, status, progress, repeat_count, score, criteria, ts, HistoryCause::Pull)
+        self.apply_remote_entry_as(media_id, status, progress, repeat_count, dates, score, criteria, ts, HistoryCause::Pull)
     }
 
     /// `apply_remote_entry`, recorded in the score history under `cause`
@@ -1096,6 +1321,7 @@ impl Db {
         status: &str,
         progress: i64,
         repeat_count: i64,
+        dates: &ListDates,
         score: Option<f64>,
         criteria: Option<&Scores>,
         ts: &str,
@@ -1103,7 +1329,7 @@ impl Db {
     ) -> DbResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        Self::apply_remote(&tx, media_id, status, progress, repeat_count, score, criteria, ts, cause)?;
+        Self::apply_remote(&tx, media_id, status, progress, repeat_count, dates, score, criteria, ts, cause)?;
         tx.commit()
     }
 
@@ -1114,15 +1340,18 @@ impl Db {
         status: &str,
         progress: i64,
         repeat_count: i64,
+        dates: &ListDates,
         score: Option<f64>,
         criteria: Option<&Scores>,
         ts: &str,
         cause: HistoryCause,
     ) -> DbResult<()> {
         tx.execute(
-            "UPDATE media SET status = ?, progress = ?, repeat_count = ?, updated_at = ?, last_synced_at = ? WHERE id = ?",
-            params![status, progress, repeat_count, ts, ts, media_id],
+            "UPDATE media SET status = ?, progress = ?, repeat_count = ?, started_at = ?, completed_at = ?, dates_synced = 1,
+                updated_at = ?, last_synced_at = ? WHERE id = ?",
+            params![status, progress, repeat_count, dates.started_at, dates.completed_at, ts, ts, media_id],
         )?;
+        prune_rewatches(tx, media_id)?;
         if let Some(c) = criteria {
             return Self::write_anilist_criteria(tx, media_id, c, ts, cause);
         }
@@ -1362,6 +1591,7 @@ impl Db {
         tx.execute("DELETE FROM criteria_conflict WHERE media_id = ?", [media_id])?;
         tx.execute("DELETE FROM criteria_synced WHERE media_id = ?", [media_id])?;
         tx.execute("DELETE FROM prediction WHERE media_id = ?", [media_id])?;
+        tx.execute("DELETE FROM rewatch WHERE media_id = ?", [media_id])?;
         tx.execute("DELETE FROM backlog_comparison WHERE a_id = ?1 OR b_id = ?1", [media_id])?;
         let n = tx.execute("DELETE FROM media WHERE id = ?", [media_id])?;
         tx.commit()?;
@@ -2214,6 +2444,43 @@ impl From<rusqlite::Error> for AnchorError {
     }
 }
 
+/// Backlog idea 36: starting a title (Watching/Reading) stamps today as its
+/// start date and finishing it (Completed) as its finish date, each only
+/// when it has none yet, as AniList's own site does. Starting a rewatch
+/// (Rewatching/Rereading) opens the next rewatch in the log, dated today.
+fn stamp_status_dates(conn: &Connection, media_id: i64, status: &str) -> DbResult<()> {
+    let today = today();
+    match status {
+        "watching" | "reading" => {
+            conn.execute("UPDATE media SET started_at = COALESCE(started_at, ?) WHERE id = ?", params![today, media_id])?;
+        }
+        "completed" => {
+            conn.execute("UPDATE media SET completed_at = COALESCE(completed_at, ?) WHERE id = ?", params![today, media_id])?;
+        }
+        "rewatching" | "rereading" => {
+            conn.execute(
+                "INSERT INTO rewatch (media_id, number, started_at) SELECT id, repeat_count + 1, ?1 FROM media WHERE id = ?2
+                 ON CONFLICT(media_id, number) DO UPDATE SET started_at = COALESCE(started_at, excluded.started_at)",
+                params![today, media_id],
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Backlog idea 36: the rewatch log only holds rewatches that happened (up
+/// to the rewatch count) and the one under way. Lowering the count, or
+/// leaving Rewatching before it's done, drops the dates past that.
+fn prune_rewatches(conn: &Connection, media_id: i64) -> DbResult<()> {
+    conn.execute(
+        "DELETE FROM rewatch WHERE media_id = ?1 AND number > (
+             SELECT repeat_count + CASE WHEN status IN ('rewatching', 'rereading') THEN 1 ELSE 0 END FROM media WHERE id = ?1)",
+        [media_id],
+    )?;
+    Ok(())
+}
+
 /// Brings any library (new, old, or just restored from an older backup) up
 /// to `SCHEMA_VERSION`. Every step is idempotent.
 fn migrate(conn: &Connection) -> DbResult<()> {
@@ -2251,6 +2518,18 @@ fn migrate_existing_media_columns(conn: &Connection) -> DbResult<()> {
     if !cols.contains("popularity") {
         conn.execute_batch("ALTER TABLE media ADD COLUMN popularity INTEGER")?;
         log::info!("migrated: added media.popularity");
+    }
+    // Backlog idea 36: dates start unknown and are filled in from AniList
+    // by the next Pull or push lookup (dates_synced).
+    for col in ["started_at", "completed_at"] {
+        if !cols.contains(col) {
+            conn.execute_batch(&format!("ALTER TABLE media ADD COLUMN {col} TEXT"))?;
+            log::info!("migrated: added media.{col}");
+        }
+    }
+    if !cols.contains("dates_synced") {
+        conn.execute_batch("ALTER TABLE media ADD COLUMN dates_synced INTEGER NOT NULL DEFAULT 0")?;
+        log::info!("migrated: added media.dates_synced");
     }
     Ok(())
 }

@@ -369,6 +369,18 @@ Backlog ideas 30 and 26. One page ranks every friend by how close their taste is
 | FR-162 | **Recommended by friends:** the union of every visible friend's FR-77 "They've completed, you haven't" list for that media type: titles they have Completed or Rewatching/Rereading with a score of 8.0 or higher that aren't in your library or are only on your Planning list. Each title appears once, with every friend who put it there. |
 | FR-163 | Each recommendation's fit = (Σ weight × score + 0.5 × your average) ÷ (Σ weight + 0.5) over its friends. A friend's weight is their taste match squared ((match ÷ 100)², so 90% counts about twice 65%), or 0.25 (as a 50% match) when their match isn't known yet. A friend with a known match has their score read on your scale (score + skew, clamped to 1.0–10.0); otherwise their score as given. Your average is your mean overall of that media type (7.0 when you've rated none) and counts as half a vote, pulling every fit toward it, the more so the less weight is behind a title. Ordered by fit, then more friends, then the more popular title (unknown least), then AniList id; rounded to 0.1. Shown as covers with the fit, up to 3 friends' avatars, their names ("Mika, Jonas +1"), and "On your Planning" where it applies; the first 24 show, with "Show all (N)". A title's tooltip lists each friend's own score and match, and clicking it opens its detail view (Back returns to the page). `GET /friends/taste?media_type=` (§7) serves the page. Friend data stays isolated as in 4.12. |
 
+## 4.28 Dates and Rewatch Log
+
+Backlog idea 36. Each title keeps when you started and finished it, synced with AniList's own started and completed dates the same way status is, and each rewatch (or reread) gets a dated entry in a rewatch log on this computer. The log sits with Rewatch Re-rate (4.23): every rewatch shows what its re-rate did. Schema version 5.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-171 | A title stores a start date and a finish date (`media.started_at`, `media.completed_at`), each "YYYY-MM-DD", or "YYYY-MM" / "YYYY" when AniList only knows part of it. Setting the status to Watching/Reading (a status change or adding a title) stamps today, in this computer's time zone, as the start date, and Completed (set by hand or by FR-53 auto-complete) stamps today as the finish date. Progress above 0 while Watching/Reading also stamps the start date. A date is only stamped when the title has none, so later status changes never move one. Finishing a rewatch leaves the title's finish date alone; the rewatch log dates it. The status and progress responses carry both dates. |
+| FR-172 | The dates sync with AniList's `startedAt` / `completedAt` (FuzzyDate) as part of the list entry: Pull reads them with every entry and applies them under FR-23's rules, the same as status (one-sided changes apply, both-sides changes are a conflict whose dialog shows the dates when they differ), and a local change pushes through the guarded push (FR-24, FR-58). A push sends only the dates that differ from AniList's copy, so it never rewrites a date nobody changed; a cleared date is sent as an empty FuzzyDate. Libraries from before this feature have no dates: until a title's dates have been compared once (`media.dates_synced`), Pull and the push lookup fill any date not known here from AniList's, and a date this app never had is never sent as cleared. |
+| FR-173 | The rewatch log keeps the start and finish date of each rewatch, numbered like the rewatch count (#1 is the first time through again). Switching to Rewatching/Rereading opens the next one, started today; finishing it (FR-53) dates its finish today. A rewatch counted on AniList, or raised by hand, is listed without dates. Lowering the rewatch count, or leaving Rewatching before finishing, drops the dates past it. AniList has no rewatch dates, so the log is local only and never pushed; it is in backups like everything else. |
+| FR-174 | Detail shows a Dates card (library titles only): Started and Finished date pickers for the title, then the rewatch log, newest first, each rewatch with its own Started and Finished pickers ("Now" on the one under way, whose finish fills in when it ends). A partial date from AniList shows beside an empty picker. A start after the finish is refused with "The start date can't be after the finish date." Each rewatch says what its re-rate did, from score history: "Re-rated 7.5 → 8.0", "Re-rated, still 8.0", "First rated 8.0", "Kept my scores" (FR-150), or "Not re-rated yet" while it is due. |
+| FR-175 | `PUT /media/{id}/dates`, `GET /media/{id}/rewatches` and `PUT /media/{id}/rewatches` (§7) serve them. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -401,6 +413,8 @@ FR-77 and FR-82 add four columns the same way (ALTER TABLE ADD COLUMN, no existi
 | anilist_list_entry_id | INTEGER | NULL until first synced. AniList's own id for this title's entry on your list — required to push updates instead of creating duplicates. |
 | last_synced_at | TEXT | ISO timestamp of this entry's last successful sync. Compared against local updated_at and AniList's own list-entry updatedAt to detect one-sided vs. two-sided (conflicting) changes per FR-23. |
 | pending_conflict | INTEGER | 0/1, default 0. Set to 1 when an automatic push (FR-58) detects AniList changed independently and skips pushing; cleared by sync/resolve. |
+| started_at / completed_at | TEXT | FR-171: when you started and finished the title, "YYYY-MM-DD" (or AniList's partial "YYYY-MM" / "YYYY"); NULL for none. Synced with AniList's startedAt/completedAt (FR-172) |
+| dates_synced | INTEGER | 0/1, default 0. 1 once the dates have been compared with AniList's (FR-172); until then a NULL date means unknown, not none |
 | popularity | INTEGER | AniList popularity (members with the title on their list), used only to break ties in FR-77. Written when a title is added (`POST /media`, from the same AniList lookup that sets `media_type`, never from the client) or imported by Pull, and refreshed by every Pull for titles already in the library; an AniList answer without it leaves the stored value. NULL for titles added before this column until their next Pull. |
 
 *Deliberately NOT stored on media: relations, this title's cast, community recommendations, favourites, trending, and all-time rankings (popularity is the one exception, kept only as FR-77's tie-break; the detail view's Members count is still fetched live). These are volatile — they change independently of anything the user does — so storing them would just be another staleness surface. They're fetched live via GET /media/{id}/community (Section 7) each time a detail view opens, the same live-pass-through pattern already used for Characters/Staff (FR-38).*
@@ -529,9 +543,19 @@ FR-130. One row per title, written once, never rewritten. Created on open if mis
 | basis | TEXT | The signals at that moment, as JSON (the same shape as GET /media/{id}/prediction's signals) |
 | made_at | TEXT | ISO timestamp (UTC); the first rating_history snapshot at or after it is the score it is judged against |
 
+## rewatch
+
+FR-173. The rewatch log: one row per rewatch that has a date. Created on open if missing.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| media_id | INTEGER | References media.id, ON DELETE CASCADE (delete_media also deletes the rows), NOT NULL |
+| number | INTEGER | 1 for the first rewatch, like repeat_count; PK with media_id |
+| started_at / finished_at | TEXT | "YYYY-MM-DD"; NULL when not known |
+
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 2: version 2 added `prediction`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 5: version 2 added `prediction`, version 5 the dates and rewatch log (FR-171, FR-173)). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -570,14 +594,14 @@ Response: { "id": number }   // local media.id
 
 ```
 Body: { "status": string }  // one of the FR-17 values for that media_type
-Response: { "status": string }
+Response: { "status": string, "started_at": string|null, "completed_at": string|null }  // FR-171
 ```
 
 ## PUT /media/{id}/progress
 
 ```
 Body: { "progress": number }
-Response: { "progress": number }
+Response: { "progress": number, "started_at": string|null, "completed_at": string|null }  // FR-171
 ```
 
 ## PUT /media/{id}/repeat
@@ -586,6 +610,24 @@ Response: { "progress": number }
 Body: { "repeat_count": number }
 Response: { "repeat_count": number }
 // FR-51; round-trips with Pull/Push same as status and progress.
+```
+
+## PUT /media/{id}/dates
+
+```
+Body: { "started_at": string|null, "completed_at": string|null }  // "YYYY-MM-DD" (or "YYYY-MM" / "YYYY"); null or "" for none
+Response: { "started_at", "completed_at", "changed": bool }
+// FR-171/FR-172. 422 for a bad date or a start after the finish. A change pushes like a status change.
+```
+
+## GET /media/{id}/rewatches and PUT /media/{id}/rewatches
+
+```
+GET response: { items: [ { number, started_at, finished_at, in_progress, overall_before, overall_after } ] }  // newest first
+PUT body: { "number": number, "started_at": string|null, "finished_at": string|null }
+PUT response: the saved item
+// FR-173/FR-174. overall_before: the newest score-history overall before that rewatch; overall_after: the newest
+// re-rate at its count. 404 for a rewatch that isn't listed. Local only: nothing is pushed.
 ```
 
 ## PUT /media/{id}/rating
