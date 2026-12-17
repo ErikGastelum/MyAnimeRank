@@ -8016,6 +8016,138 @@ async fn friend_taste_checks_its_input() {
     assert_eq!((s, &b["leaderboard"], &b["recs"], &b["your_average"]), (200, &json!([]), &json!([]), &Value::Null));
 }
 
+// ------------------------------------------- daily duel and achievements ----
+// PRD 4.28 (backlog ideas 42 and 45).
+
+use myanimerank_lib::daily;
+
+#[tokio::test]
+async fn daily_duel_keeps_one_pair_a_day_and_answers_once() {
+    let st = offline_state().await;
+    login(&st);
+    let ids = seed_duel_library(&st);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+
+    // Answering before it was ever shown is refused.
+    let (status, _) = call(&st, "POST", "/daily/answer", Some(json!({"media_type": "anime", "result": "a"}))).await;
+    assert_eq!(status, 409);
+
+    let (status, first) = call(&st, "GET", "/daily?media_type=anime", None).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["answered"], false);
+    assert_eq!(first["day"], daily::today());
+    let pair = first["pair"].clone();
+    assert!(pair.is_object(), "{first}");
+    let pa = pair["a"]["id"].as_i64().unwrap();
+    let pb = pair["b"]["id"].as_i64().unwrap();
+    assert!([a, b, c].contains(&pa) && [a, b, c].contains(&pb) && pa != pb);
+    // Blind like a round: no scores.
+    assert!(pair["a"].get("rating").is_none());
+    assert_eq!(first["streak"], json!({"current": 0, "best": 0, "today_done": false}));
+    // Same pair all day.
+    let (_, again) = call(&st, "GET", "/daily?media_type=anime", None).await;
+    assert_eq!(again["pair"], pair);
+
+    // Manga has one title rated here: no pair, nothing stored.
+    let (_, manga) = call(&st, "GET", "/daily?media_type=manga", None).await;
+    assert_eq!(manga["pair"], Value::Null);
+    assert_eq!(manga["eligible"], 1);
+    assert_eq!(call(&st, "POST", "/daily/answer", Some(json!({"media_type": "manga", "result": "a"}))).await.0, 409);
+    assert_eq!(call(&st, "GET", "/daily?media_type=both", None).await.0, 400);
+
+    // A bad answer is refused and leaves the day open.
+    let (status, _) = call(&st, "POST", "/daily/answer", Some(json!({"media_type": "anime", "result": "maybe"}))).await;
+    assert_eq!(status, 422);
+    let (status, _) = call(&st, "POST", "/daily/answer", Some(json!({"media_type": "anime", "result": "tie", "margin": "way"}))).await;
+    assert_eq!(status, 422);
+    assert_eq!(st.db.duel_consistency("anime").unwrap()["total"], 0);
+
+    // Answer: it's a This or That? answer with suggestions, and day one of a streak.
+    let (status, out) = call(&st, "POST", "/daily/answer", Some(json!({"media_type": "anime", "result": "a", "margin": "way"}))).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["total"], 1);
+    assert!(out["suggestions"].is_array());
+    assert_eq!(out["streak"], json!({"current": 1, "best": 1, "today_done": true}));
+    assert!(out["unlocked"].is_array());
+    assert_eq!(st.db.duel_consistency("anime").unwrap()["total"], 1);
+    // The pair is now on the 30-day cooldown for rounds.
+    let since = "2000-01-01T00:00:00Z";
+    assert!(st.db.duel_recent_pairs("anime", since).unwrap().contains(&duel::pair_key(pa, pb, pair["criterion"].as_str().unwrap())));
+
+    // Once a day.
+    let (status, _) = call(&st, "POST", "/daily/answer", Some(json!({"media_type": "anime", "result": "b"}))).await;
+    assert_eq!(status, 409);
+    assert_eq!(st.db.duel_consistency("anime").unwrap()["total"], 1);
+    let (_, after) = call(&st, "GET", "/daily?media_type=anime", None).await;
+    assert_eq!((after["answered"].as_bool(), after["result"].as_str()), (Some(true), Some("a")));
+    assert_eq!(after["pair"], pair);
+}
+
+#[tokio::test]
+async fn daily_duel_repicks_an_unanswered_pair_whose_title_was_deleted() {
+    let st = offline_state().await;
+    login(&st);
+    seed_duel_library(&st);
+    let (_, first) = call(&st, "GET", "/daily?media_type=anime", None).await;
+    let gone = first["pair"]["a"]["id"].as_i64().unwrap();
+    st.db.delete_media(gone).unwrap();
+    let (_, again) = call(&st, "GET", "/daily?media_type=anime", None).await;
+    let pair = &again["pair"];
+    assert!(pair.is_object(), "{again}");
+    assert!(pair["a"]["id"].as_i64() != Some(gone) && pair["b"]["id"].as_i64() != Some(gone));
+}
+
+#[tokio::test]
+async fn streaks_and_achievements_are_earned_once_and_kept() {
+    let st = offline_state().await;
+    login(&st);
+    let ids = seed_duel_library(&st);
+    let today = chrono::NaiveDate::parse_from_str(&daily::today(), "%Y-%m-%d").unwrap();
+    let pair = duel::Pair { criterion: "story".into(), a: ids[0], b: ids[1] };
+    // Answered three days in a row ending yesterday, and once long before.
+    for back in [1, 2, 3, 9] {
+        let day = (today - chrono::Duration::days(back)).format("%Y-%m-%d").to_string();
+        st.db.daily_set_pair(&day, "anime", &pair).unwrap();
+        assert!(st.db.daily_mark_answered(&day, "anime", "skip").unwrap());
+    }
+    // Picked but never answered: doesn't count.
+    let day = (today - chrono::Duration::days(4)).format("%Y-%m-%d").to_string();
+    st.db.daily_set_pair(&day, "manga", &pair).unwrap();
+
+    let (status, out) = call(&st, "GET", "/achievements", None).await;
+    assert_eq!(status, 200, "{out}");
+    // Yesterday's run is still alive today.
+    assert_eq!(out["streak"], json!({"current": 3, "best": 3, "today_done": false}));
+    let badge = |v: &Value, id: &str| v["badges"].as_array().unwrap().iter().find(|b| b["id"] == id).cloned().unwrap();
+    assert_eq!(badge(&out, "streak_3")["unlocked"], true);
+    assert_eq!(badge(&out, "streak_10")["unlocked"], false);
+    assert_eq!(badge(&out, "streak_10")["progress"], 3);
+    assert_eq!(badge(&out, "rated_10")["progress"], 4, "three anime and one manga rated here; the AniList-only one doesn't count");
+    assert_eq!(out["new"], json!(["streak_3"]));
+    assert_eq!(out["total"].as_u64(), Some(daily::BADGES.len() as u64));
+
+    // Second look: nothing new, still earned, same date.
+    let (_, again) = call(&st, "GET", "/achievements", None).await;
+    assert_eq!(again["new"], json!([]));
+    assert_eq!(badge(&again, "streak_3")["unlocked_at"], badge(&out, "streak_3")["unlocked_at"]);
+
+    // Ten titles rated here earns "Getting started" from the next look on.
+    for aid in 201..=206 {
+        let id = st.db.insert_or_update_media(&fields(aid, "anime"), Some("completed")).unwrap();
+        st.db.upsert_rating(id, &scores(6.0)).unwrap();
+    }
+    let (_, more) = call(&st, "GET", "/achievements", None).await;
+    assert_eq!(more["new"], json!(["rated_10"]));
+    assert_eq!(more["unlocked"], 2);
+    // A deleted title takes its rating, not the badge.
+    st.db.delete_media(ids[0]).unwrap();
+    let (_, kept) = call(&st, "GET", "/achievements", None).await;
+    assert_eq!(badge(&kept, "rated_10")["unlocked"], true);
+    assert_eq!(badge(&kept, "rated_10")["progress"], 9);
+    // ...nor the answered days.
+    assert_eq!(kept["streak"]["best"], 3);
+}
+
 // ------------------------------------------------------- criteria vs. friends ----
 
 /// A friend who scores in `format` with advanced scoring set as given, and a
