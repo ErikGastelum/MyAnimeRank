@@ -634,12 +634,14 @@ impl AniList {
     /// here can act as, or for, anyone. Looks them up by id when known (a
     /// refresh), since usernames can change.
     pub async fn get_friend_list(&self, name: &str, id: Option<i64>) -> AlResult<FriendLookup> {
-        let q = "query ($id: Int, $name: String) { User(id: $id, name: $name) { id name avatar { large } mediaListOptions { scoreFormat } } }";
+        // Criteria vs. friends: the list options (format and whether each list
+        // uses advanced scoring) come with the same lookup, no extra request.
+        let q = format!("query ($id: Int, $name: String) {{ User(id: $id, name: $name) {{ id name avatar {{ large }} {} }} }}", LIST_OPTIONS_FIELDS);
         let vars = match id {
             Some(id) => json!({"id": id}),
             None => json!({"name": name}),
         };
-        let user = match self.graphql(q, Some(vars.clone()), None, 15).await {
+        let user = match self.graphql(&q, Some(vars.clone()), None, 15).await {
             // The lookup says "Not Found." for a private user exactly as for a
             // missing one; only the list query tells them apart ("Private
             // User" vs "User not found"), still two requests in all.
@@ -664,6 +666,9 @@ impl AniList {
             Some("POINT_3") => "POINT_3",
             _ => "POINT_10_DECIMAL",
         };
+        // Advanced scores always come in the friend's own format, whatever
+        // `$format` says for the overall.
+        let options = ListOptions::from_json(&user["mediaListOptions"]);
 
         let q = format!(
             "query ($userId: Int, $format: ScoreFormat) {{
@@ -691,7 +696,6 @@ impl AniList {
                 entries.push(FriendEntry {
                     anilist_id,
                     status: local_status_from_al(e["status"].as_str().unwrap_or_default(), &media_type),
-                    media_type,
                     score: normalize_score(e["score"].as_f64(), format),
                     title: pick_title(&media["title"]),
                     title_english: str_of(&media["title"]["english"]),
@@ -699,6 +703,9 @@ impl AniList {
                     genres: arr(&media["genres"]).iter().filter_map(str_of).collect(),
                     popularity: media["popularity"].as_i64(),
                     progress: e["progress"].as_i64(),
+                    criteria: scoring::parse_advanced_scores(&e["advancedScores"])
+                        .and_then(|raw| scoring::friend_criteria(&media_type, &raw, &options)),
+                    media_type,
                 });
             }
         }
@@ -1624,7 +1631,7 @@ const FAVOURITES_FIELDS: &str = "favourites {
 
 /// FR-72: scores in `$format` (see get_friend_list). A bare `score` isn't
 /// reliably in any one format, so the format is always named.
-const FRIEND_LIST_FIELDS: &str = "lists { entries { status progress score(format: $format)
+const FRIEND_LIST_FIELDS: &str = "lists { entries { status progress score(format: $format) advancedScores
     media { id type title { romaji english native } coverImage { large } genres popularity } } }";
 
 fn unexpected(msg: &str) -> AlError {
