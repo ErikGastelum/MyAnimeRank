@@ -8797,3 +8797,49 @@ async fn something_short_never_offers_a_long_next_up() {
     let (_, picked) = call(&st, "POST", "/pick", Some(json!({"source": "not_planning", "roll": 0.5, "filters": {"runtime_max": 300}}))).await;
     assert_eq!(picked["result"]["anilist_id"], 11, "{picked}");
 }
+
+#[tokio::test]
+async fn wrap_lists_only_the_cards_that_show_and_adds_the_group_card() {
+    let (fake, st) = group_fixture().await;
+    let this_year = chrono::Datelike::year(&chrono::Local::now());
+
+    let (s, w) = call(&st, "GET", "/wrap", None).await;
+    assert_eq!(s, 200, "{w}");
+    assert_eq!(w["year"], this_year);
+    let cards: Vec<&str> = w["cards"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+    assert_eq!(cards.first(), Some(&"numbers"));
+    assert_eq!(cards.get(1), Some(&"top"));
+    assert_eq!(cards.last(), Some(&"share"));
+    assert!(!cards.contains(&"group"), "no group asked for");
+    assert_eq!(w["top"]["media_type"], "anime");
+
+    // The group card uses the Group Consensus group; unknown ids are dropped.
+    let (s, w) = call(&st, "GET", "/wrap?group=42,43,999", None).await;
+    assert_eq!(s, 200, "{w}");
+    let cards: Vec<&str> = w["cards"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+    assert!(cards.contains(&"group"), "{cards:?}");
+    assert_eq!(w["group"]["names"], json!(["You", "Amy", "Ben"]));
+    assert!(w["group"]["shared_all_time"].as_i64().unwrap() >= 1);
+    assert!(w["share"].get("group").is_none());
+    assert!(fake.calls().is_empty()); // stored data only
+
+    let (s, w) = call(&st, "GET", "/wrap?group=999", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(w["group"], Value::Null);
+
+    let (_, w) = call(&st, "GET", &format!("/wrap?year={}", this_year - 1), None).await;
+    assert_eq!((w["total"].as_i64(), w["cards"].as_array().map(Vec::len)), (Some(0), Some(0)));
+    assert_eq!(call(&st, "GET", "/wrap?year=abc", None).await.0, 422);
+    assert_eq!(call(&st, "GET", "/wrap?group=a,b", None).await.0, 422);
+}
+
+#[tokio::test]
+async fn wrap_cover_fetches_only_anilist_images() {
+    let st = offline_state().await;
+    login(&st);
+    for url in ["http://s4.anilist.co/x.jpg", "https://example.com/x.jpg", "https://127.0.0.1/x.jpg"] {
+        let (s, _) = call(&st, "GET", &format!("/wrap/cover?url={}", url.replace(':', "%3A").replace('/', "%2F")), None).await;
+        assert_eq!(s, 400, "{url}");
+    }
+    assert_eq!(call(&st, "GET", "/wrap/cover", None).await.0, 422);
+}

@@ -447,6 +447,18 @@ Backlog idea 36. Each title keeps when you started and finished it, synced with 
 | FR-184 | Detail shows a Dates card (library titles only): Started and Finished date pickers for the title, then the rewatch log, newest first, each rewatch with its own Started and Finished pickers ("Now" on the one under way, whose finish fills in when it ends). A partial date from AniList shows beside an empty picker. A start after the finish is refused with "The start date can't be after the finish date." Each rewatch says what its re-rate did, from score history: "Re-rated 7.5 → 8.0", "Re-rated, still 8.0", "First rated 8.0", "Kept my scores" (FR-150), or "Not re-rated yet" while it is due. |
 | FR-185 | `PUT /media/{id}/dates`, `GET /media/{id}/rewatches` and `PUT /media/{id}/rewatches` (§7) serve them. |
 
+## 4.32 Anime Wrap
+
+Built on Year in Review (backlog idea 13) and Group Consensus (4.20). A full-screen, tap-through recap of one year, plus a shareable summary image, in the app's own look: Overpass and Overpass Mono, near-black #0c0d10, surfaces #131419 to #1e212a, the blue accent #34a8f0, big numerals, ruled grids and mono labels. Only the No.1 card takes its accent from that title's cover. Mockups: the "Anime Wrap design directions" canvas, row A (the clean and modern direction). The logic lives in `src-tauri/src/wrap.rs`; nothing here writes anything or calls AniList, except fetching the No.1's cover image for the share image (FR-190).
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-186 | **Launch and format.** Year in Review gets a "Play your <year> wrap" button for the year it shows, when anything was rated that year; the page itself stays as the detailed view. The wrap covers the window under the titlebar. Each card is a 1280 x 720 layout scaled to fit (letterboxed in the card's background), with a segmented progress bar that counts only the cards that show, a "01 / 07" counter and a close button. Next and ← buttons, a click on the right two thirds (forward) or left third (back), the arrow keys, Space and Page Up/Down move between cards; Escape closes it. Cards cross-fade and numbers count up; under reduced motion neither happens. |
+| FR-187 | **Cards and skip rules.** Same year rule as Year in Review: titles whose rating was last saved that year in this app (source 'app'). In order: Your year in numbers (titles, anime, episodes, about how many hours and days, manga, chapters); Your No.1 (the top anime, or the top manga in a manga-only year, with cover, overall vs AniList's average, its criteria, the rest of the top 5 and that media type's average); Watched most vs loved most (the genre with the most titles against the highest average among genres with 3+ titles, and the top 5 genres by count with your average for each); Hottest take (the biggest gap with AniList, either way, of 1.0 or more, as two bars and the gap, with your lowest criterion on it, or your highest when you scored above the crowd, plus the biggest gap of 1.0 or more the other way); Your year month by month (ratings per month with the busiest highlighted, the busiest AniList season, ratings per month on average over the months gone by, your favorite criterion, and the quietest months when there are three or fewer); Your manga year; Your friend group; Your anime personality; then the share image. Numbers, Your No.1 and the share image always show; the others only when they have something to say: Genres needs a genre with 3+ titles, Hottest take a gap of 1.0 or more, Months ratings in 3+ months, Manga 5+ manga (and an anime-led wrap), Friend group a Group Consensus group (FR-189), Personality 5+ ratings with real criteria and a criterion that moves with the rest (FR-116). A year with nothing rated has no wrap. |
+| FR-188 | **Your manga year and your anime personality.** The manga card: manga rated and chapters, the No.1 manga (score, best criterion, AniList average) and the next two, your manga average against your anime average ("kinder" or "tougher on the page"), your favorite manga criterion against anime's, and your top manga genre. The personality card names FR-116's strongest criterion over the year's ratings: Story, "The Story Seeker"; Characters, "The Character Devotee"; Animation/Art, "The Visual Purist"; Audio, "The Sound Chaser"; Enjoyment, "The Vibe Chaser"; with each criterion's correlation as a bar and the year's biggest riser from score history. |
+| FR-189 | **Your friend group** (anime only). Uses the Group Consensus group the page last picked (kept on this computer), stored lists only; friends no longer visible are left out, and with none left, or nothing shared at all, the card is skipped. All-time data with highlights from the year: the group's No.1 among the anime you rated that year (FR-133's order and score) with each member's score; the title that split the group most (FR-134), preferring one you rated that year, on a 1 to 10 line; your role, by your average gap to the rest of the group over titles you and at least one other scored ("The harsh critic" at -0.05 or lower, "The softie" at +0.05 or higher, else "Right in the middle", and whether that's the lowest or highest in the group); group harmony with the most and least in-sync pairs (FR-134); shows you all watched that year and shared all time (on every member's list with any status but Planning); and the first watch-together pick (FR-135). Never on the share image. |
+| FR-190 | **Share image.** The last card previews a 1080 x 1920 PNG drawn on a canvas at twice a 540 x 960 layout: whose year it is and the personality (or "<year>, rated."), the No.1 with cover and score, the rest of the top 5, the hottest take, the biggest riser, the genre with the most titles, and titles rated, hours watched and the year's average. Missing parts are left out. The No.1's cover comes through `GET /wrap/cover`, which fetches AniList's own image hosts only (HTTPS, `anilist.co` or a subdomain, no port or credentials, an image of at most 5 MB) and returns it as a data URL, so the canvas can be exported; the cover's most colorful tone, lifted to 4.5:1 or better against the card, is the No.1 card's accent. Without the cover, a gradient and the title's initials stand in and the accent stays blue. Save image opens a save dialog for `MyAnimeRank-wrap-<year>.png` (the `save_share_image` command; browser dev mode downloads it). |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1097,6 +1109,36 @@ Pair = { a, b, match }
 // media_id is set when the title is in your library. Everything is rounded to one decimal; sorting uses the unrounded values.
 ```
 
+## GET /wrap?year=2026&group=42,43
+
+```
+Response: { year, total, cards: [ "numbers"|"top"|"genres"|"hottake"|"months"|"manga"|"group"|"personality"|"share" ],
+  numbers: { titles, anime, episodes, hours, days, manga, chapters, avg_overall },
+  top: { media_type, no1: Entry & { criteria: [ { criterion, score } ], best_criterion }, rest: [ Entry ], year_avg },
+  genres: { most: Genre, loved: Genre & { above_avg }, same, rows: [ Genre ], loved_listed, year_avg } | null,
+  hottake: { take: Entry & { lowest_criterion, highest_criterion }, other_way: Entry | null } | null,
+  months: { by_month: [12], busiest: { month, name, count, share }, season: { name, count }, monthly_avg,
+            favorite_criterion, quietest: { months: [ name ], count } | null } | null,
+  manga: { count, chapters, no1, next: [ Entry ], avg_overall, anime_avg, favorite_criterion, anime_favorite_criterion, top_genre: Genre } | null,
+  group: { members, names, no1: GroupRow | null, split: GroupRow | null, split_in_year, role: { kind: "critic"|"softie"|"middle", gap, lowest, highest } | null,
+           harmony, shared_in_year, shared_all_time, watch_together: Row | null } | null,
+  personality: { media_type, criterion, name, blurb, criteria: [ { criterion, correlation, avg_score } ], riser } | null,
+  share: { personality, media_type, no1, rest, hottake, riser, top_genre, titles, hours, avg_overall } }
+Entry = Year in Review's title entry { media_id, anilist_id, media_type, title, title_english, cover_url, your_score, avg_score, delta }
+Genre = { genre, count, avg_overall }; GroupRow and Row as GET /friends/group
+// PRD 4.32 (FR-186 to FR-189). year defaults to this year (422 if not an integer or out of range). group: the Group Consensus
+// group's friend ids (up to 8 used; ids that aren't visible friends are dropped; 422 for a non-integer). cards lists only the cards
+// that show, in order; a card left out is null. Nothing rated that year: { year, total: 0, cards: [] }. Stored data only.
+```
+
+## GET /wrap/cover?url=https://s4.anilist.co/...
+
+```
+Response: { data_url: "data:image/...;base64,..." }
+// FR-190. 400 unless the URL is https on anilist.co or a subdomain, with no port or credentials; 422 without url.
+// The response must be an image/* of at most 5 MB, else the fetch's error passes through.
+```
+
 ## GET /friends/taste?media_type=anime|manga
 
 ```
@@ -1458,6 +1500,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M25 | Criteria vs. friends (4.29, FR-174 to FR-176, backlog idea 32): friends' advanced scores read with their list, the comparison's "By category" card and both sides' criteria in an expanded row; the additive `friend_entry.criteria` column (schema version 5). |
 | M26 | Daily duel and achievements (4.30, FR-177 to FR-180, backlog ideas 42 and 45): one This or That pair a day per media type, the streak, and the badges; the `daily_duel` and `achievement` tables (schema version 7).
 | M27 | Dates and rewatch log (4.31, FR-181 to FR-185, backlog idea 36): start and finish dates synced with AniList, a dated rewatch log, and the Detail Dates card (schema version 8).
+| M28 | Anime wrap (4.32, FR-186 to FR-190): the full-screen, tap-through recap launched from Year in Review, the friend group card from the Group Consensus group and the 1080 x 1920 share image; GET /wrap, GET /wrap/cover and the save_share_image command; no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

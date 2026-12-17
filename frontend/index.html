@@ -190,6 +190,8 @@ const api={
   pick:(body)=>apiFetch('/pick',{method:'POST',body:JSON.stringify(body)}),
   getInsights:()=>apiFetch('/insights'),
   getYearReview:(year)=>apiFetch(year?`/year-review?year=${year}`:'/year-review'),
+  getWrap:(year,group)=>apiFetch(`/wrap?year=${year}${group&&group.length?`&group=${group.join(',')}`:''}`),
+  wrapCover:(url)=>apiFetch(`/wrap/cover?url=${encodeURIComponent(url)}`),
   getFriends:()=>apiFetch('/friends'),
   syncFriends:()=>apiFetch('/friends/sync',{method:'POST'}),
   setFriendSettings:(mutualOnly)=>apiFetch('/friends/settings',{method:'PUT',body:JSON.stringify({mutual_only:mutualOnly})}),
@@ -4190,7 +4192,7 @@ function reviewView(){
   const card='background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;';
   const none=(t)=>`<div style="font-size:12.5px;color:var(--t4);">${t}</div>`;
   const chips=R.years.length>1?`<div style="display:flex;gap:8px;flex-wrap:wrap;">${R.years.map(y=>`<div data-act="reviewYear" data-arg="${y}" data-hover="border-color:var(--accent)" style="padding:6px 12px;border-radius:999px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11.5px;border:1px solid ${y===R.year?'var(--accent)':'var(--line)'};color:${y===R.year?'var(--accent)':'var(--t3)'};background:${y===R.year?'color-mix(in srgb,var(--accent) 12%,transparent)':'var(--s1)'};">${y}</div>`).join('')}</div>`:'';
-  const header=`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:26px;"><div><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">${R.year} in Review</h1><div style="font-size:12.5px;color:var(--t4);margin-top:6px;">Titles you rated in MyAnimeRank during ${R.year}.</div></div>${chips}</div>`;
+  const header=`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:26px;"><div><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">${R.year} in Review</h1><div style="font-size:12.5px;color:var(--t4);margin-top:6px;">Titles you rated in MyAnimeRank during ${R.year}.</div></div><div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;">${chips}${R.total?`<button data-act="openWrap" data-arg="${R.year}" data-hover="background:#5bbaf4" style="display:inline-flex;align-items:center;gap:8px;padding:9px 16px;border-radius:999px;border:none;cursor:pointer;background:var(--accent);color:#04121d;font-weight:700;font-size:13px;"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4l13 8-13 8z" fill="currentColor"/></svg>Play your ${R.year} wrap</button>`:''}</div></div>`;
   if(!R.total){
     return wrap(header+`<div style="${card}">${none(`Nothing rated in ${R.year} yet. Titles you rate here show up in this recap.`)}</div>`);
   }
@@ -4246,6 +4248,705 @@ function reviewView(){
     ${monthChart}`);
 }
 
+
+/* ============================================================= anime wrap (PRD 4.32) */
+// A full-screen, tap-through recap of one year, opened from Year in Review.
+// The backend decides which cards show (FR-187) and computes everything on
+// them; this draws each card on a fixed 1280x720 stage scaled to the window,
+// cross-fades between them and counts numbers up (both off under reduced
+// motion), and draws the 1080x1920 share image on a canvas (FR-190). The
+// overlay lives outside #screen, so render() never touches it.
+const WRAP_W=1280,WRAP_H=720;
+const WR={bg:'#0c0d10',s1:'#131419',rule:'#1e212a',bar:'#2c303b',bar2:'#4A4D58',t1:'#F2F1EC',t2:'#B7B9C2',t3:'#9A9CA6',t4:'#6E7180',accent:'#34a8f0'};
+let _wrap=null;
+const wrapReduced=()=>!!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+const wrapNum=(n,dec=0)=>n==null?'—':Number(n).toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec});
+// A number that counts up when its card shows.
+const wrapCount=(n,dec=0)=>n==null?'—':`<span data-count="${Number(n)}" data-dec="${dec}">${wrapNum(n,dec)}</span>`;
+const wrapPlural=(n,one,many)=>`${wrapNum(n)} ${n===1?one:(many||one+'s')}`;
+const wrapCrit=(mt,key)=>duelCritLabel(mt||'anime',key);
+const wrapMono=(t,color,extra='')=>`<div style="font-family:'Overpass Mono',monospace;font-size:14px;letter-spacing:.1em;color:${color||WR.accent};${extra}">${t}</div>`;
+const wrapSmallMono=(t,extra='')=>`<div style="font-family:'Overpass Mono',monospace;font-size:13px;letter-spacing:.08em;color:${WR.t3};${extra}">${t}</div>`;
+// Long titles step down so a headline never runs off its card.
+const wrapTitleSize=(t,big)=>{const n=String(t||'').length;return n>48?Math.round(big*.62):n>30?Math.round(big*.78):big;};
+const wrapClamp=(lines)=>`display:-webkit-box;-webkit-line-clamp:${lines};-webkit-box-orient:vertical;overflow:hidden;`;
+function wrapCover(e,w,radius=6){
+  const t=displayTitle(e);
+  return `<div style="flex:0 0 ${w}px;width:${w}px;aspect-ratio:2 / 3;border-radius:${radius}px;position:relative;overflow:hidden;background:${cover(t)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:${Math.round(w/5)}px;color:rgba(255,255,255,.8);">${esc(initials(t))}</span>${povr(e.cover_url,t)}</div>`;
+}
+
+/* ---- opening, closing, moving ---- */
+async function openWrap(year){
+  closeWrap();
+  if(!document.getElementById('wrap-style')){
+    const st=document.createElement('style');st.id='wrap-style';
+    st.textContent=`
+      #wrap-overlay{position:fixed;left:0;right:0;bottom:0;z-index:95;background:${WR.bg};color:${WR.t1};font-family:Overpass,system-ui,sans-serif;overflow:hidden;outline:none;-webkit-app-region:no-drag}
+      #wrap-stage{position:absolute;left:50%;top:50%;width:${WRAP_W}px;height:${WRAP_H}px;transform-origin:center center}
+      .wr-layer{position:absolute;inset:0;transition:opacity .45s ease}
+      .wr-btn{font-family:'Overpass Mono',monospace;font-size:14px;padding:12px 18px;border:1px solid ${WR.rule};border-radius:999px;background:transparent;color:${WR.t1};cursor:pointer;line-height:1}
+      .wr-btn:hover{border-color:var(--wr-accent,${WR.accent});color:var(--wr-accent,${WR.accent})}
+      .wr-btn:focus-visible,.wr-x:focus-visible{outline:2px solid var(--wr-accent,${WR.accent});outline-offset:2px}
+      .wr-btn.primary{background:${WR.accent};border-color:${WR.accent};color:#04121d;font-weight:700}
+      .wr-btn.primary:hover{background:#5bbaf4;color:#04121d}
+      .wr-btn.dark{border-color:${WR.bg};color:${WR.bg}}
+      .wr-btn.dark:hover{background:${WR.bg};color:${WR.accent}}
+      .wr-x{width:32px;height:32px;border-radius:50%;border:1px solid ${WR.rule};background:transparent;color:inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;margin-left:16px}
+      .wr-x:hover{border-color:currentColor}
+      @keyframes wr-rise{from{transform:translateY(24px);opacity:0}to{transform:none;opacity:1}}
+      .wr-rise{animation:wr-rise .7s cubic-bezier(.2,.7,.2,1) both}
+      @media (prefers-reduced-motion: reduce){.wr-rise{animation:none}.wr-layer{transition:none}}`;
+    document.head.appendChild(st);
+  }
+  const el=document.createElement('div');
+  el.id='wrap-overlay';el.tabIndex=-1;
+  el.setAttribute('role','dialog');el.setAttribute('aria-modal','true');el.setAttribute('aria-label',`Your ${year} wrap`);
+  el.innerHTML=`<div id="wrap-stage"></div>`;
+  document.body.appendChild(el);
+  _wrap={year,data:null,idx:0,layer:null,accent:WR.accent,no1Cover:null,share:null,shareNote:null,busy:false,el,prevFocus:document.activeElement};
+  el.addEventListener('click',wrapClick);
+  window.addEventListener('resize',wrapFit);
+  document.addEventListener('keydown',wrapKey,true);
+  wrapFit();
+  wrapShowMessage('Loading your wrap…');
+  el.focus();
+  const w=_wrap;
+  try{
+    const data=await api.getWrap(year,loadGroupPick());
+    if(_wrap!==w)return;
+    if(!data.cards||!data.cards.length){wrapShowMessage(`Nothing rated in ${year} yet. Titles you rate here make up your wrap.`);return;}
+    w.data=data;
+    wrapShow(0);
+    wrapLoadNo1(w);
+  }catch(e){
+    console.error('wrap fetch failed:',e);
+    if(_wrap===w)wrapShowMessage("Couldn't load your wrap. Close it and try again.");
+  }
+}
+function closeWrap(){
+  const w=_wrap;if(!w)return;
+  _wrap=null;
+  if(w.share)URL.revokeObjectURL(w.share.url);
+  window.removeEventListener('resize',wrapFit);
+  document.removeEventListener('keydown',wrapKey,true);
+  w.el.remove();
+  if(w.prevFocus&&w.prevFocus.focus)try{w.prevFocus.focus();}catch(e){}
+}
+H.openWrap=(el)=>openWrap(Number(el.dataset.arg)||new Date().getFullYear());
+// Fills the window under the titlebar; the stage scales to fit, letterboxed.
+function wrapFit(){
+  const w=_wrap;if(!w)return;
+  const tb=document.getElementById('titlebar');
+  const top=tb?Math.max(0,tb.getBoundingClientRect().bottom):0;
+  w.el.style.top=top+'px';
+  const s=Math.min(window.innerWidth/WRAP_W,(window.innerHeight-top)/WRAP_H);
+  const stage=w.el.querySelector('#wrap-stage');
+  if(stage)stage.style.transform=`translate(-50%,-50%) scale(${s})`;
+}
+function wrapShowMessage(text){
+  const w=_wrap;if(!w)return;
+  const stage=w.el.querySelector('#wrap-stage');
+  stage.innerHTML=`<div class="wr-layer" style="background:${WR.bg};padding:40px 56px;display:flex;flex-direction:column;">
+    <div style="display:flex;justify-content:space-between;align-items:center;font-family:'Overpass Mono',monospace;font-size:13px;letter-spacing:.08em;color:${WR.t3};"><span>MYANIMERANK · ${w.year} IN REVIEW</span><button class="wr-x" data-wact="close" aria-label="Close wrap">${WRAP_X}</button></div>
+    <div role="status" style="flex:1;display:flex;align-items:center;justify-content:center;font-size:22px;color:${WR.t2};text-align:center;">${esc(text)}</div>
+  </div>`;
+  w.layer=null;
+}
+const WRAP_X='<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg>';
+function wrapGo(delta){
+  const w=_wrap;if(!w||!w.data)return;
+  const next=w.idx+delta;
+  if(next<0||next>=w.data.cards.length)return;
+  wrapShow(next);
+}
+function wrapShow(idx,instant){
+  const w=_wrap;if(!w||!w.data)return;
+  w.idx=idx;
+  const kind=w.data.cards[idx];
+  const stage=w.el.querySelector('#wrap-stage');
+  const layer=document.createElement('div');
+  layer.className='wr-layer';
+  layer.innerHTML=wrapCard(kind);
+  // The letterbox around the stage takes the card's own background.
+  w.el.style.background=kind==='personality'?WR.accent:WR.bg;
+  const motion=!instant&&!wrapReduced();
+  const old=w.layer||stage.firstElementChild;
+  if(motion&&old){layer.style.opacity='0';}
+  stage.appendChild(layer);
+  w.layer=layer;
+  if(motion&&old){
+    void layer.offsetWidth; // start the fade from 0
+    layer.style.opacity='1';old.style.opacity='0';
+    setTimeout(()=>old.remove(),460);
+  }else{
+    stage.querySelectorAll('.wr-layer').forEach(n=>{if(n!==layer)n.remove();});
+  }
+  if(!instant)wrapCountUp(layer);
+  if(kind==='share')wrapBuildShare();
+  // Keep the keyboard inside the wrap: focus its Next (or the card's first) button.
+  const btn=layer.querySelector('[data-wact="next"],[data-wact="save"]');
+  if(btn&&!instant)try{btn.focus({preventScroll:true});}catch(e){}
+}
+function wrapCountUp(layer){
+  const els=[...layer.querySelectorAll('[data-count]')];
+  if(!els.length||wrapReduced())return;
+  const t0=performance.now(),dur=900;
+  const paint=(f)=>els.forEach(el=>{el.textContent=wrapNum(Number(el.dataset.count)*f,Number(el.dataset.dec)||0);});
+  paint(0);
+  const step=(t)=>{
+    if(!_wrap||_wrap.layer!==layer){paint(1);return;}
+    const p=Math.min(1,(t-t0)/dur);
+    paint(1-Math.pow(1-p,3));
+    if(p<1)requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+function wrapClick(e){
+  const w=_wrap;if(!w)return;
+  const b=e.target.closest('[data-wact]');
+  if(b){
+    const a=b.dataset.wact;
+    if(a==='close')closeWrap();
+    else if(a==='next')wrapGo(1);
+    else if(a==='back')wrapGo(-1);
+    else if(a==='restart')wrapShow(0);
+    else if(a==='save')wrapSaveShare();
+    return;
+  }
+  if(!w.data||!w.layer||e.target.closest('a,button,input'))return;
+  // Tap-through: the left third goes back, the rest goes forward.
+  const r=w.el.querySelector('#wrap-stage').getBoundingClientRect();
+  if(e.clientX<r.left+r.width/3)wrapGo(-1);else wrapGo(1);
+}
+function wrapKey(e){
+  const w=_wrap;if(!w)return;
+  if(e.isComposing)return;
+  const onButton=e.target&&e.target.tagName==='BUTTON';
+  if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeWrap();return;}
+  if(e.key==='ArrowRight'||e.key==='PageDown'||(e.key===' '&&!onButton)){e.preventDefault();e.stopPropagation();wrapGo(1);return;}
+  if(e.key==='ArrowLeft'||e.key==='PageUp'){e.preventDefault();e.stopPropagation();wrapGo(-1);return;}
+  // Tab stays inside the overlay.
+  if(e.key==='Tab'){
+    const f=[...w.el.querySelectorAll('.wr-layer:last-child button')];
+    if(!f.length){e.preventDefault();return;}
+    const i=f.indexOf(document.activeElement);
+    if(e.shiftKey&&(i<=0)){e.preventDefault();f[f.length-1].focus();}
+    else if(!e.shiftKey&&(i===-1||i===f.length-1)){e.preventDefault();f[0].focus();}
+    return;
+  }
+  // Everything else stays with the wrap, not the page under it.
+  if(!onButton||(e.key!=='Enter'))e.stopPropagation();
+}
+
+/* ---- the No.1's cover: its accent color, and a copy the share image can draw ---- */
+function wrapLoadImage(src){return new Promise((res,rej)=>{const i=new Image();i.onload=()=>res(i);i.onerror=rej;i.src=src;});}
+function wrapHexToRgb(h){const n=parseInt(h.slice(1),16);return [n>>16&255,n>>8&255,n&255];}
+function wrapLum([r,g,b]){const f=c=>{c/=255;return c<=.03928?c/12.92:Math.pow((c+.055)/1.055,2.4);};return .2126*f(r)+.7152*f(g)+.0722*f(b);}
+function wrapContrast(a,b){const x=wrapLum(a),y=wrapLum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);}
+function wrapHsl2Rgb(h,s,l){const k=n=>(n+h/30)%12,a=s*Math.min(l,1-l),f=n=>l-a*Math.max(-1,Math.min(k(n)-3,Math.min(9-k(n),1)));return [f(0),f(8),f(4)].map(v=>Math.round(v*255));}
+function wrapRgb2Hsl([r,g,b]){r/=255;g/=255;b/=255;const mx=Math.max(r,g,b),mn=Math.min(r,g,b),l=(mx+mn)/2;if(mx===mn)return [0,0,l];const d=mx-mn,s=l>.5?d/(2-mx-mn):d/(mx+mn);let h=mx===r?(g-b)/d+(g<b?6:0):mx===g?(b-r)/d+2:(r-g)/d+4;return [h*60,s,l];}
+// The cover's most colorful tone, lifted until it reads on the near-black
+// card (4.5:1 or better). A grey cover falls back to the app's blue.
+function wrapAccentFrom(img){
+  const c=document.createElement('canvas');c.width=24;c.height=36;
+  const x=c.getContext('2d');x.drawImage(img,0,0,24,36);
+  const px=x.getImageData(0,0,24,36).data;
+  let r=0,g=0,b=0,wt=0;
+  for(let i=0;i<px.length;i+=4){const [,s,l]=wrapRgb2Hsl([px[i],px[i+1],px[i+2]]);const k=s*s*(1-Math.abs(l-.5)*2)+.001;r+=px[i]*k;g+=px[i+1]*k;b+=px[i+2]*k;wt+=k;}
+  let [h,s,l]=wrapRgb2Hsl([r/wt,g/wt,b/wt]);
+  if(s<.18)return WR.accent;
+  s=Math.min(.85,Math.max(.5,s));l=Math.min(.72,Math.max(.55,l));
+  const bg=wrapHexToRgb(WR.bg);
+  let rgb=wrapHsl2Rgb(h,s,l);
+  while(wrapContrast(rgb,bg)<4.5&&l<.9){l+=.03;rgb=wrapHsl2Rgb(h,s,l);}
+  return '#'+rgb.map(v=>v.toString(16).padStart(2,'0')).join('');
+}
+async function wrapLoadNo1(w){
+  const no1=w.data&&w.data.top&&w.data.top.no1;
+  if(!no1||!no1.cover_url)return;
+  try{
+    const r=await api.wrapCover(no1.cover_url);
+    if(_wrap!==w||!r||!r.data_url)return;
+    const img=await wrapLoadImage(r.data_url);
+    if(_wrap!==w)return;
+    w.no1Cover=img;
+    w.accent=wrapAccentFrom(img);
+    // Repaint the No.1 card in its color if it's showing; the share image
+    // is drawn when its card opens, so it picks the cover up then.
+    if(w.data.cards[w.idx]==='top')wrapShow(w.idx,true);
+  }catch(e){console.warn('wrap cover unavailable:',e);}
+}
+
+/* ---- cards ---- */
+function wrapFrame(kind,inner,opts={}){
+  const w=_wrap,D=w.data,n=D.cards.length,i=w.idx;
+  const acc=opts.accent||WR.accent,on=opts.on||acc,off=opts.off||WR.rule,fg=opts.fg||WR.t1,bg=opts.bg||WR.bg,meta=opts.meta||WR.t3;
+  const bar=D.cards.map((_,k)=>`<div style="flex:1;height:3px;background:${k<=i?on:off};border-radius:2px;"></div>`).join('');
+  return `<div style="--wr-accent:${acc};width:${WRAP_W}px;height:${WRAP_H}px;background:${bg};color:${fg};padding:40px 56px;display:flex;flex-direction:column;overflow:hidden;">
+    <div style="display:flex;gap:6px;" aria-hidden="true">${bar}</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;font-family:'Overpass Mono',monospace;font-size:13px;letter-spacing:.08em;color:${meta};">
+      <span>MYANIMERANK · ${D.year} IN REVIEW</span>
+      <span style="display:flex;align-items:center;"><span aria-label="Card ${i+1} of ${n}">${String(i+1).padStart(2,'0')} / ${String(n).padStart(2,'0')}</span><button class="wr-x" data-wact="close" aria-label="Close wrap" style="border-color:${opts.xBorder||WR.rule};">${WRAP_X}</button></span>
+    </div>
+    ${inner}
+  </div>`;
+}
+function wrapNext(label='Next',dark){
+  const back=_wrap.idx>0?`<button class="wr-btn${dark?' dark':''}" data-wact="back" aria-label="Previous card">←</button>`:'';
+  return `<div style="display:flex;gap:10px;align-items:center;">${back}<button class="wr-btn${dark?' dark':''}" data-wact="next">${label} →</button></div>`;
+}
+function wrapCard(kind){
+  const D=_wrap.data;
+  switch(kind){
+    case 'numbers':return wrapNumbersCard(D);
+    case 'top':return wrapTopCard(D);
+    case 'genres':return wrapGenresCard(D);
+    case 'hottake':return wrapHotCard(D);
+    case 'months':return wrapMonthsCard(D);
+    case 'manga':return wrapMangaCard(D);
+    case 'group':return wrapGroupCard(D);
+    case 'personality':return wrapPersonaCard(D);
+    case 'share':return wrapShareCard(D);
+  }
+  return wrapFrame(kind,'');
+}
+function wrapNumbersCard(D){
+  const N=D.numbers;
+  const line=N.hours>=24?`That's ${wrapNum(N.hours)} hours, or about ${wrapPlural(N.days,'day')}, spent deciding what deserved a 9.`
+    :N.hours>0?`That's about ${wrapPlural(N.hours,'hour')} of watching, every minute of it scored.`
+    :N.chapters>0?`That's ${wrapPlural(N.chapters,'chapter')}, every page of it scored.`
+    :'Every one of them scored on its own criteria.';
+  const big=String(N.titles).length;
+  const cell=(v,label,first,extra='')=>`<div style="padding:20px 0 0 ${first?0:24}px;${first?'':`border-left:1px solid ${WR.rule};`}${extra}"><div style="font-size:40px;font-weight:500;">${wrapCount(v)}</div><div style="font-size:14px;color:${WR.t3};margin-top:4px;">${label}</div></div>`;
+  return wrapFrame('numbers',`
+    <div style="flex:1;display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center;">
+      <div class="wr-rise" style="grid-column:span 7;">
+        ${wrapMono('YOUR YEAR')}
+        <h1 style="margin:16px 0 0;font-weight:800;font-size:72px;line-height:1.02;letter-spacing:-.03em;">You rated ${wrapPlural(N.titles,'title')} in ${D.year}.</h1>
+        <p style="margin:20px 0 0;font-size:20px;line-height:1.5;color:${WR.t2};max-width:520px;">${line}</p>
+      </div>
+      <div style="grid-column:span 5;display:flex;justify-content:flex-end;" aria-hidden="true">
+        <div style="font-weight:800;font-size:${big>3?220:big>2?280:340}px;line-height:.8;letter-spacing:-.06em;color:${WR.accent};">${wrapCount(N.titles)}</div>
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:1px solid ${WR.rule};">
+      ${cell(N.anime,'anime rated',true)}${cell(N.episodes,'episodes watched')}${cell(N.manga,'manga rated')}
+      <div style="padding:20px 0 0 24px;border-left:1px solid ${WR.rule};display:flex;justify-content:space-between;align-items:flex-end;gap:12px;">
+        <div><div style="font-size:40px;font-weight:500;">${wrapCount(N.chapters)}</div><div style="font-size:14px;color:${WR.t3};margin-top:4px;">chapters read</div></div>
+        ${wrapNext()}
+      </div>
+    </div>`);
+}
+function wrapTopCard(D){
+  const T=D.top,e=T.no1,acc=_wrap.accent,mt=T.media_type;
+  const t=displayTitle(e);
+  const flat=(e.criteria||[]).every(c=>c.score===(e.criteria[0]||{}).score);
+  const best=!flat&&e.best_criterion&&e.best_criterion.criterion;
+  const crit=(e.criteria||[]).map(c=>`<div><div style="font-size:13px;color:${WR.t3};">${esc(wrapCrit(mt,c.criterion))}</div><div style="font-size:24px;margin-top:4px;${c.criterion===best?`color:${acc};`:''}">${fmtScore(c.score)}</div></div>`).join('');
+  const rest=(T.rest||[]).map((r,i)=>`<div style="display:flex;gap:14px;align-items:baseline;"><span style="font-family:'Overpass Mono',monospace;color:${WR.t4};font-size:14px;">${String(i+2).padStart(2,'0')}</span><span style="flex:1;min-width:0;font-size:17px;${wrapClamp(2)}">${esc(displayTitle(r))}</span><span>${fmtScore(r.your_score)}</span></div>`).join('');
+  return wrapFrame('top',`
+    <div style="flex:1;display:flex;gap:48px;align-items:center;margin-top:24px;min-height:0;">
+      ${wrapCover(e,280)}
+      <div style="flex:1;display:flex;flex-direction:column;gap:20px;min-width:0;">
+        ${wrapMono(`YOUR NO.1 ${mt==='manga'?'MANGA':'ANIME'} OF ${D.year}`,acc)}
+        <h1 class="wr-rise" style="margin:0;font-weight:800;font-size:${wrapTitleSize(t,64)}px;line-height:1.02;letter-spacing:-.03em;${wrapClamp(3)}">${esc(t)}</h1>
+        <div style="display:flex;align-items:baseline;gap:16px;">
+          <span style="font-weight:800;font-size:96px;line-height:1;color:${acc};">${wrapCount(e.your_score,1)}</span>
+          <span style="font-size:16px;color:${WR.t3};">your overall${e.avg_score!=null?` · AniList avg ${fmtScore(e.avg_score)}`:''}</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(${Math.max(1,(e.criteria||[]).length)},minmax(0,1fr));gap:16px;border-top:1px solid ${WR.rule};padding-top:16px;">${crit}</div>
+      </div>
+      <div style="width:280px;flex:0 0 280px;display:flex;flex-direction:column;border-left:1px solid ${WR.rule};padding-left:28px;gap:18px;">
+        ${rest?wrapSmallMono(`THE REST OF YOUR TOP ${(T.rest||[]).length+1}`)+rest:''}
+        <div style="font-size:14px;color:${WR.t3};line-height:1.5;margin-top:8px;">Your ${D.year} ${mt} average was ${fmtScore(T.year_avg)}.</div>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;">${wrapNext()}</div>`,{accent:acc});
+}
+function wrapGenresCard(D){
+  const G=D.genres,most=G.most,loved=G.loved;
+  const max=Math.max(1,...G.rows.map(r=>r.count));
+  const diff=loved.above_avg;
+  const h1=G.same?`You watched and loved <span style="color:${WR.accent};">${esc(most.genre)}</span> the most.`
+    :`You watched ${esc(most.genre)} the most. You loved <span style="color:${WR.accent};">${esc(loved.genre)}</span> the most.`;
+  const p=G.same?`${wrapPlural(most.count,'title')}, and your best average of any genre: ${fmtScore(most.avg_overall)}.`
+    :`${esc(most.genre)} filled your schedule. ${esc(loved.genre)} got your best scores: ${Math.abs(diff).toFixed(1)} ${diff>=0?'above':'below'} your average.`;
+  const row=(g,hi,sep)=>`<div style="display:flex;align-items:center;gap:12px;${sep?`border-top:1px solid ${WR.rule};padding-top:14px;`:''}"><span style="width:130px;font-size:16px;${hi?`font-weight:600;color:${WR.accent};`:''}overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(g.genre)}</span><div style="flex:1;height:22px;background:${WR.s1};border-radius:3px;"><div style="width:${(g.count/max*100).toFixed(0)}%;height:22px;background:${hi?WR.accent:WR.bar2};border-radius:3px;"></div></div><span style="width:30px;font-family:'Overpass Mono',monospace;font-size:14px;color:${WR.t2};">${g.count}</span><span style="width:40px;text-align:right;font-weight:${hi?800:600};font-size:18px;${hi?`color:${WR.accent};`:''}">${fmtScore(g.avg_overall)}</span></div>`;
+  const rows=G.rows.map(g=>row(g,g.genre===loved.genre,false)).join('')+(G.loved_listed?'':row(loved,true,true));
+  return wrapFrame('genres',`
+    <div style="flex:1;display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center;">
+      <div class="wr-rise" style="grid-column:span 5;">
+        ${wrapMono('WATCHED MOST VS. LOVED MOST')}
+        <h1 style="margin:16px 0 0;font-weight:800;font-size:${(most.genre.length+loved.genre.length)>26?44:52}px;line-height:1.05;letter-spacing:-.02em;">${h1}</h1>
+        <p style="margin:20px 0 0;font-size:18px;line-height:1.5;color:${WR.t2};">${p}</p>
+      </div>
+      <div style="grid-column:span 7;display:flex;flex-direction:column;gap:14px;border-left:1px solid ${WR.rule};padding-left:32px;">
+        <div style="display:flex;font-family:'Overpass Mono',monospace;font-size:12px;letter-spacing:.08em;color:${WR.t3};"><span style="width:142px;">GENRE</span><span style="flex:1;">TITLES THIS YEAR</span><span style="width:82px;text-align:right;">YOUR AVG</span></div>
+        ${rows}
+        <div style="font-size:13px;color:${WR.t3};">Highest average among genres with at least 3 titles. Your ${D.year} average: ${fmtScore(G.year_avg)}.</div>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;">${wrapNext()}</div>`);
+}
+function wrapHotCard(D){
+  const T=D.hottake.take,o=D.hottake.other_way,t=displayTitle(T);
+  const low=T.delta<0,score=fmtScore(T.your_score),avg=fmtScore(T.avg_score);
+  const h1=low?(T.avg_score>=7.5?`Everyone loved ${esc(t)}. You gave it a ${score}.`:`The crowd liked ${esc(t)} more. You gave it a ${score}.`)
+    :(T.avg_score<6.5?`The crowd shrugged at ${esc(t)}. You gave it a ${score}.`:`The crowd liked ${esc(t)}. You gave it a ${score}.`);
+  const c=low?T.lowest_criterion:T.highest_criterion;
+  const why=c?` Your ${low?'lowest':'highest'} criterion: ${esc(wrapCrit(T.media_type,c.criterion))}, ${fmtScore(c.score)}.`:'';
+  const bar=(label,v,hi)=>`<div style="display:flex;align-items:center;gap:24px;"><span style="width:120px;font-size:16px;color:${hi?WR.t1:WR.t3};${hi?'font-weight:600;':''}">${label}</span><div style="flex:1;height:44px;background:${WR.s1};border-radius:4px;position:relative;"><div style="position:absolute;left:0;top:0;bottom:0;width:${Math.max(0,Math.min(100,v*10)).toFixed(1)}%;background:${hi?WR.accent:WR.bar2};border-radius:4px;"></div></div><span style="width:80px;text-align:right;font-size:36px;${hi?`color:${WR.accent};`:''}">${hi?wrapCount(v,1):fmtScore(v)}</span></div>`;
+  const sign=T.delta<0?'−':'+';
+  const other=o?`The other way: you rated <span style="color:${WR.t1};">${esc(displayTitle(o))}</span> ${fmtScore(o.your_score)} against a ${fmtScore(o.avg_score)} crowd (${o.delta<0?'−':'+'}${Math.abs(o.delta).toFixed(1)}).`:'';
+  return wrapFrame('hottake',`
+    <div style="margin-top:40px;" class="wr-rise">
+      ${wrapMono('YOUR HOTTEST TAKE')}
+      <h1 style="margin:16px 0 0;font-weight:800;font-size:${t.length>36?46:60}px;line-height:1.05;letter-spacing:-.03em;max-width:1040px;${wrapClamp(3)}">${h1}</h1>
+    </div>
+    <div style="flex:1;display:flex;flex-direction:column;justify-content:center;gap:28px;">
+      ${bar('AniList avg',T.avg_score,false)}
+      ${bar('You',T.your_score,true)}
+      <div style="display:flex;gap:24px;align-items:baseline;margin-left:144px;">
+        <span style="font-weight:800;font-size:44px;color:${WR.accent};">${sign}${Math.abs(T.delta).toFixed(1)}</span>
+        <span style="font-size:18px;color:${WR.t2};">Your biggest gap with the crowd.${why}</span>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:24px;border-top:1px solid ${WR.rule};padding-top:20px;">
+      <span style="font-size:15px;color:${WR.t3};">${other}</span>
+      ${wrapNext()}
+    </div>`);
+}
+function wrapMonthsCard(D){
+  const M=D.months,names=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const max=Math.max(1,...M.by_month),b=M.busiest.month-1;
+  const share=M.busiest.share,shareTxt=share>=.5?'over half':share>=.3?'almost a third':share>=.2?'almost a fifth':`${Math.round(share*100)}%`;
+  const cols=M.by_month.map((c,i)=>{const hi=i===b;return `<div style="display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:8px;height:100%;"><span style="font-family:'Overpass Mono',monospace;font-size:14px;color:${hi?WR.accent:WR.t2};font-weight:${hi?600:400};">${c}</span><div style="width:100%;height:${c?Math.max(6,Math.round(c/max*230)):3}px;background:${hi?WR.accent:c?WR.bar:WR.rule};border-radius:3px 3px 0 0;"></div><span style="font-size:14px;color:${hi?WR.t1:WR.t3};">${names[i]}</span></div>`;}).join('');
+  const fc=M.favorite_criterion;
+  const q=M.quietest;
+  const quiet=!q?'':q.count===0?`Quietest: ${q.months.join(q.months.length===2?' and ':', ')}, nothing rated.`
+    :q.months.length===1?`Quietest month: ${q.months[0]}, ${wrapPlural(q.count,'title')}.`
+    :`Quietest stretch: ${q.months.slice(0,-1).join(', ')} and ${q.months[q.months.length-1]}, ${wrapPlural(q.count,'title')} each.`;
+  const stat=(v,label,hi)=>`<div><div style="font-weight:800;font-size:36px;${hi?`color:${WR.accent};`:''}">${v}</div><div style="font-size:13px;color:${WR.t3};">${label}</div></div>`;
+  return wrapFrame('months',`
+    <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:28px;gap:40px;">
+      <div class="wr-rise">
+        ${wrapMono('YOUR YEAR, MONTH BY MONTH')}
+        <h1 style="margin:14px 0 0;font-weight:800;font-size:56px;line-height:1.05;letter-spacing:-.02em;">${M.busiest.name} was your binge month.</h1>
+        <p style="margin:14px 0 0;font-size:18px;line-height:1.5;color:${WR.t2};">${wrapPlural(M.busiest.count,'title')} rated in one month, ${shareTxt} of your year.</p>
+      </div>
+      <div style="display:flex;gap:32px;flex-shrink:0;">
+        ${stat(wrapCount(M.season.count),`rated in ${M.season.name}`,true)}
+        ${stat(wrapCount(M.monthly_avg,1),'per month on avg')}
+        ${fc?stat(esc(wrapCrit(D.top.media_type,fc.criterion)),`favorite criterion · avg ${fmtScore(fc.avg_score)}`):''}
+      </div>
+    </div>
+    <div style="flex:1;display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:14px;align-items:end;margin-top:24px;border-bottom:1px solid ${WR.rule};padding-bottom:4px;min-height:0;">${cols}</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:18px;gap:24px;">
+      <span style="font-size:15px;color:${WR.t3};">${quiet}</span>
+      ${wrapNext()}
+    </div>`);
+}
+function wrapMangaCard(D){
+  const M=D.manga,e=M.no1,t=displayTitle(e);
+  const a=M.avg_overall,b=M.anime_avg;
+  const vs=b==null?'':a>b+.05?" You're kinder on the page.":a<b-.05?" You're tougher on the page.":' Page or screen, you score the same.';
+  const best=e.best_criterion;
+  const next=(M.next||[]).map((r,i)=>`<div style="display:flex;gap:14px;font-size:17px;"><span style="font-family:'Overpass Mono',monospace;color:${WR.t4};">${String(i+2).padStart(2,'0')}</span><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(r))}</span><span style="font-weight:600;">${fmtScore(r.your_score)}</span></div>`).join('');
+  const vbar=(label,v,hi)=>`<div style="display:flex;align-items:center;gap:12px;"><span style="width:64px;font-size:15px;${hi?'font-weight:600;':`color:${WR.t2};`}">${label}</span><div style="flex:1;height:22px;background:${WR.s1};border-radius:3px;"><div style="width:${(v*10).toFixed(1)}%;height:22px;background:${hi?WR.accent:WR.bar2};border-radius:3px;"></div></div><span style="width:36px;text-align:right;font-weight:${hi?800:600};${hi?`color:${WR.accent};`:`color:${WR.t2};`}">${fmtScore(v)}</span></div>`;
+  const fc=M.favorite_criterion,afc=M.anime_favorite_criterion;
+  const fcNote=!fc?'':!afc?`avg ${fmtScore(fc.avg_score)}.`:afc.criterion===fc.criterion?`avg ${fmtScore(fc.avg_score)}. Same as for anime.`:`avg ${fmtScore(fc.avg_score)}. For anime it's ${esc(wrapCrit('anime',afc.criterion))}.`;
+  const g=M.top_genre;
+  return wrapFrame('manga',`
+    <div style="flex:1;display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:32px;margin-top:28px;min-height:0;">
+      <div style="grid-column:span 7;display:flex;flex-direction:column;gap:24px;">
+        <div class="wr-rise">
+          ${wrapMono('YOUR MANGA YEAR')}
+          <h1 style="margin:12px 0 0;font-weight:800;font-size:48px;line-height:1.05;letter-spacing:-.02em;">${wrapNum(M.count)} manga. ${wrapPlural(M.chapters,'chapter')}.${vs}</h1>
+        </div>
+        <div style="display:flex;gap:24px;align-items:center;">
+          ${wrapCover(e,110,4)}
+          <div style="flex:1;min-width:0;">
+            ${wrapSmallMono('YOUR NO.1 MANGA')}
+            <div style="font-weight:800;font-size:30px;line-height:1.1;margin-top:6px;${wrapClamp(2)}">${esc(t)}</div>
+            <div style="display:flex;align-items:baseline;gap:12px;margin-top:6px;"><span style="font-weight:800;font-size:44px;color:${WR.accent};line-height:1;">${wrapCount(e.your_score,1)}</span><span style="font-size:15px;color:${WR.t3};">${best?`${esc(wrapCrit('manga',best.criterion))} ${fmtScore(best.score)}`:''}${e.avg_score!=null?`${best?' · ':''}AniList avg ${fmtScore(e.avg_score)}`:''}</span></div>
+          </div>
+        </div>
+        ${next?`<div style="display:flex;flex-direction:column;gap:10px;border-top:1px solid ${WR.rule};padding-top:16px;">${next}</div>`:''}
+      </div>
+      <div style="grid-column:span 5;display:flex;flex-direction:column;gap:22px;border-left:1px solid ${WR.rule};padding-left:32px;">
+        ${b!=null?`<div>${wrapSmallMono('MANGA VS. ANIME, YOUR AVERAGE')}<div style="display:flex;flex-direction:column;gap:12px;margin-top:14px;">${vbar('Manga',a,true)}${vbar('Anime',b,false)}</div></div>`:`<div>${wrapSmallMono('YOUR MANGA AVERAGE')}<div style="font-weight:800;font-size:36px;margin-top:6px;color:${WR.accent};">${fmtScore(a)}</div></div>`}
+        ${fc?`<div style="border-top:1px solid ${WR.rule};padding-top:18px;">${wrapSmallMono('FAVORITE MANGA CRITERION')}<div style="font-weight:800;font-size:36px;margin-top:6px;">${esc(wrapCrit('manga',fc.criterion))}</div><div style="font-size:15px;color:${WR.t2};margin-top:2px;">${fcNote}</div></div>`:''}
+        ${g?`<div style="border-top:1px solid ${WR.rule};padding-top:18px;">${wrapSmallMono('TOP MANGA GENRE')}<div style="font-weight:800;font-size:36px;margin-top:6px;">${esc(g.genre)}</div><div style="font-size:15px;color:${WR.t2};margin-top:2px;">${g.count} of your ${M.count} · avg ${fmtScore(g.avg_overall)}</div></div>`:''}
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;margin-top:12px;">${wrapNext()}</div>`);
+}
+const WRAP_COUNT_WORDS=['','one','two','three','four','five','six','seven','eight','nine'];
+function wrapGroupCard(D){
+  const G=D.group,names=G.names||[];
+  const nameOf=(i)=>i===0?'You':names[i]||'?';
+  const chip=(i,s)=>`<div style="display:flex;align-items:center;gap:10px;background:${WR.s1};${i===0?`border:1px solid ${WR.accent};`:'border:1px solid transparent;'}border-radius:999px;padding:6px 14px 6px 6px;"><span style="width:30px;height:30px;border-radius:50%;background:${i===0?WR.accent:WR.bar};color:${i===0?WR.bg:WR.t1};font-weight:800;font-size:13px;display:flex;align-items:center;justify-content:center;">${esc(initials(i===0?(state.username||'You'):nameOf(i)).slice(0,1))}</span><span style="font-size:15px;${i===0?'':`color:${WR.t2};`}max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(nameOf(i))}</span><span style="font-weight:800;">${fmtScore(s)}</span></div>`;
+  let top='';
+  if(G.no1){
+    const sc=(G.no1.scores||[]).filter(s=>s!=null);
+    const lo=sc.length?Math.min(...sc):null;
+    top=`<div>
+        ${wrapMono(`YOUR GROUP'S NO.1 OF ${D.year}`)}
+        <h1 class="wr-rise" style="margin:12px 0 0;font-weight:800;font-size:${wrapTitleSize(displayTitle(G.no1),56)}px;line-height:1;letter-spacing:-.02em;${wrapClamp(2)}">${esc(displayTitle(G.no1))}</h1>
+        <div style="font-size:16px;color:${WR.t2};margin-top:8px;">Group score ${fmtScore(G.no1.consensus)}.${lo!=null&&lo>=8?` Everyone loved it, and nobody went below ${fmtScore(lo)}.`:lo!=null?` Lowest score in the group: ${fmtScore(lo)}.`:''}</div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">${(G.no1.scores||[]).map((s,i)=>chip(i,s)).join('')}</div>`;
+  }else{
+    top=`<div>${wrapMono(`YOUR GROUP IN ${D.year}`)}<h1 class="wr-rise" style="margin:12px 0 0;font-weight:800;font-size:48px;line-height:1.05;letter-spacing:-.02em;">You and ${WRAP_COUNT_WORDS[names.length-1]||names.length-1} ${names.length===2?'friend':'friends'}.</h1><div style="font-size:16px;color:${WR.t2};margin-top:8px;">None of what you rated in ${D.year} was scored by enough of the group to rank.</div></div>`;
+  }
+  let split='';
+  if(G.split){
+    const pts=(G.split.scores||[]).map((s,i)=>s==null?null:{i,s}).filter(Boolean).sort((a,b)=>a.s-b.s);
+    const pos=(s)=>((s-1)/9*100).toFixed(1);
+    const lo=pts.length?pts[0].s:1,hi=pts.length?pts[pts.length-1].s:1;
+    const dots=pts.map((p,k)=>{const you=p.i===0,up=k%2===0;return `<div style="position:absolute;left:${pos(p.s)}%;top:22px;width:18px;height:18px;margin-left:-9px;border-radius:50%;background:${you?WR.accent:WR.t3};"></div><div style="position:absolute;left:${pos(p.s)}%;top:${up?0:46}px;transform:translateX(-50%);font-size:13px;white-space:nowrap;${you?`font-weight:800;color:${WR.accent};`:`color:${WR.t2};`}">${esc(nameOf(p.i))} ${fmtScore(p.s)}</div>`;}).join('');
+    split=`<div style="border-top:1px solid ${WR.rule};padding-top:22px;">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;">${wrapSmallMono(G.split_in_year?'THE ONE THAT SPLIT YOU':'THE ONE THAT SPLIT YOU, ALL TIME')}<div style="font-size:14px;color:${WR.t3};">${fmtScore(G.split.spread)} points apart</div></div>
+        <div style="font-size:26px;font-weight:800;margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(G.split))}</div>
+        <div style="position:relative;height:74px;margin:10px 34px 0 26px;" role="img" aria-label="Scores on a 1 to 10 line: ${esc(pts.map(p=>`${nameOf(p.i)} ${fmtScore(p.s)}`).join(', '))}">
+          <div style="position:absolute;left:0;right:0;top:30px;height:2px;background:${WR.rule};"></div>
+          <div style="position:absolute;left:${pos(lo)}%;width:${(pos(hi)-pos(lo)).toFixed(1)}%;top:29px;height:4px;background:${WR.bar};"></div>
+          ${dots}
+          <div style="position:absolute;right:100%;margin-right:12px;top:23px;font-family:'Overpass Mono',monospace;font-size:12px;color:${WR.t4};">1</div>
+          <div style="position:absolute;left:100%;margin-left:12px;top:23px;font-family:'Overpass Mono',monospace;font-size:12px;color:${WR.t4};">10</div>
+        </div>
+      </div>`;
+  }
+  const watch=G.watch_together;
+  const stats=`<div style="margin-top:auto;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid ${WR.rule};padding-top:16px;gap:16px;">
+      <div><div style="font-weight:800;font-size:30px;">${wrapCount(G.shared_in_year)}</div><div style="font-size:13px;color:${WR.t3};">shows you all watched in ${D.year}</div></div>
+      <div><div style="font-weight:800;font-size:30px;">${wrapCount(G.shared_all_time)}</div><div style="font-size:13px;color:${WR.t3};">shared all time</div></div>
+      <div><div style="font-weight:800;font-size:20px;line-height:1.5;padding-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${watch?esc(displayTitle(watch)):'—'}</div><div style="font-size:13px;color:${WR.t3};">${watch?'watch together next':'nothing new to suggest yet'}</div></div>
+    </div>`;
+  const R=G.role;
+  const n=names.length,word=WRAP_COUNT_WORDS[n]||String(n);
+  const roleName=!R?'':R.kind==='critic'?'The harsh critic':R.kind==='softie'?'The softie':'Right in the middle';
+  const roleTxt=!R?'':R.kind==='middle'?'You score right where the group does, on average.'
+    :`You score ${Math.abs(R.gap).toFixed(1)} ${R.kind==='critic'?'below':'above'} the group on average${R.kind==='critic'&&R.lowest?`, the lowest of the ${word} of you`:R.kind==='softie'&&R.highest?`, the highest of the ${word} of you`:''}.`;
+  const H=G.harmony||{};
+  const pair=(p)=>`<span style="color:${WR.t1};">${esc(p.a==='You'?'you':p.a)} &amp; ${esc(p.b)}</span>, ${p.match}%`;
+  const harmony=H.score!=null?`<div style="display:flex;align-items:baseline;gap:12px;"><span style="font-weight:800;font-size:48px;line-height:1;">${wrapCount(H.score)}%</span><span style="font-size:15px;color:${WR.t2};">in sync, all time</span></div>
+      <div style="font-size:15px;color:${WR.t2};line-height:1.5;">${H.closest?`Most in sync: ${pair(H.closest)}`:''}${H.furthest?`<br>Least: ${pair(H.furthest)}`:''}</div>`
+    :`<div style="font-size:15px;color:${WR.t2};line-height:1.5;">Not enough titles in common yet to measure. Pairs need 5 shared scores.</div>`;
+  return wrapFrame('group',`
+    <div style="flex:1;display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:32px;margin-top:24px;min-height:0;">
+      <div style="grid-column:span 7;display:flex;flex-direction:column;gap:22px;min-width:0;">${top}${split}${stats}</div>
+      <div style="grid-column:span 5;display:flex;flex-direction:column;gap:20px;border-left:1px solid ${WR.rule};padding-left:32px;">
+        ${R?`<div style="background:${WR.accent};color:${WR.bg};border-radius:8px;padding:24px;"><div style="font-family:'Overpass Mono',monospace;font-size:13px;letter-spacing:.08em;">YOUR ROLE IN THE GROUP</div><div style="font-weight:800;font-size:40px;line-height:1.02;margin-top:10px;">${roleName}</div><div style="font-size:16px;line-height:1.45;margin-top:10px;">${roleTxt}</div></div>`:''}
+        <div style="display:flex;flex-direction:column;gap:8px;">${wrapSmallMono('GROUP HARMONY')}${harmony}</div>
+        <div style="margin-top:auto;font-size:13px;color:${WR.t4};line-height:1.5;">Your Group Consensus group, anime, all-time scores. This card stays off the share image.</div>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;margin-top:12px;">${wrapNext()}</div>`);
+}
+function wrapPersonaCard(D){
+  const P=D.personality,mt=P.media_type;
+  const ink='#0a2a40';
+  const rows=(P.criteria||[]).map((c,i)=>{const r=c.correlation,top=i===0;return `<div style="display:flex;align-items:center;gap:12px;"><span style="width:96px;font-size:15px;${top?'':`color:${WR.t2};`}">${esc(wrapCrit(mt,c.criterion))}</span><div style="flex:1;height:12px;background:#1F2128;border-radius:6px;"><div style="width:${r==null?0:Math.max(0,Math.min(1,r))*100}%;height:12px;background:${top?WR.accent:'#5C5F6B'};border-radius:6px;"></div></div><span style="width:44px;text-align:right;${top?'':`color:${WR.t2};`}">${r==null?'—':(r<0?'−':'')+Math.abs(r).toFixed(2).replace(/^0/,'')}</span></div>`;}).join('');
+  const R=P.riser;
+  return wrapFrame('personality',`
+    <div style="flex:1;display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:center;">
+      <div style="grid-column:span 7;" class="wr-rise">
+        ${wrapMono(`YOUR ${mt==='manga'?'MANGA':'ANIME'} PERSONALITY`,ink)}
+        <div style="font-size:32px;margin-top:20px;">You are</div>
+        <h1 style="margin:4px 0 0;font-weight:800;font-size:96px;line-height:.92;letter-spacing:-.04em;">${esc(P.name)}.</h1>
+        <p style="margin:28px 0 0;font-size:20px;line-height:1.5;max-width:560px;color:${ink};">${esc(P.blurb)}</p>
+      </div>
+      <div style="grid-column:span 5;background:${WR.bg};color:${WR.t1};border-radius:8px;padding:28px;display:flex;flex-direction:column;gap:16px;">
+        ${wrapSmallMono('HOW MUCH EACH CRITERION DRIVES YOUR SCORE')}
+        ${rows}
+        ${R?`<div style="font-size:13px;color:${WR.t3};line-height:1.5;border-top:1px solid ${WR.rule};padding-top:14px;">Biggest riser: ${esc(displayTitle(R))} ${fmtScore(R.before)} → ${fmtScore(R.your_score)}.</div>`:''}
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;">${wrapNext('See your card',true)}</div>`,
+    {bg:WR.accent,fg:WR.bg,on:WR.bg,off:'#1f6fa3',meta:ink,accent:WR.bg,xBorder:WR.bg});
+}
+function wrapShareCard(D){
+  const w=_wrap;
+  const note=w.shareNote?`<div role="status" style="font-size:14px;line-height:1.5;color:${w.shareNote.error?'#e57373':WR.t2};max-width:440px;word-break:break-word;">${esc(w.shareNote.text)}</div>`:'';
+  const preview=w.share?`<img src="${w.share.url}" alt="Your ${D.year} share image" style="width:100%;height:100%;border-radius:10px;border:1px solid ${WR.rule};display:block;">`
+    :`<div style="width:100%;height:100%;border-radius:10px;border:1px solid ${WR.rule};background:${WR.s1};display:flex;align-items:center;justify-content:center;color:${WR.t3};font-size:14px;">Drawing your card…</div>`;
+  return wrapFrame('share',`
+    <div style="flex:1;display:flex;gap:56px;align-items:center;margin-top:24px;min-height:0;">
+      <div style="flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:22px;" class="wr-rise">
+        ${wrapMono('YOUR CARD')}
+        <h1 style="margin:0;font-weight:800;font-size:64px;line-height:1.02;letter-spacing:-.03em;">That was your ${D.year}.</h1>
+        <p style="margin:0;font-size:20px;line-height:1.5;color:${WR.t2};max-width:520px;">Save it as a 1080 × 1920 image for your story or your group chat. Your friend group stays off it.</p>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;">
+          <button class="wr-btn" data-wact="back" aria-label="Previous card">←</button>
+          <button class="wr-btn primary" data-wact="save" ${w.share&&!w.busy?'':'disabled'}>${w.busy?'Saving…':'Save image'}</button>
+          <button class="wr-btn" data-wact="restart">Watch again</button>
+          <button class="wr-btn" data-wact="close">Done</button>
+        </div>
+        ${note}
+      </div>
+      <div style="width:304px;height:540px;flex:0 0 304px;">${preview}</div>
+    </div>`);
+}
+
+/* ---- the share image (FR-190): 1080x1920, drawn at 2x a 540x960 layout ---- */
+async function wrapBuildShare(){
+  const w=_wrap;if(!w||w.share||w.shareDrawing)return;
+  w.shareDrawing=true;
+  try{
+    const fonts=["800 56px Overpass","500 22px Overpass","400 16px Overpass","500 12px 'Overpass Mono'"];
+    try{await Promise.all(fonts.map(f=>document.fonts.load(f)));await document.fonts.ready;}catch(e){}
+    const canvas=document.createElement('canvas');canvas.width=1080;canvas.height=1920;
+    drawWrapShare(canvas.getContext('2d'),w.data,w.accent,w.no1Cover,state.username||'');
+    const blob=await new Promise(res=>canvas.toBlob(res,'image/png'));
+    if(_wrap!==w)return;
+    if(!blob)throw new Error('canvas produced no image');
+    w.share={blob,url:URL.createObjectURL(blob)};
+  }catch(e){
+    console.error('share image failed:',e);
+    w.shareNote={error:true,text:"Couldn't draw the share image."};
+  }finally{w.shareDrawing=false;}
+  if(_wrap===w&&w.data.cards[w.idx]==='share')wrapShow(w.idx,true);
+}
+function wrapFont(x,weight,size,mono){x.font=`${weight} ${size}px ${mono?"'Overpass Mono', monospace":'Overpass, system-ui, sans-serif'}`;}
+// Breaks text into at most maxLines lines of maxW, ending in … when cut.
+function wrapLines(x,text,maxW,maxLines){
+  const words=String(text||'').split(/\s+/).filter(Boolean),lines=[];let cur='';
+  for(const word of words){
+    const t=cur?cur+' '+word:word;
+    if(x.measureText(t).width<=maxW||!cur){cur=t;}else{lines.push(cur);cur=word;}
+  }
+  if(cur)lines.push(cur);
+  const out=lines.slice(0,maxLines);
+  if(lines.length>maxLines||(out.length&&x.measureText(out[out.length-1]).width>maxW)){
+    let last=out[out.length-1];
+    while(last.length>1&&x.measureText(last+'…').width>maxW)last=last.slice(0,-1).trimEnd();
+    out[out.length-1]=last+'…';
+  }
+  return out;
+}
+function wrapFit1(x,text,maxW){return wrapLines(x,text,maxW,1)[0]||'';}
+function wrapRound(x,X,Y,W,H,r){x.beginPath();x.moveTo(X+r,Y);x.arcTo(X+W,Y,X+W,Y+H,r);x.arcTo(X+W,Y+H,X,Y+H,r);x.arcTo(X,Y+H,X,Y,r);x.arcTo(X,Y,X+W,Y,r);x.closePath();}
+function drawWrapShare(x,D,accent,coverImg,username){
+  const S=D.share,W=540,H=960,P=36;
+  x.save();x.scale(2,2);
+  x.fillStyle=WR.bg;x.fillRect(0,0,W,H);
+  x.textBaseline='alphabetic';
+  const spaced=(t,px)=>{if('letterSpacing' in x)x.letterSpacing=px+'px';};
+  // Header
+  wrapFont(x,500,12,true);spaced(0,1);x.fillStyle=WR.t3;
+  x.textAlign='left';x.fillText('MYANIMERANK',P,52);
+  x.textAlign='right';x.fillText(`${D.year} IN REVIEW`,W-P,52);x.textAlign='left';
+  spaced(0,0);
+  let y=100;
+  // Who and their personality
+  wrapFont(x,400,22,false);x.fillStyle=WR.t2;
+  const who=username?`${username}'s year in ${S.media_type}`:`My year in ${S.media_type}`;
+  x.fillText(wrapFit1(x,who,W-2*P),P,y);y+=14;
+  wrapFont(x,800,56,false);x.fillStyle=WR.accent;
+  const head=S.personality||`${D.year}, rated.`;
+  if('letterSpacing' in x)x.letterSpacing='-2px';
+  for(const line of wrapLines(x,head,W-2*P,2)){y+=53;x.fillText(line,P,y);}
+  spaced(0,0);
+  y+=30;
+  // No.1 with cover and score
+  if(S.no1){
+    const cw=120,ch=180,top=y;
+    wrapRound(x,P,top,cw,ch,4);x.save();x.clip();
+    if(coverImg){
+      const r=Math.max(cw/coverImg.width,ch/coverImg.height),iw=coverImg.width*r,ih=coverImg.height*r;
+      x.drawImage(coverImg,P+(cw-iw)/2,top+(ch-ih)/2,iw,ih);
+    }else{
+      const g=x.createLinearGradient(P,top,P+cw,top+ch);g.addColorStop(0,accent);g.addColorStop(1,WR.s1);x.fillStyle=g;x.fillRect(P,top,cw,ch);
+      wrapFont(x,700,24,true);x.fillStyle='rgba(255,255,255,.85)';x.textAlign='center';x.fillText(initials(displayTitle(S.no1)),P+cw/2,top+ch/2+8);x.textAlign='left';
+    }
+    x.restore();
+    const tx=P+cw+16,tw=W-P-tx;
+    wrapFont(x,500,12,true);x.fillStyle=accent;spaced(0,1);x.fillText(`NO.1 ${S.media_type==='manga'?'MANGA':'ANIME'}`,tx,top+14);spaced(0,0);
+    wrapFont(x,800,26,false);x.fillStyle=WR.t1;
+    let ty=top+22;
+    for(const line of wrapLines(x,displayTitle(S.no1),tw,3)){ty+=29;x.fillText(line,tx,ty);}
+    wrapFont(x,800,44,false);x.fillStyle=accent;x.fillText(fmtScore(S.no1.your_score),tx,top+ch-4);
+    y=top+ch+24;
+  }
+  // The rest of the top 5
+  if(S.rest&&S.rest.length){
+    x.fillStyle=WR.rule;x.fillRect(P,y,W-2*P,1);y+=18;
+    S.rest.forEach((r,i)=>{
+      y+=18;
+      wrapFont(x,500,14,true);x.fillStyle=WR.t4;x.fillText(String(i+2).padStart(2,'0'),P,y);
+      wrapFont(x,400,16,false);x.fillStyle=WR.t1;
+      const sc=fmtScore(r.your_score);const sw=x.measureText(sc).width;
+      x.fillText(wrapFit1(x,displayTitle(r),W-2*P-36-sw-16),P+36,y);
+      x.textAlign='right';x.fillText(sc,W-P,y);x.textAlign='left';
+      y+=10;
+    });
+    y+=16;
+  }
+  // Boxes: hottest take, then biggest riser and top genre side by side.
+  const box=(X,Y,Wd,Hd,label,color,draw)=>{
+    x.fillStyle=WR.s1;wrapRound(x,X,Y,Wd,Hd,6);x.fill();
+    wrapFont(x,500,12,true);x.fillStyle=color;spaced(0,1);x.fillText(label,X+18,Y+30);spaced(0,0);
+    draw(X+18,Y+30,Wd-36);
+  };
+  if(S.hottake){
+    const h=S.hottake;
+    box(P,y,W-2*P,86,'HOTTEST TAKE',WR.accent,(X,Y,Wd)=>{
+      wrapFont(x,800,17,false);const score=fmtScore(h.your_score);const sw=x.measureText(score).width;
+      wrapFont(x,400,17,false);const tail=` vs the crowd's ${fmtScore(h.avg_score)}`;const tw=x.measureText(tail).width;
+      const name=wrapFit1(x,displayTitle(h)+':',Wd-sw-tw-6)+' ';
+      let cx=X;x.fillStyle=WR.t1;x.fillText(name,cx,Y+30);cx+=x.measureText(name).width;
+      wrapFont(x,800,17,false);x.fillStyle=WR.accent;x.fillText(score,cx,Y+30);cx+=sw;
+      wrapFont(x,400,17,false);x.fillStyle=WR.t1;x.fillText(tail,cx,Y+30);
+    });
+    y+=86+12;
+  }
+  const smalls=[];
+  if(S.riser)smalls.push(['BIGGEST RISER',accent,(X,Y,Wd)=>{
+    wrapFont(x,400,16,false);x.fillStyle=WR.t1;x.fillText(wrapFit1(x,displayTitle(S.riser),Wd),X,Y+28);
+    const a=`${fmtScore(S.riser.before)} → `;x.fillText(a,X,Y+50);
+    const aw=x.measureText(a).width;wrapFont(x,800,16,false);x.fillStyle=accent;x.fillText(fmtScore(S.riser.your_score),X+aw,Y+50);
+  }]);
+  if(S.top_genre)smalls.push(['TOP GENRE',WR.accent,(X,Y,Wd)=>{
+    const g=S.top_genre;
+    wrapFont(x,400,16,false);x.fillStyle=WR.t1;x.fillText(wrapFit1(x,g.genre,Wd),X,Y+28);
+    const a=`${wrapPlural(g.count,'title')} · avg `;x.fillText(a,X,Y+50);
+    const aw=x.measureText(a).width;wrapFont(x,800,16,false);x.fillStyle=WR.accent;x.fillText(fmtScore(g.avg_overall),X+aw,Y+50);
+  }]);
+  if(smalls.length){
+    const gap=12,bw=smalls.length===2?(W-2*P-gap)/2:W-2*P;
+    smalls.forEach((s,i)=>box(P+i*(bw+gap),y,bw,96,s[0],s[1],s[2]));
+    y+=96;
+  }
+  // Totals, anchored to the bottom
+  const by=H-40-60;
+  x.fillStyle=WR.rule;x.fillRect(P,by-18,W-2*P,1);
+  const cols=[[String(S.titles),'titles rated',WR.accent],[S.hours?`${wrapNum(S.hours)}h`:'—',S.media_type==='manga'&&!S.hours?'hours':'watched',WR.t1],[fmtScore(S.avg_overall),'avg score',WR.t1]];
+  const cw=(W-2*P)/3;
+  cols.forEach(([v,l,c],i)=>{
+    wrapFont(x,800,34,false);x.fillStyle=c;x.fillText(v,P+i*cw,by+28);
+    wrapFont(x,400,13,false);x.fillStyle=WR.t3;x.fillText(l,P+i*cw,by+50);
+  });
+  x.restore();
+}
+async function wrapSaveShare(){
+  const w=_wrap;if(!w||!w.share||w.busy)return;
+  w.busy=true;w.shareNote=null;wrapShow(w.idx,true);
+  try{
+    if(TAURI){
+      const bytes=new Uint8Array(await w.share.blob.arrayBuffer());
+      const path=await TAURI.core.invoke('save_share_image',bytes,{headers:{'x-file-name':String(w.data.year)}});
+      w.shareNote=path?{text:`Saved to ${path}`}:null;
+    }else{
+      const a=document.createElement('a');a.href=w.share.url;a.download=`MyAnimeRank-wrap-${w.data.year}.png`;document.body.appendChild(a);a.click();a.remove();
+      w.shareNote={text:'Downloaded.'};
+    }
+  }catch(e){
+    console.error('share image save failed:',e);
+    w.shareNote={error:true,text:`Couldn't save the image. ${e&&e.message?e.message:e||''}`.trim()};
+  }finally{w.busy=false;}
+  if(_wrap===w&&w.data.cards[w.idx]==='share')wrapShow(w.idx,true);
+}
 
 /* ============================================================= drag to reorder (PRD 4.18) */
 // Sorted by score or by one criterion, a rated title can be dragged to a new

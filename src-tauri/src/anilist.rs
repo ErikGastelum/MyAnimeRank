@@ -161,6 +161,39 @@ impl AniList {
         AniList { http, graphql_url: graphql_url.into(), limiter: Arc::new(Limiter::new(window)), lane: Lane::new(Priority::Interactive) }
     }
 
+    /// FR-190: one cover image's bytes and content type, for the wrap's share
+    /// image. Image hosts aren't the GraphQL API, so this skips the limiter;
+    /// the caller checks the URL (`wrap::cover_url_allowed`) first. Redirects
+    /// aren't followed, so a checked URL can't hand the request elsewhere.
+    pub async fn fetch_image(&self, url: &str, max_bytes: usize) -> AlResult<(String, Vec<u8>)> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let resp = http.get(url).send().await?;
+        if !resp.status().is_success() {
+            return Err(AlError::Api { message: format!("cover fetch failed: HTTP {}", resp.status()), status: resp.status().as_u16() });
+        }
+        let kind = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !kind.starts_with("image/") {
+            return Err(AlError::Unexpected(format!("cover is not an image ({kind})")));
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > max_bytes {
+            return Err(AlError::Unexpected("cover is too large".into()));
+        }
+        Ok((kind, bytes.to_vec()))
+    }
+
     /// The same client, sending at `priority` (FR-86). Each call starts a
     /// lane of its own, so raising it touches only this piece of work.
     pub fn at(&self, priority: Priority) -> AniList {
