@@ -1399,10 +1399,11 @@ async fn no_advanced_scores_when_disabled_or_when_the_rating_is_only_anilists_se
 #[tokio::test]
 async fn pull_keeps_the_local_decimal_when_anilist_holds_its_rounded_copy() {
     // Pushed 7.9 as POINT_10 = 8; AniList reads back 8.0 later. Local stays 7.9.
-    let later = chrono::Utc::now().timestamp() + 3600;
+    let later = Arc::new(Mutex::new(chrono::Utc::now().timestamp() + 3600));
+    let stamp = later.clone();
     let fake = fake_anilist(move |q, v| {
         if q.contains("MediaListCollection") && v["type"] == "ANIME" {
-            (200, collection(vec![list_node(9, "ANIME", later, 8.0)]), None)
+            (200, collection(vec![list_node(9, "ANIME", *stamp.lock().unwrap(), 8.0)]), None)
         } else {
             (200, collection(vec![]), None)
         }
@@ -1416,9 +1417,11 @@ async fn pull_keeps_the_local_decimal_when_anilist_holds_its_rounded_copy() {
     sync::pull(&st).await.unwrap();
     assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap().overall, 7.9);
 
-    // A real change on AniList (8.0 vs local 7.2 -> 7) still lands.
+    // A real change on AniList (8.0 vs local 7.2 -> 7) still lands. It
+    // stamps the entry anew, on AniList's clock.
     st.db.upsert_rating(id, &scores(7.2)).unwrap();
     st.db.set_last_synced(id, &chrono::Utc::now().to_rfc3339()).unwrap();
+    *later.lock().unwrap() += 60;
     sync::pull(&st).await.unwrap();
     assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap().overall, 8.0);
 }
@@ -5519,6 +5522,7 @@ fn duel_media(id: i64, genres: &[&str], story: f64, rest: f64, rated_at: &str, s
         anilist_list_entry_id: None,
         updated_at: None,
         last_synced_at: None,
+        remote_synced_at: None,
         pending_conflict: false,
         dates: Default::default(),
         dates_synced: false,
@@ -8943,7 +8947,12 @@ async fn wrap_cover_fetches_only_anilist_images() {
 /// (`skew` seconds off ours, in whole seconds as AniList sends it), and a
 /// lookup returns the latest stamp.
 async fn slow_stamping_anilist(delay: Duration, skew: i64) -> Fake {
-    let stamp = Arc::new(Mutex::new(1_700_000_000i64));
+    slow_stamping_anilist_with(delay, skew, Arc::new(Mutex::new(1_700_000_000i64))).await
+}
+
+/// `slow_stamping_anilist` sharing its entry's updatedAt as `stamp`, so a
+/// test can make a change "on AniList" by setting it.
+async fn slow_stamping_anilist_with(delay: Duration, skew: i64, stamp: Arc<Mutex<i64>>) -> Fake {
     fake_anilist(move |q, _| {
         // Hand this worker's other tasks off while the request "takes" `delay`.
         tokio::task::block_in_place(|| std::thread::sleep(delay));
@@ -9000,4 +9009,57 @@ async fn our_own_save_never_reads_as_a_remote_change_when_anilists_clock_runs_ah
     assert!(out.get("conflict").is_none(), "second push saw a conflict: {out}");
     assert!(!st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
     assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), 2);
+}
+
+/// Someone changes the entry on AniList's website: AniList stamps it with
+/// its own clock, `skew` seconds off ours.
+fn change_on_anilist(stamp: &Mutex<i64>, skew: i64) {
+    *stamp.lock().unwrap() = chrono::Utc::now().timestamp() + skew;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_anilist_change_is_flagged_however_far_ahead_or_behind_anilists_clock_is() {
+    // Tester follow-up (PR #28): with AniList's clock ahead, a local edit
+    // made within that many seconds of our last push read as "not changed
+    // here", and the push overwrote the AniList change. With it behind, an
+    // AniList change right after our push was missed. Each side is now
+    // compared on its own clock.
+    for skew in [30, 5, -5, -30] {
+        let stamp = Arc::new(Mutex::new(1_700_000_000i64));
+        let fake = slow_stamping_anilist_with(Duration::ZERO, skew, stamp.clone()).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = synced_then_edited(&st, 9);
+        sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+        // AniList's stamps are whole seconds: change it in a later second.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        change_on_anilist(&stamp, skew);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        st.db.update_progress(id, 4).unwrap();
+        let out = sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+        assert_eq!(out["conflict"], true, "AniList {skew:+} s: the AniList change was not flagged");
+        assert!(st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+        assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), 1, "AniList {skew:+} s: the AniList change was overwritten");
+    }
+}
+
+#[test]
+fn each_side_of_a_sync_is_compared_on_its_own_clock() {
+    // Synced at 12:00:00 here, when AniList (30 s ahead) stamped 12:00:30.
+    let (here, there) = (Some("2026-01-01T12:00:00+00:00"), Some("2026-01-01T12:00:30+00:00"));
+    let check = |local: &str, remote: &str| db::detect_conflict_on_both_clocks(Some(local), Some(remote), here, there);
+    use SyncOutcome as O;
+    // A local edit 2 s later, AniList untouched: Local (Pull keeps it).
+    assert_eq!(check("2026-01-01T12:00:02+00:00", "2026-01-01T12:00:30+00:00"), O::Local);
+    // ...and an AniList change on top: Conflict, never Remote.
+    assert_eq!(check("2026-01-01T12:00:02+00:00", "2026-01-01T12:00:31+00:00"), O::Conflict);
+    // Only AniList changed: Remote.
+    assert_eq!(check("2026-01-01T11:59:00+00:00", "2026-01-01T12:00:31+00:00"), O::Remote);
+    // AniList's stamp of our own save is not a change.
+    assert_eq!(check("2026-01-01T11:59:00+00:00", "2026-01-01T12:00:30+00:00"), O::None);
+    // Without a remote stamp (synced before it existed) the old rule applies.
+    assert_eq!(
+        db::detect_conflict_on_both_clocks(Some("2026-01-01T11:59:00+00:00"), Some("2026-01-01T12:00:01+00:00"), here, None),
+        O::Remote
+    );
 }

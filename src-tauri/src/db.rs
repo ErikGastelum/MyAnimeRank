@@ -29,7 +29,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS media (
     anilist_list_entry_id INTEGER,
     updated_at TEXT,
     last_synced_at TEXT,
+    remote_synced_at TEXT,
     pending_conflict INTEGER NOT NULL DEFAULT 0,
     popularity INTEGER,
     started_at TEXT,
@@ -382,6 +383,9 @@ pub struct Media {
     pub anilist_list_entry_id: Option<i64>,
     pub updated_at: Option<String>,
     pub last_synced_at: Option<String>,
+    /// FR-58: AniList's updatedAt for this entry as of that sync, on
+    /// AniList's clock. NULL until the next push or Pull records it.
+    pub remote_synced_at: Option<String>,
     pub pending_conflict: bool,
     /// Backlog idea 36: when you started and finished the title.
     #[serde(flatten)]
@@ -618,11 +622,27 @@ pub fn detect_conflict(
     remote_updated_at: Option<&str>,
     last_synced_at: Option<&str>,
 ) -> SyncOutcome {
+    detect_conflict_on_both_clocks(local_updated_at, remote_updated_at, last_synced_at, None)
+}
+
+/// FR-58: `detect_conflict` with each side compared on its own clock. The
+/// local edit time (this machine's clock) is compared with last_synced_at
+/// (also ours), and AniList's updatedAt (AniList's clock) with
+/// `remote_synced_at`, AniList's updatedAt as of that sync. Mixing the two
+/// clocks would misread changes whenever they disagree by a few seconds.
+/// Without a remote_synced_at (rows synced before it existed) the remote
+/// side compares with last_synced_at as before.
+pub fn detect_conflict_on_both_clocks(
+    local_updated_at: Option<&str>,
+    remote_updated_at: Option<&str>,
+    last_synced_at: Option<&str>,
+    remote_synced_at: Option<&str>,
+) -> SyncOutcome {
     let (local_changed, remote_changed) = match last_synced_at {
         None => (true, true),
         Some(synced) => (
             local_updated_at.is_some_and(|l| ts_after(l, synced)),
-            remote_updated_at.is_some_and(|r| ts_after(r, synced)),
+            remote_updated_at.is_some_and(|r| ts_after(r, remote_synced_at.unwrap_or(synced))),
         ),
     };
     match (local_changed, remote_changed) {
@@ -669,6 +689,7 @@ fn row_to_media(row: &Row) -> DbResult<Media> {
         anilist_list_entry_id: row.get("anilist_list_entry_id")?,
         updated_at: row.get("updated_at")?,
         last_synced_at: row.get("last_synced_at")?,
+        remote_synced_at: row.get("remote_synced_at")?,
         pending_conflict: row.get::<_, i64>("pending_conflict")? != 0,
         dates: ListDates { started_at: row.get("started_at")?, completed_at: row.get("completed_at")? },
         dates_synced: row.get::<_, i64>("dates_synced")? != 0,
@@ -1314,6 +1335,18 @@ impl Db {
     pub fn set_last_synced(&self, media_id: i64, ts: &str) -> DbResult<()> {
         self.conn()
             .execute("UPDATE media SET last_synced_at = ? WHERE id = ?", params![ts, media_id])?;
+        Ok(())
+    }
+
+    /// FR-58: records a sync on both clocks at once: `ts` on ours, and
+    /// `remote_ts`, AniList's updatedAt for the entry at that moment, on
+    /// AniList's (None when AniList sent none: the remote side then falls
+    /// back to comparing against `ts`).
+    pub fn set_synced(&self, media_id: i64, ts: &str, remote_ts: Option<&str>) -> DbResult<()> {
+        self.conn().execute(
+            "UPDATE media SET last_synced_at = ?, remote_synced_at = ? WHERE id = ?",
+            params![ts, remote_ts, media_id],
+        )?;
         Ok(())
     }
 
@@ -2723,7 +2756,7 @@ fn migrate_existing_media_columns(conn: &Connection) -> DbResult<()> {
     let cols: HashSet<String> = stmt
         .query_map([], |r| r.get::<_, String>("name"))?
         .collect::<DbResult<_>>()?;
-    for col in ["updated_at", "last_synced_at", "push_rejected"] {
+    for col in ["updated_at", "last_synced_at", "remote_synced_at", "push_rejected"] {
         if !cols.contains(col) {
             conn.execute_batch(&format!("ALTER TABLE media ADD COLUMN {col} TEXT"))?;
             log::info!("migrated: added media.{col}");

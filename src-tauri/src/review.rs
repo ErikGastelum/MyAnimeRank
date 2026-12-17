@@ -198,6 +198,7 @@ mod tests {
             anilist_list_entry_id: None,
             updated_at: None,
             last_synced_at: None,
+            remote_synced_at: None,
             pending_conflict: false,
             dates: Default::default(),
             dates_synced: false,
