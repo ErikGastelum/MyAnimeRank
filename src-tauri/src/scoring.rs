@@ -214,6 +214,30 @@ pub fn criteria_from_advanced(media_type: &str, raw: &BTreeMap<String, f64>, opt
     })
 }
 
+/// Criteria vs. friends: a friend's advanced scores for one entry, keyed by
+/// this app's criterion names (`animation` is Art for manga), on the
+/// 1.0-10.0 scale and kept exact like FR-23's. Unlike `criteria_from_advanced`
+/// it's per criterion: a friend who scored Story and Enjoyment but left the
+/// rest at 0 still compares on those two. None when that list has advanced
+/// scoring off, the format has none, or no criterion has a nonzero score.
+pub fn friend_criteria(media_type: &str, raw: &BTreeMap<String, f64>, options: &ListOptions) -> Option<BTreeMap<String, f64>> {
+    let format = options.score_format.as_deref()?;
+    if !options.for_type(media_type).enabled || !takes_advanced_scores(format) {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for key in criteria_for(media_type) {
+        let value = raw
+            .iter()
+            .filter(|(category, _)| criterion_for_category(media_type, category) == Some(key))
+            .find_map(|(_, v)| from_anilist_advanced(*v, format));
+        if let Some(v) = value {
+            out.insert(key.to_string(), v);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Whether two sets of criteria match for this media type, up to the
 /// 0.5-step snapping: a local 8.5 rated here and AniList's exact 8.3 are
 /// the same score on this app's grid, never a conflict.

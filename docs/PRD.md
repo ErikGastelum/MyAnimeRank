@@ -229,7 +229,7 @@ Compare your list against a friend's. Your friends are the AniList users you fol
 | FR-79 | Friend sync reads the AniList users you follow (`Page.following` for your own user id, 50 per page, every page) without the access token and stores only their id, name and avatar; it fetches no lists (FR-80 does that). It runs after every Pull (FR-23), including the one the page makes right after login, so a login syncs once, and from the "Sync from AniList" button, and records when it last succeeded. A setting chooses who counts: "Everyone I follow" (the default) or "Only mutual follows" (people you follow who follow you back), with a tooltip saying so. For mutual only, the sync reads your own following list with your access token, the one exception to 4.12's no-token rule: a read query only, never a mutation, and for your own following list only, so that AniList fills each user's `isFollower` (whether they follow you) and no followers pages are needed. That answer counts only when the same response's `Viewer` is your account, because without a viewer AniList says false for everyone; if AniList refuses the token or doesn't confirm the viewer, the sync reads your followers (`Page.followers`) without the token instead. The everyone sync, friends' lists and everything else in 4.12 never send the token. Each friend records its source: `anilist` (from sync) or `manual` (added by username). A sync adds new follows, updates names and avatars, and removes `anilist` friends you no longer follow (or who are no longer mutual), with their stored lists. It never removes a `manual` friend, a `manual` friend who is also followed stays `manual`, and hidden friends (FR-70) stay hidden. A sync that fails part-way changes nothing. It costs one request per 50 follows either way, plus one per 50 followers only in the mutual-only fallback; when AniList refuses the token, the refused tokened request is spent too, and the following list is read again without the token. A sync failing after a Pull is logged and never fails it. |
 | FR-80 | Friends' lists are fetched in the background, one friend (two requests, FR-71) at a time, at most one every 12 seconds: at most 5 friends or 10 requests a minute, a cap on top of the shared limiter (FR-86), whose background priority it runs at, so it only ever uses spare budget. Next in line: friends whose list has never been fetched first, then the oldest fetch, among lists older than 24 hours; a private friend waits 7 days after AniList last said so (FR-73); a hidden friend never. A friend whose fetch fails for any reason other than not reaching AniList (say, their account is gone) is skipped for an hour, so they can't hold up everyone behind them. Both waits (the hour and a private friend's 7 days) are stored, so restarting the app doesn't retry anyone early. A turn starts only when the limiter would send a background request at once: no other AniList call queued or in flight, no 429 in the last 60 seconds (longer if Retry-After says so), and room for both requests within the background share of the last minute's budget. A comparison, Refresh or add that needs a friend the queue is fetching joins that fetch and raises it to interactive priority (FR-81), so it never waits behind background work. A 429 during a queue fetch isn't retried: the fetch fails without marking the friend, and a later turn tries again. It runs only while logged in and is idle when every list is fresh. |
 | FR-81 | Opening a comparison first fetches the friend's list, ahead of the queue, if it has never been fetched or is older than 24 hours, unless they're marked private (FR-73). If that fetch fails, the comparison uses the stored copy, or fails with the fetch's error when there isn't one. A private friend with no stored list can't be compared. Only one fetch of a friend's lists runs at a time: a comparison, Refresh or the queue that needs them while one is running waits for it and uses its answer, with no requests of its own (if that fetch is cut off without an answer, the waiting one fetches). A comparison or Refresh that joins a queue fetch raises its remaining requests to interactive priority (FR-86). |
-| FR-82 | Clicking a title in Biggest disagreements, Strongest agreements, or the shared table expands it in place; clicking it again collapses it, and only one title is expanded at a time across the whole page. Expanding keeps the table's sort and the page's scroll position. The two cards are laid out as one grid of rows, so an item growing in one column keeps the other column's rows aligned. The expanded view shows your per-criterion scores, in the rating stepper's labels and order (Story, Characters, Animation, Audio, Enjoyment for anime; Story, Characters, Art, Enjoyment for manga), as mono numbers with small bars, with your highest and lowest criterion marked, plus your overall. A rating that came from AniList (rating.source = 'anilist', §5) has no real category scores, so it shows "Rated on AniList only, no category scores" and a "Rate it now" button that opens the rating stepper for that title and comes back to the refreshed comparison; saving it pushes through the usual sync (FR-24). The view also shows the friend's overall, their status and progress, a quiet note that AniList doesn't share their category scores, and an "Open details" link to the title's detail view. Nothing in an expanded row calls AniList. |
+| FR-82 | Clicking a title in Biggest disagreements, Strongest agreements, or the shared table expands it in place; clicking it again collapses it, and only one title is expanded at a time across the whole page. Expanding keeps the table's sort and the page's scroll position. The two cards are laid out as one grid of rows, so an item growing in one column keeps the other column's rows aligned. The expanded view shows your per-criterion scores, in the rating stepper's labels and order (Story, Characters, Animation, Audio, Enjoyment for anime; Story, Characters, Art, Enjoyment for manga), as mono numbers with small bars, with your highest and lowest criterion marked, plus your overall. A rating that came from AniList (rating.source = 'anilist', §5) has no real category scores, so it shows "Rated on AniList only, no category scores" and a "Rate it now" button that opens the rating stepper for that title and comes back to the refreshed comparison; saving it pushes through the usual sync (FR-24). The view also shows the friend's overall, their status and progress, their category scores when they gave them on AniList (FR-173) or a quiet note that they didn't, and an "Open details" link to the title's detail view. Nothing in an expanded row calls AniList. |
 | FR-83 | The friend has a color of their own, `--friend` (amber, #f2a65a, with `--friend-dim` for gradients), next to your `--accent` blue: their column header and scores in the shared table, their scores in both cards and the completed lists, their overall in an expanded row, their genre bars (the same gradient style as yours), genre numbers and legend dot, and the score on a friend chip on a detail page. Delta green and red stay as they are. |
 
 ## 4.13 Pick an Anime
@@ -404,6 +404,25 @@ Backlog ideas 39 and 41. Both live in Account & Sync (the Profile gear) and save
 | FR-168 | Save bug report saves `myanimerank-bug-report-<time>.zip` holding `about.txt` (app version, OS and architecture, schema version, time), `recent.log` (the in-memory records) and the log files when there are any. Nothing else: no library, no settings, no backups. |
 | FR-169 | The AniList login token never reaches a log record, the log file, the console or a bug report. Every message is redacted as it's logged: the token itself once the app has received or loaded it, any JWT-shaped text, and the value after `Bearer ` or an `access_token` key all become `[redacted]`. A bug report runs the same redaction again over everything it packs, with the stored token. |
 | FR-170 | `GET /export/rankings` and `GET /logs` (§7) serve the export and the log list; `GET /logs/bundle` serves the bug-report zip. `/logs` and `/logs/bundle` work signed out, since a failed login is worth a report too. |
+## 4.28 Criteria vs. Friends
+
+Backlog idea 32. A comparison (4.12) lines up your criteria against the friend's AniList advanced scores, not only the overall: where you two agree and split by Story, Characters, Animation or Art, Audio and Enjoyment. The friend's advanced scores come with the list fetch they already make (same two requests, no token), and are stored on `friend_entry`. The math lives in `db::compare_criteria`. Nothing is written beyond the stored list, nothing is pushed, and friend data stays isolated as in 4.12.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-171 | A friend's list fetch (FR-71) also reads their advanced scores, still in two requests without the token: the user lookup reads their list options (score format, and whether advanced scoring is on for the anime list and the manga list), and the list query reads each entry's `advancedScores`. Advanced scores always arrive in the friend's own format, whatever FR-72 asks for the overall, so they count only when that list has advanced scoring on and the format has it (POINT_100 or POINT_10_DECIMAL). Categories match this app's criteria by name, as FR-23 reads your own (Visuals or Animation is Animation for anime; Visuals or Art is Art for manga; manga's Audio and unknown categories are ignored). Each is kept exact on the 1.0–10.0 scale (POINT_100's 83 is 8.3). Unlike FR-23 it's per criterion: a category left at 0 is "not scored" and left out, and an entry with none scored has no criteria. Stored as `friend_entry.criteria`; lists fetched before this stay without criteria until their next fetch. |
+| FR-172 | The comparison page has a "By category" card, between the completed lists and Genres, for the media type shown. One row per criterion in the stepper's order: how many titles both of you scored on it (yours only from ratings made here, `rating.source = 'app'`, FR-82; theirs from FR-171), both averages over those titles with a bar each (you in `--accent`, the friend in `--friend`, FR-83), a match by FR-74's formula once there are 5 (otherwise "—"; tooltip gives the formula), and the biggest gap ("Biggest gap: Title 9.5 vs 9.0", ties to the title you both scored higher, then AniList id; none when every gap is 0), which opens the title. The subtitle names the criterion you agree on most and least ("You and Mika agree most on Story (98%) and least on Audio (76%)") when at least two criteria have a match and they differ. A friend with no advanced scores in that media type gets "X doesn't use AniList's advanced scores for anime, so only overall scores can be compared"; with some, but none on a title you rated here, the card says where each side's category scores come from. |
+| FR-173 | An expanded row (FR-82) shows the friend's category scores under their overall, in the stepper's order, as amber bars, each with how far yours sits from it (yours − theirs, green up, red down); a category they left blank shows "—". Without any, it says they didn't give that title category scores on AniList (and that they don't use advanced scoring, when that's so). Each shared row carries `their_criteria`. |
+
+## 4.28 Pick a Manga and "Something Short Tonight"
+
+Backlog idea 27. Pick an anime (4.13) works for manga too, and both pickers get a "Something short tonight" filter. Everything else in FR-84 to FR-86 and FR-147 (sources, no repeats, the 4-request budget, the shared limiter, the top of the backlog) applies unchanged. No schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-171 | "Pick a manga": the Manga tab's Library header has the same button as the Anime tab, opening the same picker for manga. On Planning draws from the library's Planning manga, Not on Planning from AniList manga not in the library under any status, and "Only the top of my backlog" uses the manga backlog. The filters are FR-84's, with Format offering Manga, Novel and One Shot, no season, a Chapters range (≤30, 31–100, 100+ or custom) in place of Episodes, and "Publishing" for Releasing. The card shows chapters and volumes, and its buttons are Add to Planning, Start reading and Open details. Each media type remembers its own source and filters. `POST /pick` takes `media_type` ("anime" by default); season, episodes and runtime_max with manga, chapters with anime, or the other type's formats are 422. |
+| FR-172 | A manga sequel you aren't caught up on is never offered: a title is held back by a direct PREQUEL to a manga in Manga or Novel format that isn't Completed or Rereading. One Shot prequels (often a pilot chapter), anime relations and every other relation type never block. The walk back to a next-up, the "You haven't read the prequel. Next up:" card and the "Include sequels I'm not caught up on" toggle work as FR-85. Anime keeps FR-85's rule exactly, and manga relations still never block an anime. |
+| FR-173 | "Something short tonight" (off by default, remembered with the filters) sits at the top of the filters. For anime it caps the whole title's runtime, episodes × episode length, at 30 min, 1 hour, 2 hours (the default) or 3 hours. AniList can't filter on that product, so the request only asks for episodes no longer than the cap (`duration_lesser`), and each fetched page is checked by the app the same way FR-85 checks prequels: a title over the cap, or with an unknown episode count or length, is skipped. A next-up must fit too. For manga it caps the chapter count at 1, 5, 10 (the default) or 25, combined with any chapter range (the lower cap wins); manga with no chapter count yet (still publishing) don't match. The card shows an anime's total runtime ("1h 35m"). |
 
 # 5. Data Model
 
@@ -510,6 +529,7 @@ A friend's public list as of `friend.fetched_at` (FR-71). Replaced wholesale on 
 | genres | TEXT (JSON) | List of genre strings, for FR-78 |
 | progress | INTEGER | Their episode/chapter progress, shown in FR-82; NULL for lists fetched before this column |
 | popularity | INTEGER | The title's AniList popularity, FR-77's tie-break; NULL for lists fetched before this column |
+| criteria | TEXT (JSON) | FR-171: their advanced scores under this app's criterion keys (`{"story": 8.5, "enjoyment": 9.0}`, only the ones they scored), 1.0–10.0; NULL when they gave none, don't use advanced scoring, or for lists fetched before this column (added by ALTER TABLE, schema version 5) |
 
 ## comparison
 
@@ -528,7 +548,7 @@ One row per answer in a This or That? round (FR-90). Created on open if missing 
 
 ## rerate_kept
 
-"Keep my scores" for a title (FR-150), at the rewatch count it was chosen for. Created on open if missing; schema version 5. A deleted title takes its row with it (ON DELETE CASCADE).
+"Keep my scores" for a title (FR-150), at the rewatch count it was chosen for. Created on open if missing; schema version 6. A deleted title takes its row with it (ON DELETE CASCADE).
 
 | **Field** | **Type** | **Notes** |
 | --- | --- | --- |
@@ -536,7 +556,7 @@ One row per answer in a This or That? round (FR-90). Created on open if missing 
 | repeat_count | INTEGER | The rewatch count it was kept at, NOT NULL; never lowered by a later keep |
 | kept_at | TEXT | ISO timestamp, NOT NULL |
 
-`media.push_rejected` (TEXT, NULL; added on open, schema version 5): AniList's reason for refusing the title's last push outright (FR-26), cleared by the next push that goes through.
+`media.push_rejected` (TEXT, NULL; added on open, schema version 6): AniList's reason for refusing the title's last push outright (FR-26), cleared by the next push that goes through.
 
 ## backlog_comparison
 
@@ -579,7 +599,7 @@ FR-130. One row per title, written once, never rewritten. Created on open if mis
 
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 5: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `media.push_rejected` and `rerate_kept`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 6: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -965,12 +985,18 @@ Response: {
   disagreements: [ Shared ], agreements: [ Shared ], shared: [ Shared ],
   they_completed: [ { anilist_id, media_type, title, title_english, cover_url, their_score, your_status: string | null } ],
   you_completed: [ { anilist_id, media_id, media_type, title, title_english, cover_url, your_score, their_status: string | null } ],
-  genres: [ { genre, your_avg: number | null, your_count, their_avg: number | null, their_count } ]
+  genres: [ { genre, your_avg: number | null, your_count, their_avg: number | null, their_count } ],
+  criteria: CriteriaComparison
 }
 Shared = { anilist_id, media_id, media_type, title, title_english, cover_url, your_score, their_score, delta,
-           rated_in_app: boolean, your_criteria: Criteria | null, their_status: string, their_progress: number | null }
+           rated_in_app: boolean, your_criteria: Criteria | null, their_criteria: Partial<Criteria> | null, their_status: string, their_progress: number | null }
 Criteria = { story, characters, animation, audio, enjoyment }   // anime; manga has no audio, and animation is Art
 // delta = your_score − their_score. FR-82: your_criteria is null when rated_in_app is false (rating.source = 'anilist').
+// FR-171/FR-173: their_criteria holds only the categories they scored on AniList; null when none.
+CriteriaComparison = { friend_scores_criteria: boolean, closest: key | null, furthest: key | null,
+             rows: [ { key, shared, your_avg, their_avg, skew, match: number | null,
+                       biggest: { anilist_id, media_id, title, title_english, cover_url, yours, theirs, delta } | null } ] }
+// FR-172, one row per criterion of the media type in the stepper's order. Averages and skew (yours − theirs) are null when shared is 0; match needs 5.
 // rarely_disagree (FR-75): overlap > 0 and every shared title's gap is at most 0.5.
 // disagreements: the 5 largest gaps whatever their size; agreements: up to 5 of the rest, smallest gap first.
 // they_completed / you_completed: every qualifying title, ordered by that score, then popularity, then anilist_id (FR-77); the frontend shows the first 10.
@@ -1029,6 +1055,7 @@ Response: { "genres": [string], "tags": [ { name, category, is_spoiler, is_adult
 
 ```
 Body: {
+  media_type: "anime" | "manga",   // optional, default "anime"; "manga" is Pick a manga (FR-171)
   source: "planning" | "not_planning",
   roll: number,                    // the client's Math.random(), 0 <= roll < 1
   exclude: [anilist_id],           // titles already shown for this source + filters (FR-84)
@@ -1038,9 +1065,11 @@ Body: {
     genres_in, genres_not_in, tags_in, tags_not_in: [string],
     popularity_min, popularity_max: number,      // AniList members, inclusive
     score_min: number,                           // 1.0-10.0, inclusive
-    formats: ["TV"|"TV_SHORT"|"MOVIE"|"OVA"|"ONA"|"SPECIAL"],
+    formats: ["TV"|"TV_SHORT"|"MOVIE"|"OVA"|"ONA"|"SPECIAL"],   // manga: ["MANGA"|"NOVEL"|"ONE_SHOT"]
     year_min, year_max: number, season: "WINTER"|"SPRING"|"SUMMER"|"FALL",
-    episodes_min, episodes_max: number,          // inclusive
+    episodes_min, episodes_max: number,          // inclusive; anime only
+    chapters_min, chapters_max: number,          // inclusive; manga only (FR-171, FR-173)
+    runtime_max: number,                         // anime only: whole-title minutes, episodes x length (FR-173)
     statuses: ["FINISHED"|"RELEASING"|"NOT_YET_RELEASED"],
     include_adult: boolean,                      // default false
     include_unwatched_sequels: boolean           // default false: skip the FR-85 prequel check
@@ -1058,7 +1087,7 @@ Response: {
   "exhausted": boolean,    // result is null only because of `exclude`: clear it and start over
   "size": { lo, hi, shown } | null   // more than 50 matches: the pool holds lo to hi titles
 }
-// FR-84. Anime only. 422 on invalid input. An On Planning pick with no Planning titles left makes no AniList call.
+// FR-84, and manga with media_type "manga" (FR-171). 422 on invalid input. An On Planning pick with no Planning titles left makes no AniList call.
 // 429 { "detail": string, "wait_ms": number } (with a Retry-After header, in seconds) when the shared limiter (FR-86)
 // couldn't send this pick's 4 requests now: nothing was sent; try again after wait_ms.
 // AniList's pageInfo.total isn't a count, so a pool bigger than one page is measured with probe requests;
@@ -1326,6 +1355,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M21 | Franchise view and adaptation face-off (4.24 and 4.25, FR-153 to FR-160, backlog ideas 16 and 10): the franchise page from Detail, ranking the chain and side entries together, and the anime-beside-manga cards on Story, Characters and Enjoyment; GET /media/{id}/franchise, no schema change. |
 | M22 | Taste leaderboard and friend recommendations (4.26, FR-161 to FR-163, backlog ideas 30 and 26): the "Taste & recs" page and GET /friends/taste; no schema change. |
 | M23 | Export and app logs (4.27, FR-164 to FR-170, backlog ideas 39 and 41): CSV and JSON rankings export, the App logs view and the token-free bug-report zip in Account & Sync; GET /export/rankings, GET /logs and GET /logs/bundle; no schema change. |
+| M24 | Criteria vs. friends (4.28, FR-171 to FR-173, backlog idea 32): friends' advanced scores read with their list, the comparison's "By category" card and both sides' criteria in an expanded row; the additive `friend_entry.criteria` column (schema version 5). |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

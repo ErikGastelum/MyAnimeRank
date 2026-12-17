@@ -180,6 +180,7 @@ mod tests {
             genres: vec![],
             popularity: None,
             progress: None,
+            criteria: None,
         }
     }
 
