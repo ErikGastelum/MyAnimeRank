@@ -15,6 +15,7 @@ pub mod circle;
 pub mod config;
 pub mod db;
 pub mod duel;
+pub mod franchise;
 pub mod group;
 pub mod reorder;
 pub mod insights;

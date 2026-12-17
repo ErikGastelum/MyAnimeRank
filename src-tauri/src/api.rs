@@ -245,6 +245,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/community", get(media_community))
         .route("/media/by-anilist/{id}/community", get(media_community_by_anilist))
         .route("/media/{id}/series", get(media_series))
+        .route("/media/{id}/franchise", get(media_franchise))
         .route("/library", get(get_library))
         .route("/insights", get(get_insights))
         .route("/year-review", get(get_year_review))
@@ -1172,6 +1173,24 @@ async fn media_series(State(st): State<Shared>, Id(id): Id) -> ApiResult {
         "partial": series.error.is_some(),
         "error": series.error,
     }))
+}
+
+/// Ideas 16 and 10 (PRD 4.24, 4.25): the franchise ranked, and its
+/// adaptations face to face. The same live walk as /series (FR-49), so a
+/// failed AniList request is `partial` in a 200 too.
+async fn media_franchise(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    let local = st.db.get_media_by_id(id)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+    let (anilist_id, media_type) = (local.fields.anilist_id, local.fields.media_type);
+    let series = st.anilist.get_series(anilist_id, &media_type).await;
+    let mut rows = std::collections::HashMap::new();
+    for entry in series.entries.iter().chain(&series.side_entries).chain(&series.adaptations) {
+        if let Some(aid) = entry["anilist_id"].as_i64() {
+            if let Some(m) = st.db.get_media_by_anilist_id(aid)? {
+                rows.insert(aid, m);
+            }
+        }
+    }
+    ok(crate::franchise::build(&media_type, anilist_id, series, &rows))
 }
 
 // -------------------------------------------------- library / rankings / profile ----

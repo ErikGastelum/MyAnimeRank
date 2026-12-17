@@ -4927,17 +4927,30 @@ fn anime_line(n: i64) -> Vec<Value> {
 }
 
 /// AniList over a fixed `catalog`: `Media(id:)` finds an entry and brings its
-/// related entries in full, whose own edges stop at id and type, or 404s like
-/// AniList does.
+/// related entries in full, whose own related entries come without their
+/// relations, or 404s like AniList does.
 fn series_reply(catalog: &[Value], q: &str, v: &Value) -> Reply {
     assert!(q.contains("Media(id: $id"), "unexpected query: {q}");
     let Some(found) = catalog.iter().find(|m| m["id"] == v["id"]) else {
         return (404, json!({"data": {"Media": null}, "errors": [{"message": "Not Found.", "status": 404}]}), None);
     };
+    let bare = |id: &Value| {
+        catalog.iter().find(|c| &c["id"] == id).map(|c| {
+            let mut c = c.clone();
+            c.as_object_mut().unwrap().remove("relations");
+            c
+        })
+    };
     let mut found = found.clone();
     for edge in found["relations"]["edges"].as_array_mut().unwrap() {
         if let Some(full) = catalog.iter().find(|c| c["id"] == edge["node"]["id"]) {
-            edge["node"] = full.clone();
+            let mut full = full.clone();
+            for inner in full["relations"]["edges"].as_array_mut().unwrap() {
+                if let Some(b) = bare(&inner["node"]["id"]) {
+                    inner["node"] = b;
+                }
+            }
+            edge["node"] = full;
         }
     }
     (200, json!({"data": {"Media": found}}), None)
@@ -5204,6 +5217,171 @@ async fn community_relations_carry_the_full_start_date_format_and_media_type() {
     assert!(query.contains("startDate { year month day }") && query.contains("format"), "{query}");
 }
 
+
+// ------------------------------------- franchise view and face-off (ideas 16, 10) ----
+// PRD 4.24 and 4.25, FR-153 to FR-160.
+
+use myanimerank_lib::franchise;
+
+async fn franchise_of(st: &Shared, media_id: i64) -> Value {
+    let (status, body) = call(st, "GET", &format!("/media/{media_id}/franchise"), None).await;
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+fn franchise_ids(f: &Value) -> Vec<i64> {
+    f["entries"].as_array().unwrap().iter().map(|e| e["anilist_id"].as_i64().unwrap()).collect()
+}
+
+fn crit_scores(story: f64, characters: f64, animation: f64, audio: f64, enjoyment: f64) -> Scores {
+    Scores { story, characters, animation, audio, enjoyment }
+}
+
+#[tokio::test]
+async fn franchise_ranks_chain_and_side_entries_by_overall_with_release_order_ties() {
+    let catalog = vec![
+        anime_in(1, 1, &[("SEQUEL", 2, "ANIME"), ("SIDE_STORY", 50, "ANIME")]),
+        anime_in(2, 2, &[("PREQUEL", 1, "ANIME"), ("SEQUEL", 3, "ANIME")]),
+        anime_in(3, 3, &[("PREQUEL", 2, "ANIME"), ("SPIN_OFF", 51, "ANIME")]),
+        series_node(50, "ANIME", "OVA", (Some(2020), Some(1), Some(15)), &[("PARENT", 1, "ANIME")]),
+        series_node(51, "ANIME", "MOVIE", (Some(2021), None, None), &[]),
+    ];
+    let (_fake, st, rows) = series_state(catalog, &[1, 2, 3, 50]).await;
+    st.db.upsert_rating(rows[0], &scores(7.0)).unwrap();
+    st.db.upsert_rating(rows[1], &scores(9.0)).unwrap();
+    st.db.upsert_rating(rows[3], &scores(7.0)).unwrap();
+    for row in &rows[..3] {
+        let f = franchise_of(&st, *row).await;
+        // 2 first; 1 and the OVA tie at 7.0 and keep release order (chain
+        // before side); unrated 3, then 51 (not in the library) last.
+        assert_eq!(franchise_ids(&f), [2, 1, 50, 3, 51]);
+        let ranks: Vec<Value> = f["entries"].as_array().unwrap().iter().map(|e| e["rank"].clone()).collect();
+        assert_eq!(ranks, [json!(1), json!(2), json!(3), Value::Null, Value::Null]);
+        let parts: Vec<&str> = f["entries"].as_array().unwrap().iter().map(|e| e["part"].as_str().unwrap()).collect();
+        assert_eq!(parts, ["main", "main", "side", "main", "side"]);
+        assert_eq!(f["partial"], json!(false));
+        assert_eq!(f["media_type"], json!("anime"));
+    }
+    let f = franchise_of(&st, rows[0]).await;
+    let ova = &f["entries"][2];
+    assert_eq!((&ova["format"], &ova["title"], &ova["in_library"]), (&json!("OVA"), &json!("Title 50"), &json!(true)));
+    assert_eq!(ova["rating"]["overall"], json!(7.0));
+    assert_eq!(ova["status"], json!("completed"));
+    let movie = &f["entries"][4];
+    assert_eq!((&movie["media_id"], &movie["in_library"], &movie["rating"]), (&Value::Null, &json!(false), &Value::Null));
+    assert_eq!(movie["title"], json!("Title 51"), "a side entry comes with its details");
+}
+
+#[tokio::test]
+async fn franchise_never_ranks_the_other_media_type_and_lists_it_as_an_adaptation() {
+    let manga = |id, edges: &[(&str, i64, &str)]| series_node(id, "MANGA", "MANGA", (Some(2015), Some(1), Some(1)), edges);
+    let catalog = vec![
+        anime_in(1, 1, &[("SEQUEL", 2, "ANIME"), ("ADAPTATION", 60, "MANGA"), ("ALTERNATIVE", 61, "MANGA")]),
+        // AniList sometimes says SOURCE; the 2 is only reached through 1.
+        anime_in(2, 2, &[("PREQUEL", 1, "ANIME"), ("SOURCE", 60, "MANGA")]),
+        manga(60, &[("ADAPTATION", 1, "ANIME"), ("ADAPTATION", 2, "ANIME")]),
+        manga(61, &[]),
+    ];
+    let (_fake, st, rows) = series_state(catalog, &[1, 2, 60]).await;
+    st.db.upsert_rating(rows[0], &crit_scores(8.0, 7.0, 9.0, 9.0, 8.0)).unwrap();
+    st.db.upsert_rating(rows[1], &scores(6.0)).unwrap();
+    st.db.upsert_rating(rows[2], &crit_scores(9.0, 8.0, 5.0, 0.0, 9.0)).unwrap();
+
+    let f = franchise_of(&st, rows[0]).await;
+    assert_eq!(franchise_ids(&f), [1, 2]);
+    let adaptations = f["adaptations"].as_array().unwrap();
+    assert_eq!(adaptations.len(), 1, "ALTERNATIVE isn't an adaptation: {adaptations:?}");
+    assert_eq!((&adaptations[0]["anilist_id"], &adaptations[0]["media_type"]), (&json!(60), &json!("manga")));
+    assert_eq!(adaptations[0]["title"], json!("Title 60"), "an edge from an entry nobody looked up still has details");
+    assert_eq!(adaptations[0]["rating"]["story"], json!(9.0));
+
+    let faceoffs = f["faceoffs"].as_array().unwrap();
+    assert_eq!(faceoffs.len(), 2, "one per edge, in release order: {faceoffs:?}");
+    let first = &faceoffs[0];
+    assert_eq!((&first["anime_anilist_id"], &first["manga_anilist_id"]), (&json!(1), &json!(60)));
+    assert_eq!(
+        first["criteria"],
+        json!([
+            {"criterion": "story", "anime": 8.0, "manga": 9.0, "diff": -1.0},
+            {"criterion": "characters", "anime": 7.0, "manga": 8.0, "diff": -1.0},
+            {"criterion": "enjoyment", "anime": 8.0, "manga": 9.0, "diff": -1.0},
+        ])
+    );
+    assert_eq!((&first["anime_shared"], &first["manga_shared"], &first["winner"]), (&json!(7.7), &json!(8.7), &json!("manga")));
+    assert_eq!(faceoffs[1]["anime_anilist_id"], json!(2));
+
+    // From the manga's side it's the manga's own franchise, with the anime
+    // as adaptations, still anime on the left.
+    let f = franchise_of(&st, rows[2]).await;
+    assert_eq!(franchise_ids(&f), [60]);
+    let ids: Vec<i64> = f["adaptations"].as_array().unwrap().iter().map(|e| e["anilist_id"].as_i64().unwrap()).collect();
+    assert_eq!(ids, [1, 2]);
+    let pairs: Vec<(i64, i64)> = f["faceoffs"].as_array().unwrap().iter().map(|x| (x["anime_anilist_id"].as_i64().unwrap(), x["manga_anilist_id"].as_i64().unwrap())).collect();
+    assert_eq!(pairs, [(1, 60), (2, 60)]);
+}
+
+#[tokio::test]
+async fn a_faceoff_with_a_missing_side_has_no_criteria() {
+    let catalog = vec![anime_in(1, 1, &[("ADAPTATION", 60, "MANGA")]), series_node(60, "MANGA", "NOVEL", (None, None, None), &[])];
+    let (_fake, st, rows) = series_state(catalog, &[1]).await;
+    st.db.upsert_rating(rows[0], &scores(8.0)).unwrap();
+    let f = franchise_of(&st, rows[0]).await;
+    assert_eq!(f["adaptations"][0]["format"], json!("NOVEL"));
+    assert_eq!(f["adaptations"][0]["in_library"], json!(false));
+    let x = &f["faceoffs"][0];
+    assert_eq!((&x["criteria"], &x["winner"], &x["anime_shared"]), (&Value::Null, &Value::Null, &Value::Null));
+}
+
+#[test]
+fn faceoff_needs_real_criteria_on_both_sides_and_calls_close_ones_a_draw() {
+    let rating = |story: f64, characters: f64, enjoyment: f64, source: &str| Rating {
+        story,
+        characters,
+        animation: Some(1.0),
+        audio: 1.0,
+        enjoyment,
+        overall: 5.0,
+        updated_at: "2026-01-01".into(),
+        source: source.into(),
+    };
+    // FR-82: criteria only copied from AniList's overall aren't real.
+    let copied = rating(8.0, 8.0, 8.0, "anilist");
+    let real = rating(8.0, 8.0, 8.0, "app");
+    assert_eq!(franchise::faceoff(Some(&real), Some(&copied))["criteria"], Value::Null);
+    assert_eq!(franchise::faceoff(Some(&copied), Some(&real))["winner"], Value::Null);
+    assert_eq!(franchise::faceoff(None, Some(&real))["winner"], Value::Null);
+    // Animation and Audio never count: only Story, Characters, Enjoyment.
+    let close = rating(8.0, 8.5, 8.0, "app");
+    let x = franchise::faceoff(Some(&close), Some(&real));
+    assert_eq!(x["winner"], json!("draw"), "a 0.17 gap is a draw: {x}");
+    assert_eq!(x["criteria"].as_array().unwrap().len(), 3);
+    let ahead = rating(8.5, 8.5, 8.0, "app");
+    assert_eq!(franchise::faceoff(Some(&ahead), Some(&real))["winner"], json!("anime"));
+    assert_eq!(franchise::faceoff(Some(&real), Some(&ahead))["winner"], json!("manga"));
+}
+
+#[tokio::test]
+async fn franchise_is_partial_when_a_lookup_fails() {
+    let catalog = anime_line(3);
+    let fake = fake_anilist(move |q, v| if v["id"] == json!(1) { series_reply(&catalog, q, v) } else { (500, json!({}), None) }).await;
+    let st = state_with(&fake);
+    login(&st);
+    let row = st.db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
+    let f = franchise_of(&st, row).await;
+    assert_eq!(f["partial"], json!(true));
+    assert!(f["error"].is_string());
+    assert_eq!(franchise_ids(&f), [1, 2], "what was reached before the failure");
+}
+
+#[tokio::test]
+async fn franchise_needs_a_library_row_and_a_login() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let st = state_with(&fake);
+    assert_eq!(call(&st, "GET", "/media/1/franchise", None).await.0, 401);
+    login(&st);
+    assert_eq!(call(&st, "GET", "/media/1/franchise", None).await.0, 404);
+    assert!(fake.calls().is_empty());
+}
 
 // ------------------------------------------------------------ this or that ----
 // PRD 4.13, FR-87 to FR-94.

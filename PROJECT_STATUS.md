@@ -30,7 +30,7 @@ Comparison, M11 Pick an anime).
 | DB | SQLite via rusqlite (bundled), same schema as the Python app |
 | Frontend | single vanilla HTML/JS file, no build step |
 | Login | AniList implicit grant, built-in client ID, no secret |
-| Tests / lint | `cargo test` (273), `cargo clippy --all-targets` (clean) |
+| Tests / lint | `cargo test` (279), `cargo clippy --all-targets` (clean) |
 
 Platforms: Windows (WebView2), macOS (WebKit), Linux (WebKitGTK).
 
@@ -63,6 +63,7 @@ src-tauri/src/insights.rs Insights batch (ideas 19-23): taste profile, studios, 
 src-tauri/src/group.rs    Group consensus (idea 31, PRD 4.20): group ranking, harmony, watch together
 src-tauri/src/calibration.rs  Calibration health and cross-genre anchors (ideas 11, 12, PRD 4.21)
 src-tauri/src/predict.rs  Predicted score (idea 24): the blended guess and how close kept guesses got
+src-tauri/src/franchise.rs  Franchise view and adaptation face-off (ideas 16, 10, PRD 4.24, 4.25)
 src-tauri/src/duel.rs     This or That? (PRD 4.15): pair picking and suggested 0.5-step fixes
 src-tauri/src/anilist.rs  all GraphQL through one graphql() (errors/404/429 handling)
 src-tauri/src/limiter.rs  the shared AniList budget: 27 per rolling 60 s, by priority (FR-86)
