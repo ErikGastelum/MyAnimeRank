@@ -2324,7 +2324,7 @@ impl Db {
 
     // ---------------------------------------------------------- daily duel ----
 
-    /// FR-171: the daily duel of one media type on `day`, if one was picked:
+    /// FR-177: the daily duel of one media type on `day`, if one was picked:
     /// (pair, result if answered).
     pub fn daily_get(&self, day: &str, media_type: &str) -> DbResult<Option<(crate::duel::Pair, Option<String>)>> {
         self.conn()
@@ -2336,7 +2336,7 @@ impl Db {
             .optional()
     }
 
-    /// FR-171: keeps `pair` as the daily duel of `day`, replacing an
+    /// FR-177: keeps `pair` as the daily duel of `day`, replacing an
     /// unanswered one (whose titles went away). An answered day is kept.
     pub fn daily_set_pair(&self, day: &str, media_type: &str, pair: &crate::duel::Pair) -> DbResult<()> {
         self.conn().execute(
@@ -2348,7 +2348,7 @@ impl Db {
         Ok(())
     }
 
-    /// FR-171: marks the day answered. False if there was no unanswered
+    /// FR-177: marks the day answered. False if there was no unanswered
     /// daily duel to mark.
     pub fn daily_mark_answered(&self, day: &str, media_type: &str, result: &str) -> DbResult<bool> {
         let n = self.conn().execute(
@@ -2358,7 +2358,7 @@ impl Db {
         Ok(n == 1)
     }
 
-    /// FR-172: every day with at least one answered daily duel, oldest first.
+    /// FR-178: every day with at least one answered daily duel, oldest first.
     pub fn daily_answered_days(&self) -> DbResult<Vec<String>> {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT DISTINCT day FROM daily_duel WHERE result IS NOT NULL ORDER BY day")?;
@@ -2368,7 +2368,7 @@ impl Db {
 
     // -------------------------------------------------------- achievements ----
 
-    /// FR-173: the counts the badges are measured on.
+    /// FR-179: the counts the badges are measured on.
     pub fn achievement_counts(&self, today: &str) -> DbResult<crate::daily::Counts> {
         let (rated_anime, rated_manga, duel_picks, backlog_picks) = {
             let conn = self.conn();
@@ -2396,7 +2396,7 @@ impl Db {
         Ok(crate::daily::Counts { rated_anime, rated_manga, duel_picks, backlog_picks, calibration, best_streak })
     }
 
-    /// FR-174: records every badge `counts` meets that wasn't earned yet,
+    /// FR-180: records every badge `counts` meets that wasn't earned yet,
     /// and returns (every earned badge with when, the ids earned just now).
     pub fn achievements_update(&self, counts: &crate::daily::Counts) -> DbResult<(Vec<crate::daily::Earned>, Vec<&'static str>)> {
         let mut conn = self.conn();
