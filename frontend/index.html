@@ -195,6 +195,7 @@ const api={
   compareFriend:(id,mediaType)=>apiFetch(`/friends/${id}/compare?media_type=${mediaType}`),
   getFriendScores:(anilistId)=>apiFetch(`/media/by-anilist/${anilistId}/friend-scores`),
   groupConsensus:(ids,mediaType)=>apiFetch(`/friends/group?ids=${ids.join(',')}&media_type=${mediaType}`),
+  friendTaste:(mediaType)=>apiFetch(`/friends/taste?media_type=${mediaType}`),
   duelRound:(mediaType,scope)=>apiFetch(`/duel/round?media_type=${mediaType}&scope=${scope}`),
   duelAnswers:(body)=>apiFetch('/duel/answers',{method:'POST',body:JSON.stringify(body)}),
   duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
@@ -689,6 +690,8 @@ const state = {
   compare:null,              // {friendId, mediaType}
   group:null,                // PRD 4.20: {ids, mediaType}, ids in the order picked
   groupShowAll:false,
+  taste:null,                // PRD 4.26: {mediaType}
+  tasteShowAll:false,
   compareSort:{key:'your_score',dir:-1}, compareReturn:null,
   // FR-77: which completed lists show everything, and where the page was
   // scrolled when a title was opened, so Back finds it as it was left.
@@ -1141,8 +1144,8 @@ H.disconnect = async ()=>{
   try{await api.authLogout();}catch(e){}
   state.connected=false;state.profileSettingsOpen=false;
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
-  _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;clearTimeout(_friendsPoll);
-  state.compare=null;state.group=null;state.friendError=null;state.friendInput='';
+  _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;clearTimeout(_friendsPoll);
+  state.compare=null;state.group=null;state.taste=null;state.friendError=null;state.friendInput='';
   render();
 };
 H.pull = async ()=>{
@@ -1795,6 +1798,27 @@ H.setGroupType = (el)=>{state.group={...state.group,mediaType:el.dataset.arg};st
 H.toggleGroupAll = ()=>{state.groupShowAll=!state.groupShowAll;render();};
 H.retryGroup = ()=>{state.groupError=null;loadGroup();render();};
 
+/* taste leaderboard and friend recs (PRD 4.26) */
+// _taste: undefined = loading, false = failed, object = the answer for
+// state.taste. Reads stored lists only, so it never waits on AniList.
+let _taste,_tasteSeq=0;
+async function loadTaste(keep){
+  const t=state.taste,seq=++_tasteSeq;
+  if(!t){_taste=undefined;return;}
+  if(!keep)_taste=undefined;
+  try{ const r=await api.friendTaste(t.mediaType); if(seq===_tasteSeq)_taste=r; }
+  catch(e){ if(seq===_tasteSeq){console.error('friend taste failed:',e);_taste=false;} }
+  if(seq===_tasteSeq)render();
+}
+H.openTaste = ()=>{
+  state.taste={mediaType:state.mediaType==='manga'?'manga':'anime'};state.tasteShowAll=false;
+  loadTaste();go('taste');
+};
+H.backTaste = ()=>{state.taste=null;_taste=undefined;_tasteSeq++;backTo('profile','profile');loadFriends();};
+H.setTasteType = (el)=>{state.taste={mediaType:el.dataset.arg};state.tasteShowAll=false;loadTaste();render();};
+H.toggleTasteAll = ()=>{state.tasteShowAll=!state.tasteShowAll;render();};
+H.retryTaste = ()=>{loadTaste();render();};
+
 /* ============================================================= data ops */
 function byId(id){return library.find(x=>x.id===id);}
 function totalCount(it){return it.media_type==='anime'?it.episodes:it.chapters;}
@@ -2149,6 +2173,7 @@ function screenKey(){
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
     compare:state.compare&&state.compare.friendId+state.compare.mediaType,
     group:state.group&&state.group.mediaType,franchise:state.franchise&&state.franchise.mediaId,
+    taste:state.taste&&state.taste.mediaType,
     duel:state.duel&&state.duel.phase+state.duel.idx,backlog:state.backlog&&state.backlog.phase+state.backlog.idx,reorder:state.reorder&&state.reorder.phase}[v];
   return `${state.connected}:${v}:${sub}`;
 }
@@ -2340,6 +2365,7 @@ function shell(){
     case 'compare': body=compareView(); break;
     case 'group': body=groupView(); break;
     case 'franchise': body=franchiseView(); break;
+    case 'taste': body=tasteView(); break;
     case 'duel': body=duelView(); break;
     case 'backlog': body=backlogView(); break;
     case 'reorder': body=reorderView(); break;
@@ -2360,7 +2386,7 @@ function navTab(){
   const v=state.view;
   if(v==='library')return state.navTab=state.mediaType;
   if(v==='discover'||v==='feed'||v==='profile')return state.navTab=v;
-  if(v==='compare'||v==='group')return state.navTab='profile';
+  if(v==='compare'||v==='group'||v==='taste')return state.navTab='profile';
   return state.navTab;
 }
 function backTo(view,tab){if(tab)state.navTab=tab;go(view);}
@@ -4740,6 +4766,7 @@ function friendsSection(){
       <div style="display:flex;align-items:center;gap:10px;">
         <span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">${syncing?'Syncing…':sy&&sy.synced_at?`Synced ${esc(timeAgo(sy.synced_at))}`:'Not synced yet'}</span>
         ${actBtn(syncing?'Syncing…':'Sync from AniList','syncFriends','',false,syncing)}
+        ${Array.isArray(fr)&&fr.length?actBtn('Taste & recs','openTaste','',false,false,"Every friend ranked by how close their taste is to yours, and what they loved that you haven't seen."):''}
         ${Array.isArray(fr)&&fr.length?actBtn('Group consensus','openGroup','',true,false,'Pick a few friends: one combined ranking, and what none of you has seen yet that would suit the group.'):''}
       </div>
     </div>
@@ -5049,6 +5076,62 @@ function groupView(){
     ${split}
     ${h2('Watch together',`None of you has seen these. The number is how well each should suit the group. Hover for how it's worked out.`)}
     ${watch}`);
+}
+
+// PRD 4.26: every friend by taste match, and their picks merged into one list.
+const FRIEND_RECS_HELP="Titles a friend finished and scored 8 or higher that you haven't seen (or only plan to). The number is a weighted average of those friends' scores: a closer taste match counts for more (match squared), a friend with a known match is read on your scale (shifted by how much harsher or kinder they score), and your own average counts as half a vote, so a title with less support behind it is pulled further toward your usual score.";
+const TASTE_RECS_SHOWN=24;
+function tasteView(){
+  const t=state.taste;if(!t)return profileView();
+  const T=_taste,mt=t.mediaType;
+  const seg=(k,lbl)=>{const on=mt===k;return `<div data-act="setTasteType" data-arg="${k}" style="padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;background:${on?'var(--accent)':'transparent'};color:${on?'#04121d':'var(--t3)'};transition:all .14s;">${lbl}</div>`;};
+  const head=`<div style="display:flex;align-items:center;margin-bottom:24px;"><div data-act="backTaste" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
+      <div style="min-width:0;"><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">Taste &amp; recs</h1>
+      <div style="font-size:12.5px;color:var(--t4);margin-top:4px;">Whose taste is closest to yours, and what your friends loved that you haven't seen.</div></div>
+      <div style="display:flex;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:4px;gap:4px;">${seg('anime','Anime')}${seg('manga','Manga')}</div>
+    </div>`;
+  const page=(body)=>`<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${head}<div style="margin-top:8px;">${body}</div></div>`;
+  const note=(msg)=>`<div style="font-size:13px;color:var(--t4);line-height:1.6;margin-top:16px;">${msg}</div>`;
+  if(T===undefined)return page(note('Comparing your lists…'));
+  if(T===false)return page(`<div style="display:flex;align-items:center;gap:12px;">${note("Couldn't load your friends' lists.")}${actBtn('Retry','retryTaste','',false)}</div>`);
+
+  const h2=(title,sub,help)=>`<h2 ${help?`title="${esc(help)}" `:''}style="font-size:16px;font-weight:700;margin:28px 0 ${sub?4:12}px;${help?'cursor:help;':''}">${title}</h2>${sub?`<div style="font-size:12px;color:var(--t4);margin-bottom:12px;line-height:1.5;">${sub}</div>`:''}`;
+  const empty=(msg)=>`<div style="font-size:12.5px;color:var(--t4);padding:10px;">${msg}</div>`;
+  // Skew is yours minus theirs: positive means they score lower than you.
+  const lean=(k)=>k==null||Math.abs(k)<0.05?'scores like you':`scores ${fmtScore(Math.abs(k))} ${k>0?'harsher':'kinder'} than you`;
+  const boardRow=(f)=>`<div data-act="openCompare" data-arg="${f.anilist_user_id}" data-mt="${mt}" title="Compare lists with ${esc(f.name)}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:8px 10px;border-radius:10px;cursor:pointer;">
+    <div style="flex:0 0 22px;text-align:right;font-family:'Overpass Mono',monospace;font-size:12px;color:${f.rank===1?'var(--friend)':'var(--t4)'};font-weight:${f.rank===1?700:400};">${f.rank}</div>
+    ${avatarBox(f.avatar_url,f.name,32,'50%')}
+    <div style="flex:1;min-width:0;"><div style="font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(f.name)}</div>
+      <div style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);margin-top:3px;">${f.overlap} shared · ${lean(f.skew)}</div></div>
+    <div style="flex:0 0 160px;height:6px;border-radius:3px;background:var(--s2);overflow:hidden;"><div style="width:${Math.max(0,Math.min(100,f.taste_match))}%;height:100%;background:linear-gradient(90deg,var(--friend-dim),var(--friend));"></div></div>
+    <div style="flex:0 0 52px;text-align:right;font-family:'Overpass Mono',monospace;font-size:16px;font-weight:700;color:var(--t1);">${f.taste_match}%</div></div>`;
+  const below=T.below_threshold,extra=[];
+  if(below.length)extra.push(`${below.length} friend${below.length===1?'':'s'} under ${T.min_overlap} shared rated ${mt}: ${below.map(f=>`${esc(f.name)} (${f.overlap})`).join(', ')}.`);
+  if(T.not_fetched)extra.push(`${T.not_fetched} friend${T.not_fetched===1?"'s list hasn't":"s' lists haven't"} been fetched yet.`);
+  const board=`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:6px;">${T.leaderboard.length?T.leaderboard.map(boardRow).join(''):empty(`No friend shares ${T.min_overlap} rated ${mt} with you yet.`)}</div>
+    ${extra.length?`<div style="font-size:12px;color:var(--t4);margin-top:10px;line-height:1.6;">${extra.join(' ')}</div>`:''}`;
+
+  const all=state.tasteShowAll,shown=all?T.recs:T.recs.slice(0,TASTE_RECS_SHOWN);
+  const who=(r)=>{const rs=r.recommenders,first=rs.slice(0,2).map(x=>esc(x.name)).join(', ');return rs.length>2?`${first} +${rs.length-2}`:first;};
+  const tip=(r)=>r.recommenders.map(x=>`${x.name}: ${fmtScore(x.score)}${x.taste_match!=null?` (${x.taste_match}% match)`:' (match not known yet)'}`).join('\n');
+  const recCard=(r)=>`<div data-act="openRelation" data-arg="${r.anilist_id}" title="${esc(tip(r))}" style="min-width:0;cursor:pointer;">
+      <div style="aspect-ratio:2/3;border-radius:12px;position:relative;overflow:hidden;background:${cover(r.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:24px;color:rgba(255,255,255,.78);">${esc(initials(displayTitle(r)))}</span>${povr(r.cover_url,displayTitle(r))}
+        <div style="position:absolute;bottom:8px;right:8px;background:rgba(6,7,9,.72);border-radius:6px;padding:3px 7px;font-family:'Overpass Mono',monospace;font-size:11px;font-weight:700;color:var(--accent);">${fmtScore(r.fit)}</div>
+        ${r.planned?`<div style="position:absolute;top:8px;left:8px;background:rgba(6,7,9,.72);border-radius:6px;padding:2px 7px;font-size:10px;font-weight:600;color:var(--t2);">On your Planning</div>`:''}
+        <div style="position:absolute;bottom:8px;left:8px;display:flex;">${r.recommenders.slice(0,3).map((x,i)=>`<div style="margin-left:${i?-7:0}px;border-radius:50%;box-shadow:0 0 0 2px rgba(6,7,9,.8);">${avatarBox(x.avatar_url,x.name,20,'50%')}</div>`).join('')}</div></div>
+      <div style="font-weight:600;font-size:12.5px;margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(r))}</div>
+      <div style="font-family:'Overpass Mono',monospace;font-size:10px;color:var(--friend);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${who(r)}</div>
+    </div>`;
+  const more=T.recs.length>TASTE_RECS_SHOWN?`<div data-act="toggleTasteAll" data-hover="color:var(--t1)" style="display:inline-block;margin:14px 0 0;cursor:pointer;font-size:12.5px;font-weight:600;color:var(--accent);">${all?'Show less':`Show all (${T.recs.length})`}</div>`:'';
+  const recs=T.recs.length?`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:16px 14px;">${shown.map(recCard).join('')}</div>${more}`
+    :empty(`Nothing yet. Picks are ${mt} a friend finished and scored 8 or higher that you haven't seen.`);
+
+  return page(`${h2('Taste leaderboard',`Your friends by taste match on ${mt}, closest first. Click one to compare lists.`,TASTE_MATCH_HELP)}
+    ${board}
+    ${h2('Recommended by friends',"What your friends finished and loved that you haven't seen. Closer tastes count for more. Hover a title for who scored it.",FRIEND_RECS_HELP)}
+    ${recs}`);
 }
 
 /* ============================================================= events */
