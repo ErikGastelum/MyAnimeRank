@@ -1447,6 +1447,13 @@ fn score_conversion_and_category_names_live_in_one_table() {
     assert_eq!(criterion_for_category("manga", "Art"), Some("animation"));
     assert_eq!(criterion_for_category("manga", "Audio"), None);
     assert_eq!(criterion_for_category("anime", "Pacing"), None);
+    // Renamed categories that mean the same thing.
+    for name in ["Sound/Music", "sound / music", "Sound", "Music", "Soundtrack", "OST"] {
+        assert_eq!(criterion_for_category("anime", name), Some("audio"), "{name}");
+    }
+    assert_eq!(criterion_for_category("anime", "Art"), Some("animation"));
+    assert_eq!(criterion_for_category("anime", "Plot"), Some("story"));
+    assert_eq!(criterion_for_category("manga", "Sound/Music"), None);
 }
 
 #[tokio::test]
@@ -4596,6 +4603,46 @@ async fn pull_fills_criteria_from_advanced_scores_mapped_by_name() {
     // (9 + 8.5 + 7.5 + 9.5) / 4 = 8.625 -> 8.6
     assert_eq!(criteria_of(&st, 4), (vec![9.0, 8.5, 7.5, 0.0, 9.5], 8.6, "app".into()));
     assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+}
+
+/// A real account (FirstAyd's) renamed Audio to "Sound/Music". All or
+/// nothing, one unknown name used to leave every title AniList-only, so This
+/// or That had no rounds and the wrap was empty.
+#[tokio::test]
+async fn pull_reads_renamed_categories_and_the_wrap_dates_them_by_finish_date() {
+    let fake = fake_anilist(|_, v| {
+        let ts = 1_700_000_000;
+        let cats = json!(["Story", "Characters", "Visuals", "Sound/Music", "Enjoyment"]);
+        let list = json!({"advancedScoring": cats, "advancedScoringEnabled": true});
+        let mut node = match v["type"].as_str() {
+            Some("ANIME") => advanced_node(1, "ANIME", ts, 8.5, json!({"Story": 9, "Characters": 8, "Visuals": 9, "Sound/Music": 8, "Enjoyment": 8.5})),
+            _ => return (200, json!({"data": {"MediaListCollection": {"user": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL", "animeList": list, "mangaList": list}}, "lists": []}}}), None),
+        };
+        node["status"] = json!("COMPLETED");
+        node["completedAt"] = json!({"year": 2024, "month": 3, "day": 9});
+        (200, json!({"data": {"MediaListCollection": {
+            "user": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL", "animeList": list, "mangaList": list}},
+            "lists": [{"entries": [node]}]}}}), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    sync::pull(&st).await.unwrap();
+    assert_eq!(criteria_of(&st, 1), (vec![9.0, 8.0, 9.0, 8.0, 8.5], 8.5, "app".into()));
+    let m = st.db.get_media_by_anilist_id(1).unwrap().unwrap();
+    assert!(myanimerank_lib::duel::eligible(&m), "This or That can use it");
+
+    // Pulled, not rated here: the wrap puts it in the year it was finished.
+    let w = st.db.get_wrap(2024, None, &[]).unwrap();
+    assert_eq!(w["total"], 1, "{w}");
+    assert_eq!(w["top"]["no1"]["media_id"], m.id);
+    let now = chrono::Datelike::year(&chrono::Local::now());
+    assert_eq!(st.db.get_wrap(now, None, &[]).unwrap()["total"], 0);
+
+    // Rated here afterwards: dated by that rating again.
+    st.db.upsert_rating(m.id, &Scores { story: 7.0, characters: 7.0, animation: 7.0, audio: 7.0, enjoyment: 7.0 }).unwrap();
+    assert_eq!(st.db.get_wrap(2024, None, &[]).unwrap()["total"], 0);
+    assert_eq!(st.db.get_wrap(now, None, &[]).unwrap()["total"], 1);
 }
 
 #[tokio::test]

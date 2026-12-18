@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 
 use crate::db::{criteria_for, round1, Friend, FriendEntry, Media};
-use crate::review::{counted, display_title, entry, favorite_criterion, local_month, local_year, overall};
+use crate::review::{display_title, entry, local_month, local_year, overall};
 
 /// FR-187: Genres needs a genre with at least this many titles.
 pub const MIN_GENRE_TITLES: usize = 3;
@@ -34,6 +34,28 @@ const ROLE_DEADBAND: f64 = 0.05;
 const MONTHS: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
+/// Ratings the wrap counts, with when each was made. Unlike Year in Review's,
+/// an AniList-only rating (one overall copied into every criterion) counts
+/// too: the cards built on the overall (Numbers, No.1, Genres, Hottest take,
+/// Months) use it, while every criterion figure leaves it out (`real`).
+/// `Db::get_wrap` dates a rating pulled from AniList by when you finished
+/// the title, not by when it was pulled.
+pub(crate) fn counted(m: &Media) -> Option<(&str, f64)> {
+    m.rating.as_ref().map(|r| (r.updated_at.as_str(), r.overall))
+}
+
+/// Whether the rating has real criteria behind it (FR-82).
+fn real(m: &Media) -> bool {
+    m.rating.as_ref().is_some_and(|r| r.source == "app")
+}
+
+/// Year in Review's favorite criterion, from real criteria only: None when
+/// none of these titles has any.
+fn favorite_criterion(subset: &[&Media], media_type: &str) -> Value {
+    let real: Vec<&Media> = subset.iter().copied().filter(|m| real(m)).collect();
+    crate::review::favorite_criterion(&real, media_type)
+}
+
 fn mean(xs: &[f64]) -> Option<f64> {
     (!xs.is_empty()).then(|| xs.iter().sum::<f64>() / xs.len() as f64)
 }
@@ -50,8 +72,9 @@ fn ranked<'a>(subset: &[&'a Media]) -> Vec<&'a Media> {
 }
 
 /// Each criterion's score on one title, in the media type's order.
+/// Empty for an AniList-only rating, whose criteria are only copies.
 fn criteria_scores(m: &Media) -> Vec<(&'static str, f64)> {
-    let Some(r) = m.rating.as_ref() else { return Vec::new() };
+    let Some(r) = m.rating.as_ref().filter(|r| r.source == "app") else { return Vec::new() };
     criteria_for(&m.fields.media_type).iter().filter_map(|&c| r.criterion(c).map(|s| (c, s))).collect()
 }
 
@@ -704,13 +727,32 @@ mod tests {
     }
 
     #[test]
-    fn copied_anilist_scores_never_count() {
+    fn copied_anilist_scores_count_by_overall_but_never_for_criteria() {
         let mut seeded = title(1, "anime", 9.0, Some(5.0), 3, &[]);
         seeded.rating.as_mut().unwrap().source = "anilist".into();
-        let w = build(&[seeded, title(2, "anime", 6.0, None, 3, &[])], 2026, None, None, None);
-        assert_eq!(w["total"], 1);
-        assert_eq!(w["top"]["no1"]["media_id"], 2);
-        assert_eq!(w["hottake"], Value::Null);
+        let w = build(&[seeded.clone(), title(2, "anime", 6.0, None, 3, &[])], 2026, None, None, None);
+        assert_eq!(w["total"], 2);
+        assert_eq!(w["top"]["no1"]["media_id"], 1);
+        // Its copied criteria say nothing, so the No.1 shows none of them.
+        assert_eq!(w["top"]["no1"]["criteria"], json!([]));
+        assert_eq!(w["top"]["no1"]["best_criterion"], Value::Null);
+        assert_eq!(w["hottake"]["take"]["media_id"], 1);
+        assert_eq!(w["hottake"]["take"]["highest_criterion"], Value::Null);
+
+        // Only AniList-only ratings: no favorite criterion, no personality.
+        let only: Vec<Media> = (1..=6)
+            .map(|i| {
+                let mut m = title(i, "anime", 5.0 + i as f64 / 2.0, None, (i % 12) as u32 + 1, &[]);
+                m.rating.as_mut().unwrap().source = "anilist".into();
+                m
+            })
+            .collect();
+        let w = build(&only, 2026, None, None, None);
+        assert_eq!(w["total"], 6);
+        assert!(!cards(&w).contains(&"personality"));
+        if !w["months"].is_null() {
+            assert_eq!(w["months"]["favorite_criterion"], Value::Null);
+        }
     }
 
     #[test]
