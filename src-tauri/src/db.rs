@@ -2573,11 +2573,12 @@ impl Db {
 
     /// Year in Review (backlog idea 13) for one calendar year.
     pub fn get_year_review(&self, year: i32, current_year: i32) -> DbResult<Value> {
-        let rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
+        let mut rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
+        self.date_pulled_ratings(&mut rated)?;
         Ok(crate::review::build(&rated, year, current_year, self.year_review_risers(year)?))
     }
 
-    /// Anime Wrap: a rating whose latest change came from AniList (a Pull,
+    /// Year in Review and the Anime Wrap: a rating whose latest change came from AniList (a Pull,
     /// or the import that first brought the title in) is dated by when you
     /// finished the title on AniList, since when it was pulled says nothing
     /// about when you rated it. Without a finish date to the month, by
@@ -2627,7 +2628,7 @@ impl Db {
             let year_ids: std::collections::HashSet<i64> = rated
                 .iter()
                 .filter(|m| m.fields.media_type == "anime")
-                .filter(|m| crate::wrap::counted(m).and_then(|(ts, _)| crate::review::local_year(ts)) == Some(year))
+                .filter(|m| crate::review::counted(m).and_then(|(ts, _)| crate::review::local_year(ts)) == Some(year))
                 .map(|m| m.id)
                 .collect();
             match self.group_consensus(&ids, "anime")? {

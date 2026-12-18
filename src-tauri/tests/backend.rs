@@ -4609,7 +4609,7 @@ async fn pull_fills_criteria_from_advanced_scores_mapped_by_name() {
 /// nothing, one unknown name used to leave every title AniList-only, so This
 /// or That had no rounds and the wrap was empty.
 #[tokio::test]
-async fn pull_reads_renamed_categories_and_the_wrap_dates_them_by_finish_date() {
+async fn pull_reads_renamed_categories_and_review_and_wrap_date_them_by_finish_date() {
     let fake = fake_anilist(|_, v| {
         let ts = 1_700_000_000;
         let cats = json!(["Story", "Characters", "Visuals", "Sound/Music", "Enjoyment"]);
@@ -4638,11 +4638,20 @@ async fn pull_reads_renamed_categories_and_the_wrap_dates_them_by_finish_date() 
     assert_eq!(w["top"]["no1"]["media_id"], m.id);
     let now = chrono::Datelike::year(&chrono::Local::now());
     assert_eq!(st.db.get_wrap(now, None, &[]).unwrap()["total"], 0);
+    // Year in Review dates it the same way, and offers 2024, so the page,
+    // its year chips and its wrap agree.
+    let review = st.db.get_year_review(2024, now).unwrap();
+    assert_eq!(review["total"], 1, "{review}");
+    assert_eq!(review["by_month"][2], 1, "finished in March");
+    assert_eq!(review["years"], json!([now, 2024]));
+    assert_eq!(st.db.get_year_review(now, now).unwrap()["total"], 0);
 
     // Rated here afterwards: dated by that rating again.
     st.db.upsert_rating(m.id, &Scores { story: 7.0, characters: 7.0, animation: 7.0, audio: 7.0, enjoyment: 7.0 }).unwrap();
     assert_eq!(st.db.get_wrap(2024, None, &[]).unwrap()["total"], 0);
     assert_eq!(st.db.get_wrap(now, None, &[]).unwrap()["total"], 1);
+    assert_eq!(st.db.get_year_review(now, now).unwrap()["total"], 1);
+    assert_eq!(st.db.get_year_review(now, now).unwrap()["years"], json!([now]));
 }
 
 #[tokio::test]

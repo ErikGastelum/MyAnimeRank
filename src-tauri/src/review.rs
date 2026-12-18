@@ -3,9 +3,13 @@
 //! route only loads rows and picks the year.
 //!
 //! A title belongs to the year its rating was last saved in (`rating.updated_at`,
-//! read in the computer's local time zone). Ratings that only copy AniList's
-//! overall score (source 'anilist', FR-82) are left out: their timestamp is
-//! when a Pull imported them, not when they were rated.
+//! read in the computer's local time zone). `Db::date_pulled_ratings` first
+//! dates a rating that came from a Pull by when you finished the title, so a
+//! Pull doesn't put your whole AniList history in the month it ran. Ratings
+//! that only copy AniList's overall score (source 'anilist', FR-82) count for
+//! everything built on the overall; criterion figures use real ones only.
+//! The Anime Wrap counts and dates exactly the same way, so the page, its
+//! year chips and its wrap agree.
 //!
 //! "Biggest risers" comes from score history (backlog idea 4), through
 //! `Db::year_review_risers`, and is passed in as the `risers` argument. A
@@ -44,10 +48,15 @@ pub(crate) fn local_month(ts: &str) -> Option<u32> {
     DateTime::parse_from_rfc3339(ts).ok().map(|t| t.with_timezone(&Local).month())
 }
 
-/// Ratings that count for a review: rated in this app, with a readable time.
+/// Every rating counts for a review (and the wrap), with when it was made.
 pub(crate) fn counted(m: &Media) -> Option<(&str, f64)> {
-    let r = m.rating.as_ref()?;
-    (r.source == "app").then_some((r.updated_at.as_str(), r.overall))
+    m.rating.as_ref().map(|r| (r.updated_at.as_str(), r.overall))
+}
+
+/// Whether the rating has real criteria behind it (FR-82), not one overall
+/// copied into every criterion.
+pub(crate) fn real(m: &Media) -> bool {
+    m.rating.as_ref().is_some_and(|r| r.source == "app")
 }
 
 /// Every year with at least one counted rating, newest first. The current
@@ -111,8 +120,10 @@ pub(crate) fn genres(subset: &[&Media]) -> Vec<Value> {
     rows.into_iter().take(TOP_N).map(|(g, c, a)| json!({"genre": g, "count": c, "avg_overall": a})).collect()
 }
 
-/// The criterion you scored highest on average this year.
+/// The criterion you scored highest on average this year, from real
+/// criteria only: None when none of these titles has any.
 pub(crate) fn favorite_criterion(subset: &[&Media], media_type: &str) -> Value {
+    let subset: Vec<&Media> = subset.iter().copied().filter(|m| real(m)).collect();
     if subset.is_empty() {
         return Value::Null;
     }
@@ -241,13 +252,17 @@ mod tests {
     }
 
     #[test]
-    fn scores_copied_from_anilist_are_left_out() {
+    fn scores_copied_from_anilist_count_by_overall_but_never_for_criteria() {
         let mut seeded = title(1, "anime", 8.0, None, &ts(2026, 3), &["Action"]);
         seeded.rating.as_mut().unwrap().source = "anilist".into();
-        let rated = vec![seeded, title(2, "anime", 6.0, None, &ts(2026, 3), &["Action"])];
+        let rated = vec![seeded.clone(), title(2, "anime", 6.0, None, &ts(2026, 3), &["Action"])];
         let r = build(&rated, 2026, 2026, None);
-        assert_eq!(r["total"], 1);
-        assert_eq!(ids(&r["anime"]["top"]), vec![2]);
+        assert_eq!(r["total"], 2);
+        assert_eq!(ids(&r["anime"]["top"]), vec![1, 2]);
+        // Title 2's characters (7.0) top its criteria; the copy adds nothing.
+        assert_eq!(r["anime"]["favorite_criterion"], json!({"criterion": "characters", "avg_score": 7.0}));
+        let only = build(&[seeded], 2026, 2026, None);
+        assert_eq!(only["anime"]["favorite_criterion"], Value::Null);
     }
 
     #[test]
