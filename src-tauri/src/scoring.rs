@@ -16,20 +16,23 @@ use crate::db::{criteria_for, round1, snap_to_half_step, Rating, Scores};
 /// case-insensitively. AniList's default categories are Story, Characters,
 /// Visuals, Audio, Enjoyment for BOTH lists, so a manga list usually has an
 /// "Audio" category this app has no criterion for; that one is left as
-/// AniList has it (see `advanced_scores`).
+/// AniList has it (see `advanced_scores`). Users can rename categories, so
+/// common names for the same thing are accepted too: "Sound/Music" for
+/// Audio, say. Without them, one renamed category would leave every title
+/// AniList-only (criteria_from_advanced is all or nothing).
 const ANIME_CATEGORIES: &[(&str, &[&str])] = &[
-    ("story", &["Story"]),
-    ("characters", &["Characters"]),
-    ("animation", &["Visuals", "Animation"]),
-    ("audio", &["Audio"]),
+    ("story", &["Story", "Plot"]),
+    ("characters", &["Characters", "Character"]),
+    ("animation", &["Visuals", "Animation", "Art"]),
+    ("audio", &["Audio", "Sound/Music", "Sound / Music", "Sound & Music", "Music/Sound", "Sound", "Music", "Soundtrack", "OST"]),
     ("enjoyment", &["Enjoyment"]),
 ];
 
 /// Manga: the `animation` column holds Art.
 const MANGA_CATEGORIES: &[(&str, &[&str])] = &[
-    ("story", &["Story"]),
-    ("characters", &["Characters"]),
-    ("animation", &["Visuals", "Art"]),
+    ("story", &["Story", "Plot"]),
+    ("characters", &["Characters", "Character"]),
+    ("animation", &["Visuals", "Art", "Artwork"]),
     ("enjoyment", &["Enjoyment"]),
 ];
 

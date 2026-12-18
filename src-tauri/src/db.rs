@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, Local, SecondsFormat, TimeZone, Utc};
 use rusqlite::{named_params, params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -408,6 +408,20 @@ pub struct Media {
 pub struct ListDates {
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+}
+
+/// A list date ("YYYY-MM-DD", or "YYYY-MM" read as the 15th) as a
+/// timestamp at local noon, so it falls in that day wherever you are. None
+/// for a year alone, which can't place a month.
+pub fn list_date_timestamp(s: &str) -> Option<String> {
+    let parts: Vec<u32> = s.split('-').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let (y, m, d) = match parts[..] {
+        [y, m, d] => (y, m, d),
+        [y, m] => (y, m, 15),
+        _ => return None,
+    };
+    let t = Local.with_ymd_and_hms(y as i32, m, d, 12, 0, 0).earliest()?;
+    Some(t.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Micros, false))
 }
 
 /// A date this app stores: "YYYY", "YYYY-MM" or "YYYY-MM-DD", a real
@@ -2559,8 +2573,33 @@ impl Db {
 
     /// Year in Review (backlog idea 13) for one calendar year.
     pub fn get_year_review(&self, year: i32, current_year: i32) -> DbResult<Value> {
-        let rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
+        let mut rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
+        self.date_pulled_ratings(&mut rated)?;
         Ok(crate::review::build(&rated, year, current_year, self.year_review_risers(year)?))
+    }
+
+    /// Year in Review and the Anime Wrap: a rating whose latest change came from AniList (a Pull,
+    /// or the import that first brought the title in) is dated by when you
+    /// finished the title on AniList, since when it was pulled says nothing
+    /// about when you rated it. Without a finish date to the month, by
+    /// AniList's last update of the entry. Only these in-memory copies change.
+    fn date_pulled_ratings(&self, rated: &mut [Media]) -> DbResult<()> {
+        let pulled: HashSet<i64> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT h.media_id FROM rating_history h
+                 WHERE h.id = (SELECT MAX(id) FROM rating_history WHERE media_id = h.media_id) AND h.cause = 'pull'",
+            )?;
+            let ids = stmt.query_map([], |r| r.get(0))?.collect::<DbResult<HashSet<i64>>>()?;
+            ids
+        };
+        for m in rated.iter_mut().filter(|m| pulled.contains(&m.id)) {
+            let when = m.dates.completed_at.as_deref().and_then(list_date_timestamp).or_else(|| m.remote_synced_at.clone());
+            if let (Some(when), Some(r)) = (when, m.rating.as_mut()) {
+                r.updated_at = when;
+            }
+        }
+        Ok(())
     }
 
     /// Anime Wrap (PRD 4.32) for one calendar year. `group_ids` is the Group
@@ -2568,7 +2607,8 @@ impl Db {
     /// visible friends are left out, and with none left there's no friend
     /// card. Stored data only: nothing is fetched from AniList.
     pub fn get_wrap(&self, year: i32, current_month: Option<u32>, group_ids: &[i64]) -> DbResult<Value> {
-        let rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
+        let mut rated = self.select_media("SELECT m.* FROM media m JOIN rating r ON r.media_id = m.id", &[])?;
+        self.date_pulled_ratings(&mut rated)?;
         let mut ids = Vec::new();
         for &id in group_ids {
             if !ids.contains(&id) && self.get_friend(id)?.is_some() {
