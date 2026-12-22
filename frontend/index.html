@@ -5130,7 +5130,7 @@ function duelButton(mt){
 function duelCritLabel(mt,key){const c=crits(mt).find(x=>x.key===key);return c?c.label:key;}
 function duelCritDesc(mt,key){const c=crits(mt).find(x=>x.key===key);return c?c.desc:'';}
 async function startDuel(mt,scope){
-  const d=state.duel={mt,scope,phase:'loading',pairs:[],idx:0,answers:[],flips:[],result:null,accept:{},applied:null,error:null};
+  const d=state.duel={mt,scope,phase:'loading',pairs:[],idx:0,answers:[],flips:[],result:null,accept:{},to:{},applied:null,error:null};
   state.libSortMenuOpen=false;
   go('duel');
   try{
@@ -5171,7 +5171,7 @@ async function finishDuel(){
   try{
     const r=await api.duelAnswers({media_type:d.mt,answers:d.answers});
     if(state.duel!==d)return;
-    d.result=r;d.accept={};r.suggestions.forEach((s,i)=>{d.accept[i]=true;});
+    d.result=r;d.accept={};d.to={};r.suggestions.forEach((s,i)=>{d.accept[i]=true;d.to[i]=s.to;});
     d.phase='review';
     try{localStorage.setItem(duelLastKey(d.mt),new Date().toISOString());}catch(e){}
     invalidateInsights();
@@ -5181,10 +5181,32 @@ async function finishDuel(){
   }
   render();
 }
-H.duelToggle=(el)=>{const d=state.duel;const i=+el.dataset.arg;d.accept[i]=!d.accept[i];render();};
+// FR-92: d.to[i] is the score row i would apply, the suggestion until you move
+// it. A row back on its old score has nothing to apply, so it is never ticked.
+H.duelToggle=(el)=>{
+  const d=state.duel;if(!d||d.phase!=='review')return;
+  const i=+el.dataset.arg,s=d.result.suggestions[i];
+  d.accept[i]=!d.accept[i];
+  if(d.accept[i]&&d.to[i]===s.from)d.to[i]=s.to;
+  render();
+};
+H.duelAdjust=(el)=>{
+  const d=state.duel;if(!d||d.phase!=='review')return;
+  const [i,step]=el.dataset.arg.split(':').map(Number),s=d.result.suggestions[i];
+  d.to[i]=step?Math.max(1,Math.min(10,d.to[i]+step)):s.to; // 0 = back to the suggestion
+  d.accept[i]=d.to[i]!==s.from;
+  render();
+};
+// Whether scores `mine` and `other` agree with a pick, by the backend's rule
+// (duel.rs agrees(), FR-94/FR-95), in tenths.
+function duelAgrees(reason,mine,other){
+  const lead=Math.round(mine*10)-Math.round(other*10);
+  if(reason.your_pick==='equal')return Math.abs(lead)<15;
+  return (reason.your_pick==='this'?lead:-lead)>=({clearly:10,way:20}[reason.margin]||5);
+}
 H.duelApply=async()=>{
   const d=state.duel;if(!d||d.phase!=='review')return;
-  const changes=d.result.suggestions.filter((s,i)=>d.accept[i]).map(s=>({media_id:s.media_id,criterion:s.criterion,from:s.from,to:s.to}));
+  const changes=d.result.suggestions.map((s,i)=>({media_id:s.media_id,criterion:s.criterion,from:s.from,to:d.to[i]})).filter((c,i)=>d.accept[i]);
   if(!changes.length){H.duelExit();return;}
   d.phase='applying';render();
   try{
@@ -5402,23 +5424,36 @@ function duelView(){
     const overallAfter=(s)=>{
       const it=byId(s.media_id);if(!it||!it.rating)return s.overall_to;
       const r=Object.assign({},it.rating);
-      sug.forEach((x,j)=>{if(x.media_id===s.media_id&&d.accept[j])r[x.criterion]=x.to;});
+      sug.forEach((x,j)=>{if(x.media_id===s.media_id&&d.accept[j])r[x.criterion]=d.to[j];});
       return computeOverall(d.mt,r);
     };
+    // The other title's score as this review would leave it, or as suggested.
+    const otherScore=(s,x,suggested)=>{
+      const j=sug.findIndex(y=>y.media_id===x.other_id&&y.criterion===s.criterion);
+      return j<0?x.other_score:suggested?sug[j].to:d.accept[j]?d.to[j]:sug[j].from;
+    };
+    const stepBtn=(i,step,off)=>`<div ${off?'':`data-act="duelAdjust" data-arg="${i}:${step}" data-hover="border-color:var(--accent);color:var(--t1)"`} title="${step<0?'Lower':'Raise'} by 0.5" style="width:30px;height:30px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;color:var(--t2);font-size:17px;${off?'opacity:.35;cursor:default;':'cursor:pointer;'}">${step<0?'&minus;':'+'}</div>`;
     const rows=sug.map((s,i)=>{
-      const on=!!d.accept[i];
+      const on=!!d.accept[i],to=d.to[i],col=to>s.from?'#6bd08a':to<s.from?'#e57373':'var(--t3)';
+      // A pick the suggestion settled and your own score no longer does.
+      const unsettled=(x)=>on&&duelAgrees(x,s.to,otherScore(s,x,true))&&!duelAgrees(x,to,otherScore(s,x));
       return `<div data-act="duelToggle" data-arg="${i}" style="display:flex;gap:14px;align-items:flex-start;padding:14px;border-radius:12px;cursor:pointer;background:${on?'color-mix(in srgb,var(--accent) 7%,var(--s1))':'var(--s1)'};border:1px solid ${on?'color-mix(in srgb,var(--accent) 35%,var(--line))':'var(--line)'};opacity:${on?1:.6};">
         <div style="flex:0 0 18px;height:18px;margin-top:2px;border-radius:5px;border:1.5px solid ${on?'var(--accent)':'var(--t4)'};background:${on?'var(--accent)':'transparent'};display:flex;align-items:center;justify-content:center;">${on?'<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#04121d" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>':''}</div>
         ${titleThumb(s.title,40,58)}
         <div style="flex:1;min-width:0;">
           <div style="font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(s.title))}</div>
-          <div style="margin-top:4px;font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t2);">${esc(duelCritLabel(d.mt,s.criterion))} <span style="color:var(--t4);">${fmtScore(s.from)}</span> &rarr; <span style="color:${s.to>s.from?'#6bd08a':'#e57373'};font-weight:700;">${fmtScore(s.to)}</span> <span style="color:var(--t4);margin-left:10px;">overall ${fmtScore(s.overall_from)} &rarr; ${fmtScore(overallAfter(s))}</span></div>
-          ${s.reasons.map(x=>`<div style="margin-top:4px;font-size:12px;color:var(--t4);">${duelReasonText(x)}</div>`).join('')}
+          <div style="margin-top:4px;font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t2);">${esc(duelCritLabel(d.mt,s.criterion))} <span style="color:var(--t4);">${fmtScore(s.from)}</span> &rarr; <span style="color:${col};font-weight:700;">${fmtScore(to)}</span> <span style="color:var(--t4);margin-left:10px;">overall ${fmtScore(s.overall_from)} &rarr; ${fmtScore(overallAfter(s))}</span></div>
+          ${s.reasons.map(x=>`<div style="margin-top:4px;font-size:12px;color:var(--t4);">${duelReasonText(x)}</div>${unsettled(x)?`<div class="duel-unsettled" style="margin-top:2px;font-size:12px;color:#f0a35b;">${fmtScore(to)} doesn't fit that pick, with ${esc(displayTitle(x.other||{title:'the other title'}))} at ${fmtScore(otherScore(s,x))}. You can still apply it.</div>`:''}`).join('')}
+        </div>
+        <div class="duel-adjust" data-act="stop" style="cursor:default;flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:5px;">
+          <div style="display:flex;align-items:center;gap:6px;">${stepBtn(i,-0.5,to<=1)}<span style="width:40px;text-align:center;font-family:'Overpass Mono',monospace;font-size:15px;font-weight:700;color:${col};">${fmtScore(to)}</span>${stepBtn(i,0.5,to>=10)}</div>
+          ${to!==s.to?`<span data-act="duelAdjust" data-arg="${i}:0" title="Back to the suggested score" data-hover="color:var(--accent)" style="cursor:pointer;font-size:11px;color:var(--t4);">Suggested ${fmtScore(s.to)}</span>`:''}
         </div>
       </div>`;
     }).join('');
     return shell(head+(d.error?`<div style="font-size:12.5px;color:#e57373;margin-bottom:12px;">${esc(d.error)}</div>`:'')+
-      `<div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:10px;">Suggested changes</div>
+      `<div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:4px;">Suggested changes</div>
+      <div style="font-size:12.5px;color:var(--t4);margin-bottom:10px;">Use &minus; and + to set a different score, or untick a change to leave it out.</div>
       <div style="display:flex;flex-direction:column;gap:8px;">${rows}</div>
       <div style="font-size:12px;color:var(--t4);margin-top:12px;">A title syncs to AniList when its overall changes, or when its criteria are on AniList as advanced scores.</div>
       <div style="display:flex;gap:10px;margin-top:16px;">${btn('duelApply',n?`Apply ${n} change${n===1?'':'s'}`:'Keep my scores',true)}${btn('duelExit','Discard all',false)}</div>`);
