@@ -1665,7 +1665,18 @@ H.restartRateAll = ()=>{const mt=state.rating.all;clearRateAll(mt);openRating(ra
 // due re-rate settles as "Keep my scores".
 function scoresUntouched(){
   const r=state.rating,it=curRatingItem();if(!it.rating||r.copied)return false;
-  const was=existingScores(it);return crits(it.media_type).every(c=>r.scores[c.key]===was[c.key]);
+  return crits(it.media_type).every(c=>r.scores[c.key]===r.opened[c.key]);
+}
+// A Pull can finish while a title is open in Rate all, and its rating may have
+// changed on AniList. The criteria you haven't moved take the new values, so
+// finishing never writes the old ones back over them.
+function rebaseRateAll(){
+  const r=state.rating;if(state.view!=='rating'||!r||!r.all||r.done)return;
+  const it=curRatingItem();if(!it)return;
+  const mine={},touched=r.touched;
+  crits(it.media_type).forEach(c=>{if(r.copied?touched[c.key]:r.scores[c.key]!==r.opened[c.key])mine[c.key]=r.scores[c.key];});
+  primeScores(r,it);
+  Object.keys(mine).forEach(k=>{r.scores[k]=mine[k];r.touched[k]=true;});
 }
 function keepScores(r,it){
   if(r.queue[it.id]!=='rated')r.queue[it.id]='kept';
@@ -2175,7 +2186,7 @@ function existingScores(it){
 // Overall, until each one is set (moved, nudged, or "Use"d). Real criteria
 // (rated here, or AniList's advanced scores) open as they are.
 function primeScores(r,it){
-  r.scores=existingScores(it);
+  r.scores=existingScores(it);r.opened={...r.scores};
   r.copied=!!(it&&it.rating&&it.rating.source==='anilist');
   r.prevOverall=r.copied?it.rating.overall:null;
   r.touched={};r.needAll=false;
@@ -6420,6 +6431,7 @@ async function loadRealLibrary(){
     const resp=await api.getLibrary();
     library.length=0;
     resp.results.forEach(x=>library.push(x));
+    rebaseRateAll();
     _uid=library.reduce((m,x)=>Math.max(m,x.id||0),_uid);
   }catch(e){console.error('failed to load real library:',e);}
   await loadRerateDue();
