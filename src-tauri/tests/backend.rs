@@ -5842,6 +5842,32 @@ async fn duel_round_answers_and_apply_end_to_end() {
     assert_eq!((status, res["applied"].as_array().unwrap().len(), res["skipped"][0]["media_id"].as_i64()), (200, 0, Some(a)));
 }
 
+/// FR-92: the review lets you set your own score instead of the suggested one,
+/// even one that goes past the pick's fix or stops short of it.
+#[tokio::test]
+async fn duel_apply_takes_your_own_score_instead_of_the_suggestion() {
+    let st = offline_state().await;
+    login(&st);
+    let ids = seed_duel_library(&st);
+    let (a, b) = (ids[0], ids[1]);
+    let answers = json!({"media_type": "anime", "answers": [{"a_id": a, "b_id": b, "criterion": "story", "result": "a"}]});
+    let (_, out) = call(&st, "POST", "/duel/answers", Some(answers)).await;
+    assert_eq!(out["suggestions"][0]["to"], 8.5, "{out}");
+    // 8.0 only ties the other title, 9.5 overshoots, 7.0 goes the other way.
+    let mut from = 7.5;
+    for (to, overall) in [(8.0, 7.2), (9.5, 7.5), (7.0, 7.0)] {
+        let apply = json!({"changes": [{"media_id": a, "criterion": "story", "from": from, "to": to}]});
+        let (status, res) = call(&st, "POST", "/duel/apply", Some(apply)).await;
+        assert_eq!((status, res["applied"].as_array().unwrap().len()), (200, 1), "{res}");
+        let r = st.db.get_media_by_id(a).unwrap().unwrap().rating.unwrap();
+        assert_eq!((r.story, r.overall), (to, overall));
+        assert_eq!(history_causes(&st, a).last().map(String::as_str), Some("duel"));
+        from = to;
+    }
+    // The round's answer is what consistency counts, whatever you then set.
+    assert_eq!(st.db.duel_consistency("anime").unwrap(), json!({"agreed": 0, "total": 1}));
+}
+
 #[tokio::test]
 async fn duel_change_that_keeps_the_overall_does_not_push() {
     let fake = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }).await;
