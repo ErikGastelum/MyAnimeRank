@@ -252,17 +252,23 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         CriteriaStep::Agree(remote) => st.db.set_criteria_synced(local.id, remote)?,
         _ => {}
     }
-    // Our own save, with the app closed before it could record the sync (the
-    // title is still queued): not a conflict, see push_guarded_locked.
+    // A queued title holds a change AniList doesn't have yet, whatever its
+    // sync times say: an AniList change on top is a conflict, never applied
+    // over it. Unless the two already match: then it's our own save, with the
+    // app closed before it could record the sync (see push_guarded_locked).
+    let queued = st.db.push_queued_at(local.id)?.is_some();
     let criteria_agree = entry.criteria.is_none() || matches!(step, CriteriaStep::Agree(_));
-    let outcome = if outcome == SyncOutcome::Conflict
-        && criteria_agree
-        && same_entry(&local, &entry.status, (entry.progress, entry.repeat_count), &entry.dates, entry.score, format)
-        && st.db.push_queued_at(local.id)?.is_some()
-    {
-        SyncOutcome::Local
-    } else {
-        outcome
+    let outcome = match outcome {
+        SyncOutcome::Remote | SyncOutcome::Conflict if queued => {
+            if criteria_agree
+                && same_entry(&local, &entry.status, (entry.progress, entry.repeat_count), &entry.dates, entry.score, format)
+            {
+                SyncOutcome::Local
+            } else {
+                SyncOutcome::Conflict
+            }
+        }
+        other => other,
     };
     Ok(match outcome {
         SyncOutcome::Remote => {
@@ -290,13 +296,20 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
             };
             match other {
                 SyncOutcome::Conflict => {
-                    // FR-58: same flag push_now_guarded() sets.
+                    // FR-58: same as push_now_guarded(): flagged, and off
+                    // the queue until the user settles it.
                     st.db.set_pending_conflict(local.id, true)?;
+                    st.db.unqueue_push(local.id)?;
                     Pulled::Conflict(conflict_entry(&local, Some(entry)))
                 }
                 // Local wins but is pushed separately (FR-24); just mark seen.
+                // Not while that push is still queued: it records the sync
+                // when AniList takes it, and until then an AniList change
+                // must still read as a conflict.
                 SyncOutcome::Local => {
-                    st.db.set_synced(local.id, now, entry.updated_at.as_deref())?;
+                    if !queued {
+                        st.db.set_synced(local.id, now, entry.updated_at.as_deref())?;
+                    }
                     if took { Pulled::Updated } else { Pulled::Unchanged }
                 }
                 _ if took => Pulled::Updated,

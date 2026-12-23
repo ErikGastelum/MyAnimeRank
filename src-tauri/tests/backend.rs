@@ -1657,8 +1657,102 @@ async fn a_pull_finding_our_own_unrecorded_save_is_no_conflict() {
         assert_eq!(pulled["conflicts"].as_array().unwrap().len(), usize::from(conflict), "{case}");
         let m = st.db.get_media_by_id(id).unwrap().unwrap();
         assert_eq!((m.pending_conflict, m.progress), (conflict, 12), "{case}");
-        assert_eq!(!st.db.queued_pushes().unwrap().is_empty(), queued, "{case}");
+        // A conflict waits for the user, not for the queue.
+        assert_eq!(!st.db.queued_pushes().unwrap().is_empty(), queued && !conflict, "{case}");
     }
+}
+
+/// An AniList account with one anime (AniList id 9) whose progress and
+/// updatedAt a test can change; saves are counted, not applied.
+async fn one_title_anilist(entry: Arc<Mutex<(i64, i64)>>) -> Fake {
+    fake_anilist(move |q, v| {
+        if q.contains("SaveMediaListEntry") {
+            return save_ok();
+        }
+        let (progress, updated_at) = *entry.lock().unwrap();
+        let mut e = json!({"id": 1009, "status": "CURRENT", "progress": progress, "repeat": 0, "score": 0, "updatedAt": updated_at});
+        if q.contains("MediaList(userId") {
+            return (200, json!({"data": {"Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}}, "MediaList": e}}), None);
+        }
+        e["media"] = media_node(9, "ANIME");
+        let entries = if v["type"] == "ANIME" { json!([e]) } else { json!([]) };
+        (200, json!({"data": {"MediaListCollection": {"user": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}},
+            "lists": [{"entries": entries}]}}}), None)
+    })
+    .await
+}
+
+/// Tester follow-up (PR #34): the Pull at launch recorded a queued edit as
+/// synced before it was sent. A change made on AniList after that Pull was
+/// then overwritten by the queue (A), or undid the edit on the next Pull (B),
+/// both without asking.
+#[tokio::test]
+async fn a_pull_leaves_a_queued_edit_unsynced_so_a_later_anilist_change_is_a_conflict() {
+    for next_is_a_pull in [false, true] {
+        let entry = Arc::new(Mutex::new((3, 1_700_000_000)));
+        let fake = one_title_anilist(entry.clone()).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = synced_then_edited(&st, 9);
+        st.db.queue_push(id).unwrap(); // left over from the last run
+
+        let pulled = sync::pull(&st).await.unwrap();
+        assert_eq!(pulled["conflicts"], json!([]), "only this app changed it so far");
+        assert_eq!(st.db.queued_pushes().unwrap(), vec![id]);
+
+        *entry.lock().unwrap() = (5, 1_900_000_000); // changed on AniList
+        if next_is_a_pull {
+            let pulled = sync::pull(&st).await.unwrap();
+            assert_eq!(pulled["conflicts"].as_array().unwrap().len(), 1, "{pulled}");
+        } else {
+            sync::retry_pushes(&st, Duration::from_millis(10)).await;
+        }
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!((m.pending_conflict, m.progress), (true, 12), "next is a pull: {next_is_a_pull}");
+        assert!(fake.calls_containing("SaveMediaListEntry").is_empty(), "AniList's change was overwritten");
+        assert!(st.db.queued_pushes().unwrap().is_empty());
+    }
+}
+
+/// With nothing changed on AniList meanwhile, the queued edit still goes out
+/// once after any number of Pulls, and is recorded as synced then.
+#[tokio::test]
+async fn a_queued_edit_still_goes_out_after_a_pull() {
+    let entry = Arc::new(Mutex::new((3, 1_700_000_000)));
+    let fake = one_title_anilist(entry.clone()).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    st.db.queue_push(id).unwrap();
+    for _ in 0..2 {
+        sync::pull(&st).await.unwrap();
+    }
+    sync::retry_pushes(&st, Duration::from_millis(10)).await;
+    let saves = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!((saves.len(), &saves[0]["progress"]), (1, &json!(12)));
+    assert!(st.db.queued_pushes().unwrap().is_empty());
+    // Synced now: a later AniList change alone is simply taken.
+    *entry.lock().unwrap() = (5, 1_900_000_000);
+    assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().progress, 5);
+}
+
+/// "Keep mine" on a conflict marks the title synced before its push goes out.
+/// If the app closes in between, the next Pull asks again instead of quietly
+/// taking AniList's side.
+#[tokio::test]
+async fn a_pull_never_undoes_a_kept_local_side_that_was_not_sent_yet() {
+    let entry = Arc::new(Mutex::new((5, 1_900_000_000)));
+    let fake = one_title_anilist(entry).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    st.db.set_last_synced(id, &db::now_iso()).unwrap(); // as resolve("local") does
+    st.db.queue_push(id).unwrap();
+    let pulled = sync::pull(&st).await.unwrap();
+    assert_eq!(pulled["conflicts"].as_array().unwrap().len(), 1, "{pulled}");
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!((m.pending_conflict, m.progress), (true, 12));
 }
 
 /// A sign-in AniList won't take, or a score format this app can't write, is
