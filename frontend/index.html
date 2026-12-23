@@ -1499,6 +1499,17 @@ async function loadSeries(it){
   const pill=document.getElementById('rs-pill-series');
   if(pill&&state.view==='rating'&&state.rating&&curRatingItem()===it)pill.style.display=hasSeriesPeers(it)?'block':'none';
 }
+// In the queues, skipping quickly past titles would ask AniList for every one
+// of their franchises and hold up saves and syncs behind them. So the title
+// has to stay open a moment first, and only one lookup runs at a time.
+let _seriesTimer=null;
+function loadSeriesSoon(it){
+  clearTimeout(_seriesTimer);
+  _seriesTimer=setTimeout(()=>{
+    if(state.view!=='rating'||!state.rating||state.rating.done||curRatingItem()!==it)return;
+    if(Object.values(_seriesIds).includes(null))loadSeriesSoon(it);else loadSeries(it);
+  },1500);
+}
 function hasSeriesPeers(it){return (_seriesIds[it.id]||[]).some(aid=>library.some(x=>x.anilist_id===aid&&x.media_type===it.media_type));}
 // FR-44: an incomplete answer never opens as a short chain. The detail page
 // says so instead, and its Retry comes back here.
@@ -1575,9 +1586,13 @@ H.nextStep = async ()=>{const r=state.rating;const cs=crits(curRatingItem().medi
   if(left.length){r.needAll=true;r.step=cs.findIndex(c=>c.key===left[0].key);updateCriterionPanel();return;}
   // finishing this item (or advancing to the next title in a chain) is a real
   // content change — title/poster/anchors all change — so it keeps the full render()
-  await commitRating();
+  if(r.all&&scoresUntouched())keepScores(r,curRatingItem());
+  else{
+    await commitRating();
+    if(r.queue)r.queue[curRatingItem().id]='rated';
+  }
   r.lastRealId=curRatingItem().id;
-  if(r.queue)r.queue[r.lastRealId]='rated';
+  saveRateAll(r);
   if(r.idx<r.ids.length-1){
     r.idx++;
     // The next chain position may be a not-yet-imported {pending:true} marker
@@ -1605,11 +1620,68 @@ H.startUnratedQueue = ()=>{
 // again through Back a Season keeps its saved rating, so it stays 'rated'.
 H.queueSkip = ()=>{
   const r=state.rating;const id=r.ids[r.idx];
-  if(r.queue[id]!=='rated')r.queue[id]='skipped';
+  if(!r.queue[id])r.queue[id]='skipped';
+  saveRateAll(r);
   if(r.idx<r.ids.length-1){r.idx++;r.step=0;primeScores(r,curRatingItem());render();}
   else finishQueue();
 };
-function finishQueue(){state.rating.done=true;render();}
+function finishQueue(){const r=state.rating;if(r.all)clearRateAll(r.all);r.done=true;render();}
+// FR-191: "Rate all" walks every title of a tab that can be rated, scored
+// ones included: the ones still without real criteria first (unrated, then
+// AniList-only), then the rest, each most recently updated first. An unrated
+// Planning title is left out, as in the unrated queue.
+function rateAllTitles(mt){
+  const need=x=>!x.rating?0:x.rating.source==='anilist'?1:2;
+  return library.filter(x=>x.media_type===mt && STATUS[mt].includes(x.status) && (x.rating||x.status!=='planning'))
+    .sort((a,b)=>need(a)-need(b)||String(b.updated_at).localeCompare(String(a.updated_at)));
+}
+// A pass over a whole library outlasts one sitting, so what each title got
+// ([id, 'rated'|'kept'|'skipped'], in order) is kept on this device until the
+// pass ends, and the button carries on from there.
+function rateAllKey(mt){return 'mar_rate_all_'+mt;}
+function loadRateAll(mt){
+  try{const v=JSON.parse(localStorage.getItem(rateAllKey(mt))||'[]');return Array.isArray(v)?v.filter(Array.isArray):[];}catch(e){return [];}
+}
+function clearRateAll(mt){try{localStorage.removeItem(rateAllKey(mt));}catch(e){}}
+function saveRateAll(r){
+  if(!r.all)return;
+  try{localStorage.setItem(rateAllKey(r.all),JSON.stringify(r.ids.filter(id=>r.queue[id]).map(id=>[id,r.queue[id]])));}catch(e){}
+}
+// The pass so far: titles already gone through (still in the library) and the
+// ones left. Nothing left means the next pass starts from the beginning.
+function rateAllPass(mt){
+  const all=rateAllTitles(mt).map(x=>x.id),known=new Set(all);
+  const done=loadRateAll(mt).filter(([id])=>known.has(id)),seen=new Set(done.map(d=>d[0]));
+  const left=all.filter(id=>!seen.has(id));
+  return left.length?{done,left}:{done:[],left:all};
+}
+H.startRateAll = ()=>{
+  const mt=state.mediaType,{done,left}=rateAllPass(mt);
+  if(left.length)openRating([...done.map(d=>d[0]),...left],{queue:Object.fromEntries(done),all:mt,idx:done.length});
+};
+// Only the place in the pass is forgotten; saved scores stay.
+H.restartRateAll = ()=>{const mt=state.rating.all;clearRateAll(mt);openRating(rateAllTitles(mt).map(x=>x.id),{queue:{},all:mt});};
+// A scored title finished as it opened: nothing is written or pushed, and a
+// due re-rate settles as "Keep my scores".
+function scoresUntouched(){
+  const r=state.rating,it=curRatingItem();if(!it.rating||r.copied)return false;
+  return crits(it.media_type).every(c=>r.scores[c.key]===r.opened[c.key]);
+}
+// A Pull can finish while a title is open in Rate all, and its rating may have
+// changed on AniList. The criteria you haven't moved take the new values, so
+// finishing never writes the old ones back over them.
+function rebaseRateAll(){
+  const r=state.rating;if(state.view!=='rating'||!r||!r.all||r.done)return;
+  const it=curRatingItem();if(!it)return;
+  const mine={},touched=r.touched;
+  crits(it.media_type).forEach(c=>{if(r.copied?touched[c.key]:r.scores[c.key]!==r.opened[c.key])mine[c.key]=r.scores[c.key];});
+  primeScores(r,it);
+  Object.keys(mine).forEach(k=>{r.scores[k]=mine[k];r.touched[k]=true;});
+}
+function keepScores(r,it){
+  if(r.queue[it.id]!=='rated')r.queue[it.id]='kept';
+  if(rerateDue(it))settleRerate(it,true);
+}
 H.backSeason = ()=>{
   const r=state.rating;let i=r.idx-1;
   // Skip backward past pending/skipped markers -- "undo a skip" isn't a
@@ -2097,8 +2169,8 @@ function openRating(ids,extra){
   // ids[0] can be a {pending:true} not-yet-imported step, since Rate Series runs
   // in release order: it has no scores to prime until it's added, and Rate
   // Series passes lastRealId, the title it was opened from, for finishChain().
-  const first=byId(ids[0]);
   state.rating={ids:ids,idx:0,step:0,variant:'track',anchorScope:'genre',scores:{},returnView:returnView,returnTab:returnTab,lastRealId:ids[0],...extra};
+  const first=byId(ids[state.rating.idx]);
   if(first)primeScores(state.rating,first);
   go('rating');
 }
@@ -2114,7 +2186,7 @@ function existingScores(it){
 // Overall, until each one is set (moved, nudged, or "Use"d). Real criteria
 // (rated here, or AniList's advanced scores) open as they are.
 function primeScores(r,it){
-  r.scores=existingScores(it);
+  r.scores=existingScores(it);r.opened={...r.scores};
   r.copied=!!(it&&it.rating&&it.rating.source==='anilist');
   r.prevOverall=r.copied?it.rating.overall:null;
   r.touched={};r.needAll=false;
@@ -2600,6 +2672,7 @@ function libraryView(){
   const sortOpts=[['score','By Score'],['title','By Title'],['progress','By Progress'],['updated','Last Updated'],...critSortOpts];
   const tabItems=library.filter(x=>x.media_type===mt);
   const unratedCount=unratedQueue(mt).length;
+  const rateAll=rateAllPass(mt);
   const genreOpts=[...new Set(tabItems.flatMap(x=>x.genres||[]))].sort();
   const yearOpts=[...new Set(tabItems.map(x=>x.year).filter(Boolean))].sort((a,b)=>b-a);
   const q=state.libSearch.trim().toLowerCase();
@@ -2634,6 +2707,7 @@ function libraryView(){
       </div>
       ${mt==='anime'||mt==='manga'?`<div data-act="openPick" data-arg="${mt}" title="Pick a random ${mt} to ${mt==='manga'?'read':'watch'} next" style="flex:0 0 auto;height:42px;padding:0 15px;border-radius:10px;background:var(--accent);color:#04121d;display:flex;align-items:center;gap:7px;cursor:pointer;font-weight:700;font-size:13px;white-space:nowrap;box-shadow:0 6px 22px color-mix(in srgb,var(--accent) 25%,transparent);"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><circle cx="8.5" cy="8.5" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15.5" cy="15.5" r="1.4" fill="currentColor" stroke="none"/></svg>${mt==='manga'?'Pick a manga':'Pick an anime'}</div>`:''}
       ${unratedCount?`<div data-act="startUnratedQueue" title="Rate the ${label} you've started but not rated" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 auto;height:42px;padding:0 14px;border-radius:10px;background:color-mix(in srgb,var(--accent) 12%,var(--s1));border:1px solid color-mix(in srgb,var(--accent) 35%,var(--line));display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--accent);font-weight:700;font-size:13px;white-space:nowrap;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg>Rate ${unratedCount} unrated</div>`:''}
+      ${rateAll.left.length?`<div data-act="startRateAll" title="${rateAll.done.length?`Carry on rating all your ${label}: ${rateAll.done.length} of ${rateAll.done.length+rateAll.left.length} done`:`Go through all your ${label} one by one, scored ones too`}" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 auto;height:42px;padding:0 14px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;cursor:pointer;color:var(--t2);font-weight:700;font-size:13px;white-space:nowrap;">Rate all ${label}</div>`:''}
       <div style="position:relative;flex:0 0 auto;">
         <div data-act="openSearch" title="Search AniList to import" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
@@ -3650,11 +3724,12 @@ function pendingImportView(){
 // FR-68: end of the unrated queue. Each rating was saved as its title finished.
 function queueSummaryView(){
   const outcomes=Object.values(state.rating.queue);
-  const rated=outcomes.filter(v=>v==='rated').length,skipped=outcomes.filter(v=>v==='skipped').length;
+  const all=state.rating.all;
+  const rated=outcomes.filter(v=>v==='rated').length,kept=outcomes.filter(v=>v==='kept').length,skipped=outcomes.filter(v=>v==='skipped').length;
   return `<div style="padding:60px 38px;max-width:520px;margin:0 auto;animation:rk-fade .25s ease;">
     <div style="background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:32px;text-align:center;">
-      <div style="font-weight:700;font-size:19px;">Queue finished</div>
-      <div style="font-family:'Overpass Mono',monospace;font-size:13px;color:var(--t2);margin-top:10px;">Rated ${rated} &middot; Skipped ${skipped}</div>
+      <div style="font-weight:700;font-size:19px;">${all?`That's all your ${all}`:'Queue finished'}</div>
+      <div style="font-family:'Overpass Mono',monospace;font-size:13px;color:var(--t2);margin-top:10px;">Rated ${rated}${all?` &middot; Kept ${kept}`:''} &middot; Skipped ${skipped}</div>
       <div data-act="cancelRating" style="display:inline-block;margin-top:24px;padding:13px 26px;border-radius:11px;background:var(--accent);color:#04121d;cursor:pointer;font-weight:700;font-size:14px;">Back to Library</div>
     </div>
   </div>`;
@@ -3670,7 +3745,7 @@ function ratingView(){
   // this render; loadSeries() shows the pill then. Until the title has another
   // library entry there, a 'series' scope carried over from the previous
   // title falls back to the default.
-  if(_seriesIds[it.id]===undefined)loadSeries(it);
+  if(_seriesIds[it.id]===undefined){ if(r.queue)loadSeriesSoon(it);else loadSeries(it); }
   const seriesShown=hasSeriesPeers(it);
   if(r.anchorScope==='series'&&!seriesShown)r.anchorScope='genre';
   const anchorView=curAnchorView();
@@ -3746,9 +3821,10 @@ function ratingView(){
 
     ${isChain?`<div style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,var(--accent) 8%,var(--s1));border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));border-radius:12px;padding:10px 14px;margin-bottom:18px;">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M4 4v16l13-8z"/><path d="M18 4v16" stroke-linecap="round"/></svg>
-      <span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t2);font-weight:600;">${r.queue?'Rate unrated':'Rate Series'} &middot; ${r.idx+1} of ${r.ids.length}${!r.queue&&it.format?` &middot; ${esc(enumLabel(it.format))}`:''}</span>
+      <span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t2);font-weight:600;">${r.all?`Rate all ${r.all}`:r.queue?'Rate unrated':'Rate Series'} &middot; ${r.idx+1} of ${r.ids.length}${!r.queue&&it.format?` &middot; ${esc(enumLabel(it.format))}`:''}${r.all&&it.rating&&!r.copied?` &middot; scored ${fmtScore(it.rating.overall)}, stays unless you change it`:''}</span>
       <div style="flex:1;"></div>
-      <div data-act="backSeason" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:${r.idx>0?'pointer':'default'};opacity:${r.idx>0?1:.4};font-size:11.5px;font-weight:700;color:var(--t2);"><svg width="12" height="12" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back a Season</div>
+      ${r.all&&r.idx>0?`<div data-act="restartRateAll" title="Go back to the first title. Your saved scores stay." data-hover="color:var(--t1)" style="cursor:pointer;font-size:11.5px;font-weight:700;color:var(--t3);white-space:nowrap;">Start over</div>`:''}
+      <div data-act="backSeason" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:${r.idx>0?'pointer':'default'};opacity:${r.idx>0?1:.4};font-size:11.5px;font-weight:700;color:var(--t2);"><svg width="12" height="12" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>${r.all?'Previous title':'Back a Season'}</div>
       <div data-act="${r.queue?'queueSkip':'chainSkipStep'}" title="Next title, nothing saved" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:11.5px;font-weight:700;color:var(--t2);">Skip<svg width="12" height="12" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
     </div>`:''}
 
@@ -6390,6 +6466,7 @@ async function loadRealLibrary(){
     const resp=await api.getLibrary();
     library.length=0;
     resp.results.forEach(x=>library.push(x));
+    rebaseRateAll();
     _uid=library.reduce((m,x)=>Math.max(m,x.id||0),_uid);
   }catch(e){console.error('failed to load real library:',e);}
   await loadRerateDue();
