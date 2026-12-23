@@ -209,10 +209,11 @@ CREATE TABLE IF NOT EXISTS rerate_kept (
     kept_at TEXT NOT NULL
 );
 
--- FR-26 retry queue (backlog idea 46): titles whose push failed on a
--- network error and is retried in the background. Kept here, not in memory,
--- so edits made offline still reach AniList after the app is closed and
--- reopened. A deleted title takes its queued push with it.
+-- FR-26 push queue (backlog idea 46): titles with a change AniList doesn't
+-- have yet, from the moment of the edit until AniList takes it. Kept here,
+-- not in memory, so an edit still reaches AniList when the app is closed (or
+-- was offline) before its push went through. A deleted title takes its
+-- queued push with it.
 CREATE TABLE IF NOT EXISTS push_queue (
     media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
     queued_at TEXT NOT NULL
@@ -1308,11 +1309,11 @@ impl Db {
 
     // ------------------------------------------------------- push queue ----
 
-    /// FR-26: queues a title's push for retry. Queuing it again keeps its
-    /// place (the first time it was queued).
+    /// FR-26: queues a title's push. Queuing it again moves `queued_at`, so
+    /// a push already on its way can tell there's a newer change to send.
     pub fn queue_push(&self, media_id: i64) -> DbResult<()> {
         self.conn().execute(
-            "INSERT OR IGNORE INTO push_queue (media_id, queued_at)
+            "INSERT OR REPLACE INTO push_queue (media_id, queued_at)
              SELECT id, ? FROM media WHERE id = ?",
             params![now_iso(), media_id],
         )?;
@@ -1321,6 +1322,18 @@ impl Db {
 
     pub fn unqueue_push(&self, media_id: i64) -> DbResult<()> {
         self.conn().execute("DELETE FROM push_queue WHERE media_id = ?", [media_id])?;
+        Ok(())
+    }
+
+    /// When a title was last queued; None when it isn't queued.
+    pub fn push_queued_at(&self, media_id: i64) -> DbResult<Option<String>> {
+        self.conn().query_row("SELECT queued_at FROM push_queue WHERE media_id = ?", [media_id], |r| r.get(0)).optional()
+    }
+
+    /// Takes a title off the queue unless it was queued again after
+    /// `queued_at` (from `push_queued_at`).
+    pub fn unqueue_push_from(&self, media_id: i64, queued_at: &str) -> DbResult<()> {
+        self.conn().execute("DELETE FROM push_queue WHERE media_id = ? AND queued_at = ?", params![media_id, queued_at])?;
         Ok(())
     }
 

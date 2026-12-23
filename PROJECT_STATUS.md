@@ -273,9 +273,7 @@ Roughly by priority:
     cost budget rather than risk a 429: debounce rapid +1 progress clicks;
     use the single-entry lookup in `resolve(remote)` and pending conflicts
     instead of the whole list; Discover's 6 shelves could be one aliased
-    request; opening a title's detail view fetches its community data twice
-    (a second render starts another fetch before the first returns). Open
-    question: the limiter lets the whole 27 go at once, so a busy start can
+    request. Open question: the limiter lets the whole 27 go at once, so a busy start can
     spend it in seconds and leave clicks waiting up to a minute (seen as
     "Reroll in 57s" in the smoke test); smoothing (say, half the budget per
     30 s) would trade that for slower first loads.

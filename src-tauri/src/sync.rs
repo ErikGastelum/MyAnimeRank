@@ -9,7 +9,7 @@ use tokio::sync::watch;
 
 use serde_json::{json, Value};
 
-use crate::anilist::{AlError, AniList, DateChanges, FriendLookup, ListEntry};
+use crate::anilist::{AlError, AniList, DateChanges, EntryState, FriendLookup, ListEntry};
 use crate::db::{detect_conflict_on_both_clocks, now_iso, HistoryCause, ListDates, Media, Scores, SyncOutcome};
 use crate::limiter::{Lane, Priority};
 use crate::scoring::{self, ListOptions};
@@ -252,6 +252,18 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         CriteriaStep::Agree(remote) => st.db.set_criteria_synced(local.id, remote)?,
         _ => {}
     }
+    // Our own save, with the app closed before it could record the sync (the
+    // title is still queued): not a conflict, see push_guarded_locked.
+    let criteria_agree = entry.criteria.is_none() || matches!(step, CriteriaStep::Agree(_));
+    let outcome = if outcome == SyncOutcome::Conflict
+        && criteria_agree
+        && same_entry(&local, &entry.status, (entry.progress, entry.repeat_count), &entry.dates, entry.score, format)
+        && st.db.push_queued_at(local.id)?.is_some()
+    {
+        SyncOutcome::Local
+    } else {
+        outcome
+    };
     Ok(match outcome {
         SyncOutcome::Remote => {
             let (score, criteria) = match &step {
@@ -359,29 +371,32 @@ fn local_after(st: &Shared, media_id: i64) -> SyncResult<Media> {
     local(st, media_id)
 }
 
-/// FR-26: the retry queue is saved in the library (backlog idea 46), so a
-/// push that failed offline is still retried after the app restarts. A
-/// failed queue write is logged and never hides the push's own error.
-fn enqueue(st: &Shared, media_id: i64) {
-    if let Err(e) = st.db.queue_push(media_id) {
-        log::error!("could not queue the push for media_id={media_id} for retry: {e}");
-    }
+/// FR-26: the push queue is saved in the library (backlog idea 46), so a
+/// push that hasn't gone through, because it failed or because the app was
+/// closed first, is still sent after a restart. A failed queue write is
+/// logged and never hides the push's own error. Returns whether it's queued.
+fn enqueue(st: &Shared, media_id: i64) -> bool {
+    st.db.queue_push(media_id).inspect_err(|e| log::error!("could not queue the push for media_id={media_id}: {e}")).is_ok()
 }
 
 /// FR-26: AniList refused this title's push outright, so it leaves the
 /// retry queue (retrying would fail the same way forever) and the title is
 /// flagged with AniList's reason for the user to see. The local edit stays.
-fn reject(st: &Shared, media_id: i64, e: &AlError) {
+fn reject(st: &Shared, media_id: i64, queued_at: Option<&str>, e: &AlError) {
     log::warn!("AniList refused the push for media_id={media_id}; not retrying: {e}");
-    dequeue(st, media_id);
+    dequeue(st, media_id, queued_at);
     if let Err(db) = st.db.set_push_rejected(media_id, Some(&e.to_string())) {
         log::error!("could not flag media_id={media_id} as refused by AniList: {db}");
     }
 }
 
-fn dequeue(st: &Shared, media_id: i64) {
-    if let Err(e) = st.db.unqueue_push(media_id) {
-        log::error!("could not take media_id={media_id} off the retry queue: {e}");
+/// Takes a push that's settled off the queue. `queued_at` is the title's
+/// place there, read BEFORE the push read the title: an edit made while the
+/// push was on its way queued the title again, and stays queued.
+fn dequeue(st: &Shared, media_id: i64, queued_at: Option<&str>) {
+    let Some(queued_at) = queued_at else { return };
+    if let Err(e) = st.db.unqueue_push_from(media_id, queued_at) {
+        log::error!("could not take media_id={media_id} off the push queue: {e}");
     }
 }
 
@@ -437,7 +452,10 @@ async fn lookup(anilist: &AniList, auth: &crate::db::Auth, local: &Media) -> Syn
 /// (FR-26); permanent errors are not, since retrying them never succeeds.
 /// `lookup` is one the caller already fetched fresh for this push; when
 /// None it is fetched here. Either way the format is re-checked every push.
+/// It's queued first, so closing the app meanwhile doesn't lose it.
 pub async fn push_now(st: &Shared, media_id: i64, lookup: Option<PushLookup>, priority: Priority) -> SyncResult<Value> {
+    auth(st)?;
+    enqueue(st, media_id);
     let _turn = push_lock(st, media_id).await;
     push_now_locked(st, media_id, lookup, priority).await
 }
@@ -459,22 +477,30 @@ pub async fn push_lock(st: &Shared, media_id: i64) -> tokio::sync::OwnedMutexGua
 
 async fn push_now_locked(st: &Shared, media_id: i64, lookup: Option<PushLookup>, priority: Priority) -> SyncResult<Value> {
     let auth = auth(st)?;
+    let queued_at = st.db.push_queued_at(media_id)?;
     let local = local(st, media_id)?;
-    match push_inner(st, &st.anilist.at(priority), &auth, &local, lookup).await {
+    match push_inner(st, &st.anilist.at(priority), &auth, &local, lookup, queued_at.as_deref()).await {
         Err(SyncError::AniList(e)) if e.is_network() => {
             log::warn!("push failed for media_id={media_id} (network), queued for retry");
             enqueue(st, media_id);
             Err(SyncError::AniList(e))
         }
         Err(SyncError::AniList(e)) if e.is_rejection() => {
-            reject(st, media_id, &e);
+            reject(st, media_id, queued_at.as_deref(), &e);
             Err(SyncError::AniList(e))
         }
         other => other,
     }
 }
 
-async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, local: &Media, lookup: Option<PushLookup>) -> SyncResult<Value> {
+async fn push_inner(
+    st: &Shared,
+    anilist: &AniList,
+    auth: &crate::db::Auth,
+    local: &Media,
+    lookup: Option<PushLookup>,
+    queued_at: Option<&str>,
+) -> SyncResult<Value> {
     let lookup = match lookup {
         Some(l) => l,
         None => self::lookup(anilist, auth, local).await?,
@@ -538,7 +564,7 @@ async fn push_inner(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, loca
     if local.anilist_list_entry_id.is_none() {
         st.db.set_anilist_list_entry_id(local.id, entry_id)?;
     }
-    dequeue(st, local.id);
+    dequeue(st, local.id, queued_at);
     if local.push_rejected.is_some() {
         st.db.set_push_rejected(local.id, None)?;
     }
@@ -573,7 +599,22 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
     // The title is read only once it's this push's turn, so it sees the
     // sync the previous push recorded.
     let _turn = push_lock(st, media_id).await;
+    push_guarded_locked(st, media_id, priority).await
+}
+
+/// `push_now_guarded` for a title on the push queue. None when it isn't
+/// there any more by this push's turn: another push sent the change first.
+async fn push_queued(st: &Shared, media_id: i64, priority: Priority) -> SyncResult<Option<Value>> {
+    let _turn = push_lock(st, media_id).await;
+    if st.db.push_queued_at(media_id)?.is_none() {
+        return Ok(None);
+    }
+    push_guarded_locked(st, media_id, priority).await.map(Some)
+}
+
+async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> SyncResult<Value> {
     let auth = auth(st)?;
+    let queued_at = st.db.push_queued_at(media_id)?;
     let local = local(st, media_id)?;
     let (remote, options) = match st
         .anilist
@@ -589,7 +630,7 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
         }
         Err(e) => {
             if e.is_rejection() {
-                reject(st, media_id, &e);
+                reject(st, media_id, queued_at.as_deref(), &e);
             }
             return Err(e.into());
         }
@@ -600,28 +641,33 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
             if e.is_network() {
                 enqueue(st, media_id);
             } else if e.is_rejection() {
-                reject(st, media_id, &e);
+                reject(st, media_id, queued_at.as_deref(), &e);
             }
             SyncError::from(e)
         })?;
         let lookup = PushLookup { options: options.options, remote_advanced: None, remote_dates: None, remote_updated_at: None };
         return push_now_locked(st, media_id, Some(lookup), priority).await;
     };
+    let options = options.unwrap_or_default();
+    // An entry that already has everything this push would send is no
+    // conflict: most likely our own save, with the app closed before it
+    // could record the sync. Pushing it again changes nothing and records it.
     if detect_conflict_on_both_clocks(
         local.updated_at.as_deref(),
         remote.updated_at.as_deref(),
         local.last_synced_at.as_deref(),
         local.remote_synced_at.as_deref(),
     ) == SyncOutcome::Conflict
+        && (st.db.get_criteria_conflict(media_id)?.is_some() || !already_on_anilist(&local, &remote, &options))
     {
         st.db.set_pending_conflict(media_id, true)?;
         // Only an explicit POST /sync/resolve can settle a conflict.
-        dequeue(st, media_id);
+        st.db.unqueue_push(media_id)?;
         log::warn!("automatic push skipped for media_id={media_id}: conflict with remote change");
         return Ok(json!({"synced_at": null, "score_format_drift": false, "conflict": true}));
     }
     let lookup = PushLookup {
-        options: options.unwrap_or_default(),
+        options,
         remote_dates: Some(remote.dates),
         remote_updated_at: remote.updated_at,
         remote_advanced: remote.advanced_scores,
@@ -629,8 +675,33 @@ pub async fn push_now_guarded(st: &Shared, media_id: i64, priority: Priority) ->
     push_now_locked(st, media_id, Some(lookup), priority).await
 }
 
+/// Whether an AniList entry matches `local` in everything but the criteria.
+/// `counts` are its progress and repeats, `score` its overall as a decimal.
+fn same_entry(local: &Media, status: &str, counts: (i64, i64), dates: &ListDates, score: Option<f64>, format: Option<&str>) -> bool {
+    let score = score.unwrap_or(0.0); // AniList's 0 is "no score"
+    local.status == status
+        && (local.progress, local.repeat_count) == counts
+        && local.dates == *dates
+        && local.rating.as_ref().map_or(score == 0.0, |r| scoring::same_on_anilist(r.overall, score, format))
+}
+
+/// Whether AniList's entry already holds everything a push of `local` sends.
+fn already_on_anilist(local: &Media, remote: &EntryState, options: &ListOptions) -> bool {
+    let mt = &local.fields.media_type;
+    let theirs = remote.advanced_scores.as_ref();
+    let mine = local.rating.as_ref().and_then(|r| scoring::advanced_scores(mt, r, options, theirs));
+    let same_criteria = mine.is_none_or(|mine| {
+        let categories = &options.for_type(mt).categories;
+        categories.iter().zip(mine).all(|(c, v)| (theirs.and_then(|t| t.get(c)).copied().unwrap_or(0.0) - v).abs() < 1e-6)
+    });
+    let format = options.score_format.as_deref();
+    same_criteria && same_entry(local, &remote.status, (remote.progress, remote.repeat_count), &remote.dates, remote.score, format)
+}
+
 /// Background push for a local edit: never awaited by the request, so a slow
-/// or unreachable AniList never blocks the response.
+/// or unreachable AniList never blocks the response. It's on the saved queue
+/// before this returns, so closing the app before it goes out only delays it
+/// until the next run (FR-26).
 pub fn spawn_push(st: &Shared, media_id: i64) {
     spawn_push_at(st, media_id, Priority::Interactive);
 }
@@ -638,9 +709,15 @@ pub fn spawn_push(st: &Shared, media_id: i64) {
 /// spawn_push at a chosen priority: FR-93 pushes a round's accepted changes
 /// in the background so they never crowd out what you're doing.
 pub fn spawn_push_at(st: &Shared, media_id: i64, priority: Priority) {
+    let queued = st.db.is_connected() && enqueue(st, media_id);
     let st = st.clone();
     tokio::spawn(async move {
-        if let Err(e) = push_now_guarded(&st, media_id, priority).await {
+        let pushed = if queued {
+            push_queued(&st, media_id, priority).await.map(|_| ())
+        } else {
+            push_now_guarded(&st, media_id, priority).await.map(|_| ())
+        };
+        if let Err(e) = pushed {
             log::warn!("background push for media_id={media_id} failed: {e}");
         }
     });
@@ -665,8 +742,10 @@ pub async fn retry_loop(st: Shared) {
 
 /// One round of FR-26 retries at background priority (FR-86): one title at
 /// a time, `spacing` apart, stopping for this round as soon as background
-/// work can't go (no spare budget, or a 429 paused requests). Returns how
-/// many titles it tried.
+/// work can't go (no spare budget, or a 429 paused requests), or when
+/// AniList's answer would be the same for every title (a sign-in it won't
+/// take, a score format this app can't write). Returns how many titles it
+/// tried.
 pub async fn retry_pushes(st: &Shared, spacing: Duration) -> usize {
     let ids = match st.db.queued_pushes() {
         Ok(ids) => ids,
@@ -686,11 +765,20 @@ pub async fn retry_pushes(st: &Shared, spacing: Duration) -> usize {
             break;
         }
         tried += 1;
-        match push_now_guarded(st, media_id, Priority::Background).await {
-            Ok(_) => log::info!("retry succeeded for media_id={media_id}"),
+        match push_queued(st, media_id, Priority::Background).await {
+            Ok(Some(v)) if v["score_format_drift"] == true => {
+                log::warn!("pushes wait: this app can't write scores in the account's score format");
+                break;
+            }
+            Ok(Some(v)) if v["conflict"] == true => {}
+            Ok(Some(_)) => log::info!("retry succeeded for media_id={media_id}"),
+            Ok(None) => {} // sent meanwhile by the edit's own push
             Err(e) => {
                 let queued = st.db.queued_pushes().map(|q| q.contains(&media_id)).unwrap_or(true);
                 log::error!("retry failed for media_id={media_id}; {}: {e}", if queued { "still queued" } else { "given up" });
+                if matches!(&e, SyncError::AniList(AlError::Api { .. })) && queued {
+                    break; // a sign-in problem
+                }
             }
         }
     }

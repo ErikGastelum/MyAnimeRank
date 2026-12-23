@@ -1493,6 +1493,193 @@ async fn a_queued_push_survives_a_restart_and_is_sent_by_the_next_run() {
     assert!(st.db.get_media_by_id(id).unwrap().unwrap().last_synced_at.is_some_and(|t| !t.starts_with("2026-01-01")));
 }
 
+/// An applied round's pushes go out slowly in the background. Stopping the
+/// app before any of them did used to lose them all: they're saved as queued
+/// before the apply answers, and the next run sends them.
+#[test]
+fn an_applied_rounds_pushes_survive_the_app_closing_before_they_go_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let servers = tokio::runtime::Runtime::new().unwrap();
+    let silent = servers.block_on(fake_anilist(|_, _| {
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_secs(1)));
+        (500, json!({}), None)
+    }));
+
+    let first_run = tokio::runtime::Runtime::new().unwrap();
+    let ids = first_run.block_on(async {
+        let st = state_at(&silent, &path);
+        login(&st);
+        let ids: Vec<i64> = (1..=5).map(|n| synced_then_edited(&st, n)).collect();
+        for &id in &ids {
+            st.db.upsert_rating(id, &scores(7.0)).unwrap();
+        }
+        let changes: Vec<Value> = ids.iter().map(|id| json!({"media_id": id, "criterion": "story", "from": 7.0, "to": 8.0})).collect();
+        let (s, b) = call(&st, "POST", "/duel/apply", Some(json!({"changes": changes}))).await;
+        assert_eq!((s, b["applied"].as_array().unwrap().len()), (200, 5), "{b}");
+        assert_eq!(st.db.queued_pushes().unwrap(), ids, "queued by the time the apply answers");
+        ids
+    });
+    first_run.shutdown_background(); // the app is closed
+
+    servers.block_on(async {
+        let online = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }).await;
+        let st = state_at(&online, &path);
+        assert_eq!(st.db.queued_pushes().unwrap(), ids);
+        assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 5);
+        let saves = online.calls_containing("SaveMediaListEntry");
+        assert_eq!(saves.len(), 5);
+        assert!(saves.iter().all(|v| v["score"] == json!(7.2)), "{saves:?}");
+        assert!(st.db.queued_pushes().unwrap().is_empty());
+    });
+}
+
+/// An edit made while the title's previous push is on its way isn't in that
+/// push, so that push going through must not take it off the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_made_during_a_push_stays_queued_until_its_own_push() {
+    let fake = slow_stamping_anilist(Duration::from_millis(200), 0).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    st.db.queue_push(id).unwrap();
+    let first = tokio::spawn({
+        let st = st.clone();
+        async move { sync::push_now_guarded(&st, id, Priority::Interactive).await }
+    });
+    wait_for(|| !fake.calls_containing("SaveMediaListEntry").is_empty()).await;
+    st.db.update_progress(id, 5).unwrap();
+    st.db.queue_push(id).unwrap();
+    first.await.unwrap().unwrap();
+    assert_eq!(st.db.queued_pushes().unwrap(), vec![id], "the newer edit still has to go out");
+
+    assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 1);
+    let saves = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!((saves.len(), &saves[1]["progress"]), (2, &json!(5)));
+    assert!(st.db.queued_pushes().unwrap().is_empty());
+}
+
+/// Edits already covered by a push that went out aren't sent a second time.
+#[tokio::test]
+async fn edits_waiting_together_go_out_as_one_push() {
+    let fake = fake_anilist(|q, _| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    for progress in [3, 4, 5] {
+        st.db.update_progress(id, progress).unwrap();
+        sync::spawn_push(&st, id);
+    }
+    wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let saves = fake.calls_containing("SaveMediaListEntry");
+    assert_eq!((saves.len(), &saves[0]["progress"]), (1, &json!(5)));
+}
+
+/// The app closed after AniList took a push, before the sync was recorded:
+/// the retry sees an entry changed on both sides. When AniList already has
+/// exactly what would be sent it's our own save, not a conflict; any
+/// difference still is one.
+#[tokio::test]
+async fn a_push_anilist_took_just_before_the_app_closed_is_no_conflict() {
+    let entry = json!({"id": 1009, "status": "COMPLETED", "progress": 12, "repeat": 0, "score": 7.5,
+        "advancedScores": {"Story": 7.5, "Characters": 7.5, "Animation": 7.5, "Audio": 7.5, "Enjoyment": 7.5, "Pacing": 3.0},
+        "updatedAt": 1_900_000_000});
+    let differ = |key: &str, value: Value| {
+        let mut e = entry.clone();
+        e[key] = value;
+        e
+    };
+    let mut other_story = entry.clone();
+    other_story["advancedScores"]["Story"] = json!(9.0);
+    let cases = [
+        (entry.clone(), false),
+        (differ("progress", json!(11)), true),
+        (differ("status", json!("CURRENT")), true),
+        (differ("repeat", json!(1)), true),
+        (differ("score", json!(8.0)), true),
+        (differ("completedAt", json!({"year": 2020, "month": 1, "day": 2})), true),
+        (other_story, true),
+    ];
+    for (remote, conflict) in cases {
+        let answer = remote.clone();
+        let fake = fake_anilist(move |q, _| {
+            if !q.contains("MediaList(userId") {
+                return save_ok();
+            }
+            (200, json!({"data": {"Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL",
+                "animeList": {"advancedScoring": ["Story", "Characters", "Animation", "Audio", "Enjoyment", "Pacing"], "advancedScoringEnabled": true},
+                "mangaList": {"advancedScoring": [], "advancedScoringEnabled": false}}}, "MediaList": answer}}), None)
+        })
+        .await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = synced_then_edited(&st, 9);
+        st.db.update_status(id, "completed").unwrap();
+        st.db.set_dates(id, &db::ListDates::default()).unwrap();
+        st.db.upsert_rating(id, &scores(7.5)).unwrap();
+        st.db.queue_push(id).unwrap();
+        sync::retry_pushes(&st, Duration::from_millis(10)).await;
+        assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict, conflict, "{remote}");
+        assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), usize::from(!conflict), "{remote}");
+        assert!(st.db.queued_pushes().unwrap().is_empty());
+    }
+}
+
+/// The same, when the Pull at startup gets there before the retry does.
+#[tokio::test]
+async fn a_pull_finding_our_own_unrecorded_save_is_no_conflict() {
+    // (AniList's progress, still queued here) -> a conflict?
+    for (progress, queued, conflict) in [(12, true, false), (11, true, true), (12, false, true)] {
+        let fake = fake_anilist(move |_, v| {
+            let mut media = media_node(9, "ANIME");
+            media["id"] = json!(9);
+            let entries = if v["type"] == "ANIME" {
+                json!([{"id": 1009, "status": "CURRENT", "progress": progress, "repeat": 0, "score": 7.5, "updatedAt": 1_900_000_000, "media": media}])
+            } else {
+                json!([])
+            };
+            (200, json!({"data": {"MediaListCollection": {"user": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}},
+                "lists": [{"entries": entries}]}}}), None)
+        })
+        .await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = synced_then_edited(&st, 9);
+        st.db.update_status(id, "watching").unwrap();
+        st.db.set_dates(id, &db::ListDates::default()).unwrap();
+        st.db.upsert_rating(id, &scores(7.5)).unwrap();
+        if queued {
+            st.db.queue_push(id).unwrap();
+        }
+        let pulled = sync::pull(&st).await.unwrap();
+        let case = format!("progress {progress}, queued {queued}: {pulled}");
+        assert_eq!(pulled["conflicts"].as_array().unwrap().len(), usize::from(conflict), "{case}");
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!((m.pending_conflict, m.progress), (conflict, 12), "{case}");
+        assert_eq!(!st.db.queued_pushes().unwrap().is_empty(), queued, "{case}");
+    }
+}
+
+/// A sign-in AniList won't take, or a score format this app can't write, is
+/// the same for every title: the round asks once and keeps them all queued.
+#[tokio::test]
+async fn a_retry_round_stops_when_every_title_would_get_the_same_answer() {
+    for reply in [(401, json!({"data": null, "errors": [{"message": "Unauthorized.", "status": 401}]}), None), on_list("POINT_5", 1_700_000_000)] {
+        let answer = reply.clone();
+        let fake = fake_anilist(move |_, _| answer.clone()).await;
+        let st = state_with(&fake);
+        login(&st);
+        let ids: Vec<i64> = (1..=3).map(|n| synced_then_edited(&st, n)).collect();
+        for &id in &ids {
+            st.db.queue_push(id).unwrap();
+        }
+        assert_eq!(sync::retry_pushes(&st, Duration::from_millis(10)).await, 1, "{reply:?}");
+        assert_eq!(st.db.queued_pushes().unwrap(), ids, "{reply:?}");
+        assert_eq!(fake.calls().len(), 1, "{reply:?}");
+    }
+}
+
 /// Tester follow-up to backlog 46: a push AniList flatly refuses (HTTP 400)
 /// leaves the queue instead of being retried every round forever, and the
 /// title is flagged with AniList's reason. The local edit is kept.
@@ -8339,8 +8526,9 @@ async fn date_routes_validate_and_only_title_dates_push() {
     assert_eq!((s, b), (200, json!({"started_at": "2026-05-01", "completed_at": null, "changed": true})));
     let m = st.db.get_media_by_id(id).unwrap().unwrap();
     assert_eq!(m.dates, db::ListDates { started_at: Some("2026-05-01".into()), completed_at: None });
-    // A change pushes (here AniList is unreachable, so it's queued).
-    wait_for(|| st.db.queued_pushes().unwrap() == vec![id]).await;
+    // A change pushes (here AniList is unreachable, so it stays queued).
+    assert_eq!(st.db.queued_pushes().unwrap(), vec![id]);
+    drop(sync::push_lock(&st, id).await); // a push already running finishes first
     st.db.unqueue_push(id).unwrap();
     // The same dates again change nothing and push nothing.
     assert_eq!(put(json!({"started_at": "2026-05-01"})).await.1["changed"], false);
