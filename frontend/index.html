@@ -145,6 +145,19 @@ async function apiFetch(path,opts={}){
   if(status===204||!text)return null;
   return JSON.parse(text);
 }
+// A title page asks AniList about the title on its own as it opens, and with
+// the request budget (FR-86) used up each answer can take up to a minute. A
+// browser only keeps 6 requests to one address open, so a few of those left
+// nothing for your edits: a finished rating sat behind them unsaved. At most
+// MAX_LOOKUPS go out at once; the rest wait here, oldest first.
+const MAX_LOOKUPS=4;
+let _lookupsOut=0;const _lookupsWaiting=[];
+async function lookup(path){
+  if(_lookupsOut<MAX_LOOKUPS)_lookupsOut++;
+  else await new Promise(go=>_lookupsWaiting.push(go)); // takes over a finished one's place
+  try{ return await apiFetch(path); }
+  finally{ const next=_lookupsWaiting.shift();if(next)next();else _lookupsOut--; }
+}
 
 const api={
   authStatus:()=>apiFetch('/auth/status'),
@@ -182,10 +195,10 @@ const api={
   resolveConflict:(mediaId,winner)=>apiFetch(`/sync/resolve/${mediaId}`,{method:'POST',body:JSON.stringify({winner})}),
   resolveCriteria:(mediaId,winner)=>apiFetch(`/sync/criteria-conflicts/${mediaId}`,{method:'POST',body:JSON.stringify({winner})}),
   getFeed:(type)=>apiFetch(`/feed?type=${type}`),
-  getCommunity:(mediaId)=>apiFetch(`/media/${mediaId}/community`),
-  getCommunityByAnilist:(anilistId)=>apiFetch(`/media/by-anilist/${anilistId}/community`),
-  getSeries:(mediaId)=>apiFetch(`/media/${mediaId}/series`),
-  getFranchise:(mediaId)=>apiFetch(`/media/${mediaId}/franchise`),
+  getCommunity:(mediaId)=>lookup(`/media/${mediaId}/community`),
+  getCommunityByAnilist:(anilistId)=>lookup(`/media/by-anilist/${anilistId}/community`),
+  getSeries:(mediaId)=>lookup(`/media/${mediaId}/series`),
+  getFranchise:(mediaId)=>lookup(`/media/${mediaId}/franchise`),
   pickOptions:()=>apiFetch('/pick/options'),
   pick:(body)=>apiFetch('/pick',{method:'POST',body:JSON.stringify(body)}),
   getInsights:()=>apiFetch('/insights'),
@@ -229,9 +242,15 @@ let _communityCache={};
 // generated one (mk()'s ++_uid) for not-yet-imported Discover items -- either
 // way it's fine as a cache key here, since only it.anilist_id (always real)
 // ever gets sent to the server for the not-in-library case.
+// The detail page asks on every render until the answer is in, so one already
+// on its way is never sent again.
+const _communityLoading=new Set();
 async function loadCommunity(it,inLib){
+  if(_communityLoading.has(it.id))return;
+  _communityLoading.add(it.id);
   try{ _communityCache[it.id]=inLib?await api.getCommunity(it.id):await api.getCommunityByAnilist(it.anilist_id); }
   catch(e){ console.error('community fetch failed:',e); _communityCache[it.id]=null; }
+  _communityLoading.delete(it.id);
   render();
 }
 // _feedCache[type]: undefined = loading, false = last fetch failed (opening the
