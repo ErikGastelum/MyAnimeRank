@@ -252,21 +252,28 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         CriteriaStep::Agree(remote) => st.db.set_criteria_synced(local.id, remote)?,
         _ => {}
     }
-    // A queued title holds a change AniList doesn't have yet, whatever its
-    // sync times say: an AniList change on top is a conflict, never applied
-    // over it. Unless the two already match: then it's our own save, with the
-    // app closed before it could record the sync (see push_guarded_locked).
+    // A queued title holds a change AniList doesn't have yet, and a flagged
+    // one a conflict the user hasn't settled, whatever the sync times say
+    // ("keep mine" moves them before its push goes out): an AniList change on
+    // top is a conflict, never applied over it. Unless the two already match:
+    // then there's nothing to ask. A queued one that matches is our own save,
+    // with the app closed before it could record the sync (see
+    // push_guarded_locked).
     let queued = st.db.push_queued_at(local.id)?.is_some();
-    let criteria_agree = entry.criteria.is_none() || matches!(step, CriteriaStep::Agree(_));
+    let criteria_agree = match (&entry.criteria, &step) {
+        (Some(_), step) => matches!(step, CriteriaStep::Agree(_)),
+        // No complete set on AniList: a queued push still sends ours, but
+        // without one, criteria AniList used to have are a difference.
+        (None, _) => queued || synced.is_none(),
+    };
+    let matches = criteria_agree
+        && same_entry(&local, &entry.status, (entry.progress, entry.repeat_count), &entry.dates, entry.score, format);
+    if local.pending_conflict && matches {
+        st.db.set_pending_conflict(local.id, false)?;
+    }
     let outcome = match outcome {
-        SyncOutcome::Remote | SyncOutcome::Conflict if queued => {
-            if criteria_agree
-                && same_entry(&local, &entry.status, (entry.progress, entry.repeat_count), &entry.dates, entry.score, format)
-            {
-                SyncOutcome::Local
-            } else {
-                SyncOutcome::Conflict
-            }
+        SyncOutcome::Remote | SyncOutcome::Conflict if queued || local.pending_conflict => {
+            if matches { SyncOutcome::Local } else { SyncOutcome::Conflict }
         }
         other => other,
     };
@@ -371,6 +378,9 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
         st.db.set_pending_conflict(media_id, false)?;
         return Ok(json!({"status": remote.status, "progress": remote.progress}));
     }
+    // Queued before the flag goes: at every moment one of the two keeps a
+    // Pull from taking AniList's side.
+    enqueue(st, media_id);
     st.db.set_last_synced(media_id, &now)?;
     st.db.set_pending_conflict(media_id, false)?;
     // Explicit user choice already made: push directly, deliberately
@@ -665,14 +675,19 @@ async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> 
     // An entry that already has everything this push would send is no
     // conflict: most likely our own save, with the app closed before it
     // could record the sync. Pushing it again changes nothing and records it.
-    if detect_conflict_on_both_clocks(
+    let matches = st.db.get_criteria_conflict(media_id)?.is_none() && already_on_anilist(&local, &remote, &options);
+    if local.pending_conflict && matches {
+        st.db.set_pending_conflict(media_id, false)?;
+    }
+    let outcome = detect_conflict_on_both_clocks(
         local.updated_at.as_deref(),
         remote.updated_at.as_deref(),
         local.last_synced_at.as_deref(),
         local.remote_synced_at.as_deref(),
-    ) == SyncOutcome::Conflict
-        && (st.db.get_criteria_conflict(media_id)?.is_some() || !already_on_anilist(&local, &remote, &options))
-    {
+    );
+    // A flagged title waits for the user even when only AniList looks changed.
+    let conflict = outcome == SyncOutcome::Conflict || (outcome == SyncOutcome::Remote && local.pending_conflict);
+    if conflict && !matches {
         st.db.set_pending_conflict(media_id, true)?;
         // Only an explicit POST /sync/resolve can settle a conflict.
         st.db.unqueue_push(media_id)?;

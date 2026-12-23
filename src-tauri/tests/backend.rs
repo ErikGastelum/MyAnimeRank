@@ -1738,21 +1738,76 @@ async fn a_queued_edit_still_goes_out_after_a_pull() {
 }
 
 /// "Keep mine" on a conflict marks the title synced before its push goes out.
-/// If the app closes in between, the next Pull asks again instead of quietly
-/// taking AniList's side.
+/// If the app closes in between, every later Pull asks again, instead of
+/// quietly taking AniList's side: the second one used to, once the first had
+/// taken the title off the queue.
 #[tokio::test]
-async fn a_pull_never_undoes_a_kept_local_side_that_was_not_sent_yet() {
+async fn pulls_never_undo_a_kept_local_side_that_was_not_sent_yet() {
     let entry = Arc::new(Mutex::new((5, 1_900_000_000)));
-    let fake = one_title_anilist(entry).await;
-    let st = state_with(&fake);
-    login(&st);
-    let id = synced_then_edited(&st, 9);
-    st.db.set_last_synced(id, &db::now_iso()).unwrap(); // as resolve("local") does
+    let offline = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let online = one_title_anilist(entry.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let id = {
+        let st = state_at(&offline, &path);
+        login(&st);
+        let id = synced_then_edited(&st, 9);
+        st.db.set_pending_conflict(id, true).unwrap();
+        assert!(sync::resolve(&st, id, "local").await.is_err());
+        assert!(!st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+        assert_eq!(st.db.queued_pushes().unwrap(), vec![id]);
+        id
+    }; // the app closes
+
+    let st = state_at(&online, &path);
+    for pull in 1..=3 {
+        let pulled = sync::pull(&st).await.unwrap();
+        assert_eq!(pulled["conflicts"].as_array().unwrap().len(), 1, "pull {pull}: {pulled}");
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!((m.pending_conflict, m.progress), (true, 12), "pull {pull}");
+    }
+    // Nor does a push that isn't the user's answer go over AniList's side.
     st.db.queue_push(id).unwrap();
-    let pulled = sync::pull(&st).await.unwrap();
-    assert_eq!(pulled["conflicts"].as_array().unwrap().len(), 1, "{pulled}");
-    let m = st.db.get_media_by_id(id).unwrap().unwrap();
-    assert_eq!((m.pending_conflict, m.progress), (true, 12));
+    sync::retry_pushes(&st, Duration::from_millis(10)).await;
+    assert!(online.calls_containing("SaveMediaListEntry").is_empty());
+    assert!(st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+
+    // Answered again, online this time: sent once, and settled.
+    sync::resolve(&st, id, "local").await.unwrap();
+    let saves = online.calls_containing("SaveMediaListEntry");
+    assert_eq!((saves.len(), &saves[0]["progress"]), (1, &json!(12)));
+    *entry.lock().unwrap() = (12, 1); // what save_ok() stamps
+    assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+    assert!(!st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+}
+
+/// A flagged title whose two sides have come to match has nothing left to
+/// ask: the next Pull clears it, and later AniList changes are taken again.
+#[tokio::test]
+async fn a_flagged_title_clears_once_both_sides_match() {
+    for keep_mine_first in [false, true] {
+        let entry = Arc::new(Mutex::new((5, 1_900_000_000)));
+        let fake = one_title_anilist(entry.clone()).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = synced_then_edited(&st, 9);
+        st.db.update_status(id, "watching").unwrap();
+        st.db.set_dates(id, &db::ListDates::default()).unwrap();
+        if keep_mine_first {
+            st.db.set_last_synced(id, &db::now_iso()).unwrap();
+            st.db.queue_push(id).unwrap();
+        }
+        sync::pull(&st).await.unwrap();
+        assert!(st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+
+        *entry.lock().unwrap() = (12, 1_900_000_100); // set to the same on AniList
+        assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+        assert!(!st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+
+        *entry.lock().unwrap() = (7, 1_900_000_200);
+        assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+        assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().progress, 7, "keep mine first: {keep_mine_first}");
+    }
 }
 
 /// A sign-in AniList won't take, or a score format this app can't write, is
