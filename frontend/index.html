@@ -4415,7 +4415,9 @@ H.setSeason = (el)=>{
 };
 H.seasonWeek = (el)=>{state.season.col=+el.dataset.arg;render();};
 H.seasonDiscover = ()=>{state.discoverType='anime';H.nav({dataset:{arg:'discover'}});};
-H.seasonRate = (el)=>openRating([+el.dataset.arg]);
+// Back opens state.current when it's set, and the bottom bar leaves the last
+// title there, so clear it: Back belongs on the season page.
+H.seasonRate = (el)=>{state.current=null;openRating([+el.dataset.arg]);};
 // The weekly check-in: this season's shows you're watching, plus any you've
 // started without scoring. Like Rate all, a score left as it is saves nothing.
 function seasonCheckIn(S){
@@ -4524,7 +4526,7 @@ function seasonView(){
       <div style="flex:0 0 44px;text-align:right;font-family:'Overpass Mono',monospace;"><div style="font-size:14px;font-weight:700;color:var(--t1);">${fmtScore(p.score)}</div>${d?`<div style="font-size:10.5px;color:${deltaColor(d)};margin-top:1px;">${fmtDelta(d)}</div>`:''}</div>
     </div>`;}).join('');
   const note=moved?'':last>from?'This is the first week with scores. Pick a later week to see how the ranking moved.'
-    :S.current?'From next week, this page also charts how each show moves.':'None of these were scored while the season was airing, so there is no weekly movement to show.';
+    :S.current?(S.week<S.weeks?'From next week, this page also charts how each show moves.':'The first scores came in the last week, so there is no weekly movement to show.'):'None of these were scored while the season was airing, so there is no weekly movement to show.';
   return wrap(`${header}${chips}
     <div style="${card}padding:16px 18px;">
       ${note?`<div style="font-size:12.5px;color:var(--t3);margin-bottom:10px;">${note}</div>`:''}
