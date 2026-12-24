@@ -57,9 +57,12 @@ try{document.documentElement.dataset.theme=localStorage.getItem('mar_theme')||'m
      #screen is belt-and-braces for any -webkit-app-region-aware WebView. */
   #screen{flex:1;display:flex;flex-direction:column;min-height:0;-webkit-app-region:no-drag}
 /* Both sit above the 66px bottom bar, the login warning above the sync
-   warning when both show. */
-#sync-warning,#login-warning{bottom:78px;}
+   warning when both show, and beneath every menu (10 and up) and pop-up. The
+   page ends with room to scroll its last line clear of them. */
+#sync-warning,#login-warning{bottom:78px;z-index:4;}
 #sync-warning[role=alert]~#login-warning{bottom:130px;}
+#sync-warning[role=alert]~* #main-scroll,#login-warning[role=alert]~* #main-scroll{padding-bottom:66px;}
+#sync-warning[role=alert]~#login-warning[role=alert]~* #main-scroll{padding-bottom:118px;}
 </style>
 </head>
 <body>
@@ -1125,7 +1128,7 @@ function syncWarning(){
   if(!state.connected||state.syncWarningHidden||!(list.length||failed))return `<div id="sync-warning" style="display:none;"></div>`;
   const what=list.length===1?displayTitle(list[0]):list.length?`${list.length} titles`:failed;
   const verb=list.length>1?'changed':'also changed';
-  return `<div id="sync-warning" role="alert" style="position:fixed;left:50%;transform:translateX(-50%);z-index:85;display:flex;align-items:center;gap:12px;width:max-content;max-width:calc(100vw - 32px);padding:10px 12px 10px 14px;border-radius:11px;background:var(--s1);border:1px solid color-mix(in srgb,var(--warn) 55%,transparent);box-shadow:0 12px 40px var(--shadow);font-size:var(--fs-small);color:var(--t2);">
+  return `<div id="sync-warning" role="alert" style="position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:12px;width:max-content;max-width:calc(100vw - 32px);padding:10px 12px 10px 14px;border-radius:11px;background:var(--s1);border:1px solid color-mix(in srgb,var(--warn) 55%,transparent);box-shadow:0 12px 40px var(--shadow);font-size:var(--fs-small);color:var(--t2);">
     <span style="color:var(--warn);font-weight:700;flex:0 0 auto;">Not synced to AniList</span>
     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${esc(what)} ${verb} there</span>
     <span data-act="${list.length?'openConflicts':'pull'}" style="flex:0 0 auto;color:var(--warn);font-weight:700;cursor:pointer;">${list.length?'Review':'Pull'}</span>
@@ -1162,7 +1165,7 @@ function loginWarning(){
   const x=loginExpiry(),err=state.loginError,waiting=state.loginWaiting;
   if(!x||(loginWarningHidden()&&!waiting&&!err))return `<div id="login-warning" style="display:none;"></div>`;
   const text=err?"Couldn't open the AniList login":waiting?'Finish logging in to AniList in your browser':x.text+(x.expired?', so changes are not syncing':'');
-  return `<div id="login-warning" role="alert" title="${err?esc(err):''}" style="position:fixed;left:50%;transform:translateX(-50%);z-index:85;display:flex;align-items:center;gap:12px;width:max-content;max-width:calc(100vw - 32px);padding:10px 12px 10px 14px;border-radius:11px;background:var(--s1);border:1px solid color-mix(in srgb,var(--warn) 55%,transparent);box-shadow:0 12px 40px var(--shadow);font-size:var(--fs-small);color:var(--t2);">
+  return `<div id="login-warning" role="alert" title="${err?esc(err):''}" style="position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:12px;width:max-content;max-width:calc(100vw - 32px);padding:10px 12px 10px 14px;border-radius:11px;background:var(--s1);border:1px solid color-mix(in srgb,var(--warn) 55%,transparent);box-shadow:0 12px 40px var(--shadow);font-size:var(--fs-small);color:var(--t2);">
     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${text}</span>
     <span data-act="connect" style="flex:0 0 auto;color:var(--warn);font-weight:700;cursor:pointer;">${waiting?'Open it again':'Log in again'}</span>
     <span data-act="hideLoginWarning" aria-label="Hide" title="Hide" style="flex:0 0 auto;color:var(--t4);cursor:pointer;padding:0 2px;">&times;</span>
@@ -2721,7 +2724,9 @@ function render(){
 function view(){
   if(state.backendUnreachable)return backendDownView();
   if(state.booting)return bootView();
-  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning() + loginWarning() + updateBanner();
+  // The warnings come first so the CSS that makes room for them can see the
+  // page after them.
+  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -4370,9 +4375,10 @@ function detailView(){
   const TABS=[['rating',inLib?'Your rating':'Overview',ratingTab],['relations','Relations',relationsTab],['characters','Characters',charactersTab],['similar','Similar titles',similarTab],['details','Tags & details',detailsTab]];
 
   // No overflow:hidden on the hero: the Status/Progress menus hang below it
-  // and were clipped. Its backgrounds stay inside it on their own.
+  // and were clipped. Its backgrounds stay inside it on their own. No z-index
+  // either: it would hold those menus beneath the sync and login warnings.
   return `<div style="animation:rk-fade .25s ease;">
-    <div style="position:relative;z-index:1;padding:24px 24px 0;background:linear-gradient(180deg,${cover(it.title)},transparent);">
+    <div style="position:relative;padding:24px 24px 0;background:linear-gradient(180deg,${cover(it.title)},transparent);">
       <div style="position:absolute;inset:0;background:linear-gradient(180deg,color-mix(in srgb,var(--bg1) 55%,transparent),var(--bg1));"></div>
       <div style="position:relative;max-width:952px;margin:0 auto;"><!-- 1000 less the side margins, to line up with the tabs below -->
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;">
