@@ -38,13 +38,13 @@ installers. The builds are unsigned, so each OS asks once on first launch.
 
 After that the app keeps itself up to date: at launch it checks the latest
 published release and, when there's a newer version, shows an **Update &
-restart** banner. Account & Sync shows your version and has a **Check for
+restart** banner. Settings shows your version and has a **Check for
 updates** button. Updates are signed, and the app refuses one whose signature
 doesn't match.
 
 The tray icon opens a mini-player with +1 for everything you're watching or
 reading. Closing the window quits the app; to keep it in the tray instead, turn
-on **Keep running in the tray when closed** in Account & Sync.
+on **Keep running in the tray when closed** in Settings.
 
 ## Setup (Windows)
 
