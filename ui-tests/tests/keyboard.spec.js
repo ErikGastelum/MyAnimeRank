@@ -311,9 +311,9 @@ test('This or That still answers to the arrows', async ({ ui, page }) => {
   await expect(main).toContainText(/3 \/ \d/);
 });
 
-test('the Next button stays put whatever the score', async ({ ui, page }) => {
-  await ui.open();
-  for (const [title, tab] of [['Quiet Signal', 'anime'], ['The Long Corridor', 'manga']]) {
+for (const [title, tab] of [['Quiet Signal', 'anime'], ['The Long Corridor', 'manga']]) {
+  test(`the Next button stays put whatever the score (${tab})`, async ({ ui, page }) => {
+    await ui.open();
     await ui.openTitle(title, tab);
     await ui.act('editCurrent').click();
     for (const size of [{ width: 1180, height: 760 }, { width: 900, height: 600 }]) {
@@ -332,8 +332,8 @@ test('the Next button stays put whatever the score', async ({ ui, page }) => {
     }
     await page.setViewportSize({ width: 1180, height: 760 });
     await ui.act('cancelRating').click();
-  }
-});
+  });
+}
 
 test.describe('the mini-player', () => {
   test('counts, moves and switches lists', async ({ ui, page, anilist }) => {

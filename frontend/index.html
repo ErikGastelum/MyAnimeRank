@@ -59,8 +59,8 @@ try{document.documentElement.dataset.theme=localStorage.getItem('mar_theme')||'m
   /* Bulk edit's tick box, in the margin that has the grip otherwise. */
   .tick{position:absolute;left:3px;top:50%;width:18px;height:18px;margin-top:-9px;border-radius:5px;border:2px solid var(--t3);color:transparent;display:flex;align-items:center;justify-content:center}
   [aria-checked="true"]>.tick{background:var(--accent);border-color:var(--accent);color:var(--on)}
-  /* Clear of the bar that stays at the top meanwhile. */
-  html[data-keys] #app [data-act="bulkPick"]:focus{scroll-margin:120px 12px 12px}
+  /* Clear of what stays at the top of the list meanwhile (keepBulkTop). */
+  html[data-keys] #app #bulk-top~* :focus{scroll-margin:calc(var(--bulk-top,0px) + 12px) 12px 12px}
   .pal-row{display:flex;align-items:center;gap:12px;min-height:44px;padding:6px 12px;border-radius:9px;cursor:pointer}
   .pal-row:hover{background:var(--s2)}
   .pal-row[aria-selected="true"]{background:var(--s3)}
@@ -2901,6 +2901,7 @@ function render(){
   Object.keys(kept).forEach(id=>{const n=document.getElementById(id);if(n)n.scrollTop=kept[id];});
   wireHover(screenEl);
   fitSynopsis();
+  keepBulkTop();
 }
 
 function view(){
@@ -3220,8 +3221,8 @@ function libraryView(){
       ${btn(`data-act="toggleBulk" data-arg="${mt}" aria-pressed="${!!bulk}" title="Select titles to change their status together"`,'Select',!!bulk)}
       ${btn(`data-act="openSearch" title="Search AniList for ${mt==='anime'?'an anime':'a manga'} to add"`,'+ Add')}
     </div>
-    ${bulkLine()}${sequelNews(mt)}${dailyCard(mt)}
-  </div>${bulk?bulkBar(mt,items):''}`;
+    ${sequelNews(mt)}${dailyCard(mt)}
+  </div><div id="bulk-top" style="position:sticky;top:0;z-index:5;max-width:1000px;margin:0 auto;">${bulkLine()}${bulk?bulkBar(mt,items):''}</div>`;
 
   const order=STATUS[mt];
   // Rank your backlog (PRD 4.22): Planning titles carry their backlog rank,
@@ -3349,7 +3350,7 @@ function bulkBar(mt,shown){
     const n=items.filter(x=>x.status!==s).length;
     return `<div data-act="${n?'bulkAsk':''}" data-arg="${s}" ${n?`title="Set ${nTitles(n)} to ${STATUS_LABEL[s]}" data-hover="border-color:var(--accent);color:var(--t1)"`:'aria-disabled="true"'} style="height:34px;padding:0 12px;border-radius:9px;background:var(--s2);border:1px solid var(--line);display:flex;align-items:center;cursor:${n?'pointer':'default'};color:var(--t2);font-weight:600;font-size:var(--fs-body);${n?'':'opacity:.5;'}">${STATUS_LABEL[s]}</div>`;
   };
-  return `<div id="bulk-bar" style="position:sticky;top:0;z-index:5;max-width:1000px;margin:0 auto;padding:8px 24px;">
+  return `<div id="bulk-bar" style="padding:8px 24px;">
     <div role="group" aria-label="Change the selected titles" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:var(--s1);border:1px solid color-mix(in srgb,var(--accent) 55%,var(--line));border-radius:12px;padding:9px 12px;box-shadow:0 12px 30px var(--shadow);">
       <span role="status" style="flex:1 1 auto;font-size:var(--fs-body);font-weight:700;color:var(--t1);">${items.length?`${items.length} selected${hidden?` <span style="font-weight:600;color:var(--warn);">(${hidden} not listed now)</span>`:''}`:'Pick titles to change'}</span>
       <span style="font-size:var(--fs-body);color:var(--t3);">Set to</span>
@@ -3358,8 +3359,9 @@ function bulkBar(mt,shown){
     </div>
   </div>`;
 }
-H.bulkAsk = (el)=>{const b=state.bulk;b.ask=el.dataset.arg;b.error=null;refreshModal('modal-bulk',bulkDialog);};
-H.bulkCancel = ()=>{const b=state.bulk;if(!b||b.busy)return;b.ask=null;setMenuOpen('modal-bulk',false);};
+H.bulkAsk = (el)=>{const b=state.bulk;b.ask=el.dataset.arg;b.askedAt=Date.now();b.error=null;refreshModal('modal-bulk',bulkDialog);};
+// The second click of a double click on a status lands beside the dialog.
+H.bulkCancel = (el,e)=>{const b=state.bulk;if(!b||b.busy||(el&&el.id==='modal-bulk'&&e&&e.detail&&Date.now()-b.askedAt<500))return;b.ask=null;setMenuOpen('modal-bulk',false);};
 // AniList takes 30 requests a minute and a title needs two, with room left for
 // what you do meanwhile (FR-86).
 const BULK_PER_MINUTE=9;
@@ -3398,11 +3400,15 @@ H.bulkApply = async ()=>{
   try{changed=(await api.putStatuses(ids,b.ask)).changed;}
   catch(e){
     console.error('bulk status change failed:',e);
-    b.busy=false;b.error="Couldn't save this, so nothing was changed. Try again.";refreshModal('modal-bulk',bulkDialog);return;
+    b.busy=false;b.error="Couldn't save this, so nothing was changed. Try again.";if(state.bulk===b)refreshModal('modal-bulk',bulkDialog);return;
   }
   changed.forEach(r=>{const it=byId(r.id);if(it)Object.assign(it,r);outdate(_rewatches,r.id);});
   invalidateInsights();
-  state.bulk=null;followBulk(changed.map(r=>r.id));render();
+  if(state.bulk===b)state.bulk=null; // not a selection started since
+  followBulk(changed.map(r=>r.id));render();
+  // The status it was opened from is gone, so the keyboard goes on from the line.
+  const next=document.querySelector('#bulk-line [data-act]');
+  if(next&&usesKeys())_dialogOpener=placeOf(next);
 };
 
 // How far AniList is with it: {ids, waiting, refused, conflicts, open, done}.
@@ -3425,7 +3431,7 @@ async function checkBulk(){
   if(state.bulkJob!==job)return;
   if(r){
     const mine=(id)=>job.ids.includes(id)&&byId(id),had=job.done&&bulkMissed(job);
-    job.waiting=r.waiting.filter(mine);job.refused=r.refused.filter(x=>mine(x.id));job.conflicts=r.conflicts.filter(mine);
+    job.signedOut=r.sign_in_refused;job.waiting=r.waiting.filter(mine);job.refused=r.refused.filter(x=>mine(x.id));job.conflicts=r.conflicts.filter(mine);
     if(!job.waiting.length){
       if(!job.done){job.done=true;job.open=!!bulkMissed(job);await bulkSent(job);if(state.bulkJob!==job)return;}
       else if(had&&!bulkMissed(job))state.bulkJob=null; // all settled since
@@ -3454,7 +3460,15 @@ function refreshBulkLine(){
   const list=document.getElementById('bulk-missed'),top=list?list.scrollTop:0;
   n.outerHTML=bulkLine();wireHover(document.getElementById('bulk-line'));
   const now=document.getElementById('bulk-missed');if(now)now.scrollTop=top;
+  keepBulkTop();
 }
+// The line and the bar stay in view over the list, however far down it is. This
+// is how much of it they cover, so the keyboard scrolls what it reaches clear.
+function keepBulkTop(){
+  const n=document.getElementById('bulk-top');
+  if(n)document.documentElement.style.setProperty('--bulk-top',n.offsetHeight+'px');
+}
+window.addEventListener('resize',keepBulkTop);
 H.toggleBulkLine = ()=>{state.bulkJob.open=!state.bulkJob.open;refreshBulkLine();};
 H.hideBulkLine = ()=>{dropBulkJob();render();};
 function bulkLine(){
@@ -3469,17 +3483,18 @@ function bulkLine(){
     ...job.conflicts.map(id=>row(id,'Also changed on AniList. Pick which to keep.',(state.pendingConflicts||[]).some(c=>c.media_id===id)?review:'')),
     ...job.waiting.map(id=>row(id,'Not sent yet')),
   ].join(''):'';
-  const text=wait?`${sent} of ${total} done. ${missed?`${nTitles(missed)} not taken. `:''}The rest go out on their own, also after a restart.`
+  const text=wait?`${sent} of ${total} done. ${missed?`${nTitles(missed)} not taken. `:''}${job.signedOut?"AniList didn't accept your sign-in. The rest go out once you log in again.":'The rest go out on their own, also after a restart.'}`
     :missed?`${sent} of ${total} done. ${nTitles(missed)} didn't change there.`:`All ${total===1?'done':`${total} done`}.`;
-  return `<div id="bulk-line" role="status" style="margin-top:10px;background:var(--s1);border:1px solid color-mix(in srgb,var(${missed?'--warn':'--accent'}) 45%,var(--line));border-radius:10px;padding:11px 14px;">
+  return `<div id="bulk-line" role="status" style="padding:8px 24px 0;"><div style="box-shadow:0 12px 30px var(--shadow);background:var(--s1);border:1px solid color-mix(in srgb,var(${missed?'--warn':'--accent'}) 45%,var(--line));border-radius:10px;padding:11px 14px;">
     <div style="display:flex;align-items:center;gap:10px;">
-      <span style="font-size:var(--fs-body);font-weight:700;white-space:nowrap;color:var(${missed?'--warn':'--t1'});">${wait?'Sending to AniList':'Sent to AniList'}</span>
-      <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-body);color:var(--t2);">${text}</span>
+      <span style="font-size:var(--fs-body);font-weight:700;white-space:nowrap;color:var(${missed||(wait&&job.signedOut)?'--warn':'--t1'});">${wait?job.signedOut?'Waiting for AniList':'Sending to AniList':'Sent to AniList'}</span>
+      <span style="flex:1;min-width:0;font-size:var(--fs-body);color:var(--t2);">${text}</span>
+      ${wait&&job.signedOut?'<span data-act="connect" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:var(--fs-body);font-weight:700;color:var(--warn);white-space:nowrap;">Log in again</span>':''}
       ${wait||missed?`<span data-act="toggleBulkLine" aria-expanded="${job.open}" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--accent);white-space:nowrap;">${job.open?'Hide titles':'Show titles'}</span>`:''}
       <span data-act="hideBulkLine" title="Dismiss" data-hover="color:var(--t1)" style="cursor:pointer;color:var(--t3);font-size:var(--fs-head);line-height:1;padding:0 2px;">&times;</span>
     </div>
-    ${rows?`<div id="bulk-missed" data-keep-scroll style="max-height:220px;overflow-y:auto;margin-top:10px;">${rows}</div>`:''}
-  </div>`;
+    ${rows?`<div id="bulk-missed" data-keep-scroll style="max-height:min(220px,30vh);overflow-y:auto;margin-top:10px;">${rows}</div>`:''}
+  </div></div>`;
 }
 // The command palette's way to a status, so that ticking a title far down the
 // list doesn't mean going back up to the bar.

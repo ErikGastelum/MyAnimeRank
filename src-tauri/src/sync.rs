@@ -3,6 +3,7 @@
 //! db.rs stays pure data access, anilist.rs stays a pure external-API client,
 //! and this module is where the two meet.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -503,7 +504,7 @@ async fn push_kept_rating(st: &Shared, media_id: i64) -> SyncResult<()> {
         remote_updated_at: remote.updated_at,
         remote_advanced: remote.advanced_scores,
     });
-    push_now_locked(st, media_id, lookup, Priority::Interactive).await?;
+    push_now_locked(st, &anilist, media_id, lookup).await?;
     if was_conflict {
         // Only the rating differed, and that has just been answered.
         st.db.set_pending_conflict(media_id, false)?;
@@ -655,7 +656,19 @@ pub async fn push_now(st: &Shared, media_id: i64, lookup: Option<PushLookup>, pr
     auth(st)?;
     enqueue(st, media_id);
     let _turn = push_lock(st, media_id).await;
-    push_now_locked(st, media_id, lookup, priority).await
+    let pushed = push_now_locked(st, &st.anilist.at(priority), media_id, lookup).await;
+    note_sign_in(st, pushed.as_ref().err());
+    pushed
+}
+
+/// Keeps track of whether AniList still takes the sign-in, from how a push
+/// went: nothing goes out until you log in again when it doesn't.
+fn note_sign_in(st: &Shared, err: Option<&SyncError>) {
+    match err {
+        None => st.sign_in_refused.store(false, Ordering::SeqCst),
+        Some(SyncError::AniList(e @ AlError::Api { .. })) => st.sign_in_refused.store(!e.is_rejection(), Ordering::SeqCst),
+        Some(_) => {} // says nothing about it
+    }
 }
 
 /// FR-58: waits for this title's turn to push. Two pushes of one title must
@@ -673,11 +686,11 @@ pub async fn push_lock(st: &Shared, media_id: i64) -> tokio::sync::OwnedMutexGua
     lock.lock_owned().await
 }
 
-async fn push_now_locked(st: &Shared, media_id: i64, lookup: Option<PushLookup>, priority: Priority) -> SyncResult<Value> {
+async fn push_now_locked(st: &Shared, anilist: &AniList, media_id: i64, lookup: Option<PushLookup>) -> SyncResult<Value> {
     let auth = auth(st)?;
     let queued_at = st.db.push_queued_at(media_id)?;
     let local = local(st, media_id)?;
-    match push_inner(st, &st.anilist.at(priority), &auth, &local, lookup, queued_at.as_deref()).await {
+    match push_inner(st, anilist, &auth, &local, lookup, queued_at.as_deref()).await {
         Err(SyncError::AniList(e)) if e.is_network() => {
             log::warn!("push failed for media_id={media_id} (network), queued for retry");
             enqueue(st, media_id);
@@ -837,13 +850,41 @@ async fn push_queued(st: &Shared, media_id: i64, priority: Priority) -> SyncResu
     push_guarded_locked(st, media_id, priority).await.map(Some)
 }
 
+/// Holds the turns of the look-up and the save before the look-up goes, so
+/// the save never waits for budget while the entry changes on AniList. When
+/// those turns are lost to a 429, a push you're waiting for looks the title up
+/// again; one in the background is left to the retries.
 async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> SyncResult<Value> {
+    auth(st)?;
+    // Off the list, the score format is a request of its own.
+    let on_list = local(st, media_id)?.anilist_list_entry_id.is_some();
+    let mut turns = if on_list { 2 } else { 3 };
+    let mut again = if priority == Priority::Background { 0 } else { crate::anilist::MAX_429_RETRIES };
+    loop {
+        let pushed = match st.anilist.holding(priority, turns).await {
+            Ok(anilist) => push_looked_up(st, &anilist, media_id, turns).await,
+            Err(e) => {
+                enqueue(st, media_id);
+                return Err(e.into());
+            }
+        };
+        note_sign_in(st, pushed.as_ref().err());
+        match pushed {
+            Ok(Some(v)) => return Ok(v),
+            Ok(None) => turns = 3, // it was on the list as far as we knew
+            Err(SyncError::AniList(AlError::TurnLost)) if again > 0 => again -= 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// One look-up and save on the turns `anilist` holds. None when the title
+/// turned out to be off the list and `turns` has none for the score format.
+async fn push_looked_up(st: &Shared, anilist: &AniList, media_id: i64, turns: usize) -> SyncResult<Option<Value>> {
     let auth = auth(st)?;
     let queued_at = st.db.push_queued_at(media_id)?;
     let local = local(st, media_id)?;
-    let (remote, options) = match st
-        .anilist
-        .at(priority)
+    let (remote, options) = match anilist
         .get_list_entry(&auth.access_token, auth.anilist_user_id, local.fields.anilist_id, &local.fields.media_type)
         .await
     {
@@ -861,8 +902,11 @@ async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> 
         }
     };
     let Some(remote) = remote else {
+        if turns < 3 {
+            return Ok(None);
+        }
         // Not on the list: AniList nulled Viewer too, so fetch it alone.
-        let options = st.anilist.at(priority).get_viewer(&auth.access_token).await.map_err(|e| {
+        let options = anilist.get_viewer(&auth.access_token).await.map_err(|e| {
             if e.is_network() {
                 enqueue(st, media_id);
             } else if e.is_rejection() {
@@ -871,7 +915,7 @@ async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> 
             SyncError::from(e)
         })?;
         let lookup = PushLookup { options: options.options, remote_advanced: None, remote_dates: None, remote_notes: None, remote_updated_at: None };
-        return push_now_locked(st, media_id, Some(lookup), priority).await;
+        return push_now_locked(st, anilist, media_id, Some(lookup)).await.map(Some);
     };
     same_account(st, &auth)?;
     let options = options.unwrap_or_default();
@@ -898,7 +942,7 @@ async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> 
         // Only an explicit POST /sync/resolve can settle a conflict.
         st.db.unqueue_push(media_id)?;
         log::warn!("automatic push skipped for media_id={media_id}: conflict with remote change");
-        return Ok(json!({"synced_at": null, "score_format_drift": false, "conflict": true}));
+        return Ok(Some(json!({"synced_at": null, "score_format_drift": false, "conflict": true})));
     }
     let lookup = PushLookup {
         options,
@@ -907,7 +951,7 @@ async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> 
         remote_updated_at: remote.updated_at,
         remote_advanced: remote.advanced_scores,
     };
-    push_now_locked(st, media_id, Some(lookup), priority).await
+    push_now_locked(st, anilist, media_id, Some(lookup)).await.map(Some)
 }
 
 /// Whether an AniList entry matches `local` in everything but the criteria.
@@ -960,8 +1004,9 @@ pub fn spawn_push_at(st: &Shared, media_id: i64, priority: Priority) {
 }
 
 /// Bulk edit (PRD 4.48): sends titles already on the push queue in the
-/// background, one after another. Each is looked up right before its own save,
-/// so a change made on AniList meanwhile is still found (FR-58), and at
+/// background, one after another. Each is looked up right before its own save
+/// (`push_guarded_locked`), so a change made on AniList meanwhile is still
+/// found (FR-58), and at
 /// background priority a long list never holds up what you're doing (FR-86).
 /// When AniList can't be reached, says to slow down, or would answer the same
 /// for every title, the rest stay queued for `retry_loop`.

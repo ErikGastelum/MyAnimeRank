@@ -9,6 +9,7 @@
 //! AniList account, and nothing but the app's own page should reach them.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
@@ -78,7 +79,7 @@ impl From<AlError> for ApiError {
         match e {
             AlError::NotFound(m) => ApiError::new(404, format!("not found on AniList: {m}")),
             AlError::Api { message, .. } => ApiError::new(502, format!("AniList error: {message}")),
-            AlError::Network(_) => ApiError::new(502, "could not reach AniList, try again shortly"),
+            AlError::Network(_) | AlError::TurnLost => ApiError::new(502, "could not reach AniList, try again shortly"),
             AlError::Unexpected(m) => {
                 log::error!("unexpected AniList data: {m}");
                 ApiError::new(500, "Internal Server Error")
@@ -386,7 +387,7 @@ fn planning() -> String {
 async fn import_media(State(st): State<Shared>, Body(body): Body<MediaImport>) -> ApiResult {
     let remote = match st.anilist.get_by_id(body.fields.anilist_id).await {
         Ok(r) => r,
-        Err(AlError::Network(_)) => return Err(ApiError::new(502, "could not reach AniList to verify this title")),
+        Err(e) if e.is_network() => return Err(ApiError::new(502, "could not reach AniList to verify this title")),
         Err(e) => return Err(e.into()),
     };
     let Some(remote) = remote else {
@@ -1429,7 +1430,9 @@ async fn sync_resolve(State(st): State<Shared>, Id(id): Id, Body(body): Body<Res
 /// GET /sync/unsent: which titles AniList doesn't have yet, and why. Local
 /// only, so the page can ask often.
 async fn sync_unsent(State(st): State<Shared>) -> ApiResult {
-    ok(st.db.unsent()?)
+    let mut unsent = st.db.unsent()?;
+    unsent["sign_in_refused"] = json!(st.sign_in_refused.load(Ordering::SeqCst));
+    ok(unsent)
 }
 
 async fn sync_criteria_conflicts(State(st): State<Shared>) -> ApiResult {
@@ -1627,7 +1630,7 @@ async fn delete_media(State(st): State<Shared>, Id(id): Id) -> ApiResult {
         return Err(ApiError::new(404, "media not found"));
     }
     match sync::delete_remote_entry(&st, id).await {
-        Err(SyncError::AniList(AlError::Network(_))) => {
+        Err(SyncError::AniList(e)) if e.is_network() => {
             return Err(ApiError::new(502, "failed to delete from AniList; local entry not removed"))
         }
         Err(e) => return Err(e.into()),

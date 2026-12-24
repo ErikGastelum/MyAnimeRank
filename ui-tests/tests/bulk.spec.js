@@ -234,7 +234,84 @@ test('works from the keyboard alone', async ({ ui, page, anilist }) => {
   for (let i = 0; i < 6 && !(await ui.act('bulkApply').evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
   await page.keyboard.press('Enter');
   await ui.isClosed('#modal-bulk');
+  // On from the line that follows it, not from the top of the page.
+  await expect(line(ui).locator('[data-act]:focus')).toHaveCount(1);
   await expect.poll(() => [1010, 1011].map((id) => anilist.entry(id).status)).toEqual(['DROPPED', 'DROPPED']);
+});
+
+test('what happened to a change stays in view, however far down the list it was made', async ({ ui, page, anilist }) => {
+  await page.setViewportSize({ width: 900, height: 600 });
+  anilist.refuseSaves = 'Not this one';
+  await ui.open();
+  for (const status of ['planning', 'completed', 'paused', 'dropped']) {
+    if (await ui.act('toggleSec', `anime:${status}`).count()) await ui.unfold(`anime:${status}`);
+  }
+  await ui.act('toggleBulk', 'anime').click();
+  const last = page.getByRole('checkbox').last();
+  await last.scrollIntoViewIfNeeded();
+  await last.click();
+  await ui.act('bulkAsk', 'watching').click();
+  await ui.isOpen('#modal-bulk');
+  await ui.act('bulkApply').click();
+  await expect(line(ui)).toContainText("1 title didn't change there.");
+  expect(await page.locator('#main-scroll').evaluate((el) => el.scrollTop)).toBeGreaterThan(100);
+  await expect(line(ui)).toBeInViewport({ ratio: 1 });
+  await isSound(ui);
+
+  // The keyboard still sees every row it reaches, with the line and the bar both there.
+  await ui.act('toggleBulk', 'anime').evaluate((el) => el.click());
+  await page.keyboard.press('Tab');
+  await page.getByRole('checkbox').last().focus();
+  for (let n = await page.getByRole('checkbox').count(); n > 1; n--) {
+    await page.keyboard.press('ArrowUp');
+    const covered = await page.evaluate(() => document.getElementById('bulk-top').getBoundingClientRect().bottom - document.activeElement.getBoundingClientRect().top);
+    expect(covered).toBeLessThanOrEqual(0);
+  }
+});
+
+test('says so when AniList no longer accepts the sign-in', async ({ ui, page, anilist }) => {
+  await ui.open();
+  const root = anilist.root;
+  anilist.root = () => root.call(anilist, false);
+  await select(ui, 'anime', ['Paper Comets', 'Nine Lives of Mio']);
+  await apply(ui, 'paused');
+  await expect(line(ui)).toContainText("0 of 2 done. AniList didn't accept your sign-in. The rest go out once you log in again.");
+  await expect(line(ui)).not.toContainText('on their own');
+  await expect(ui.act('connect', undefined, line(ui))).toHaveText('Log in again');
+  expect(anilist.saved).toEqual([]);
+  await isSound(ui);
+  await isReadable(ui, 'signed out');
+  await page.setViewportSize({ width: 900, height: 600 });
+  await isSound(ui);
+});
+
+test('a double click on a status leaves its dialog open', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await select(ui, 'anime', ['Paper Comets']);
+  await ui.act('bulkAsk', 'dropped').dblclick();
+  await page.waitForTimeout(300);
+  await ui.isOpen('#modal-bulk');
+  await page.waitForTimeout(300);
+  await page.mouse.click(5, 300);
+  await ui.isClosed('#modal-bulk');
+  expect(anilist.saved).toEqual([]);
+});
+
+test('a change still being saved leaves the next selection alone', async ({ ui, page, anilist }) => {
+  await ui.open();
+  let release;
+  const held = new Promise((done) => { release = done; });
+  await page.route('**/library/status', async (route) => { await held; await route.continue(); });
+  await select(ui, 'anime', ['Paper Comets']);
+  await ui.act('bulkAsk', 'dropped').click();
+  await ui.act('bulkApply').click();
+  // Its dialog is still up, so only something beside the page can leave the tab.
+  await page.evaluate(() => { H.nav({ dataset: { arg: 'manga' } }); H.toggleBulk({ dataset: { arg: 'manga' } }); });
+  await page.getByRole('checkbox').first().click();
+  release();
+  await expect.poll(() => anilist.entry(1010).status).toBe('DROPPED');
+  await expect(line(ui)).toContainText('done');
+  await expect(bar(ui)).toContainText('1 selected');
 });
 
 for (const theme of THEMES) {

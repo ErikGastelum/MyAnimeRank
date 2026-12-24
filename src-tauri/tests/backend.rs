@@ -10600,7 +10600,7 @@ async fn bulk_status_says_which_titles_anilist_does_not_have() {
     let (_, b) = set_statuses(&st, &ids, "dropped").await;
     assert_eq!(b["changed"].as_array().unwrap().len(), 4);
     wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
-    assert_eq!(unsent(&st).await, json!({"waiting": [], "refused": [{"id": ids[1], "reason": "Not this one"}], "conflicts": [ids[2]]}));
+    assert_eq!(unsent(&st).await, json!({"waiting": [], "refused": [{"id": ids[1], "reason": "Not this one"}], "conflicts": [ids[2]], "sign_in_refused": false}));
     let sent: Vec<Value> = fake.calls_containing("SaveMediaListEntry").iter().map(|v| json!([v["mediaId"], v["status"]])).collect();
     assert_eq!(sent, vec![json!([1, "DROPPED"]), json!([2, "DROPPED"]), json!([4, "DROPPED"])]);
 }
@@ -10648,7 +10648,7 @@ async fn bulk_status_stops_on_a_429_and_the_retries_send_the_rest() {
         wait_for(|| fake.calls().len() == 5).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(fake.calls().len(), 5, "one 429 is enough");
-        assert_eq!(unsent(&st).await, json!({"waiting": ids[2..], "refused": [], "conflicts": []}));
+        assert_eq!(unsent(&st).await, json!({"waiting": ids[2..], "refused": [], "conflicts": [], "sign_in_refused": false}));
         ids
     };
     // The app closes and opens again, and AniList answers.
@@ -10669,9 +10669,147 @@ async fn bulk_status_leaves_room_in_the_request_budget() {
     login(&st);
     let ids: Vec<i64> = (1..=40).map(|n| synced_title(&st, n, "anime", "watching", 3)).collect();
     set_statuses(&st, &ids, "paused").await;
-    let share = Priority::Background.share();
+    // A title needs two requests, and the odd one left over isn't started.
+    let share = Priority::Background.share() / 2 * 2;
     wait_for(|| fake.calls().len() >= share).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(fake.calls().len(), share);
     assert_eq!(unsent(&st).await["waiting"].as_array().unwrap().len(), 40 - share / 2);
+}
+
+/// The budget runs out between a title's look-up and its save, and the title
+/// changes on AniList before there's room again. However the push started, the
+/// look-up waits too, so the change is found and nothing is overwritten (FR-58).
+#[tokio::test]
+async fn a_push_never_looks_a_title_up_without_room_to_save_it() {
+    let window = Duration::from_millis(1500);
+    let share = Priority::Background.share();
+    for (how, used, titles) in [("bulk", share - 1, 1), ("duel", share - 3, 3), ("edit", limiter::BUDGET - 1, 1)] {
+        let changed = Arc::new(Mutex::new(false));
+        let now = changed.clone();
+        let fake = fake_anilist(move |q, _| {
+            if q.contains("MediaList(userId") {
+                on_list("POINT_10_DECIMAL", if *now.lock().unwrap() { 1_900_000_000 } else { 1_700_000_000 })
+            } else if q.contains("SaveMediaListEntry") {
+                save_ok()
+            } else {
+                (200, json!({"data": {"Page": {"studios": []}}}), None)
+            }
+        })
+        .await;
+        let st = state_windowed(&fake, window);
+        let ids: Vec<i64> = (1..=titles).map(|n| synced_title(&st, n, "anime", "watching", 3)).collect();
+        for &id in &ids {
+            st.db.upsert_rating(id, &scores(7.0)).unwrap();
+        }
+        fill(&st.anilist, used, Duration::ZERO).await;
+        let (code, b) = match how {
+            "bulk" => set_statuses(&st, &ids, "paused").await,
+            "duel" => {
+                let changes: Vec<Value> = ids.iter().map(|id| json!({"media_id": id, "criterion": "story", "from": 7.0, "to": 8.0})).collect();
+                call(&st, "POST", "/duel/apply", Some(json!({"changes": changes}))).await
+            }
+            _ => call(&st, "PUT", &format!("/media/{}/status", ids[0]), Some(json!({"status": "paused"}))).await,
+        };
+        assert_eq!(code, 200, "{how}: {b}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let saved = fake.calls_containing("SaveMediaListEntry").len();
+        assert_eq!(fake.calls_containing("MediaList(userId").len(), saved, "{how}: looked up with no room for the save");
+        *changed.lock().unwrap() = true;
+        for _ in 0..4 {
+            wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+        }
+        assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), saved, "{how}: overwrote the change on AniList");
+        assert_eq!(unsent(&st).await["conflicts"].as_array().unwrap().len(), ids.len() - saved, "{how}");
+    }
+}
+
+/// A 429 that another request gets between the two: the save doesn't wait it
+/// out on an old look-up. An edit looks again, a bulk edit leaves it queued.
+#[tokio::test]
+async fn a_push_paused_after_its_look_up_looks_again_before_saving() {
+    for bulk in [false, true] {
+        let app: Arc<std::sync::OnceLock<Shared>> = Default::default();
+        let (theirs, looked) = (app.clone(), Arc::new(Mutex::new(0)));
+        let fake = fake_anilist(move |q, _| {
+            if !q.contains("MediaList(userId") {
+                return save_ok();
+            }
+            let mut looked = looked.lock().unwrap();
+            *looked += 1;
+            if *looked == 1 {
+                theirs.get().unwrap().anilist.limiter().pause(Duration::from_millis(300));
+            }
+            on_list("POINT_10_DECIMAL", 1_700_000_000)
+        })
+        .await;
+        let st = state_windowed(&fake, Duration::from_millis(1000));
+        assert!(app.set(st.clone()).is_ok());
+        let id = synced_title(&st, 1, "anime", "watching", 3);
+        if bulk {
+            set_statuses(&st, &[id], "paused").await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(fake.calls().len(), 1);
+            assert_eq!(unsent(&st).await["waiting"], json!([id]));
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert_eq!(sync::retry_pushes(&st, Duration::ZERO).await, 1);
+        } else {
+            call(&st, "PUT", &format!("/media/{id}/status"), Some(json!({"status": "paused"}))).await;
+            wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+        }
+        let saves: Vec<bool> = fake.calls().iter().map(|(q, _)| q.contains("SaveMediaListEntry")).collect();
+        assert_eq!(saves, [false, false, true], "bulk: {bulk}");
+let snap = st.anilist.limiter().snapshot();
+        assert_eq!(snap["used"].as_u64().unwrap() + snap["remaining"].as_u64().unwrap(), limiter::BUDGET as u64, "every held turn was given back");
+    }
+}
+
+#[tokio::test]
+async fn unsent_says_when_anilist_no_longer_takes_the_sign_in() {
+    let signed_out = Arc::new(Mutex::new(true));
+    let out = signed_out.clone();
+    let fake = fake_anilist(move |q, _| {
+        if *out.lock().unwrap() {
+            return (401, json!({"data": null, "errors": [{"message": "Invalid token", "status": 401}]}), None);
+        }
+        if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { save_ok() }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let ids: Vec<i64> = (1..=3).map(|n| synced_title(&st, n, "anime", "watching", 3)).collect();
+    set_statuses(&st, &ids, "paused").await;
+    wait_for(|| st.sign_in_refused.load(std::sync::atomic::Ordering::SeqCst)).await;
+    let b = unsent(&st).await;
+    assert_eq!((&b["waiting"], &b["sign_in_refused"]), (&json!(ids), &json!(true)));
+    assert_eq!(fake.calls().len(), 1, "the others would get the same answer");
+    *signed_out.lock().unwrap() = false;
+    assert_eq!(sync::retry_pushes(&st, Duration::ZERO).await, 3);
+    let b = unsent(&st).await;
+    assert_eq!((&b["waiting"], &b["sign_in_refused"]), (&json!([]), &json!(false)));
+}
+
+/// On the list as far as this app knew, but removed there since: that takes a
+/// third request, which the turns held for the first try don't cover.
+#[tokio::test]
+async fn a_title_removed_on_anilist_is_still_pushed_and_gives_every_turn_back() {
+    let fake = fake_anilist(|q, _| {
+        if q.contains("MediaList(userId") {
+            (404, json!({"data": {"Viewer": null, "MediaList": null}, "errors": [{"message": "Not Found.", "status": 404}]}), None)
+        } else if q.contains("Viewer") {
+            (200, json!({"data": {"Viewer": {"id": 1, "name": "me", "mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}}}}), None)
+        } else {
+            save_ok()
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = synced_title(&st, 1, "anime", "watching", 3);
+    set_statuses(&st, &[id], "paused").await;
+    wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+    assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), 1);
+    let snap = st.anilist.limiter().snapshot();
+    let sent = fake.calls().len();
+    assert_eq!((snap["used"].as_u64(), snap["remaining"].as_u64()), (Some(sent as u64), Some((limiter::BUDGET - sent) as u64)), "{snap}");
 }
