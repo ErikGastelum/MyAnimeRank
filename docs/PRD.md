@@ -600,6 +600,20 @@ Backlog idea 40. Six looks for the whole app, replacing the earlier rule that it
 | FR-238 | **Wrap and share image.** Both follow the theme (FR-186, FR-190), read when the wrap opens. The No.1's accent still comes from its cover, lightened on a dark theme and darkened on a light one until it reads. |
 | FR-239 | **Windows.** The page tells the backend its theme at launch and on a change (`set_theme`): the main window and the mini-player get the page's color behind them, kept in `settings.json`, so neither flashes another color while loading, and an open mini-player changes along. |
 
+## 4.46 Keyboard Access
+
+Every button, card, menu, dialog and the tray mini-player can be reached and used without a mouse. UI only: no endpoint or schema change. One observer in `frontend/index.html` ("keyboard") looks after everything with a `data-act`, so a new control needs nothing of its own.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-240 | **Reach and press.** Tab and Shift+Tab stop at every control on screen, Enter or Space presses it, and a control that is only a picture has a name for screen readers. The tab bar comes before the page in Tab order, though it's drawn below it. The arrows go through a list, a menu or a row of tabs, except in This or That?, Guess the score and Rank your backlog, where they answer. What is hidden, such as a closed menu, is skipped. |
+| FR-241 | **Focus outline.** 2px in the theme's accent, 3:1 or better in all six themes, from the first Tab until the next click; clicking never draws it. Where the outline would be cut off, it's drawn just inside the control. |
+| FR-242 | **Keeping your place.** A redraw, such as when a save finishes or a score changes in the mini-player, leaves the focus on the same control and what is being typed there as it is. Going Back with the keyboard returns to the row you left from. When the control is gone, Tab goes on from the top of the page. |
+| FR-243 | **Menus and dialogs.** Escape, or tabbing out, closes a menu; Escape closes a dialog, the same as clicking beside it. An open dialog takes the focus and keeps it (the window's own buttons aside), and closing it gives the focus back to what opened it. |
+| FR-244 | **Reordering.** Where a title can be dragged (4.18), Alt+Up and Alt+Down move it, Enter drops it and shows the suggested changes, and Escape puts it back. |
+| FR-245 | **Next stays put.** The rating page's calibration list always takes the room its longest version needs, so changing a score never moves Previous and Next. |
+| FR-246 | **Typing a date.** A typed start or finish date (4.31) is saved when you leave the field or press Enter, never key by key, and Escape puts the old one back. A half-typed date is dropped, not saved. A date goes away only when every part of it is erased. One picked from the calendar is saved at once. A date that can't be saved, such as a start after the finish, stays in its field with a message and goes out again with the next change to that pair, so both dates can be moved in either order. "Put it back" wins over a save that is still being tried again. If you've left the page by then, a bar says so and leads back. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1732,6 +1746,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M40 | Sequel radar and airing calendar (4.43, FR-224 to FR-228, backlog ideas 28 and 29): the season page's Airing next and Sequels tabs and the sequel news line; the additive `airing`, `sequel`, `sequel_link` and `sequel_check` tables (schema version 10). |
 | M41 | Notes (4.44, FR-230 to FR-234, backlog idea 35): a note per title, synced with AniList's list-entry notes, and a clean start when another account signs in; PUT /media/{id}/notes, schema version 11. |
 | M42 | Themes (4.45, FR-235 to FR-239, backlog idea 40): six themes over every screen, the wrap and its share image, and the mini-player, from one list of colors; no endpoint or schema change. |
+| M43 | Keyboard access (4.46, FR-240 to FR-246): every control and the mini-player from the keyboard, a focus outline in every theme, and a rating page whose Next button stays put; no endpoint or schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
