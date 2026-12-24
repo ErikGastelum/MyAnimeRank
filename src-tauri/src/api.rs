@@ -322,9 +322,12 @@ async fn auth_login(State(st): State<Shared>) -> Redirect {
     Redirect::temporary(&begin_login(&st))
 }
 
+/// `token_expires_at` lets the page warn before the login runs out (FR-22).
 async fn auth_status(State(st): State<Shared>) -> ApiResult {
     let auth = st.db.get_auth()?;
-    ok(json!({"connected": auth.is_some(), "username": auth.and_then(|a| a.anilist_username)}))
+    let connected = auth.is_some();
+    let (username, expires) = auth.map(|a| (a.anilist_username, a.token_expires_at)).unwrap_or_default();
+    ok(json!({"connected": connected, "username": username, "token_expires_at": expires}))
 }
 
 async fn auth_logout(State(st): State<Shared>) -> ApiResult {
@@ -894,7 +897,7 @@ async fn guess_round(State(st): State<Shared>, q: Params) -> ApiResult {
     let ids: Vec<i64> = pool.iter().map(|f| f.anilist_id).collect();
     let round = guess::pick(&ids, &recent, &mut draws);
 
-    // FR-194: a library title's stored average dates from when it was added,
+    // FR-194: a library title's stored average dates from the last Pull,
     // so the round asks AniList for today's. The stored one is left alone,
     // and stands in when AniList can't be reached.
     let mut now = HashMap::new();

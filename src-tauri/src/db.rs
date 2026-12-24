@@ -943,6 +943,13 @@ impl Db {
         Ok(())
     }
 
+    /// FR-62: Pull refreshes a title's community score; nothing else about
+    /// it changes, `updated_at` included, so it never reads as a local edit.
+    pub fn set_media_avg_score(&self, media_id: i64, avg_score: f64) -> DbResult<()> {
+        self.conn().execute("UPDATE media SET avg_score = ? WHERE id = ?", params![avg_score, media_id])?;
+        Ok(())
+    }
+
     /// FR-21: creates the rating row if one doesn't exist yet. Overall is
     /// always computed here from media_type; audio is forced to 0.0 for manga.
     pub fn upsert_rating(&self, media_id: i64, scores: &Scores) -> DbResult<Option<(f64, String)>> {

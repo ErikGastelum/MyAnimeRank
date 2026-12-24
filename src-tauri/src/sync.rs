@@ -237,6 +237,11 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
     if let Some(popularity) = entry.media.popularity.filter(|p| local.fields.popularity != Some(*p)) {
         st.db.set_media_popularity(local.id, popularity)?;
     }
+    // FR-62: today's community score, also from this same request. A title
+    // AniList has no average for right now keeps the last one.
+    if let Some(avg) = entry.media.avg_score.filter(|a| local.fields.avg_score != Some(*a)) {
+        st.db.set_media_avg_score(local.id, avg)?;
+    }
 
     let outcome = detect_conflict_on_both_clocks(
         local.updated_at.as_deref(),
