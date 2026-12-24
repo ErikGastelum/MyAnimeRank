@@ -3466,9 +3466,9 @@ function staffBioFields(p){
 // the page background so the header over its bottom edge stays readable.
 // '' when there's no banner, so the page keeps its plain header instead of
 // an empty box. A failed load leaves the cover() gradient behind, like povr().
-function profileBanner(url,seed){
+function profileBanner(url,seed,height=180){
   if(!url)return '';
-  return `<div style="position:relative;height:180px;border-radius:14px;overflow:hidden;background:${cover(seed)};">
+  return `<div style="position:relative;height:${height}px;border-radius:14px;overflow:hidden;background:${cover(seed)};">
     <img src="${esc(url)}" alt="" onerror="this.remove()" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;">
     <div style="position:absolute;inset:0;background:linear-gradient(180deg,transparent 30%,color-mix(in srgb,var(--bg1) 70%,transparent) 72%,var(--bg1));"></div>
   </div>`;
@@ -3535,18 +3535,19 @@ function favoritesShelf(f){
 }
 function profileView(){
   const username=state.username||'',s=_profileStats,loaded=s&&_profileFavorites;
-  const banner=loaded?profileBanner(s.banner_url,username):'';
+  const banner=loaded?profileBanner(s.banner_url,username,108):'';
   const n=(v,one,many)=>`${fmtCount(v)} ${v===1?one:many}`;
   const totals=loaded?[n(s.total_anime,'anime','anime'),n(s.total_manga,'manga','manga'),n(s.days_watched,'day watched','days watched'),n(s.chapters_read,'chapter read','chapters read')].join(' &nbsp;·&nbsp; ')
     :`<span style="display:inline-block;width:280px;height:12px;border-radius:4px;background:var(--line);animation:rk-pulse 1.2s ease-in-out infinite;"></span>`;
+  // The lower banner keeps Profile on one screen at the default window size.
   // With a banner the avatar grows and overlaps its bottom edge; without one
   // (or while stats load) the header is the plain row.
   const av=banner?88:76,align=banner?'flex-end':'center';
-  return `<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
+  return `<div style="max-width:1000px;margin:0 auto;padding:24px 24px 16px;animation:rk-fade .25s ease;">
     ${banner}
     <div style="display:flex;align-items:${align};justify-content:space-between;gap:16px;margin-bottom:26px;${banner?`position:relative;margin-top:-${av/2}px;padding:0 20px;`:''}">
       <div style="display:flex;align-items:${align};gap:18px;min-width:0;">
-        <div style="flex:0 0 ${av}px;height:${av}px;border-radius:18px;position:relative;overflow:hidden;background:${cover(username)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)${banner?',0 10px 30px rgba(0,0,0,.45)':''};"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:26px;color:rgba(255,255,255,.85);">${esc(initials(username))}</span>${povr(loaded?s.avatar_url:null,username)}</div>
+        <div style="flex:0 0 ${av}px;width:${av}px;height:${av}px;border-radius:18px;position:relative;overflow:hidden;background:${cover(username)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)${banner?',0 10px 30px rgba(0,0,0,.45)':''};"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:26px;color:rgba(255,255,255,.85);">${esc(initials(username))}</span>${povr(loaded?s.avatar_url:null,username)}</div>
         <div style="min-width:0;"><h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(username)}</h1>
         <div style="font-size:14px;color:var(--t3);margin-top:5px;">${totals}</div></div>
       </div>
@@ -6444,8 +6445,10 @@ function friendErrorNote(id){
   const e=state.friendError;if(!e||e.id!==id)return '';
   return `<div style="font-size:12.5px;color:#e57373;margin-top:8px;line-height:1.5;">${esc(e.message)}</div>`;
 }
+// width as well as flex-basis: WebKit ignores the basis when it sizes a parent
+// to its content, so without it the covers overflow (Linux and macOS).
 function titleThumb(it,w,h){
-  return `<div style="flex:0 0 ${w}px;height:${h}px;border-radius:5px;position:relative;overflow:hidden;background:${cover(it.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.05);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:11px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(it)))}</span>${povr(it.cover_url,displayTitle(it))}</div>`;
+  return `<div style="flex:0 0 ${w}px;width:${w}px;height:${h}px;border-radius:5px;position:relative;overflow:hidden;background:${cover(it.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.05);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:11px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(it)))}</span>${povr(it.cover_url,displayTitle(it))}</div>`;
 }
 function fmtDelta(d){return d==null?'—':(d>0?'+':'')+Number(d).toFixed(1);}
 function deltaColor(d){return d>0?'#6bd08a':d<0?'#e57373':'var(--t3)';}
