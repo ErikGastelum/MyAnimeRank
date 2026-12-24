@@ -629,13 +629,14 @@ test.describe('a save finishing', () => {
     expect(sent).toHaveLength(3);
   });
 
-  test('keeps the focus wherever it is on a title', async ({ ui, page }) => {
-    await ui.open();
-    await ui.openTitle('Moth Parade');
-    await ui.act('editCurrent').click();
-    for (let i = 0; i < 5; i++) await ui.score(9);
-    await ui.act('toggleScoreHistory').click();
-    for (const tab of ['rating', 'details']) {
+  // One tab each: going through every control of both takes too long on a busy computer.
+  for (const tab of ['rating', 'details']) {
+    test(`keeps the focus wherever it is on a title's ${tab} tab`, async ({ ui, page }) => {
+      await ui.open();
+      await ui.openTitle('Moth Parade');
+      await ui.act('editCurrent').click();
+      for (let i = 0; i < 5; i++) await ui.score(9);
+      await ui.act('toggleScoreHistory').click();
       await page.locator(`[role="tab"][data-arg="${tab}"]`).click();
       await ui.settle();
       const controls = page.locator('#main-scroll').locator(CONTROLS);
@@ -648,8 +649,8 @@ test.describe('a save finishing', () => {
         await ui.settle();
         await expect(control).toBeFocused();
       }
-    }
-  });
+    });
+  }
 
   test('keeps a half-typed progress number', async ({ ui, page, anilist }) => {
     await ui.open();
