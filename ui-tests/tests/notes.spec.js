@@ -21,6 +21,20 @@ test('saves to AniList, and Cancel goes back to what was saved', async ({ ui, pa
   await expect(note(page)).toHaveValue('Two lines,\nand <b>no</b> markup');
 });
 
+test('a note can be cleared', async ({ ui, page, anilist }) => {
+  anilist.edit(1010, { notes: 'an old thought' });
+  await ui.open();
+  await ui.openTitle('Paper Comets');
+  await expect(note(page)).toHaveValue('an old thought');
+  await note(page).fill('');
+  await ui.act('saveNote').click();
+  await expect(ui.act('saveNote')).toHaveCount(0);
+  await expect.poll(() => anilist.entry(1010).notes || '').toBe('');
+  await ui.reload();
+  await ui.openTitle('Paper Comets');
+  await expect(note(page)).toHaveValue('');
+});
+
 test('a draft outlives leaving the page', async ({ ui, page, anilist }) => {
   await ui.open();
   await ui.openTitle('Paper Comets');
