@@ -263,21 +263,28 @@ async function loadFeed(type){
   render();
 }
 let _insights=null;
-// Achievements (PRD 4.28): null = loading or failed (the card then hides).
-let _achievements=null;
 async function loadInsights(){
-  const ach=api.getAchievements().then(r=>{_achievements=r;},e=>{console.error('achievements fetch failed:',e);_achievements=null;});
   try{ _insights=await api.getInsights(); }
   catch(e){ console.error('insights fetch failed:',e); _insights=false; }
-  await ach;
   render();
 }
-// Insights are computed from the local library, so the cached copy goes stale
+// Achievements tab (PRD 4.30): null = loading, false = last fetch failed
+// (opening the tab again retries). The backend lists a badge as new only on
+// the load that records it, so _achievementsNew keeps it marked through any
+// refetch until the tab is next opened.
+let _achievements=null;
+let _achievementsNew=new Set();
+async function loadAchievements(){
+  try{ const r=await api.getAchievements(); r.new.forEach(id=>_achievementsNew.add(id)); _achievements=r; }
+  catch(e){ console.error('achievements fetch failed:',e); _achievements=false; }
+  if(state.view==='achievements')render();
+}
+// Stats and achievements are computed from the local library, so the cached copy goes stale
 // on every rating save, status or progress edit, import, delete or library
 // reload; refetch at once if it's on screen.
 // Score history and the rewatch log (whose re-rates read it) go stale the
 // same way, so they're dropped here too.
-function invalidateInsights(){ _insights=null; _history={}; _rewatches={}; _prediction={}; if(state.view==='insights')loadInsights(); invalidateReview(); }
+function invalidateInsights(){ _insights=null; _history={}; _rewatches={}; _prediction={}; if(state.view==='insights')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -798,7 +805,7 @@ function savePickPrefs(){ try{ localStorage.setItem(pickPrefsKey(state.pickType)
 const state = {
   connected:false,
   booting:true,              // boot(): /auth/status, then the first Pull + library load
-  view:'library',            // library|discover|feed|profile|search|rating|detail|insights|person|studio|user|compare
+  view:'library',            // library|discover|feed|achievements|profile|search|rating|detail|insights|person|studio|user|compare
   mediaType:'anime',
   navTab:'anime',            // the bottom-nav tab lit now; each Back target keeps its own (PRD §8)
   libSearch:'', libSort:'score', libSortMenuOpen:false,
@@ -1066,6 +1073,11 @@ H.connect = async ()=>{
 H.retryBackend = ()=>{location.reload();};
 H.nav = (el)=>{
   const t=el.dataset.arg;
+  if(t==='achievements'){
+    if(state.view!==t)_achievementsNew.clear();
+    if(!_achievements)_achievements=null;
+    loadAchievements();
+  }
   if(t==='anime'){state.view='library';state.mediaType='anime';}
   else if(t==='manga'){state.view='library';state.mediaType='manga';}
   else go(t);
@@ -2629,6 +2641,7 @@ function shell(){
     case 'library': body=libraryView(); break;
     case 'discover': body=discoverView(); break;
     case 'feed': body=feedView(); break;
+    case 'achievements': body=achievementsView(); break;
     case 'profile': body=profileView(); break;
     case 'search': body=searchView(); break;
     case 'rating': body=state.rating&&state.rating.done?queueSummaryView():(state.rating&&typeof state.rating.ids[state.rating.idx]==='object')?pendingImportView():ratingView(); break;
@@ -2654,14 +2667,14 @@ function shell(){
 }
 
 // PRD §8: a page reached from a tab (search, detail, user, person, studio,
-// Insights, the stepper) keeps that tab highlighted, so remember the tab lit
+// Stats, the stepper) keeps that tab highlighted, so remember the tab lit
 // now; a friend comparison, and anything opened from it, belongs to Profile.
 // Each Back target stores the tab lit when you left it, and backTo() puts it
 // back.
 function navTab(){
   const v=state.view;
   if(v==='library')return state.navTab=state.mediaType;
-  if(v==='discover'||v==='feed'||v==='profile')return state.navTab=v;
+  if(v==='discover'||v==='feed'||v==='achievements'||v==='profile')return state.navTab=v;
   if(v==='compare'||v==='group'||v==='taste')return state.navTab='profile';
   return state.navTab;
 }
@@ -2672,6 +2685,7 @@ function bottomNav(){
     {key:'manga',label:'Manga',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h7v16H4zM13 4h7v16h-7z"/></svg>'},
     {key:'discover',label:'Discover',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg>'},
     {key:'feed',label:'Feed',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 11a9 9 0 019 9M4 4a16 16 0 0116 16"/><circle cx="5" cy="19" r="1.5" fill="currentColor"/></svg>'},
+    {key:'achievements',label:'Achievements',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4h10v6a5 5 0 01-10 0zM7 6H4v1a4 4 0 003.5 4M17 6h3v1a4 4 0 01-3.5 4M12 15v5M8 20h8"/></svg>'},
     {key:'profile',label:'Profile',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0116 0"/></svg>'},
   ];
   const tab=navTab();
@@ -3412,7 +3426,7 @@ function profileView(){
     </div>
     <div data-act="openInsights" data-hover="border-color:var(--accent)" style="display:flex;align-items:center;gap:10px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:30px;cursor:pointer;">
       <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
-      <span style="font-weight:600;font-size:14px;flex:1;">Personal Insights</span>
+      <span style="font-weight:600;font-size:14px;flex:1;">Stats</span>
       <svg width="16" height="16" viewBox="0 0 24 24" style="color:var(--t3);"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>
     <div data-act="openReview" data-hover="border-color:var(--accent)" style="display:flex;align-items:center;gap:10px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:-18px 0 30px;cursor:pointer;">
@@ -4063,14 +4077,14 @@ function detailView(){
   </div>`;
 }
 
-/* ---- insights ---- */
+/* ---- stats (the Insights page until it was renamed; code and API keep that name) ---- */
 function insightsView(){
   // _insights: null = loading, false = last fetch failed (H.openInsights retries).
   const I=_insights;
   const back=`<div style="display:flex;align-items:center;margin-bottom:24px;"><div data-act="backInsights" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>`;
   if(!I){
-    const msg=I===false?"Couldn't load insights -- open this page again to retry.":'Loading insights…';
-    return `<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${back}<h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;margin-bottom:16px;">Insights</h1><div style="font-size:13px;color:var(--t4);">${msg}</div></div>`;
+    const msg=I===false?"Couldn't load your stats -- open this page again to retry.":'Loading stats…';
+    return `<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${back}<h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;margin-bottom:16px;">Stats</h1><div style="font-size:13px;color:var(--t4);">${msg}</div></div>`;
   }
   const genreSection=(mt)=>{
     const rows=I.by_genre.filter(g=>g.media_type===mt).sort((a,b)=>b.avg_overall-a.avg_overall);
@@ -4236,8 +4250,7 @@ function insightsView(){
   const d=I.community_divergence;
   return `<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">
     ${back}
-    <div style="margin-bottom:26px;"><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">Insights</h1></div>
-    ${achievementsSection()}
+    <div style="margin-bottom:26px;"><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">Stats</h1></div>
 
     <div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin-bottom:12px;">Genre Breakdown</div>
     <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">
@@ -5443,23 +5456,27 @@ H.dailyKeep=(el)=>{const d=_daily[el.dataset.arg];if(d&&d.outcome){d.outcome.sug
 H.dailyHide=(el)=>{const mt=el.dataset.arg,d=_daily[mt];if(!d)return;try{localStorage.setItem(dailyHiddenKey(mt),d.day);}catch(e){}render();};
 
 // -------------------------------------------------------- achievements ----
-// PRD 4.28 (backlog idea 45): badges on Insights, earned ones first.
-function achievementsSection(){
-  const A=_achievements;if(!A)return '';
-  const newIds=new Set(A.new||[]);
+// PRD 4.30 (backlog idea 45): the Achievements tab, earned badges first.
+function achievementsView(){
+  const A=_achievements;
+  const page=(meta,body)=>`<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div style="display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 14px;margin-bottom:22px;"><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">Achievements</h1>${meta}</div>
+    ${body}
+  </div>`;
+  if(!A)return page('',`<div style="font-size:13px;color:var(--t4);">${A===false?"Couldn't load your achievements -- open this tab again to retry.":'Loading achievements…'}</div>`);
   const s=A.streak||{};
   const badges=A.badges.slice().sort((a,b)=>(b.unlocked-a.unlocked)||(b.progress/b.target-a.progress/a.target));
   const tile=(b)=>{
     const pctv=Math.round(b.progress/b.target*100);
     return `<div class="achievement" data-id="${esc(b.id)}" data-unlocked="${b.unlocked}" title="${esc(b.description)}${b.unlocked&&b.unlocked_at?' · earned '+esc(String(b.unlocked_at).slice(0,10)):''}" style="background:${b.unlocked?'color-mix(in srgb,#f0a35b 9%,var(--s1))':'var(--s1)'};border:1px solid ${b.unlocked?'color-mix(in srgb,#f0a35b 45%,var(--line))':'var(--line)'};border-radius:12px;padding:12px 14px;min-width:0;opacity:${b.unlocked?1:.75};">
-      <div style="display:flex;align-items:center;gap:6px;"><span style="font-size:13px;font-weight:700;color:${b.unlocked?'var(--t1)':'var(--t2)'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(b.name)}</span>${newIds.has(b.id)?'<span style="font-size:9.5px;font-weight:800;letter-spacing:.5px;color:#04121d;background:#f0a35b;border-radius:5px;padding:1px 5px;">NEW</span>':''}</div>
+      <div style="display:flex;align-items:center;gap:6px;"><span style="font-size:13px;font-weight:700;color:${b.unlocked?'var(--t1)':'var(--t2)'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(b.name)}</span>${_achievementsNew.has(b.id)?'<span style="font-size:9.5px;font-weight:800;letter-spacing:.5px;color:#04121d;background:#f0a35b;border-radius:5px;padding:1px 5px;">NEW</span>':''}</div>
       <div style="font-size:11.5px;color:var(--t4);margin-top:3px;line-height:1.35;">${esc(b.description)}</div>
       ${b.unlocked?`<div style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:#f0a35b;margin-top:8px;">Earned</div>`:`<div style="margin-top:8px;display:flex;align-items:center;gap:8px;"><div style="flex:1;height:5px;border-radius:4px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${pctv}%;background:var(--accent);"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">${b.progress}/${b.target}</span></div>`}
     </div>`;
   };
   const streak=s.best?`<span style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:#f0a35b;">${FLAME}Daily duel streak ${s.current||0} (best ${s.best})</span>`:'';
-  return `<div style="display:flex;align-items:baseline;gap:10px;margin-bottom:12px;"><span style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;">Achievements</span><span style="font-size:11.5px;color:var(--t4);">${A.unlocked} of ${A.total}</span>${streak}</div>
-    <div class="achievements" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;margin-bottom:28px;">${badges.map(tile).join('')}</div>`;
+  return page(`<span style="font-size:13px;color:var(--t3);">${A.unlocked} of ${A.total} earned</span>${streak}`,
+    `<div class="achievements" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;">${badges.map(tile).join('')}</div>`);
 }
 
 function duelView(){
