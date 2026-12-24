@@ -1,0 +1,104 @@
+// The Anime and Manga tabs, and changing a title from them.
+
+const { test, expect } = require('../lib/test');
+
+const titles = (ui) => ui.act('openDetail').evaluateAll((rows) => rows.map((r) => r.querySelector('img')?.alt));
+
+test('sorts, filters and searches', async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('manga');
+  await ui.unfold('manga:completed');
+  await ui.unfold('manga:reading');
+  await expect.poll(() => titles(ui)).toEqual(['Harbor of Glass', 'Bone China', 'Kites Over Kanda']);
+
+  await ui.act('toggleLibMenu', 'Sort').click();
+  await ui.act('setLibSort', 'title').click();
+  await expect.poll(() => titles(ui)).toEqual(['Bone China', 'Harbor of Glass', 'Kites Over Kanda']);
+
+  await ui.act('toggleLibMenu', 'Filter').click();
+  await ui.act('setLibGenre', 'Drama').click();
+  await expect(page.getByText('Filter: Drama')).toBeVisible();
+  await ui.act('toggleLibMenu', 'Filter').click();
+  await page.locator('#in-libSearch').fill('kan');
+  await expect.poll(() => titles(ui)).toEqual(['Kites Over Kanda']);
+
+  await page.locator('#in-libSearch').fill('zzz');
+  await ui.act('clearLibSearch').click();
+  await expect.poll(() => titles(ui)).toEqual(['Bone China', 'Harbor of Glass', 'Kites Over Kanda']);
+});
+
+test('+1 reaches AniList, and the last episode completes the title', async ({ ui, anilist }) => {
+  await ui.open();
+  await ui.act('incProgress', undefined, ui.row('Paper Comets')).click();
+  await expect(ui.row('Paper Comets')).toContainText('4 / 12 eps');
+  await expect.poll(() => anilist.entry(1010)).toMatchObject({ progress: 4, status: 'CURRENT' });
+
+  await ui.act('incProgress', undefined, ui.row('Nine Lives of Mio')).click();
+  await expect(ui.row('Nine Lives of Mio')).toHaveCount(0);
+  await expect.poll(() => anilist.entry(1011)).toMatchObject({ progress: 12, status: 'COMPLETED' });
+  expect(anilist.entry(1011).completedAt.year).not.toBeNull();
+});
+
+test('status and progress change from the title page', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await ui.openTitle('Paper Comets');
+  await ui.act('toggleStatusEditor').click();
+  await ui.act('setStatus', 'paused').click();
+  await expect(ui.act('toggleStatusEditor')).toHaveText('Paused');
+  await ui.act('toggleProgressEditor').click();
+  await page.locator('#in-dprogress').fill('7');
+  await page.locator('#in-dprogress').press('Enter');
+  await expect(ui.act('toggleProgressEditor')).toHaveText('7 / 12 eps');
+  await expect.poll(() => anilist.entry(1010)).toMatchObject({ progress: 7, status: 'PAUSED' });
+});
+
+test('a rewatch asks before it resets the progress', async ({ ui, anilist }) => {
+  await ui.open();
+  await ui.openTitle('Clockwork Orchard');
+  const rewatch = async () => {
+    await ui.act('toggleStatusEditor').click();
+    await ui.act('setStatus', 'rewatching').click();
+    await ui.isOpen('#modal-rewatch');
+  };
+  await rewatch();
+  await ui.act('rewatchCancel').last().click();
+  await ui.isClosed('#modal-rewatch');
+  await expect(ui.act('toggleProgressEditor')).toHaveText('12 / 12 eps');
+
+  await rewatch();
+  await ui.act('rewatchConfirm').click();
+  await expect(ui.act('toggleProgressEditor')).toHaveText('0 / 12 eps');
+  await expect.poll(() => anilist.entry(1003)).toMatchObject({ progress: 0, status: 'REPEATING' });
+});
+
+test('adds a title found on AniList, then removes it', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await ui.act('openSearch').click();
+  await page.locator('#in-query').fill('tin whale');
+  await ui.act('openImport', 1023).click();
+  await ui.act('setImportStatus', 'watching').click();
+  await ui.act('confirmAdd').click();
+  await expect(ui.row('Tin Whale')).toBeVisible();
+  await expect.poll(() => anilist.entry(1023)?.status).toBe('CURRENT');
+
+  await ui.row('Tin Whale').click();
+  await ui.act('toggleDetailMenu').click();
+  await ui.act('deleteCurrent').click();
+  await expect(page.getByRole('heading', { name: 'Your Anime' })).toBeVisible();
+  await expect(ui.row('Tin Whale')).toHaveCount(0);
+  expect(anilist.entry(1023)).toBeUndefined();
+});
+
+test('dragging a title up suggests scores, and applies them', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await ui.unfold('anime:completed');
+  // 8.0, dropped on the top half of the 9.1 above it.
+  await ui.row('Salt and Thunder').dragTo(ui.row('Harbor of Glass'), { targetPosition: { x: 200, y: 8 } });
+  await expect(page.getByRole('heading', { name: 'Move it here?' })).toBeVisible();
+  await expect(page.locator('#main-scroll')).toContainText('You put it at the top, above Harbor of Glass (9.1).');
+  expect(anilist.saved).toEqual([]);
+  await ui.act('reorderApply').click();
+  await ui.act('reorderExit').last().click();
+  await expect.poll(async () => (await titles(ui)).filter((t) => ['Salt and Thunder', 'Harbor of Glass'].includes(t))).toEqual(['Salt and Thunder', 'Harbor of Glass']);
+  await expect.poll(() => anilist.entry(1004).score).toBeGreaterThan(9);
+});

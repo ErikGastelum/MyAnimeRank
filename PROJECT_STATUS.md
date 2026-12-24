@@ -31,6 +31,7 @@ Comparison, M11 Pick an anime).
 | Frontend | single vanilla HTML/JS file, no build step |
 | Login | AniList implicit grant, built-in client ID, no secret |
 | Tests / lint | `cargo test` (338), `cargo clippy --all-targets` (clean) |
+| UI tests | Playwright in `ui-tests/`: `npm test`, and on every pull request |
 
 Platforms: Windows (WebView2), macOS (WebKit), Linux (WebKitGTK).
 
@@ -78,6 +79,7 @@ src-tauri/src/cache.rs    TTL cache: Discover 10 min, Feed 60 s, pick lists 24 h
 src-tauri/src/config.rs   built-in AniList client ID + optional overrides
 src-tauri/tests/backend.rs  integration tests: in-memory DB, fake AniList server
 frontend/themes.css       every color, one block per theme (idea 40, PRD 4.45)
+ui-tests/                 the app's pages in a real browser, against a fake AniList
 frontend/index.html       entire UI; talks to the API via Tauri, or fetch under --serve
 ```
 
