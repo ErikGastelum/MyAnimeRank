@@ -36,6 +36,8 @@ use crate::season::Season;
 use crate::{oauth, Shared};
 
 const FRONTEND_HTML: &str = include_str!("../../frontend/index.html");
+/// The tray mini-player's page, for `--serve`.
+const MINI_HTML: &str = include_str!("../../frontend/mini.html");
 /// FR-50: Discover shelves change slowly, so switching Anime/Manga or
 /// coming back to the tab refetches nothing for 10 minutes; Feed moves faster.
 pub const DISCOVER_TTL: Duration = Duration::from_secs(10 * 60);
@@ -284,6 +286,7 @@ pub fn router(st: Shared) -> Router {
 
     Router::new()
         .route("/", get(|| async { Html(FRONTEND_HTML) }))
+        .route("/mini.html", get(|| async { Html(MINI_HTML) }))
         .route("/auth/anilist/login", get(auth_login))
         .route("/auth/status", get(auth_status))
         .route("/auth/logout", post(auth_logout))

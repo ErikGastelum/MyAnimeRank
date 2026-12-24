@@ -1,0 +1,510 @@
+//! The tray icon and its mini-player (PRD 4.35, backlog idea 33).
+//!
+//! The icon lives as long as the app. Clicking it opens a small window
+//! (`frontend/mini.html`) that lists what you're watching or reading, with
+//! +1 and -1 on each title. Its edits take the same `api` command and routes
+//! as the main window's, so they're saved and pushed the same way.
+//!
+//! For the icon to be there when the app isn't on screen, closing the main
+//! window can hide it instead of quitting. The first close asks which; the
+//! answer is kept in `settings.json` in the app's config folder.
+//!
+//! Desktop only: `--serve` has the mini-player's page at /mini.html, and no
+//! tray.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+
+pub const MAIN: &str = "main";
+pub const MINI: &str = "mini";
+/// The mini-player's size in logical pixels.
+const MINI_SIZE: (f64, f64) = (340.0, 460.0);
+/// Space kept between the mini-player and the icon or a screen edge.
+const MINI_GAP: f64 = 8.0;
+/// Clicking the icon takes the focus from an open mini-player, which hides
+/// it just before the click arrives. A click this soon after closes it.
+const TOGGLE_WINDOW: Duration = Duration::from_millis(400);
+/// Opening the app has always pulled from AniList. A main window hidden for
+/// this long starts over when it or the mini-player is next opened, so
+/// living in the tray doesn't leave the library days behind.
+const STALE_AFTER: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// None until the first close has asked.
+    close_to_tray: Option<bool>,
+}
+
+impl Settings {
+    /// A missing or unreadable file is the defaults: the next close asks.
+    fn load(path: &Path) -> Settings {
+        let Ok(text) = std::fs::read_to_string(path) else { return Settings::default() };
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            log::warn!("ignoring {}: {e}", path.display());
+            Settings::default()
+        })
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_vec_pretty(self)?)
+    }
+}
+
+#[derive(Default)]
+pub struct Tray {
+    /// The icon is up. Without one (a Linux desktop lacking the tray
+    /// library) closing the window quits, as it always did.
+    available: AtomicBool,
+    settings: Mutex<Settings>,
+    settings_path: Mutex<Option<PathBuf>>,
+    /// The first-close question is on screen.
+    asking: AtomicBool,
+    /// When the main window was hidden to the tray; None while it's shown.
+    main_hidden_at: Mutex<Option<SystemTime>>,
+    /// When the main window was last started over while hidden.
+    refreshed_at: Mutex<Option<SystemTime>>,
+    /// Held while the mini-player is made, so two clicks can't make two.
+    making: Mutex<()>,
+    mini_hidden_at: Mutex<Option<SystemTime>>,
+    /// The mini-player was open when the mouse button went down on the icon.
+    open_at_press: AtomicBool,
+    /// The title the mini-player asked the main window to show, kept until
+    /// the page takes it: it may still be loading.
+    open_title: Mutex<Option<i64>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A clock set back reads as no time passed.
+fn older_than(at: Option<SystemTime>, age: Duration, now: SystemTime) -> bool {
+    at.is_some_and(|at| now.duration_since(at).unwrap_or_default() >= age)
+}
+
+/// Hidden for `STALE_AFTER`, and not started over since then either.
+fn is_stale(hidden_at: Option<SystemTime>, refreshed_at: Option<SystemTime>, now: SystemTime) -> bool {
+    older_than(hidden_at, STALE_AFTER, now) && (refreshed_at.is_none() || older_than(refreshed_at, STALE_AFTER, now))
+}
+
+// ---------------------------------------------------------------- setup ----
+
+/// Puts the icon in the tray. A failure is logged and leaves the app as it
+/// is without one.
+pub fn setup(app: &tauri::App) {
+    let tray = app.state::<Tray>();
+    if let Ok(dir) = app.path().app_config_dir() {
+        let path = dir.join("settings.json");
+        *locked(&tray.settings) = Settings::load(&path);
+        *locked(&tray.settings_path) = Some(path);
+    }
+    if !tray_library_present() {
+        log::warn!("no tray icon: libayatana-appindicator3 isn't installed");
+        return;
+    }
+    match build_icon(app) {
+        Ok(()) => tray.available.store(true, Ordering::Relaxed),
+        Err(e) => log::warn!("no tray icon: {e}"),
+    }
+}
+
+/// On Linux the tray library is loaded when the icon is made, and a missing
+/// one panics there, so look first. The names are the ones it tries.
+#[cfg(target_os = "linux")]
+fn tray_library_present() -> bool {
+    ["libayatana-appindicator3.so.1", "libappindicator3.so.1", "libayatana-appindicator3.so", "libappindicator3.so"]
+        .iter()
+        // SAFETY: the tray icon loads this same library moments later.
+        .any(|name| unsafe { libloading::Library::new(name) }.is_ok())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tray_library_present() -> bool {
+    true
+}
+
+fn build_icon(app: &tauri::App) -> tauri::Result<()> {
+    let menu = MenuBuilder::new(app)
+        .item(&MenuItemBuilder::with_id("mini", "Mini-player").build(app)?)
+        .item(&MenuItemBuilder::with_id("open", "Open MyAnimeRank").build(app)?)
+        .separator()
+        .item(&MenuItemBuilder::with_id("quit", "Quit").build(app)?)
+        .build()?;
+    let mut icon = TrayIconBuilder::with_id("main")
+        .tooltip("MyAnimeRank")
+        .menu(&menu)
+        // Left click is the mini-player, right click the menu. Linux has no
+        // click events: any click there opens the menu.
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "mini" => open_mini(app, None),
+            "open" => show_main(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|icon, event| on_icon_event(icon.app_handle(), event));
+    if let Some(image) = app.default_window_icon() {
+        icon = icon.icon(image.clone());
+    }
+    icon.build(app)?;
+    Ok(())
+}
+
+fn on_icon_event(app: &AppHandle, event: TrayIconEvent) {
+    let TrayIconEvent::Click { button: MouseButton::Left, button_state, rect, .. } = event else { return };
+    let tray = app.state::<Tray>();
+    match button_state {
+        MouseButtonState::Down => {
+            let visible = app.get_webview_window(MINI).is_some_and(|w| w.is_visible().unwrap_or(false));
+            let hidden_at = *locked(&tray.mini_hidden_at);
+            let just_hidden = hidden_at.is_some() && !older_than(hidden_at, TOGGLE_WINDOW, SystemTime::now());
+            tray.open_at_press.store(visible || just_hidden, Ordering::Relaxed);
+        }
+        MouseButtonState::Up => {
+            if tray.open_at_press.swap(false, Ordering::Relaxed) {
+                hide_mini(app);
+            } else {
+                let at = rect.position.to_physical::<f64>(1.0);
+                let size = rect.size.to_physical::<f64>(1.0);
+                open_mini(app, Some(Area { x: at.x, y: at.y, w: size.width, h: size.height }));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------- mini-player ----
+
+/// A rectangle in physical screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Area {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// Where the mini-player's top left corner goes: centered on the icon, on
+/// the side of it that faces the middle of the screen, and always inside
+/// `work`, the screen without its taskbar.
+fn place(icon: Area, work: Area, (w, h): (f64, f64), gap: f64) -> (f64, f64) {
+    let below = icon.y + icon.h / 2.0 < work.y + work.h / 2.0;
+    let x = icon.x + icon.w / 2.0 - w / 2.0;
+    let y = if below { icon.y + icon.h + gap } else { icon.y - h - gap };
+    // max last: on a screen too small for it, the top left stays in view.
+    (x.min(work.x + work.w - w - gap).max(work.x + gap), y.min(work.y + work.h - h - gap).max(work.y + gap))
+}
+
+/// Opens the mini-player by the icon, or by the mouse when the icon's place
+/// isn't known. On its own thread: on Windows, making a window inside an
+/// event handler deadlocks.
+fn open_mini(app: &AppHandle, icon: Option<Area>) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = show_mini(&app, icon) {
+            log::error!("could not open the mini-player: {e}");
+        }
+    });
+}
+
+fn show_mini(app: &AppHandle, icon: Option<Area>) -> tauri::Result<()> {
+    let tray = app.state::<Tray>();
+    refresh_if_stale(app);
+    let window = {
+        let _making = locked(&tray.making);
+        match app.get_webview_window(MINI) {
+            Some(w) => w,
+            // Made on the first open, so it costs nothing until it's used.
+            None => WebviewWindowBuilder::new(app, MINI, WebviewUrl::App("mini.html".into()))
+                .title("MyAnimeRank mini-player")
+                .inner_size(MINI_SIZE.0, MINI_SIZE.1)
+                .decorations(false)
+                .resizable(false)
+                .maximizable(false)
+                .minimizable(false)
+                .skip_taskbar(true)
+                .always_on_top(true)
+                .visible(false)
+                .background_color(tauri::window::Color(12, 13, 16, 255))
+                .build()?,
+        }
+    };
+    let icon = match icon {
+        Some(a) => a,
+        None => {
+            let p = app.cursor_position()?;
+            Area { x: p.x, y: p.y, w: 1.0, h: 1.0 }
+        }
+    };
+    let monitor = match app.monitor_from_point(icon.x + icon.w / 2.0, icon.y + icon.h / 2.0)? {
+        Some(m) => Some(m),
+        None => app.primary_monitor()?,
+    };
+    if let Some(m) = monitor {
+        let (scale, area) = (m.scale_factor(), m.work_area());
+        let work = Area {
+            x: area.position.x.into(),
+            y: area.position.y.into(),
+            w: area.size.width.into(),
+            h: area.size.height.into(),
+        };
+        let (x, y) = place(icon, work, (MINI_SIZE.0 * scale, MINI_SIZE.1 * scale), MINI_GAP * scale);
+        window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32))?;
+    }
+    window.show()?;
+    window.set_focus()?;
+    app.emit_to(MINI, "mini-shown", ())
+}
+
+fn hide_mini(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(MINI) else { return };
+    if window.is_visible().unwrap_or(false) {
+        *locked(&app.state::<Tray>().mini_hidden_at) = Some(SystemTime::now());
+        let _ = window.hide();
+    }
+}
+
+// ---------------------------------------------------------- main window ----
+
+/// Brings the main window up from the tray, from behind, or from minimized.
+pub fn show_main(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(MAIN) else { return };
+    refresh_if_stale(app);
+    *locked(&app.state::<Tray>().main_hidden_at) = None;
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+/// See `STALE_AFTER`. Reloading the page is what a launch does: it pulls,
+/// reloads the library and looks for an update. The daily backup, which a
+/// launch also makes, comes first.
+fn refresh_if_stale(app: &AppHandle) {
+    let tray = app.state::<Tray>();
+    let now = SystemTime::now();
+    {
+        let mut refreshed = locked(&tray.refreshed_at);
+        if !is_stale(*locked(&tray.main_hidden_at), *refreshed, now) {
+            return;
+        }
+        *refreshed = Some(now);
+    }
+    if let Some(state) = app.try_state::<crate::Shared>() {
+        state.db.backup_if_due(crate::backup::Kind::Daily, crate::DAILY_BACKUP_EVERY);
+    }
+    if let Some(window) = app.get_webview_window(MAIN) {
+        log::info!("main window was in the tray for a while; starting it over");
+        if let Err(e) = window.reload() {
+            log::error!("could not start the main window over: {e}");
+        }
+    }
+}
+
+pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
+    let app = window.app_handle();
+    match (window.label(), event) {
+        (MAIN, WindowEvent::CloseRequested { api, .. }) => {
+            let tray = app.state::<Tray>();
+            let keep = locked(&tray.settings).close_to_tray;
+            if !tray.available.load(Ordering::Relaxed) || keep == Some(false) {
+                // A hidden mini-player would otherwise keep the app alive.
+                return app.exit(0);
+            }
+            api.prevent_close();
+            match keep {
+                Some(_) => hide_main(app),
+                None => ask_on_close(app),
+            }
+        }
+        (MINI, WindowEvent::CloseRequested { api, .. }) => {
+            api.prevent_close();
+            hide_mini(app);
+        }
+        // Like any tray flyout, it goes away when you click elsewhere.
+        (MINI, WindowEvent::Focused(false)) => hide_mini(app),
+        _ => {}
+    }
+}
+
+fn hide_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN) {
+        *locked(&app.state::<Tray>().main_hidden_at) = Some(SystemTime::now());
+        let _ = window.hide();
+    }
+}
+
+fn ask_on_close(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
+    const KEEP: &str = "Keep in tray";
+    const QUIT: &str = "Quit";
+    let tray = app.state::<Tray>();
+    if tray.asking.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let mut dialog = app
+        .dialog()
+        .message(
+            "Keep MyAnimeRank running in the system tray?\n\n\
+             Click its tray icon to add an episode or chapter without opening the app. \
+             You can change this later in Account & Sync.",
+        )
+        .title("Close MyAnimeRank")
+        .buttons(MessageDialogButtons::YesNoCancelCustom(KEEP.into(), QUIT.into(), "Cancel".into()));
+    if let Some(window) = app.get_webview_window(MAIN) {
+        dialog = dialog.parent(&window);
+    }
+    let app = app.clone();
+    dialog.show_with_result(move |answer| {
+        let tray = app.state::<Tray>();
+        tray.asking.store(false, Ordering::Relaxed);
+        let keep = match answer {
+            MessageDialogResult::Yes => true,
+            MessageDialogResult::No => false,
+            MessageDialogResult::Custom(label) if label == KEEP => true,
+            MessageDialogResult::Custom(label) if label == QUIT => false,
+            // Cancel, or closed without an answer: the app stays as it is.
+            _ => return,
+        };
+        // An answer that can't be saved still counts now; the next launch asks again.
+        let _ = save_close_to_tray(&tray, keep);
+        if keep {
+            hide_main(&app);
+        } else {
+            app.exit(0);
+        }
+    });
+}
+
+fn save_close_to_tray(tray: &Tray, keep: bool) -> Result<(), String> {
+    let settings = {
+        let mut s = locked(&tray.settings);
+        s.close_to_tray = Some(keep);
+        *s
+    };
+    let path = locked(&tray.settings_path).clone().ok_or("no config folder")?;
+    settings.save(&path).map_err(|e| {
+        log::error!("could not save {}: {e}", path.display());
+        e.to_string()
+    })
+}
+
+/// Tells the other window that `from` changed the library through `path`.
+pub fn library_changed(from: &WebviewWindow, path: &str) {
+    let to = if from.label() == MINI { MAIN } else { MINI };
+    if from.get_webview_window(to).is_some() {
+        if let Err(e) = from.emit_to(to, "library-changed", path) {
+            log::warn!("could not tell the {to} window about a change: {e}");
+        }
+    }
+}
+
+// ------------------------------------------------------------- commands ----
+
+#[derive(Serialize)]
+pub struct TrayInfo {
+    available: bool,
+    /// None: not asked yet.
+    close_to_tray: Option<bool>,
+}
+
+#[tauri::command]
+pub fn tray_info(tray: tauri::State<'_, Tray>) -> TrayInfo {
+    TrayInfo { available: tray.available.load(Ordering::Relaxed), close_to_tray: locked(&tray.settings).close_to_tray }
+}
+
+#[tauri::command]
+pub fn set_close_to_tray(tray: tauri::State<'_, Tray>, keep: bool) -> Result<(), String> {
+    save_close_to_tray(&tray, keep)
+}
+
+#[tauri::command]
+pub fn hide_mini_player(app: AppHandle) {
+    hide_mini(&app);
+}
+
+/// The mini-player's way to the main window, on title `id` when given.
+#[tauri::command]
+pub async fn open_main(app: AppHandle, id: Option<i64>) {
+    *locked(&app.state::<Tray>().open_title) = id;
+    hide_mini(&app);
+    show_main(&app);
+    if id.is_some() {
+        let _ = app.emit_to(MAIN, "open-title", ());
+    }
+}
+
+/// The title the main window was asked to show, handed over once.
+#[tauri::command]
+pub fn take_open_title(tray: tauri::State<'_, Tray>) -> Option<i64> {
+    locked(&tray.open_title).take()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: (f64, f64) = (340.0, 460.0);
+    fn area(x: f64, y: f64, w: f64, h: f64) -> Area {
+        Area { x, y, w, h }
+    }
+
+    #[test]
+    fn placed_above_a_bottom_taskbar_and_inside_the_screen() {
+        let work = area(0.0, 0.0, 1920.0, 1032.0);
+        assert_eq!(place(area(1500.0, 1040.0, 24.0, 32.0), work, SIZE, 8.0), (1342.0, 564.0));
+        // An icon in the corner: moved in from the right edge.
+        assert_eq!(place(area(1890.0, 1040.0, 24.0, 32.0), work, SIZE, 8.0).0, 1572.0);
+        // An icon in Windows' overflow flyout, above the taskbar.
+        assert_eq!(place(area(1500.0, 900.0, 24.0, 32.0), work, SIZE, 8.0).1, 432.0);
+    }
+
+    #[test]
+    fn placed_below_a_top_bar_and_beside_a_side_taskbar() {
+        assert_eq!(place(area(1500.0, 0.0, 24.0, 30.0), area(0.0, 30.0, 1920.0, 1050.0), SIZE, 8.0), (1342.0, 38.0));
+        assert_eq!(place(area(10.0, 1000.0, 24.0, 32.0), area(48.0, 0.0, 1872.0, 1080.0), SIZE, 8.0), (56.0, 532.0));
+    }
+
+    #[test]
+    fn placed_on_a_monitor_left_of_the_first_and_on_a_tiny_one() {
+        let work = area(-1920.0, 0.0, 1920.0, 1032.0);
+        assert_eq!(place(area(-30.0, 1040.0, 24.0, 32.0), work, SIZE, 8.0), (-348.0, 564.0));
+        assert_eq!(place(area(100.0, 290.0, 24.0, 24.0), area(0.0, 0.0, 300.0, 300.0), SIZE, 8.0), (8.0, 8.0));
+    }
+
+    #[test]
+    fn stale_only_after_a_long_hide() {
+        let now = SystemTime::now();
+        let ago = |mins: u64| Some(now - Duration::from_secs(mins * 60));
+        assert!(!is_stale(None, None, now), "shown");
+        assert!(!is_stale(ago(14), None, now));
+        assert!(is_stale(ago(15), None, now));
+        assert!(!is_stale(ago(60), ago(5), now), "started over 5 minutes ago");
+        assert!(is_stale(ago(60), ago(20), now));
+        assert!(!is_stale(Some(now + Duration::from_secs(60)), None, now), "clock set back");
+    }
+
+    #[test]
+    fn settings_survive_a_restart_and_a_bad_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config").join("settings.json");
+        assert_eq!(Settings::load(&path).close_to_tray, None);
+        for keep in [true, false] {
+            Settings { close_to_tray: Some(keep) }.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).close_to_tray, Some(keep));
+        }
+        std::fs::write(&path, "{ nope").unwrap();
+        assert_eq!(Settings::load(&path).close_to_tray, None);
+        std::fs::write(&path, "{}").unwrap();
+        assert_eq!(Settings::load(&path).close_to_tray, None);
+    }
+}
