@@ -1,7 +1,7 @@
-name: UI tests
+name: Tests
 
-# Opens the app's pages in a real browser on every pull request, against a
-# fake AniList. See "Test" in the README to run them yourself.
+# On every pull request: the Rust tests, and the UI tests, which open the app's
+# pages in a real browser. Both use a fake AniList. See "Test" in the README to run them yourself.
 on:
   pull_request:
   push:
@@ -11,10 +11,31 @@ permissions:
   contents: read
 
 concurrency:
-  group: ui-tests-${{ github.ref }}
+  group: tests-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  rust-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Run the tests
+        working-directory: src-tauri
+        run: cargo test
+
   ui-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 30

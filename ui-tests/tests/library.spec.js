@@ -150,3 +150,19 @@ test('leaving while the new scores are being applied still shows them', async ({
   answer();
   await expect.poll(async () => (await titles(ui)).filter((t) => ['Salt and Thunder', 'Harbor of Glass'].includes(t))).toEqual(['Salt and Thunder', 'Harbor of Glass']);
 });
+
+test('a change you untick after dragging is left out', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await ui.act('toggleLibMenu', 'Sort').click();
+  await ui.act('setLibSort', 'story').click();
+  await ui.unfold('anime:completed');
+  // Between an 8.0 and a 7.5 for Story, half a point apart, so another title has to make room.
+  await ui.row('Moth Parade').dragTo(ui.row('Clockwork Orchard'), { targetPosition: { x: 200, y: 8 } });
+  await expect(page.getByRole('heading', { name: 'Move it here?' })).toBeVisible();
+  const changes = ui.act('reorderToggle');
+  await expect(changes).toHaveCount(2);
+  await changes.filter({ hasNot: page.getByText('Moth Parade', { exact: true }) }).click();
+  await ui.act('reorderApply').click();
+  await expect(page.locator('#main-scroll')).toContainText('Updated 1 title.');
+  await expect.poll(() => anilist.saved.map((s) => s.mediaId)).toEqual([1005]);
+});

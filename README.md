@@ -154,7 +154,7 @@ npm run report                 # screenshots and logs of the last run's failures
 If a debug copy of the app is open on Windows, close it first: the build can't
 replace a running program.
 
-They also run on every pull request. When you change what the app asks AniList
+They also run on every pull request, along with `cargo test`. When you change what the app asks AniList
 for, update `ui-tests/lib/anilist.graphql` and `anilist.js` to match: a request
 the fake doesn't know fails the test that made it.
 

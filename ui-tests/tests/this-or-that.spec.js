@@ -118,34 +118,50 @@ test('one pick moves its own two titles, the right way', async ({ ui }) => {
   expect(lines).toContain(nameOf(to > from ? winner.id : loser.id));
 });
 
-test('each answer is sent as given', async ({ ui, page }) => {
+/** Answers one pair each time, then checks what was sent: { left, right or tie, margin }. */
+async function sendsAsGiven(ui, answers) {
+  const { page } = ui;
   await startRound(ui);
   const { results } = await (await page.request.get(`${ui.url}/library`)).json();
   const idHere = (anilistId) => results.find((m) => m.anilist_id === anilistId).id;
   const counter = page.getByText(/^\d+ \/ \d+$/);
   const given = [];
-  const answer = async (action, arg) => {
+  for (const [answer, side, margin = 'slightly'] of answers) {
     const pair = await pairOnScreen(ui);
     const before = await counter.innerText();
-    await ui.act(action, arg).first().click();
+    await answer();
     await expect(counter).not.toHaveText(before);
-    const [side, margin] = arg.split(':');
-    const winner = pair[side] && idHere(pair[side].id);
-    given.push(winner ? { winner, margin: margin ?? 'slightly' } : { result: side });
-  };
-  await answer('duelPick', 'left');
-  await answer('duelPick', 'right');
-  await ui.act('duelUndo').click();
-  given.pop();
-  await answer('duelPickMargin', 'left:clearly');
-  await answer('duelPickMargin', 'right:way');
-  await answer('duelPick', 'tie');
-
+    if (side === 'undo') given.pop();
+    else given.push(pair[side] ? { winner: idHere(pair[side].id), margin } : { result: side });
+  }
   const sent = page.waitForRequest('**/duel/answers');
   await ui.act('duelFinish').click();
-  const { answers } = (await sent).postDataJSON();
-  expect(answers.map(({ a_id, b_id, result, margin }) => (
+  const body = (await sent).postDataJSON();
+  expect(body.answers.map(({ a_id, b_id, result, margin }) => (
     result === 'a' || result === 'b' ? { winner: result === 'a' ? a_id : b_id, margin } : { result }))).toEqual(given);
+}
+
+test('each answer is sent as given', async ({ ui }) => {
+  const click = (action, arg) => () => ui.act(action, arg).first().click();
+  await sendsAsGiven(ui, [
+    [click('duelPick', 'left'), 'left'],
+    [click('duelPick', 'right'), 'right'],
+    [click('duelUndo'), 'undo'],
+    [click('duelPickMargin', 'left:clearly'), 'left', 'clearly'],
+    [click('duelPickMargin', 'right:way'), 'right', 'way'],
+    [click('duelPick', 'tie'), 'tie'],
+  ]);
+});
+
+test('the arrow keys answer for their own side', async ({ ui, page }) => {
+  const press = (key) => () => page.keyboard.press(key);
+  await sendsAsGiven(ui, [
+    [press('ArrowLeft'), 'left'],
+    [press('ArrowRight'), 'right'],
+    [press('Shift+ArrowLeft'), 'left', 'clearly'],
+    [press('Alt+ArrowRight'), 'right', 'way'],
+    [press('ArrowDown'), 'tie'],
+  ]);
 });
 
 test('a manga round asks about manga', async ({ ui, page }) => {
