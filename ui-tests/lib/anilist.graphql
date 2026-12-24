@@ -1,0 +1,388 @@
+# The parts of AniList's schema this app uses, as AniList has them (from its
+# introspection). A query that asks for anything else fails here, as it should:
+# check the field on AniList, then add it here and to anilist.js.
+
+schema { query: Query mutation: Mutation }
+
+scalar Json
+scalar FuzzyDateInt
+union ActivityUnion = ListActivity
+
+type Query {
+  Page(page: Int, perPage: Int): Page
+  Media(id: Int, type: MediaType): Media
+  MediaList(userId: Int, mediaId: Int): MediaList
+  MediaListCollection(userId: Int, userName: String, type: MediaType): MediaListCollection
+  User(id: Int, name: String): User
+  Viewer: User
+  Character(id: Int): Character
+  Staff(id: Int): Staff
+  Studio(id: Int): Studio
+  GenreCollection: [String]
+  MediaTagCollection: [MediaTag]
+}
+
+type Mutation {
+  SaveMediaListEntry(
+    mediaId: Int, status: MediaListStatus, score: Float, progress: Int, repeat: Int,
+    notes: String, advancedScores: [Float], startedAt: FuzzyDateInput,
+    completedAt: FuzzyDateInput
+  ): MediaList
+  DeleteMediaListEntry(id: Int): Deleted
+  UpdateUser(scoreFormat: ScoreFormat): User
+  ToggleFavourite(animeId: Int, mangaId: Int, characterId: Int, staffId: Int, studioId: Int): Favourites
+}
+
+type Page {
+  pageInfo: PageInfo
+  media(
+    season: MediaSeason, seasonYear: Int, type: MediaType, format: MediaFormat,
+    isAdult: Boolean, search: String, id_in: [Int], id_not_in: [Int],
+    startDate_greater: FuzzyDateInt, startDate_lesser: FuzzyDateInt, format_in: [MediaFormat],
+    format_not_in: [MediaFormat], status_in: [MediaStatus], episodes_greater: Int,
+    episodes_lesser: Int, duration_lesser: Int, chapters_greater: Int, chapters_lesser: Int,
+    genre_in: [String], genre_not_in: [String], tag_in: [String], tag_not_in: [String],
+    averageScore_greater: Int, popularity_greater: Int, popularity_lesser: Int,
+    sort: [MediaSort]
+  ): [Media]
+  users(search: String): [User]
+  characters(search: String): [Character]
+  staff(search: String): [Staff]
+  studios(search: String): [Studio]
+  activities(userId: Int, type: ActivityType, isFollowing: Boolean, sort: [ActivitySort]): [ActivityUnion]
+  followers(userId: Int!, sort: [UserSort]): [User]
+  following(userId: Int!, sort: [UserSort]): [User]
+}
+
+type PageInfo {
+  total: Int
+  hasNextPage: Boolean
+}
+
+type Media {
+  id: Int!
+  type: MediaType
+  title: MediaTitle
+  coverImage: MediaCoverImage
+  genres: [String]
+  tags: [MediaTag]
+  studios(sort: [StudioSort], isMain: Boolean): StudioConnection
+  seasonYear: Int
+  season: MediaSeason
+  format: MediaFormat
+  episodes: Int
+  chapters: Int
+  volumes: Int
+  duration: Int
+  averageScore: Int
+  popularity: Int
+  status(version: Int): MediaStatus
+  startDate: FuzzyDate
+  isAdult: Boolean
+  relations: MediaConnection
+  characters(sort: [CharacterSort], role: CharacterRole, page: Int, perPage: Int): CharacterConnection
+  recommendations(sort: [RecommendationSort], page: Int, perPage: Int): RecommendationConnection
+  favourites: Int
+  trending: Int
+  rankings: [MediaRank]
+  nextAiringEpisode: AiringSchedule
+  description(asHtml: Boolean): String
+}
+
+type MediaTitle {
+  romaji(stylised: Boolean): String
+  english(stylised: Boolean): String
+  native(stylised: Boolean): String
+}
+
+type MediaCoverImage {
+  large: String
+}
+
+type MediaTag {
+  name: String!
+  category: String
+  rank: Int
+  isGeneralSpoiler: Boolean
+  isMediaSpoiler: Boolean
+  isAdult: Boolean
+}
+
+type FuzzyDate {
+  year: Int
+  month: Int
+  day: Int
+}
+
+type StudioConnection {
+  nodes: [Studio]
+}
+
+type Studio {
+  id: Int!
+  name: String!
+  isAnimationStudio: Boolean!
+  favourites: Int
+  media(sort: [MediaSort], isMain: Boolean, onList: Boolean, page: Int, perPage: Int): MediaConnection
+}
+
+type MediaConnection {
+  edges: [MediaEdge]
+  nodes: [Media]
+}
+
+type MediaEdge {
+  node: Media
+  relationType(version: Int): MediaRelation
+  characterRole: CharacterRole
+  voiceActors(language: StaffLanguage, sort: [StaffSort]): [Staff]
+}
+
+type CharacterConnection {
+  edges: [CharacterEdge]
+  nodes: [Character]
+}
+
+type CharacterEdge {
+  node: Character
+  role: CharacterRole
+  media: [Media]
+}
+
+type Character {
+  id: Int!
+  name: CharacterName
+  image: CharacterImage
+  description(asHtml: Boolean, htmlVersion: Int): String
+  favourites: Int
+  media(sort: [MediaSort], type: MediaType, onList: Boolean, page: Int, perPage: Int): MediaConnection
+}
+
+type CharacterName {
+  full: String
+}
+
+type CharacterImage {
+  large: String
+}
+
+type StaffConnection {
+  nodes: [Staff]
+}
+
+type Staff {
+  id: Int!
+  name: StaffName
+  languageV2: String
+  image: StaffImage
+  description(asHtml: Boolean, htmlVersion: Int): String
+  favourites: Int
+  gender: String
+  dateOfBirth: FuzzyDate
+  age: Int
+  yearsActive: [Int]
+  homeTown: String
+  bloodType: String
+  characters(sort: [CharacterSort], page: Int, perPage: Int): CharacterConnection
+  staffMedia(sort: [MediaSort], type: MediaType, onList: Boolean, page: Int, perPage: Int): MediaConnection
+}
+
+type StaffName {
+  full: String
+}
+
+type StaffImage {
+  large: String
+}
+
+type RecommendationConnection {
+  nodes: [Recommendation]
+}
+
+type Recommendation {
+  rating: Int
+  mediaRecommendation: Media
+}
+
+type MediaRank {
+  rank: Int!
+  type: MediaRankType!
+  allTime: Boolean
+}
+
+type AiringSchedule {
+  episode: Int!
+  airingAt: Int!
+}
+
+type MediaList {
+  id: Int!
+  status: MediaListStatus
+  score(format: ScoreFormat): Float
+  progress: Int
+  repeat: Int
+  notes: String
+  advancedScores: Json
+  startedAt: FuzzyDate
+  completedAt: FuzzyDate
+  updatedAt: Int
+  media: Media
+}
+
+type MediaListCollection {
+  lists: [MediaListGroup]
+  user: User
+  hasNextChunk: Boolean
+}
+
+type MediaListGroup {
+  entries: [MediaList]
+}
+
+type User {
+  id: Int!
+  name: String!
+  about(asHtml: Boolean, htmlVersion: Int): String
+  avatar: UserAvatar
+  bannerImage: String
+  siteUrl: String
+  createdAt: Int
+  isFollower: Boolean
+  mediaListOptions: MediaListOptions
+  favourites(page: Int): Favourites
+  statistics: UserStatisticTypes
+}
+
+type UserAvatar {
+  large: String
+}
+
+type MediaListOptions {
+  scoreFormat: ScoreFormat
+  animeList: MediaListTypeOptions
+  mangaList: MediaListTypeOptions
+}
+
+type MediaListTypeOptions {
+  advancedScoring: [String]
+  advancedScoringEnabled: Boolean
+}
+
+type Favourites {
+  anime(page: Int, perPage: Int): MediaConnection
+  manga(page: Int, perPage: Int): MediaConnection
+  characters(page: Int, perPage: Int): CharacterConnection
+  staff(page: Int, perPage: Int): StaffConnection
+  studios(page: Int, perPage: Int): StudioConnection
+}
+
+type UserStatisticTypes {
+  anime: UserStatistics
+  manga: UserStatistics
+}
+
+type UserStatistics {
+  count: Int!
+  meanScore: Float!
+  minutesWatched: Int!
+  episodesWatched: Int!
+  chaptersRead: Int!
+}
+
+type Deleted {
+  deleted: Boolean
+}
+
+type ListActivity {
+  id: Int!
+  status: String
+  progress: String
+  createdAt: Int!
+  user: User
+  media: Media
+}
+
+enum ActivitySort {
+  ID ID_DESC PINNED
+}
+
+enum ActivityType {
+  TEXT ANIME_LIST MANGA_LIST MESSAGE MEDIA_LIST
+}
+
+enum CharacterRole {
+  MAIN SUPPORTING BACKGROUND
+}
+
+enum CharacterSort {
+  ID ID_DESC ROLE ROLE_DESC SEARCH_MATCH FAVOURITES FAVOURITES_DESC RELEVANCE
+}
+
+enum MediaFormat {
+  TV TV_SHORT MOVIE SPECIAL OVA ONA MUSIC MANGA NOVEL ONE_SHOT
+}
+
+enum MediaListStatus {
+  CURRENT PLANNING COMPLETED DROPPED PAUSED REPEATING
+}
+
+enum MediaRankType {
+  RATED POPULAR
+}
+
+enum MediaRelation {
+  ADAPTATION PREQUEL SEQUEL PARENT SIDE_STORY CHARACTER SUMMARY ALTERNATIVE SPIN_OFF OTHER
+  SOURCE COMPILATION CONTAINS SAME_UNIVERSE
+}
+
+enum MediaSeason {
+  WINTER SPRING SUMMER FALL
+}
+
+enum MediaSort {
+  ID ID_DESC TITLE_ROMAJI TITLE_ROMAJI_DESC TITLE_ENGLISH TITLE_ENGLISH_DESC TITLE_NATIVE
+  TITLE_NATIVE_DESC TYPE TYPE_DESC FORMAT FORMAT_DESC START_DATE START_DATE_DESC END_DATE
+  END_DATE_DESC SCORE SCORE_DESC POPULARITY POPULARITY_DESC TRENDING TRENDING_DESC EPISODES
+  EPISODES_DESC DURATION DURATION_DESC STATUS STATUS_DESC CHAPTERS CHAPTERS_DESC VOLUMES
+  VOLUMES_DESC UPDATED_AT UPDATED_AT_DESC SEARCH_MATCH FAVOURITES FAVOURITES_DESC
+}
+
+enum MediaStatus {
+  FINISHED RELEASING NOT_YET_RELEASED CANCELLED HIATUS
+}
+
+enum MediaType {
+  ANIME MANGA
+}
+
+enum RecommendationSort {
+  ID ID_DESC RATING RATING_DESC
+}
+
+enum ScoreFormat {
+  POINT_100 POINT_10_DECIMAL POINT_10 POINT_5 POINT_3
+}
+
+enum StaffLanguage {
+  JAPANESE ENGLISH KOREAN ITALIAN SPANISH PORTUGUESE FRENCH GERMAN HEBREW HUNGARIAN
+}
+
+enum StaffSort {
+  ID ID_DESC ROLE ROLE_DESC LANGUAGE LANGUAGE_DESC SEARCH_MATCH FAVOURITES FAVOURITES_DESC
+  RELEVANCE
+}
+
+enum StudioSort {
+  ID ID_DESC NAME NAME_DESC SEARCH_MATCH FAVOURITES FAVOURITES_DESC
+}
+
+enum UserSort {
+  ID ID_DESC USERNAME USERNAME_DESC WATCHED_TIME WATCHED_TIME_DESC CHAPTERS_READ
+  CHAPTERS_READ_DESC SEARCH_MATCH
+}
+
+input FuzzyDateInput {
+  year: Int
+  month: Int
+  day: Int
+}

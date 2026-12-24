@@ -131,6 +131,29 @@ cargo test                     # in-memory databases and a fake AniList, never t
 cargo clippy --all-targets     # lint; kept warning-free
 ```
 
+The UI tests open the app's pages in a real browser and click through them:
+every page, rating, This or That, sync conflicts, notes, themes and settings.
+Each test starts the real app (`--serve`) on a new, empty library with its own
+fake AniList, so they never touch your library or anyone's AniList account.
+They need Node 22.13 or newer.
+
+```powershell
+cd ui-tests
+npm ci                                              # once
+npx playwright install chromium-headless-shell      # once
+npm test                       # builds the app, then takes about a minute
+npm test -- notes              # only tests/notes.spec.js
+npx playwright test --headed --workers 1    # watch it happen (needs `npx playwright install chromium`)
+npm run report                 # screenshots and logs of the last run's failures
+```
+
+If a debug copy of the app is open on Windows, close it first: the build can't
+replace a running program.
+
+They also run on every pull request. When you change what the app asks AniList
+for, update `ui-tests/lib/anilist.graphql` and `anilist.js` to match: a request
+the fake doesn't know fails the test that made it.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
