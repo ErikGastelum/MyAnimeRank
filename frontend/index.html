@@ -2669,6 +2669,13 @@ function criteriaConflictDialog(){
     </div>
   </div>`;
 }
+// The overall, only when the two sides' differ.
+function conflictScoreHtml(c,side){
+  const l=(c.local||{}).score??null,r=(c.remote||{}).score??null;
+  if(l===r)return '';
+  const v=side==='local'?l:r;
+  return `<div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">Score: ${v==null?'none':fmtScore(v)}</div>`;
+}
 // Backlog idea 36: the dates show only when the two sides' differ.
 function conflictDatesHtml(c,side){
   const l=c.local||{},r=c.remote||{},x=c[side]||{};
@@ -2706,12 +2713,12 @@ function conflictDialog(){
         <div style="flex:1;min-width:0;background:var(--s2);border:1px solid var(--line2);border-radius:11px;padding:12px;">
           <div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:6px;">This app</div>
           <div style="font-size:var(--fs-body);font-weight:600;">${esc(STATUS_LABEL[c.local.status]||c.local.status)}</div>
-          <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">Progress: ${esc(c.local.progress)}</div>${conflictDatesHtml(c,'local')}${conflictNotesHtml(c,'local')}
+          <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">Progress: ${esc(c.local.progress)}</div>${conflictScoreHtml(c,'local')}${conflictDatesHtml(c,'local')}${conflictNotesHtml(c,'local')}
         </div>
         <div style="flex:1;min-width:0;background:var(--s2);border:1px solid var(--line2);border-radius:11px;padding:12px;">
           <div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:6px;">AniList</div>
           <div style="font-size:var(--fs-body);font-weight:600;">${esc(STATUS_LABEL[c.remote.status]||c.remote.status)}</div>
-          <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">Progress: ${esc(c.remote.progress)}</div>${conflictDatesHtml(c,'remote')}${conflictNotesHtml(c,'remote')}
+          <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">Progress: ${esc(c.remote.progress)}</div>${conflictScoreHtml(c,'remote')}${conflictDatesHtml(c,'remote')}${conflictNotesHtml(c,'remote')}
         </div>
       </div>
       <div style="display:flex;gap:10px;">

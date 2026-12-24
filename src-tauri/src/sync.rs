@@ -60,6 +60,16 @@ fn auth(st: &Shared) -> SyncResult<crate::db::Auth> {
     st.db.get_auth()?.ok_or(SyncError::NotConnected)
 }
 
+/// An answer asked for as one account is never recorded once another has
+/// signed in: it would pass for the new account's. Logged out is fine, since
+/// the sync state is still that account's.
+fn same_account(st: &Shared, auth: &crate::db::Auth) -> SyncResult<()> {
+    match st.db.sync_account()? {
+        Some(user) if user != auth.anilist_user_id => Err(SyncError::NotConnected),
+        _ => Ok(()),
+    }
+}
+
 fn local(st: &Shared, media_id: i64) -> SyncResult<Media> {
     st.db.get_media_by_id(media_id)?.ok_or_else(|| SyncError::NotFound("media not found".into()))
 }
@@ -76,6 +86,7 @@ fn conflict_entry(local: &Media, remote: Option<&ListEntry>) -> Value {
             "started_at": local.dates.started_at,
             "completed_at": local.dates.completed_at,
             "notes": local.notes,
+            "score": local.rating.as_ref().map(|r| r.overall),
         },
         "remote": {
             "status": remote.map(|r| &r.status),
@@ -84,6 +95,8 @@ fn conflict_entry(local: &Media, remote: Option<&ListEntry>) -> Value {
             "started_at": remote.and_then(|r| r.dates.started_at.as_deref()),
             "completed_at": remote.and_then(|r| r.dates.completed_at.as_deref()),
             "notes": remote.map(|r| &r.notes),
+            // AniList's 0 is "no score".
+            "score": remote.and_then(|r| r.score).filter(|s| *s != 0.0),
         },
     })
 }
@@ -120,6 +133,7 @@ pub async fn pull(st: &Shared) -> SyncResult<Value> {
         let entries = anilist
             .get_media_list_collection(&auth.access_token, auth.anilist_user_id, media_type)
             .await?;
+        same_account(st, &auth)?;
         for entry in entries {
             // One entry failing (say, a write that fails for a moment) must
             // not stop the rest. It's left untouched locally, so the next
@@ -319,7 +333,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
     // top is a conflict, never applied over it. Unless the two already match:
     // then there's nothing to ask. A queued one that matches is our own save,
     // with the app closed before it could record the sync (see
-    // push_guarded_locked).
+    // push_guarded_locked). Likewise one never synced with this account.
     let queued = st.db.push_queued_at(local.id)?.is_some();
     let criteria_agree = match (&entry.criteria, &step) {
         (Some(_), step) => matches!(step, CriteriaStep::Agree(_)),
@@ -327,13 +341,20 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         // without one, criteria AniList used to have are a difference.
         (None, _) => queued || synced.is_none(),
     };
+    // The first time a title is compared, the same criteria are the same
+    // rating: the overall here is worked out from them, and AniList's own
+    // score can be off from that by a bit, as after any import.
+    let score = match (&step, &local.rating) {
+        (CriteriaStep::Agree(_), Some(r)) if local.last_synced_at.is_none() => Some(r.overall),
+        _ => entry.score,
+    };
     let matches = criteria_agree
-        && same_entry(&local, &entry.status, (entry.progress, entry.repeat_count), &entry.dates, &entry.notes, entry.score, format);
+        && same_entry(&local, &entry.status, (entry.progress, entry.repeat_count), &entry.dates, &entry.notes, score, format);
     if local.pending_conflict && matches {
         st.db.set_pending_conflict(local.id, false)?;
     }
     let outcome = match outcome {
-        SyncOutcome::Remote | SyncOutcome::Conflict if queued || local.pending_conflict => {
+        SyncOutcome::Remote | SyncOutcome::Conflict if queued || local.pending_conflict || local.last_synced_at.is_none() => {
             if matches { SyncOutcome::Local } else { SyncOutcome::Conflict }
         }
         // Both sides changed the note, whatever the sync times say.
@@ -424,6 +445,7 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
         let remote = find_remote(st, &auth, &local)
             .await?
             .ok_or_else(|| SyncError::NotFound("remote entry not found".into()))?;
+        same_account(st, &auth)?;
         let score = remote_score(&local, remote.score, auth.score_format.as_deref());
         // The user chose AniList's side, its criteria included.
         st.db.apply_remote_entry_as(
@@ -597,6 +619,7 @@ async fn push_inner(
         Some(l) => l,
         None => self::lookup(anilist, auth, local).await?,
     };
+    same_account(st, auth)?;
     // Backlog idea 36: the first time the dates are compared, AniList's
     // win, so a date stamped here before then never overwrites a real one.
     let backfilled;
@@ -651,6 +674,7 @@ async fn push_inner(
             sent_notes.as_deref(),
         )
         .await?;
+    same_account(st, auth)?;
     // FR-58: the sync is recorded on both clocks: ours, and the updatedAt
     // AniList stamped on this save with its own. The next check compares
     // each side with its own clock, so our own save never reads as a
@@ -764,6 +788,7 @@ async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> 
         let lookup = PushLookup { options: options.options, remote_advanced: None, remote_dates: None, remote_notes: None, remote_updated_at: None };
         return push_now_locked(st, media_id, Some(lookup), priority).await;
     };
+    same_account(st, &auth)?;
     let options = options.unwrap_or_default();
     let notes = settle_notes(st, media_id, &remote.notes, remote.updated_at.as_deref())?;
     let local = self::local(st, media_id)?;

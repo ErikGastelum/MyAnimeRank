@@ -91,6 +91,14 @@ CREATE TABLE IF NOT EXISTS anilist_auth (
     score_format TEXT
 );
 
+-- The AniList user the library's sync state (sync times, agreed notes and
+-- criteria, list entry ids, queued pushes) belongs to. Kept when logging out,
+-- so signing in to another account is noticed (switch_account).
+CREATE TABLE IF NOT EXISTS sync_account (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    anilist_user_id INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS friend (
     anilist_user_id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -1350,6 +1358,9 @@ impl Db {
         matches!(self.get_auth(), Ok(Some(_)))
     }
 
+    /// Signs in. Signing back in to the account this library last synced with
+    /// changes nothing else; any other account starts from a clean slate
+    /// (see `switch_account`).
     pub fn save_auth(
         &self,
         access_token: &str,
@@ -1359,7 +1370,12 @@ impl Db {
         score_format: Option<&str>,
     ) -> DbResult<()> {
         crate::applog::register_secret(access_token);
-        self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if sync_account(&tx)? != Some(anilist_user_id) {
+            switch_account(&tx, anilist_user_id)?;
+        }
+        tx.execute(
             "INSERT INTO anilist_auth (id, access_token, token_expires_at, anilist_user_id, anilist_username, score_format)
              VALUES (1, :access_token, :token_expires_at, :anilist_user_id, :anilist_username, :score_format)
              ON CONFLICT(id) DO UPDATE SET
@@ -1372,13 +1388,19 @@ impl Db {
                 ":score_format": score_format,
             },
         )?;
-        Ok(())
+        tx.commit()
     }
 
     pub fn update_score_format(&self, score_format: Option<&str>) -> DbResult<()> {
         self.conn()
             .execute("UPDATE anilist_auth SET score_format = ? WHERE id = 1", [score_format])?;
         Ok(())
+    }
+
+    /// The AniList user this library's sync state belongs to; it stays after
+    /// logging out. None when it has never been known.
+    pub fn sync_account(&self) -> DbResult<Option<i64>> {
+        sync_account(&self.conn())
     }
 
     /// FR-27: clears the stored token only. No library data is touched.
@@ -2916,9 +2938,58 @@ fn migrate(conn: &Connection) -> DbResult<()> {
     migrate_friend_table(conn)?;
     migrate_comparison_margin(conn)?;
     seed_rating_history(conn)?;
+    adopt_account(conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+    }
+    Ok(())
+}
+
+fn sync_account(conn: &Connection) -> DbResult<Option<i64>> {
+    conn.query_row("SELECT anilist_user_id FROM sync_account WHERE id = 1", [], |r| r.get(0)).optional()
+}
+
+/// The library now syncs with another AniList account. Everything known
+/// about the last one's list is forgotten, so each title is compared with the
+/// new list as if for the first time: whatever differs is a conflict for the
+/// user, and neither side is overwritten unseen. Pushes queued for the last
+/// account are dropped, never sent to this one; the edits stay in the library.
+fn switch_account(conn: &Connection, anilist_user_id: i64) -> DbResult<()> {
+    conn.execute(
+        "UPDATE media SET last_synced_at = NULL, remote_synced_at = NULL, anilist_list_entry_id = NULL,
+            pending_conflict = 0, push_rejected = NULL, notes_synced = NULL, notes_conflict = NULL",
+        [],
+    )?;
+    conn.execute("DELETE FROM criteria_synced", [])?;
+    conn.execute("DELETE FROM criteria_conflict", [])?;
+    let dropped = conn.execute("DELETE FROM push_queue", [])?;
+    conn.execute(
+        "INSERT INTO sync_account (id, anilist_user_id) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET anilist_user_id = ?1",
+        [anilist_user_id],
+    )?;
+    log::info!("signed in to a different AniList account: sync state reset, {dropped} queued push(es) dropped");
+    Ok(())
+}
+
+/// A library from before `sync_account` that's signed in has synced with that
+/// account. One that remembers another (switched in an older version of the
+/// app, which didn't keep track) is reset now.
+fn adopt_account(conn: &Connection) -> DbResult<()> {
+    let signed_in: Option<i64> =
+        conn.query_row("SELECT anilist_user_id FROM anilist_auth WHERE id = 1", [], |r| r.get(0)).optional()?.flatten();
+    let Some(user) = signed_in else { return Ok(()) };
+    match sync_account(conn)? {
+        None => {
+            conn.execute("INSERT INTO sync_account (id, anilist_user_id) VALUES (1, ?)", [user])?;
+        }
+        Some(last) if last != user => {
+            let tx = conn.unchecked_transaction()?;
+            switch_account(&tx, user)?;
+            tx.commit()?;
+        }
+        _ => {}
     }
     Ok(())
 }

@@ -9986,3 +9986,117 @@ fn a_library_from_before_notes_gains_them_empty_and_never_compared() {
     assert_eq!((m.notes.as_str(), m.notes_synced), ("", None));
     assert_eq!(user_version(&path), db::SCHEMA_VERSION);
 }
+
+// Signing in to another account (PRD FR-234).
+
+fn sign_in(st: &Shared, user: i64) {
+    st.db.save_auth("test-token", None, user, "someone", Some("POINT_10_DECIMAL")).unwrap();
+}
+
+#[tokio::test]
+async fn another_accounts_list_is_never_overwritten_unseen() {
+    for edit_first in [false, true] {
+        for my_note in ["", "account A's note"] {
+            let (fake, entry, st, id) = note_synced(json!(my_note)).await;
+            // An edit still waiting to go to account A when it's signed out.
+            st.db.update_progress(id, 5).unwrap();
+            st.db.queue_push(id).unwrap();
+            st.db.set_push_rejected(id, Some("x")).unwrap();
+            st.db.clear_auth().unwrap();
+            // Account B: same title, changed long before A's last sync.
+            *entry.lock().unwrap() = NoteEntry { notes: json!("B's note"), progress: 9, updated_at: 1_600_000_000, listed: true };
+            sign_in(&st, 2);
+            assert!(st.db.queued_pushes().unwrap().is_empty());
+            let m = st.db.get_media_by_id(id).unwrap().unwrap();
+            assert_eq!((m.progress, m.notes.as_str(), m.push_rejected, m.anilist_list_entry_id), (5, my_note, None, None));
+
+            if edit_first {
+                st.db.update_progress(id, 6).unwrap();
+                assert_eq!(sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap()["conflict"], true);
+            } else {
+                assert_eq!(sync::pull(&st).await.unwrap()["conflicts"][0]["remote"]["progress"], 9);
+            }
+            // With no note here, B's comes in; with one, the user picks.
+            let shown = if my_note.is_empty() { "B's note" } else { my_note };
+            assert_eq!(note_here(&st, id), (shown.into(), true), "edit first {edit_first}");
+            assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+            sync::resolve(&st, id, "remote").await.unwrap();
+            let m = st.db.get_media_by_id(id).unwrap().unwrap();
+            assert_eq!((m.progress, m.notes.as_str(), m.pending_conflict), (9, "B's note", false));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_title_that_is_the_same_on_another_account_asks_nothing() {
+    let (_fake, _entry, st, id) = note_synced(json!("same")).await;
+    st.db.clear_auth().unwrap();
+    sign_in(&st, 2);
+    assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+    // In sync with the new account from here on.
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!((m.pending_conflict, m.last_synced_at.is_some(), m.anilist_list_entry_id), (false, true, Some(1009)));
+    st.db.update_progress(id, 6).unwrap();
+    assert!(sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap()["synced_at"].is_string());
+}
+
+#[tokio::test]
+async fn signing_back_in_to_the_same_account_keeps_its_sync_state_and_sends_waiting_edits() {
+    let (fake, entry, st, id) = note_synced(json!("first")).await;
+    write_note(&st, id, "mine");
+    st.db.queue_push(id).unwrap();
+    let before = st.db.get_media_by_id(id).unwrap().unwrap();
+    st.db.clear_auth().unwrap();
+    sign_in(&st, 1);
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap(), before);
+    assert_eq!(st.db.queued_pushes().unwrap(), vec![id]);
+    assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+    assert_eq!(sync::retry_pushes(&st, std::time::Duration::ZERO).await, 1);
+    assert_eq!(notes_sent(&fake), vec![json!("mine")]);
+    assert_eq!(entry.lock().unwrap().notes, "mine");
+}
+
+#[tokio::test]
+async fn a_push_that_outlives_its_account_records_nothing_for_the_next_one() {
+    let slot: Arc<Mutex<Option<Shared>>> = Default::default();
+    let s = slot.clone();
+    let fake = fake_anilist(move |q, _| {
+        if q.contains("MediaList(userId") {
+            return on_list("POINT_10_DECIMAL", 1_700_000_000);
+        }
+        // Account B signs in while A's save is on its way.
+        sign_in(s.lock().unwrap().as_ref().unwrap(), 2);
+        save_ok()
+    })
+    .await;
+    let st = state_with(&fake);
+    *slot.lock().unwrap() = Some(st.clone());
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    assert!(sync::push_now_guarded(&st, id, Priority::Interactive).await.is_err());
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!((m.last_synced_at, m.anilist_list_entry_id), (None, None));
+    slot.lock().unwrap().take();
+}
+
+#[test]
+fn an_older_library_remembers_the_account_it_is_signed_in_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let db = Db::open(&path).unwrap();
+    db.save_auth("t", None, 1, "a", None).unwrap();
+    let id = db.insert_or_update_media(&fields(9, "anime"), Some("watching")).unwrap();
+    db.set_synced(id, &db::now_iso(), None).unwrap();
+    drop(db);
+    let side = |sql: &str| rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+    side("DROP TABLE sync_account; PRAGMA user_version = 9;");
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.sync_account().unwrap(), Some(1));
+    assert!(db.get_media_by_id(id).unwrap().unwrap().last_synced_at.is_some());
+    drop(db);
+    // Switched meanwhile by a version that doesn't keep track.
+    side("UPDATE anilist_auth SET anilist_user_id = 2;");
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.sync_account().unwrap(), Some(2));
+    assert!(db.get_media_by_id(id).unwrap().unwrap().last_synced_at.is_none());
+}
