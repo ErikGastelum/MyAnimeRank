@@ -2,12 +2,16 @@
   "name": "myanimerank-ui-tests",
   "private": true,
   "description": "Drives the app's pages in a real browser, against a fake AniList",
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
     "test": "playwright test",
     "report": "playwright show-report"
   },
   "devDependencies": {
+    "@fontsource-variable/overpass": "5.3.1",
+    "@fontsource-variable/overpass-mono": "5.3.1",
     "@playwright/test": "1.63.0",
     "graphql": "17.1.0"
   }

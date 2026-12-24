@@ -2,12 +2,19 @@
 // empty library, and a page. Nothing is shared, so tests run in any order and
 // side by side.
 
+const fs = require('node:fs');
 const base = require('@playwright/test');
 const { FakeAniList } = require('./anilist');
 const { AppServer } = require('./server');
 
 const { expect } = base;
 const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkmPm/HgAFJwKBmQbF6wAAAABJRU5ErkJggg==', 'base64');
+
+// The app's own fonts, so text takes the same room on every computer.
+const FONTS = [['Overpass', 'overpass'], ['Overpass Mono', 'overpass-mono']].map(([family, name]) => {
+  const file = require.resolve(`@fontsource-variable/${name}/files/${name}-latin-wght-normal.woff2`);
+  return `@font-face{font-family:'${family}';font-weight:300 800;src:url(data:font/woff2;base64,${fs.readFileSync(file, 'base64')})}`;
+}).join('\n');
 
 /** The app's page, and how to get around in it. */
 class Ui {
@@ -43,6 +50,7 @@ class Ui {
    * press and release.
    */
   async settle() {
+    await this.page.evaluate(async () => { await document.fonts.ready; });
     for (let quiet = 0; quiet < 3; quiet = this.loading.size ? 0 : quiet + 1) await this.page.waitForTimeout(20);
   }
 
@@ -142,14 +150,17 @@ const test = base.test.extend({
 
   ui: async ({ page, app }, use) => {
     const ui = new Ui(page, app.url);
-    // Only the app itself is reachable: covers are a dot, and fonts are left out.
-    // Logging in opens a tab that would go on to AniList, so it stays blank.
+    // Only the app itself is reachable: covers are a dot, and the fonts are the
+    // same ones from disk. Logging in opens a tab that would go on to AniList,
+    // so it stays blank.
     await page.context().route(`${app.url}/auth/anilist/login`, (route) => route.fulfill({ contentType: 'text/html', body: 'AniList login' }));
-    await page.context().route((url) => url.origin !== app.url, (route) => (
-      route.request().resourceType() === 'image' ? route.fulfill({ contentType: 'image/png', body: PIXEL }) : route.abort()));
+    await page.context().route((url) => url.origin !== app.url, (route) => {
+      if (route.request().url().startsWith('https://fonts.googleapis.com/')) return route.fulfill({ contentType: 'text/css', body: FONTS });
+      return route.request().resourceType() === 'image' ? route.fulfill({ contentType: 'image/png', body: PIXEL }) : route.abort();
+    });
     page.on('pageerror', (e) => ui.errors.push(e.stack));
     page.on('console', (m) => {
-      if (m.type() === 'error' && !m.location().url.startsWith('https://fonts.')) ui.errors.push(m.text());
+      if (m.type() === 'error') ui.errors.push(m.text());
     });
     await use(ui);
     expect(ui.errors.filter((e) => !ui.expected.some((p) => p.test(e))), 'errors on the page').toEqual([]);
