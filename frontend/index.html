@@ -1723,7 +1723,7 @@ function backFrom(from,view,tab){
   else backTo(view,tab);
 }
 function backToTitle(p){
-  const {source,item}=p.current,mine=library.find(x=>x.anilist_id===item.anilist_id); // a Pull can have replaced it
+  const {source,item}=p.current,mine=library.find(x=>x.anilist_id===item.anilist_id); // added or deleted since, perhaps
   restorePages(p.pages);
   state.detailReturn=p.detailReturn;state.detailReturnTab=p.detailReturnTab;
   if(source==='lib'&&!mine){H.backView();return;} // deleted since: on to the page before it
@@ -1806,7 +1806,7 @@ H.setStatus = (el)=>{const it=state.current.item;const s=el.dataset.arg;
     return;
   }
   it.status=s;state.editStatus=false;backgroundSync(()=>api.putStatus(it.id,it.status));render();};
-H.rewatchConfirm = ()=>{const it=state.current.item;it.status=state.rewatchConfirm;applyProgress(it,0);state.rewatchConfirm=null;backgroundSync(()=>api.putStatus(it.id,it.status).then(()=>api.putProgress(it.id,it.progress)));render();};
+H.rewatchConfirm = ()=>{const it=state.current.item;it.status=state.rewatchConfirm;applyProgress(it,0);state.rewatchConfirm=null;backgroundSync(()=>api.putStatus(it.id,it.status).then(()=>api.putProgress(it.id,0)));render();};
 H.rewatchCancel = ()=>{state.rewatchConfirm=null;setMenuOpen('modal-rewatch',false);};
 H.dIncProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress+1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
 H.dDecProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress-1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
@@ -2378,7 +2378,7 @@ function openCompare(friendId,mediaType){
   // title opened from the comparison replaces both.
   if(!(state.view==='detail'&&state.detailReturn==='compare')){
     state.compareReturn=state.view;state.compareReturnTab=navTab();
-    state.compareReturnDetail=state.view==='detail'?{current:state.current,detailReturn:state.detailReturn,detailReturnTab:state.detailReturnTab,detailTab:state.detailTab}:null;
+    state.compareReturnDetail=titlePlace();
   }
   state.compare={friendId,mediaType:mediaType||state.mediaType};
   state.compareTab='overview';state.compareSort={key:'your_score',dir:-1};state.compareShowAll={they:false,you:false};state.compareScroll=0;state.compareOpen=null;
@@ -2400,7 +2400,7 @@ H.compareUser = async ()=>{
 };
 H.backCompare = ()=>{
   const r=state.compareReturn||'friends',d=state.compareReturnDetail;state.compare=null;_compare=undefined;
-  if(r==='detail'&&d){state.current=d.current;state.detailReturn=d.detailReturn;state.detailReturnTab=d.detailReturnTab;state.detailTab=d.detailTab;state.editStatus=false;state.editProgress=false;state.rewatchConfirm=null;}
+  if(r==='detail'&&d){backToTitle(d);return;}
   backTo(r,state.compareReturnTab);
 };
 H.setCompareTab = (el)=>{state.compareTab=el.dataset.arg;render();};
@@ -6722,23 +6722,14 @@ async function loadFranchise(keep){
 }
 H.openFranchise=()=>{
   const cur=state.current;if(!cur||!cur.item)return;
-  // Opened again from a title you reached on a franchise page: Back comes
-  // back through that page too.
-  const prev=state.detailReturn==='franchise'?state.franchise:null;
-  state.franchise={mediaId:cur.item.id,title:displayTitle(cur.item),mediaType:cur.item.media_type,prev,from:{current:cur,detailReturn:state.detailReturn,detailReturnTab:state.detailReturnTab}};
+  state.franchise={mediaId:cur.item.id,title:displayTitle(cur.item),mediaType:cur.item.media_type,from:titlePlace()};
   state.detailMenuOpen=false;
   loadFranchise();go('franchise');
 };
 H.backFranchise=()=>{
   const from=state.franchise&&state.franchise.from;
-  state.franchise=state.franchise&&state.franchise.prev||null;_franchise=undefined;_franchiseSeq++;
-  if(state.franchise)loadFranchise();
-  if(from&&from.current){
-    // The title may have been re-rated meanwhile: show the library's copy.
-    const it=from.current.source==='lib'&&byId(from.current.item.id);
-    openDetail(it?{source:'lib',item:it}:from.current);
-    state.detailReturn=from.detailReturn;state.detailReturnTab=from.detailReturnTab;
-  }else go('library');
+  state.franchise=null;_franchise=undefined;_franchiseSeq++;
+  if(from)backToTitle(from);else go('library');
 };
 H.retryFranchise=()=>{loadFranchise();render();};
 function franchiseView(){
@@ -8093,12 +8084,19 @@ wireHover(document.getElementById('titlebar'));
 async function loadRealLibrary(){
   try{
     const resp=await api.getLibrary();
+    // A title keeps its object, with everything in it replaced: the pages Back
+    // returns to hold on to theirs, and an edit there must start from what this
+    // brought in. By AniList id, because a restored backup can number them anew.
+    const had=new Map(library.map(x=>[x.anilist_id,x]));
     library.length=0;
-    resp.results.forEach(x=>library.push(x));
+    resp.results.forEach(x=>{
+      const it=had.get(x.anilist_id);
+      if(!it){library.push(x);return;}
+      Object.keys(it).forEach(k=>{if(k!=='_fav')delete it[k];});
+      library.push(Object.assign(it,x));
+    });
     rebaseRateAll();
     _uid=library.reduce((m,x)=>Math.max(m,x.id||0),_uid);
-    const open=state.current&&state.current.source==='lib'&&byId(state.current.item.id);
-    if(open){open._fav=state.current.item._fav;state.current.item=open;}
   }catch(e){console.error('failed to load real library:',e);}
   await loadRerateDue();
   invalidateInsights();

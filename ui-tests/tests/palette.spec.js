@@ -370,6 +370,57 @@ test.describe('Back, after a jump from a title opened on another page,', () => {
   });
 });
 
+// The title's page is left through another page, a Pull changes the title, and
+// Back returns to it. Adding an episode must count on from AniList's.
+test.describe('after a Pull, Back to a title shows and edits what it brought in,', () => {
+  const call = (page, fn, arg, more = {}) => page.evaluate(`void H.${fn}({ dataset: ${JSON.stringify({ arg, ...more })} })`);
+  const compare = (page) => call(page, 'openCompare', '9002', { mt: 'anime' });
+  const titleOn = (page, id) => page.evaluate(`openTitleByAnilistId(${id})`);
+  for (const [name, leave, backs] of [
+    ['from a comparison', compare, ['backCompare']],
+    ['from a title in a comparison', async (page, ui) => { await compare(page); await ui.settle(); await titleOn(page, 1005); }, ['backView', 'backCompare']],
+    ['from a franchise page', (page) => page.evaluate('H.openFranchise()'), ['backFranchise']],
+    ['from a person', (page) => call(page, 'openPerson', '4001', { kind: 'staff' }), ['backPerson']],
+    ['from a studio', (page) => call(page, 'openStudio', '5001'), ['backStudio']],
+    ['from a user', (page) => call(page, 'openUser', '9002'), ['backUser']],
+    ['from a title jumped to', (page) => run(page, 'Moth Parade'), ['backView']],
+    ['from a rating', (page) => page.evaluate('H.editCurrent()'), ['cancelRating']],
+  ]) {
+    test(name, async ({ ui, page, anilist }) => {
+      await ui.open();
+      await ui.openTitle('Paper Comets');
+      await leave(page, ui);
+      await expect(ui.act(backs[0])).toBeVisible();
+      await ui.settle();
+      anilist.edit(1010, { status: 'PAUSED', progress: 7 });
+      await page.evaluate('H.pull()');
+      await ui.settle();
+      for (const act of backs) { await ui.act(act).click(); await ui.settle(); }
+      await expect(page.getByRole('heading', { name: 'Paper Comets', exact: true })).toBeVisible();
+      await expect(ui.act('toggleProgressEditor')).toContainText('7 / 12');
+      await expect(ui.act('toggleStatusEditor')).toContainText('Paused');
+      await ui.act('toggleProgressEditor').click();
+      await ui.act('dIncProgress').click();
+      await expect.poll(() => anilist.entry(1010).progress).toBe(8);
+      expect(anilist.entry(1010).status).toBe('PAUSED');
+    });
+  }
+
+  test('or passes over it when it was deleted there', async ({ ui, page }) => {
+    await ui.open();
+    await ui.nav('discover');
+    await run(page, 'Paper Comets');
+    await ui.settle();
+    await compare(page);
+    await expect(ui.act('backCompare')).toBeVisible();
+    await ui.settle();
+    await page.evaluate('api.deleteMedia(library.find((x) => x.anilist_id === 1010).id).then(loadRealLibrary)');
+    await ui.settle();
+    await ui.act('backCompare').click();
+    await expect(ui.act('openGuess')).toBeVisible();
+  });
+});
+
 test('Back passes over a title deleted since', async ({ ui, page }) => {
   await ui.open();
   await ui.openTitle('Moth Parade');
@@ -542,6 +593,8 @@ test('a progress number being typed is saved on its own title too', async ({ ui,
 test('a series that is slow to load never replaces a rating started since', async ({ ui, page }) => {
   await ui.open();
   await ui.openTitle('Harbor of Glass');
+  // The palette offers it once the title's relations are in, as the page does.
+  await expect(ui.act('startRatingChain')).toBeVisible();
   const answer = await holdBack(page, '**/media/*/series');
   await run(page, 'Rate its series');
   await run(page, 'Two Left Shoes');
