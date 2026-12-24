@@ -42,6 +42,10 @@ restart** banner. Account & Sync shows your version and has a **Check for
 updates** button. Updates are signed, and the app refuses one whose signature
 doesn't match.
 
+The tray icon opens a mini-player with +1 for everything you're watching or
+reading. The first time you close the window, the app asks whether to keep
+running in the tray; Account & Sync has the setting.
+
 ## Setup (Windows)
 
 1. Install Rust from <https://rustup.rs> (it sets up the MSVC build tools it

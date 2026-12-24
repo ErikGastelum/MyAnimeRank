@@ -462,6 +462,17 @@ Built on Year in Review (backlog idea 13) and Group Consensus (4.20). A full-scr
 | FR-189 | **Your friend group** (anime only). Uses the Group Consensus group the page last picked (kept on this computer), stored lists only; friends no longer visible are left out, and with none left, or nothing shared at all, the card is skipped. All-time data with highlights from the year: the group's No.1 among the anime you rated that year (FR-133's order and score) with each member's score; the title that split the group most (FR-134), preferring one you rated that year, on a 1 to 10 line; your role, by your average gap to the rest of the group over titles you and at least one other scored ("The harsh critic" at -0.05 or lower, "The softie" at +0.05 or higher, else "Right in the middle", and whether that's the lowest or highest in the group); group harmony with the most and least in-sync pairs (FR-134); shows you all watched that year and shared all time (on every member's list with any status but Planning); and the first watch-together pick (FR-135). Never on the share image. |
 | FR-190 | **Share image.** The last card previews a 1080 x 1920 PNG drawn on a canvas at twice a 540 x 960 layout: whose year it is and the personality (or "<year>, rated."), the No.1 with cover and score, the rest of the top 5, the hottest take, the biggest riser, the genre with the most titles, and titles rated, hours watched and the year's average. Missing parts are left out. The No.1's cover comes through `GET /wrap/cover`, which fetches AniList's own image hosts only (HTTPS, `anilist.co` or a subdomain, no port or credentials, an image of at most 5 MB) and returns it as a data URL, so the canvas can be exported; the cover's most colorful tone, lifted to 4.5:1 or better against the card, is the No.1 card's accent. Without the cover, a gradient and the title's initials stand in and the accent stays blue. Save image opens a save dialog for `MyAnimeRank-wrap-<year>.png` (the `save_share_image` command; browser dev mode downloads it). |
 
+## 4.35 Tray Mini-player
+
+Backlog idea 33. A system tray icon with a small window that lists what you're watching and reading, to add an episode or chapter without opening the app. Desktop only; the logic is `src-tauri/src/tray.rs`, the window's page `frontend/mini.html` (also served at `/mini.html` under `--serve`). No schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-200 | **Icon.** The tray icon is there as long as the app runs. A left click opens the mini-player next to it, inside the screen's work area, or closes it when it's open; a right click has Mini-player, Open MyAnimeRank and Quit. Linux sends no clicks, so there any click opens that menu. A Linux system without the tray library runs without an icon. |
+| FR-201 | **Mini-player.** A 340 x 460 window that stays on top and goes away on a click elsewhere or Escape. Watching (with Rewatching) and Reading (with Rereading) tabs, last touched first; each row has the cover, count, progress bar, -1 and +1. Edits use `PUT /media/{id}/progress`, so FR-53's completion, the dates (FR-181) and the saved push queue (FR-26) apply as in the app; fast clicks on a title are saved one at a time, newest count last. The last episode or chapter leaves the row in place as Finished, with Rate it (Open when it's rated), which opens the title in the app. A failed save, a conflict (FR-58) and a push AniList refused show on the row. Signed out, it asks you to log in. |
+| FR-202 | **Closing to the tray.** The first time the window is closed, the app asks: Keep in tray, Quit, or Cancel. The answer is kept in `settings.json` in the app's config folder and can be changed under Account & Sync ("Keep running in the tray when closed"). Without a tray icon, closing quits. Launching the app again brings up the running one; a copy started with `MYANIMERANK_DB` may run beside it. |
+| FR-203 | **Staying current.** Each window hears about the other's edits and refreshes. A main window that has been in the tray for 15 minutes or more starts over, as a launch does (Pull, update check, daily backup when due), when it or the mini-player is next opened. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -681,7 +692,7 @@ FR-183. The rewatch log: one row per rewatch that has a date. Created on open if
 | Database | SQLite (rusqlite, `src-tauri/src/db.rs`) | Single local file (`library.db`) in the OS app-data folder, or `MYANIMERANK_DB`; zero-config |
 | Metadata source | AniList GraphQL only | `graphql.anilist.co` — search + by-id lookups |
 | Frontend | Single-file vanilla HTML/JS (`frontend/index.html`) | Same page in the desktop window and in a browser under `--serve` |
-| Desktop shell | Tauri 2 | Frameless native window with a custom titlebar (WebView2 / WebKit / WebKitGTK) |
+| Desktop shell | Tauri 2 | Frameless native window with a custom titlebar (WebView2 / WebKit / WebKitGTK), plus a tray icon and mini-player (4.35) |
 | Hosting | In-process, no server | The page reaches the router through one Tauri command, so no port is open; `cargo run -- --serve <port>` binds it to localhost for browser development |
 | Auth | AniList OAuth, Implicit Grant | Fixed dedicated local port for the callback only (`src-tauri/src/oauth.rs`); built-in public client_id, no client_secret — per FR-22 |
 
@@ -1505,6 +1516,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M26 | Daily duel and achievements (4.30, FR-177 to FR-180, backlog ideas 42 and 45): one This or That pair a day per media type, the streak, and the badges; the `daily_duel` and `achievement` tables (schema version 7).
 | M27 | Dates and rewatch log (4.31, FR-181 to FR-185, backlog idea 36): start and finish dates synced with AniList, a dated rewatch log, and the Detail Dates card (schema version 8).
 | M28 | Anime wrap (4.32, FR-186 to FR-190): the full-screen, tap-through recap launched from Year in Review, the friend group card from the Group Consensus group and the 1080 x 1920 share image; GET /wrap, GET /wrap/cover and the save_share_image command; no schema change. |
+| M31 | Tray mini-player (4.35, FR-200 to FR-203, backlog idea 33): the tray icon, the +1 window and closing to the tray; no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

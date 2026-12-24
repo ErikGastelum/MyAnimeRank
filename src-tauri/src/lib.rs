@@ -28,6 +28,7 @@ pub mod predict;
 pub mod review;
 pub mod scoring;
 pub mod sync;
+pub mod tray;
 pub mod updater;
 pub mod wrap;
 
@@ -40,6 +41,10 @@ use axum::http::{header, Method, Request};
 use http_body_util::BodyExt;
 use tauri::Manager;
 use tower::ServiceExt;
+
+/// How often a daily backup is made: a little under a day, so opening the app
+/// at the same time every day always makes one.
+pub const DAILY_BACKUP_EVERY: chrono::Duration = chrono::Duration::hours(20);
 
 pub struct AppState {
     pub db: db::Db,
@@ -90,20 +95,25 @@ struct ApiReply {
 /// the same method/path/JSON the old HTTP API took.
 #[tauri::command]
 async fn api(
+    window: tauri::WebviewWindow,
     router: tauri::State<'_, axum::Router>,
     method: String,
     path: String,
     body: Option<String>,
 ) -> Result<ApiReply, String> {
     let method = Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+    let edit = method != Method::GET;
     let request = Request::builder()
         .method(method)
-        .uri(path)
+        .uri(&path)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.unwrap_or_default()))
         .map_err(|e| e.to_string())?;
     let response = router.inner().clone().oneshot(request).await.map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
+    if edit && response.status().is_success() {
+        tray::library_changed(&window, &path);
+    }
     let bytes = response.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
     Ok(ApiReply { status, body: String::from_utf8_lossy(&bytes).into_owned() })
 }
@@ -220,11 +230,21 @@ fn exit_with_error(app: &tauri::App, message: String) {
 
 pub fn run() {
     init_logging();
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // With the app living in the tray, launching it again must bring that one
+    // up, not start a second one on the same library. MYANIMERANK_DB points
+    // at a library of its own, so that copy may run beside the usual one.
+    // This plugin has to be the first.
+    if std::env::var_os("MYANIMERANK_DB").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| tray::show_main(app)));
+    }
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updater::PendingUpdate::default())
+        .manage(tray::Tray::default())
+        .on_window_event(tray::on_window_event)
         .setup(|app| {
             if let Ok(dir) = app.path().app_log_dir() {
                 applog::set_file_dir(&dir);
@@ -240,7 +260,7 @@ pub fn run() {
                     return Ok(());
                 }
             };
-            db.backup_if_due(backup::Kind::Daily, chrono::Duration::hours(20));
+            db.backup_if_due(backup::Kind::Daily, DAILY_BACKUP_EVERY);
             let config_dir = app.path().app_config_dir().ok();
             let config = config::Config::load(config_dir.as_deref());
             let state = AppState::new(db, anilist::AniList::default(), config);
@@ -248,11 +268,19 @@ pub fn run() {
             app.manage(state.clone());
             tauri::async_runtime::spawn(sync::retry_loop(state.clone()));
             tauri::async_runtime::spawn(sync::friend_queue_loop(state, sync::FRIEND_QUEUE_SPACING));
+            tray::setup(app);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, save_share_image, updater::check_update, updater::install_update])
-        .run(tauri::generate_context!())
-        .expect("error while running MyAnimeRank");
+        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, save_share_image, updater::check_update, updater::install_update, tray::tray_info, tray::set_close_to_tray, tray::hide_mini_player, tray::open_main, tray::take_open_title])
+        .build(tauri::generate_context!())
+        .expect("error while running MyAnimeRank")
+        .run(|_app, _event| {
+            // A click on the Dock icon while the window is in the tray.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                tray::show_main(_app);
+            }
+        });
 }
 
 // ---------------------------------------------------------- browser dev mode ----

@@ -956,6 +956,47 @@ H.retryRefusedPush = async (el)=>{
 };
 H.hideSyncWarning = ()=>{state.syncWarningHidden=true;refreshModal('sync-warning',syncWarning);};
 
+/* ---- tray mini-player ----
+   The desktop app's tray icon opens mini.html, a small window with +1 and -1
+   on what you're watching (Rust: tray.rs). This page hears about its edits,
+   shows the title it asks for, and has the setting for what closing the
+   window does. */
+async function takeTrayEdit(path){
+  const id=+(/^\/media\/(\d+)\//.exec(path)||[])[1];
+  if(!byId(id))return; // still loading: the library comes with the edit in it
+  try{
+    const row=await api.getMedia(id),it=byId(id);
+    if(!it)return;
+    applyProgress(it,row.progress); // offers the re-rate when it finished a rewatch
+    Object.assign(it,row);
+  }catch(e){console.error('tray edit refresh failed:',e);return;}
+  delete _rewatches[id];
+  watchPush(id);invalidateInsights();render();
+}
+async function openTrayTitle(){
+  if(!TAURI||state.booting||!state.connected)return; // boot() asks again at its end
+  const id=await TAURI.core.invoke('take_open_title');
+  const it=id!=null&&byId(id);
+  if(it&&state.view!=='rating')openDetail({source:'lib',item:it}); // never out of a half-done rating
+}
+async function loadTrayInfo(){
+  try{state.tray=await TAURI.core.invoke('tray_info');}catch(e){console.error('tray info failed:',e);}
+  refreshModal('modal-profileSettings',profileSettingsModal);
+}
+H.toggleCloseToTray = async ()=>{
+  try{await TAURI.core.invoke('set_close_to_tray',{keep:!state.tray.close_to_tray});}
+  catch(e){console.error('saving the tray setting failed:',e);}
+  loadTrayInfo();
+};
+function traySettingsRow(){
+  if(!state.tray||!state.tray.available)return '';
+  const on=!!state.tray.close_to_tray;
+  return `<div data-act="toggleCloseToTray" role="switch" aria-checked="${on}" style="display:flex;align-items:center;gap:10px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;cursor:pointer;">
+      <div style="flex:1;min-width:0;"><div style="color:var(--t2);">Keep running in the tray when closed</div><div style="color:var(--t3);margin-top:2px;">Add episodes from the tray icon without opening the app</div></div>
+      <div style="flex:0 0 34px;height:20px;border-radius:10px;padding:3px;background:${on?'var(--accent)':'var(--s3)'};"><div style="width:14px;height:14px;border-radius:50%;background:${on?'#04121d':'var(--t3)'};margin-left:${on?14:0}px;"></div></div>
+    </div>`;
+}
+
 /* ---- auto-update ----
    The desktop app asks the updater (Rust: updater.rs) whether the latest
    published GitHub release is newer than this build. A found update shows a
@@ -1341,6 +1382,7 @@ H.setFeed = (el)=>{state.feedType=el.dataset.arg;if(!_feedCache[state.feedType])
 /* profile / sync */
 H.openProfileSettings = ()=>{
   state.profileSettingsOpen=true;
+  if(TAURI)loadTrayInfo();
   if(!_profileStats)loadProfileData(); // loadProfileData() itself renders once the fetch resolves
   setMenuOpen('modal-profileSettings',true);
 };
@@ -3464,6 +3506,7 @@ function profileSettingsModal(){
         <div data-act="openExport" data-hover="border-color:var(--accent)" style="flex:1;padding:12px;border-radius:10px;text-align:center;cursor:pointer;font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">Export rankings</div>
         <div data-act="openLogs" data-hover="border-color:var(--accent)" style="flex:1;padding:12px;border-radius:10px;text-align:center;cursor:pointer;font-weight:600;font-size:13px;background:var(--s3);border:1px solid var(--line);color:var(--t2);">App logs</div>
       </div>
+      ${traySettingsRow()}
       ${updateSettingsRow()}
     </div>
   </div>`;
@@ -6524,6 +6567,9 @@ async function pullThenLoadLibrary(){
   render(); // bootView() splash instead of a blank window
   if(TAURI){
     TAURI.app.getVersion().then(v=>{state.appVersion=v;}).catch(()=>{});
+    // Heard as this window: a plain listen() would also get the mini-player's events.
+    appWindow().listen('library-changed',e=>takeTrayEdit(e.payload));
+    appWindow().listen('open-title',openTrayTitle);
     checkForUpdate(false); // in the background; the banner appears when it answers
   }
   let status;
@@ -6536,6 +6582,7 @@ async function pullThenLoadLibrary(){
   }
   state.booting=false;
   render();
+  openTrayTitle();
 })();
 </script>
 </body>
