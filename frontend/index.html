@@ -218,7 +218,7 @@ const api={
   compareFriend:(id,mediaType)=>apiFetch(`/friends/${id}/compare?media_type=${mediaType}`),
   getFriendScores:(anilistId)=>apiFetch(`/media/by-anilist/${anilistId}/friend-scores`),
   groupConsensus:(ids,mediaType)=>apiFetch(`/friends/group?ids=${ids.join(',')}&media_type=${mediaType}`),
-  friendTaste:(mediaType)=>apiFetch(`/friends/taste?media_type=${mediaType}`),
+  friendTaste:(mediaType,recs)=>apiFetch(`/friends/taste?media_type=${mediaType}${recs?'&recs=true':''}`),
   duelRound:(mediaType,scope)=>apiFetch(`/duel/round?media_type=${mediaType}&scope=${scope}`),
   duelAnswers:(body)=>apiFetch('/duel/answers',{method:'POST',body:JSON.stringify(body)}),
   duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
@@ -860,7 +860,8 @@ const state = {
   friendInput:'', friendBusy:null, friendError:null, groupError:null,
   socialTab:'feed',          // the Social sub-tab last open: feed, friends, taste or group
   friendsManage:false, friendAddOpen:false,  // Friends: the Manage panel and the add-by-username field
-  favTab:null,               // Profile's favorites shelf: anime, manga, characters, staff or studios
+  favTab:null,               // Profile's favorites: null (All), anime, manga, characters, staff or studios
+  favShowAll:false,          // All: every cover, not only the first of each category
   hiddenOpen:false, hiddenNote:null,  // the collapsed Hidden list, and what the last Unhide did
   compare:null,              // {friendId, mediaType}
   group:null,                // PRD 4.20: {ids, mediaType}, ids in the order picked
@@ -1427,7 +1428,8 @@ H.openSocial = (el)=>openSocial(el.dataset.arg);
 H.setFeed = (el)=>{state.feedType=el.dataset.arg;if(!_feedCache[state.feedType])loadFeed(state.feedType);render();};
 
 /* profile / sync */
-H.setFavTab = (el)=>{state.favTab=el.dataset.arg;render();};
+H.setFavTab = (el)=>{state.favTab=el.dataset.arg;state.favShowAll=false;render();};
+H.toggleFavAll = ()=>{state.favShowAll=!state.favShowAll;render();};
 H.openProfileSettings = ()=>{
   state.profileSettingsOpen=true;
   if(TAURI)loadTrayInfo();
@@ -1441,7 +1443,7 @@ H.disconnect = async ()=>{
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.friendError=null;state.friendInput='';
-  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;_insights=null;_review={};
+  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_review={};
   render();
 };
 H.pull = async ()=>{
@@ -2192,13 +2194,20 @@ H.retryGroup = ()=>{state.groupError=null;loadGroup();render();};
 
 /* taste leaderboard and friend recs (PRD 4.26) */
 // _taste: undefined = loading, false = failed, object = the answer for
-// state.taste. Reads stored lists only, so it never waits on AniList.
+// state.taste. Reads stored lists only. The picks (recs) are asked for on
+// their own page, because grouping them by series can wait on AniList.
 let _taste,_tasteSeq=0;
 async function loadTaste(keep){
   const t=state.taste,seq=++_tasteSeq;
   if(!t){_taste=undefined;return;}
   if(!keep)_taste=undefined;
-  try{ const r=await api.friendTaste(t.mediaType); if(seq===_tasteSeq)_taste=r; }
+  try{
+    const r=await api.friendTaste(t.mediaType,state.view==='taste');
+    if(seq===_tasteSeq){
+      if(!r.recs&&_taste&&_taste.media_type===r.media_type)r.recs=_taste.recs; // stay until they're next asked for
+      _taste=r;
+    }
+  }
   catch(e){ if(seq===_tasteSeq){console.error('friend taste failed:',e);_taste=false;} }
   if(seq===_tasteSeq)render();
 }
@@ -2837,8 +2846,8 @@ function libraryView(){
   items=items.slice().sort(sorter);
 
   const chev='<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
-  const btn=(attrs,inner,on)=>`<div ${attrs} data-hover="border-color:var(--accent);color:var(--t1)" style="height:40px;padding:0 14px;border-radius:10px;background:var(--s1);border:1px solid ${on?'color-mix(in srgb,var(--accent) 55%,var(--line))':'var(--line)'};display:flex;align-items:center;gap:7px;cursor:pointer;color:${on?'var(--accent)':'var(--t2)'};font-weight:600;font-size:var(--fs-body);white-space:nowrap;">${inner}</div>`;
-  const menu=(k,trigger,width,inner)=>`<div data-libmenu style="position:relative;flex:0 0 auto;">${trigger}
+  const btn=(attrs,inner,on)=>`<div ${attrs} data-hover="border-color:var(--accent);color:var(--t1)" style="height:40px;padding:0 14px;border-radius:10px;background:var(--s1);border:1px solid ${on?'color-mix(in srgb,var(--accent) 55%,var(--line))':'var(--line)'};display:flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;color:${on?'var(--accent)':'var(--t2)'};font-weight:600;font-size:var(--fs-body);white-space:nowrap;">${inner}</div>`;
+  const menu=(k,trigger,width,inner)=>`<div data-libmenu style="position:relative;">${trigger}
       <div id="menu-lib${k}" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:10;width:${width}px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);opacity:${state[`lib${k}MenuOpen`]?'1':'0'};pointer-events:${state[`lib${k}MenuOpen`]?'auto':'none'};">${inner}</div>
     </div>`;
   const opt=(act,arg,text,on)=>`<div data-act="${act}" data-arg="${esc(String(arg))}" data-hover="background:var(--s3)" style="padding:6px 10px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:${on?'var(--accent)':'var(--t2)'};">${esc(text)}</div>`;
@@ -2872,17 +2881,15 @@ function libraryView(){
     sortOpts.map(o=>opt('setLibSort',o[0],o[1],state.libSort===o[0])).join('')
       +(dragBy?`<div style="border-top:1px solid var(--line);margin-top:6px;padding:9px 10px 6px;font-size:var(--fs-small);color:var(--t3);line-height:1.45;">Drag a title by its dots to move it ${dragBy==='overall'?'in your ranking':`by ${esc(duelCritLabel(mt,dragBy))}`}. You'll see the score changes before anything is saved.</div>`:''));
 
+  // Both rows sit on one grid, so each button lines up with the one below it.
+  // The top row fills from the right: Manga has no This season.
+  const top=[mt==='anime'?btn('data-act="openSeason" title="Rank this season\'s shows week by week"','This season'):'',rankMenu,
+    `<div data-act="openPick" data-arg="${mt}" title="Pick a random ${mt} to ${mt==='manga'?'read':'watch'} next" data-hover="filter:brightness(1.1)" style="height:40px;padding:0 15px;border-radius:10px;background:var(--accent);color:#04121d;display:flex;align-items:center;justify-content:center;cursor:pointer;font-weight:700;font-size:var(--fs-body);white-space:nowrap;">${mt==='manga'?'Pick a manga':'Pick an anime'}</div>`].filter(Boolean);
   const header=`<div style="max-width:1000px;margin:0 auto;padding:24px 24px 10px;animation:rk-fade .25s ease;">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;">
-      <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;white-space:nowrap;">Your ${mt==='anime'?'Anime':'Manga'}</h1>
-      <div style="display:flex;align-items:center;gap:8px;">
-        ${mt==='anime'?btn('data-act="openSeason" title="Rank this season\'s shows week by week"','This season'):''}
-        ${rankMenu}
-        <div data-act="openPick" data-arg="${mt}" title="Pick a random ${mt} to ${mt==='manga'?'read':'watch'} next" data-hover="filter:brightness(1.1)" style="height:40px;padding:0 15px;border-radius:10px;background:var(--accent);color:#04121d;display:flex;align-items:center;cursor:pointer;font-weight:700;font-size:var(--fs-body);white-space:nowrap;">${mt==='manga'?'Pick a manga':'Pick an anime'}</div>
-      </div>
-    </div>
-    <div style="display:flex;gap:8px;align-items:center;">
-      <div style="position:relative;flex:1;min-width:0;">
+    <div data-libhead style="display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:12px 8px;align-items:center;">
+      <h1 style="grid-column:1 / span ${4-top.length};font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;white-space:nowrap;">Your ${mt==='anime'?'Anime':'Manga'}</h1>
+      ${top.join('')}
+      <div style="position:relative;min-width:0;">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" style="position:absolute;left:13px;top:50%;transform:translateY(-50%);color:var(--t3);"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         <input id="in-libSearch" data-input="libSearch" value="${esc(state.libSearch)}" placeholder="Search your ${label}&hellip;" style="width:100%;height:40px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:0 14px 0 38px;font-size:var(--fs-body);color:var(--t1);outline:none;" />
       </div>
@@ -3502,14 +3509,20 @@ function profileBanner(url,seed,height=180){
   </div>`;
 }
 // title '' leaves the heading to the caller.
+// One cover with its name, for a shelf or a grid. `sub` is a line under the name.
+function realCover(it,attrs,box,sub=''){
+  const key=it.title||it.name,name=displayTitle(it)||it.name;
+  return `<div ${attrs} style="${box}min-width:0;cursor:pointer;">
+        <div style="aspect-ratio:2/3;border-radius:12px;position:relative;overflow:hidden;background:${cover(key)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(initials(name))}</span>${povr(it.cover_url||it.image_url,name)}</div>
+        <div style="font-weight:600;font-size:var(--fs-small);margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(name)}</div>
+        ${sub?`<div style="font-size:var(--fs-small);color:var(--t4);margin-top:2px;">${sub}</div>`:''}
+      </div>`;
+}
 function realShelfCover(label,items,actFn,title=label){
   return `<div style="margin-bottom:28px;">
     ${title?`<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;"><h2 style="font-size:var(--fs-head);font-weight:700;">${title}</h2></div>`:''}
     <div data-shelf="${esc(label)}" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:10px;">
-      ${items.map(it=>{const key=it.title||it.name;const name=displayTitle(it)||it.name;const img=it.cover_url||it.image_url;return `<div ${actFn(it)} style="flex:0 0 110px;width:110px;min-width:0;cursor:pointer;">
-        <div style="aspect-ratio:2/3;border-radius:12px;position:relative;overflow:hidden;background:${cover(key)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(initials(name))}</span>${povr(img,name)}</div>
-        <div style="font-weight:600;font-size:var(--fs-small);margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(name)}</div>
-      </div>`;}).join('')}
+      ${items.map(it=>realCover(it,actFn(it),'flex:0 0 110px;width:110px;')).join('')}
     </div></div>`;
 }
 // Profile is about you only (PRD 4.10): who you are, a preview of Stats and of
@@ -3547,19 +3560,27 @@ function reviewPreview(){
     +`<div style="flex:0 0 auto;display:flex;gap:6px;">${top.map(t=>titleThumb(t,44,62)).join('')}</div>`;
 }
 const FAV_TABS=[['anime','Anime'],['manga','Manga'],['characters','Characters'],['staff','Staff'],['studios','Studios']];
-// FR-40: one shelf with a switch between the categories that have a favorite.
+const FAV_KIND={anime:'Anime',manga:'Manga',characters:'Character',staff:'Staff'};
+const FAV_ALL_EACH=8,FAV_ALL_MAX=24;
+// FR-40: every favorite together, or one category at a time. A long All shows
+// the first few of each category until you ask for the rest.
 function favoritesShelf(f){
   const have=FAV_TABS.filter(([k])=>f[k].length);
   if(!have.length)return '';
-  const on=have.some(([k])=>k===state.favTab)?state.favTab:have[0][0],items=f[on];
-  const act={anime:it=>`data-act="openFavTitle" data-arg="${it.anilist_id}"`,manga:it=>`data-act="openFavTitle" data-arg="${it.anilist_id}"`,
-    characters:it=>`data-act="openPerson" data-arg="${it.anilist_id}" data-kind="character"`,staff:it=>`data-act="openPerson" data-arg="${it.anilist_id}" data-kind="staff"`}[on];
-  const shelf=on==='studios'
-    ?`<div style="display:flex;flex-wrap:wrap;gap:10px;">${items.map(st=>`<div data-act="openStudio" data-arg="${st.anilist_id}" data-hover="border-color:var(--accent)" style="cursor:pointer;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:12px 18px;font-weight:700;font-size:var(--fs-body);">${esc(st.name)}</div>`).join('')}</div>`
-    :realShelfCover('fav-'+on,items,act,'');
+  const on=have.some(([k])=>k===state.favTab)?state.favTab:'all';
+  const act=k=>it=>k==='characters'||k==='staff'?`data-act="openPerson" data-arg="${it.anilist_id}" data-kind="${k==='staff'?'staff':'character'}"`:`data-act="openFavTitle" data-arg="${it.anilist_id}"`;
+  const studios=()=>`<div style="display:flex;flex-wrap:wrap;gap:10px;">${f.studios.map(st=>`<div data-act="openStudio" data-arg="${st.anilist_id}" data-hover="border-color:var(--accent)" style="cursor:pointer;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:12px 18px;font-weight:700;font-size:var(--fs-body);">${esc(st.name)}</div>`).join('')}</div>`;
+  const all=()=>{
+    const kinds=have.filter(([k])=>k!=='studios'),covers=kinds.reduce((n,[k])=>n+f[k].length,0);
+    const long=covers>FAV_ALL_MAX&&kinds.some(([k])=>f[k].length>FAV_ALL_EACH),cut=long&&!state.favShowAll;
+    return `${covers?`<div data-favgrid style="display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:16px 14px;margin-bottom:20px;">${kinds.map(([k])=>(cut?f[k].slice(0,FAV_ALL_EACH):f[k]).map(it=>realCover(it,act(k)(it),'',FAV_KIND[k])).join('')).join('')}</div>`:''}
+    ${long?`<div data-act="toggleFavAll" data-hover="color:var(--t1)" style="display:inline-block;margin-bottom:20px;cursor:pointer;font-size:var(--fs-small);font-weight:600;color:var(--accent);">${cut?`Show all (${covers})`:'Show less'}</div>`:''}
+    ${f.studios.length?studios():''}`;
+  };
+  const tabs=[['all','All',have.reduce((n,[k])=>n+f[k].length,0)],...have.map(([k,lbl])=>[k,lbl,f[k].length])];
   return `<div style="display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px;"><h2 style="font-size:var(--fs-head);font-weight:700;">Favorites</h2>
-    <div role="tablist" style="display:flex;gap:20px;">${have.map(([k,lbl])=>`<div data-act="setFavTab" data-arg="${k}" role="tab" aria-selected="${k===on}" ${k===on?'':'data-hover="color:var(--t1)"'} style="cursor:pointer;padding:4px 0;font-size:var(--fs-body);font-weight:600;color:${k===on?'var(--accent)':'var(--t3)'};">${lbl} ${f[k].length}</div>`).join('')}</div></div>
-    ${shelf}`;
+    <div role="tablist" style="display:flex;gap:20px;">${tabs.map(([k,lbl,n])=>`<div data-act="setFavTab" data-arg="${k}" role="tab" aria-selected="${k===on}" ${k===on?'':'data-hover="color:var(--t1)"'} style="cursor:pointer;padding:4px 0;font-size:var(--fs-body);font-weight:600;color:${k===on?'var(--accent)':'var(--t3)'};">${lbl} ${n}</div>`).join('')}</div></div>
+    ${on==='all'?all():on==='studios'?studios():realShelfCover('fav-'+on,f[on],act(on),'')}`;
 }
 function profileView(){
   const username=state.username||'',s=_profileStats,loaded=s&&_profileFavorites;
@@ -6898,20 +6919,20 @@ function groupView(){
 
 // PRD 4.26: friends' picks merged into one list. The taste matches are on the
 // Friends tab (friendsView), from the same answer.
-const FRIEND_RECS_HELP="Titles a friend finished and scored 8 or higher that you haven't seen (or only plan to). The number is a weighted average of those friends' scores: a closer taste match counts for more (match squared), a friend with a known match is read on your scale (shifted by how much harsher or kinder they score), and your own average counts as half a vote, so a title with less support behind it is pulled further toward your usual score.";
+const FRIEND_RECS_HELP="A pick is something a friend finished and scored 8 or higher, at least 1 point above what they usually give, that you haven't seen (or only plan to), in genres you score at or above your average. Each series shows once, and no friend is behind more than 5 picks. Titles with more friends behind them come first. The number is how much you might like it: those friends' scores, closer tastes counting for more and read on your scale, nudged toward your own average and by how you score its genres.";
 const TASTE_RECS_SHOWN=24;
 function tasteView(){
   const t=state.taste;if(!t)return friendsView();
   const T=_taste,mt=t.mediaType;
   const page=(body)=>socialPage('taste',segSwitch('setTasteType',MEDIA_SEG,mt),body);
   const note=(msg)=>`<div style="font-size:var(--fs-body);color:var(--t4);line-height:1.6;margin-top:16px;">${msg}</div>`;
-  if(T===undefined)return page(note('Comparing your lists…'));
+  if(T===undefined||(T&&!T.recs))return page(note('Finding your friends\' favorites…'));
   if(T===false)return page(`<div style="display:flex;align-items:center;gap:12px;">${note("Couldn't load your friends' lists.")}${actBtn('Retry','retryTaste','',false)}</div>`);
 
   const empty=(msg)=>`<div style="font-size:var(--fs-small);color:var(--t4);padding:10px;">${msg}</div>`;
   const all=state.tasteShowAll,shown=all?T.recs:T.recs.slice(0,TASTE_RECS_SHOWN);
   const who=(r)=>{const rs=r.recommenders,first=rs.slice(0,2).map(x=>esc(x.name)).join(', ');return rs.length>2?`${first} +${rs.length-2}`:first;};
-  const tip=(r)=>r.recommenders.map(x=>`${x.name}: ${fmtScore(x.score)}${x.taste_match!=null?` (${x.taste_match}% match)`:' (match not known yet)'}`).join('\n');
+  const tip=(r)=>r.recommenders.map(x=>`${x.name}: ${fmtScore(x.score)}, usually gives ${fmtScore(x.usual)} (${x.taste_match!=null?`${x.taste_match}% match`:'match not known yet'})`).join('\n');
   const recCard=(r)=>`<div data-act="openRelation" data-arg="${r.anilist_id}" title="${esc(tip(r))}" style="min-width:0;cursor:pointer;">
       <div style="aspect-ratio:2/3;border-radius:12px;position:relative;overflow:hidden;background:${cover(r.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(initials(displayTitle(r)))}</span>${povr(r.cover_url,displayTitle(r))}
         <div style="position:absolute;bottom:8px;right:8px;background:rgba(6,7,9,.72);border-radius:6px;padding:3px 7px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--accent);">${fmtScore(r.fit)}</div>
@@ -6922,9 +6943,9 @@ function tasteView(){
     </div>`;
   const more=T.recs.length>TASTE_RECS_SHOWN?`<div data-act="toggleTasteAll" data-hover="color:var(--t1)" style="display:inline-block;margin:14px 0 0;cursor:pointer;font-size:var(--fs-small);font-weight:600;color:var(--accent);">${all?'Show less':`Show all (${T.recs.length})`}</div>`:'';
   const recs=T.recs.length?`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:16px 14px;">${shown.map(recCard).join('')}</div>${more}`
-    :empty(`Nothing yet. Picks are ${mt} a friend finished and scored 8 or higher that you haven't seen.`);
+    :empty(`Nothing yet. Picks are ${mt} a friend scored well above their usual, in genres you like, that you haven't seen.`);
 
-  return page(`<div title="${esc(FRIEND_RECS_HELP)}" style="font-size:var(--fs-body);color:var(--t3);margin-bottom:16px;line-height:1.5;cursor:help;">What your friends finished and loved that you haven't seen. Closer tastes count for more. Hover a title for who scored it.</div>
+  return page(`<div title="${esc(FRIEND_RECS_HELP)}" style="font-size:var(--fs-body);color:var(--t3);margin-bottom:16px;line-height:1.5;cursor:help;">Your friends' favorites that you haven't seen, in genres you rate well. Hover a title for who scored it.</div>
     ${recs}`);
 }
 

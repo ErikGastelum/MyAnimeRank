@@ -44,6 +44,10 @@ pub const DISCOVER_TTL: Duration = Duration::from_secs(10 * 60);
 const FEED_TTL: Duration = Duration::from_secs(60);
 /// FR-84: AniList's genre and tag lists barely change.
 const PICK_OPTIONS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// FR-162: how a series is made up hardly ever changes.
+const SERIES_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const SERIES_WAIT: Duration = Duration::from_secs(8);
+const SERIES_LOOKUPS: usize = 3;
 
 // ------------------------------------------------------------------- errors ----
 
@@ -2094,11 +2098,39 @@ async fn logs_bundle(State(st): State<Shared>) -> Response {
     file_response("application/zip", &crate::applog::bug_report_name(), bug_report(&st))
 }
 
-/// PRD 4.26: every visible friend ranked by taste match, and what they've
-/// finished and loved that you haven't. Reads the stored lists only: no
-/// friend's list is fetched for it, so a list not fetched yet is just counted.
+/// PRD 4.26: every visible friend ranked by taste match and, with
+/// `recs=true`, their favorites that you haven't seen. Reads the stored lists:
+/// no friend's list is fetched for it, so a list not fetched yet is just
+/// counted. Only the picks ask AniList anything: which of them share a series.
 async fn friends_taste(State(st): State<Shared>, q: Params) -> ApiResult {
     let media_type = required(&q, "media_type")?;
     check_media_type(Some(media_type), "media_type")?;
-    ok(st.db.friend_circle(media_type)?)
+    let links = if q.get("recs").is_some_and(|r| r == "true") { Some(series_links(&st, media_type).await?) } else { None };
+    ok(st.db.friend_circle(media_type, links.as_ref())?)
+}
+
+/// FR-162: the series of the best `SERIES_LOOKUPS` x 50 picks, a request per
+/// 50, kept for a day. A lookup that fails or takes too long is left out, and
+/// those picks go by their titles instead.
+async fn series_links(st: &Shared, media_type: &str) -> Result<crate::circle::SeriesLinks, ApiError> {
+    let mut links = crate::circle::SeriesLinks::new();
+    let picks = st.db.friend_pick_ids(media_type)?;
+    let lookups = async {
+        for ids in picks.chunks(50).take(SERIES_LOOKUPS) {
+            let key = format!("series:{}", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+            let found = st.cache.get_or_fetch(&key, SERIES_TTL, || async { st.anilist.series_links(ids).await.map(|l| to_json(&l)) }).await;
+            match found.map(serde_json::from_value::<crate::circle::SeriesLinks>) {
+                Ok(Ok(found)) => links.extend(found),
+                Ok(Err(e)) => log::warn!("couldn't read the friend picks' series: {e}"),
+                Err(e) => {
+                    log::warn!("couldn't look up the friend picks' series: {e}");
+                    break;
+                }
+            }
+        }
+    };
+    if tokio::time::timeout(SERIES_WAIT, lookups).await.is_err() {
+        log::warn!("looking up the friend picks' series took too long");
+    }
+    Ok(links)
 }
