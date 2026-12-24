@@ -286,7 +286,7 @@ async function loadAchievements(){
 // reload; refetch at once if it's on screen.
 // Score history and the rewatch log (whose re-rates read it) go stale the
 // same way, so they're dropped here too.
-function invalidateInsights(){ _insights=null; _history={}; _rewatches={}; _prediction={}; if(state.view==='insights')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); }
+function invalidateInsights(){ _insights=null; _history={}; _rewatches={}; _prediction={}; if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -297,7 +297,7 @@ async function loadReview(year){
   catch(e){ console.error('year review fetch failed:',e); _review[key]=false; }
   render();
 }
-function invalidateReview(){ _review={}; if(state.view==='review')loadReview(state.reviewYear); }
+function invalidateReview(){ _review={}; if(state.view==='review')loadReview(state.reviewYear); else if(state.view==='profile')loadReview(null); }
 function timeAgo(iso){
   if(!iso)return '';
   const diffMs=Date.now()-new Date(iso).getTime();
@@ -335,7 +335,7 @@ async function loadFriends(){
   try{
     const before=fetchedKey(_friends);
     setFriends(await api.getFriends());
-    if(fetchedKey(_friends)!==before)_friendScores={};
+    if(fetchedKey(_friends)!==before){_friendScores={};refreshTaste();}
   }
   catch(e){ console.error('friends fetch failed:',e); _friends=false; }
   render();pollFriends();
@@ -345,7 +345,7 @@ async function loadFriends(){
 function pollFriends(){
   clearTimeout(_friendsPoll);_friendsPoll=null;
   const waiting=Array.isArray(_friends)&&_friends.some(f=>f.list_status==='pending'||f.list_status==='fetching');
-  if(state.view==='profile'&&waiting)_friendsPoll=setTimeout(()=>{_friendsPoll=null;if(state.view==='profile')loadFriends();},10000);
+  if(state.view==='friends'&&waiting)_friendsPoll=setTimeout(()=>{_friendsPoll=null;if(state.view==='friends')loadFriends();},10000);
 }
 // _friendScores[anilist_id]: undefined = not asked yet, null = in flight or
 // failed (shown as nothing), array = friends who scored that title.
@@ -855,6 +855,9 @@ const state = {
   // friends: friendBusy is what's fetching from AniList ('add', 'user' or a
   // friend's id), friendError {id, message} is shown next to whatever failed.
   friendInput:'', friendBusy:null, friendError:null, groupError:null,
+  socialTab:'feed',          // the Social sub-tab last open: feed, friends, taste or group
+  friendsManage:false, friendAddOpen:false,  // Friends: the Manage panel and the add-by-username field
+  favTab:null,               // Profile's favorites shelf: anime, manga, characters, staff or studios
   hiddenOpen:false, hiddenNote:null,  // the collapsed Hidden list, and what the last Unhide did
   compare:null,              // {friendId, mediaType}
   group:null,                // PRD 4.20: {ids, mediaType}, ids in the order picked
@@ -894,7 +897,24 @@ const appWindow=()=>TAURI?TAURI.window.getCurrentWindow():null;
 H.winMinimize = ()=>{ if(TAURI)appWindow().minimize(); };
 H.winMaximize = ()=>{ if(TAURI)appWindow().toggleMaximize(); };
 H.winClose = ()=>{ if(TAURI)appWindow().close(); };
-function go(view){state.view=view;state.libSortMenuOpen=false;state.detailMenuOpen=false;render();}
+function go(view){
+  state.view=view;state.libSortMenuOpen=false;state.detailMenuOpen=false;
+  if((view==='friends'||view==='taste')&&!state.taste)state.taste={mediaType:state.mediaType==='manga'?'manga':'anime'};
+  render();enterView(view);
+}
+// What a page needs each time it's opened, from its tab or by Back: a rating or
+// a friend's list can have changed since. What's on screen stays until the
+// answer is in.
+function enterView(view){
+  if(view==='profile'){
+    if(!_profileStats)loadProfileData();
+    if(!_insights)loadInsights();
+    if(!_review.now)loadReview(null);
+  }
+  if(view==='feed'&&!_feedCache[state.feedType])loadFeed(state.feedType);
+  if(view==='friends'){loadFriends();if(!_profileStats)loadProfileData();}
+  if(view==='friends'||view==='taste')loadTaste(!!_taste);
+}
 // Fast path for the 4 open/close-only dropdowns below: mutating opacity/pointer-events
 // directly (instead of calling render()) avoids destroying+recreating their box-shadow
 // layout box via innerHTML on every toggle, which is what caused the black-flash.
@@ -1125,11 +1145,9 @@ H.nav = (el)=>{
   }
   if(t==='anime'){state.view='library';state.mediaType='anime';}
   else if(t==='manga'){state.view='library';state.mediaType='manga';}
+  else if(t==='social'){openSocial(state.socialTab);return;}
   else go(t);
   if(t==='discover')loadDiscoverType();
-  if(t==='profile'&&!_profileStats)loadProfileData();
-  if(t==='profile')loadFriends();
-  if(t==='feed'&&!_feedCache[state.feedType])loadFeed(state.feedType);
   render();
 };
 H.stop = (el,e)=>{e.stopPropagation();};
@@ -1380,10 +1398,16 @@ H.pickAdd = ()=>pickToLibrary('planning');
 H.pickWatch = ()=>pickToLibrary(PICK_NOUN[state.pickType].active);
 H.pickDetails = ()=>{const r=state.pickResult&&state.pickResult.item;if(!r)return;state.pickOpen=false;openTitleByAnilistId(r.anilist_id);};
 
-/* feed */
+/* social (PRD 4.36): Activity, Friends, Recommended and Group ranking */
+function openSocial(tab){
+  state.socialTab=tab;
+  if(tab==='group')openGroup();else go(tab);
+}
+H.openSocial = (el)=>openSocial(el.dataset.arg);
 H.setFeed = (el)=>{state.feedType=el.dataset.arg;if(!_feedCache[state.feedType])loadFeed(state.feedType);render();};
 
 /* profile / sync */
+H.setFavTab = (el)=>{state.favTab=el.dataset.arg;render();};
 H.openProfileSettings = ()=>{
   state.profileSettingsOpen=true;
   if(TAURI)loadTrayInfo();
@@ -1397,6 +1421,7 @@ H.disconnect = async ()=>{
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.friendError=null;state.friendInput='';
+  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;_insights=null;_review={};
   render();
 };
 H.pull = async ()=>{
@@ -1961,7 +1986,13 @@ H.openUser = async (el)=>{
     const r=await api.getUser(anilistId);
     _userCache[anilistId]=r;state.user=r;
     go('user');
-  }catch(e){ console.error('open user failed:',e); }
+  }catch(e){
+    console.error('open user failed:',e);
+    if(state.view==='friends'){
+      state.friendError={id:anilistId,message:e.status===403||e.status===404?'Their AniList profile is private or no longer exists.':'Could not reach AniList, try again shortly.'};
+      render();
+    }
+  }
 };
 H.backUser = ()=>{const r=state.userReturn;state.user=null;state.userReturn=null;backTo(r||'search',state.userReturnTab);};
 
@@ -1990,15 +2021,22 @@ async function fetchFriend(key,call){
       if(i>=0)_friends[i]=friend;
       else{_friends.push(friend);_friends.sort((a,b)=>a.name.localeCompare(b.name,undefined,{sensitivity:'base'}));}
     }
-    _friendScores={};
+    _friendScores={};refreshTaste();
   }catch(e){ friendFailed(key,e); }
   state.friendBusy=null;render();
   return friend;
 }
 H.addFriend = async ()=>{
   const name=state.friendInput.trim();if(!name)return;
-  if(await fetchFriend('add',()=>api.addFriend(name))){state.friendInput='';render();}
+  if(await fetchFriend('add',()=>api.addFriend(name))){state.friendInput='';state.friendAddOpen=false;render();}
 };
+H.toggleAddFriend = ()=>{
+  state.friendAddOpen=!state.friendAddOpen;
+  if(state.friendError&&state.friendError.id==='add')state.friendError=null;
+  render();
+  const n=document.getElementById('in-friend');if(n)n.focus();
+};
+H.toggleManageFriends = ()=>{state.friendsManage=!state.friendsManage;state.hiddenNote=null;render();};
 H.refreshFriend = async (el)=>{
   const id=+el.dataset.arg;
   const f=await fetchFriend(id,()=>api.refreshFriend(id));
@@ -2008,7 +2046,7 @@ H.refreshFriend = async (el)=>{
 H.syncFriends = async ()=>{
   if(state.friendBusy)return;
   state.friendBusy='sync';state.friendError=null;render();
-  try{ setFriends(await api.syncFriends()); _friendScores={}; }
+  try{ setFriends(await api.syncFriends()); _friendScores={};refreshTaste(); }
   catch(e){ friendFailed('sync',e); }
   state.friendBusy=null;render();pollFriends();
 };
@@ -2028,7 +2066,7 @@ H.unhideFriend = async (el)=>{
   const name=(_friendsHidden.find(h=>h.anilist_user_id===id)||{}).name||'They';
   state.friendBusy=`unhide-${id}`;state.friendError=null;state.hiddenNote=null;render();
   try{
-    const r=await api.unhideFriend(id);setFriends(r);_friendScores={};
+    const r=await api.unhideFriend(id);setFriends(r);_friendScores={};refreshTaste();
     state.hiddenNote=r.unhidden?`${name} is back in your friends.`:`You no longer follow ${name} on AniList, so they were removed.`;
   }catch(e){ friendFailed('hidden',e); }
   state.friendBusy=null;render();pollFriends();
@@ -2041,7 +2079,7 @@ H.removeFriend = async (el)=>{
   try{ r=await api.deleteFriend(id); }
   catch(e){ console.error('remove friend failed:',e); state.friendError={id,message:"Couldn't remove this friend."}; render(); return; }
   if(Array.isArray(_friends))_friends=_friends.filter(f=>f.anilist_user_id!==id);
-  _friendScores={};render();
+  _friendScores={};refreshTaste();render();
   if(r&&r.hidden)loadFriends(); // the Hidden list just grew
 };
 function openCompare(friendId,mediaType){
@@ -2072,10 +2110,9 @@ H.compareUser = async ()=>{
   if(known||f)openCompare(known?u.anilist_id:f.anilist_user_id);
 };
 H.backCompare = ()=>{
-  const r=state.compareReturn||'profile',d=state.compareReturnDetail;state.compare=null;_compare=undefined;
+  const r=state.compareReturn||'friends',d=state.compareReturnDetail;state.compare=null;_compare=undefined;
   if(r==='detail'&&d){state.current=d.current;state.detailReturn=d.detailReturn;state.detailReturnTab=d.detailReturnTab;state.editStatus=false;state.editProgress=false;state.rewatchConfirm=null;}
   backTo(r,state.compareReturnTab);
-  if(r==='profile')loadFriends();
 };
 H.setCompareType = (el)=>{state.compare={...state.compare,mediaType:el.dataset.arg};state.compareShowAll={they:false,you:false};state.compareOpen=null;loadCompare();render();};
 // FR-82: one expanded title across the whole page; the same one again closes it.
@@ -2107,15 +2144,21 @@ async function loadGroup(keep){
   catch(e){ if(seq===_groupSeq){console.error('group consensus failed:',e);_group=false;state.groupError=[400,403,404].includes(e.status)&&e.detail?e.detail:'Could not reach AniList, try again shortly.';} }
   if(seq===_groupSeq)render();
 }
-H.openGroup = async ()=>{
-  if(_friends===null)await loadFriends();
+async function openGroup(){
+  // The friends list decides who can be in the group. Going elsewhere while
+  // it loads wins.
+  const from=state.view;
+  if(_friends===null){await loadFriends();if(state.socialTab!=='group'||state.view!==from)return;}
   const known=new Set(Array.isArray(_friends)?_friends.map(f=>f.anilist_user_id):[]);
+  if(state.group){
+    if(Array.isArray(_friends))state.group.ids=state.group.ids.filter(id=>known.has(id));
+    loadGroup(!!_group);go('group');return;
+  }
   // The last group you picked, minus anyone who isn't a friend any more.
   state.group={ids:loadGroupPick().filter(id=>known.has(id)).slice(0,GROUP_MAX),mediaType:state.mediaType==='manga'?'manga':'anime'};
   state.groupShowAll=false;state.groupError=null;
   loadGroup();go('group');
-};
-H.backGroup = ()=>{state.group=null;_group=undefined;_groupSeq++;backTo('profile','profile');loadFriends();};
+}
 H.toggleGroupMember = (el)=>{
   const id=+el.dataset.arg,g=state.group;if(!g)return;
   const ids=g.ids.includes(id)?g.ids.filter(x=>x!==id):g.ids.length<GROUP_MAX?[...g.ids,id]:g.ids;
@@ -2139,11 +2182,9 @@ async function loadTaste(keep){
   catch(e){ if(seq===_tasteSeq){console.error('friend taste failed:',e);_taste=false;} }
   if(seq===_tasteSeq)render();
 }
-H.openTaste = ()=>{
-  state.taste={mediaType:state.mediaType==='manga'?'manga':'anime'};state.tasteShowAll=false;
-  loadTaste();go('taste');
-};
-H.backTaste = ()=>{state.taste=null;_taste=undefined;_tasteSeq++;backTo('profile','profile');loadFriends();};
+// Friends' lists or who counts as a friend changed: the matches and picks on
+// screen follow. Off screen they're read again on the next visit (enterView).
+function refreshTaste(){if(state.view==='friends'||state.view==='taste')loadTaste(!!_taste);}
 H.setTasteType = (el)=>{state.taste={mediaType:el.dataset.arg};state.tasteShowAll=false;loadTaste();render();};
 H.toggleTasteAll = ()=>{state.tasteShowAll=!state.tasteShowAll;render();};
 H.retryTaste = ()=>{loadTaste();render();};
@@ -2503,7 +2544,7 @@ function screenKey(){
     season:state.season&&state.season.pick&&state.season.pick.season+state.season.pick.year,
     compare:state.compare&&state.compare.friendId+state.compare.mediaType,
     group:state.group&&state.group.mediaType,franchise:state.franchise&&state.franchise.mediaId,
-    taste:state.taste&&state.taste.mediaType,
+    taste:state.taste&&state.taste.mediaType,friends:state.taste&&state.taste.mediaType,
     guess:state.guess&&state.guess.idx+(state.guess.phase==='done'?'done':''),
     duel:state.duel&&state.duel.phase+state.duel.idx,backlog:state.backlog&&state.backlog.phase+state.backlog.idx,reorder:state.reorder&&state.reorder.phase}[v];
   return `${state.connected}:${v}:${sub}`;
@@ -2702,6 +2743,7 @@ function shell(){
     case 'studio': body=studioView(); break;
     case 'user': body=userView(); break;
     case 'compare': body=compareView(); break;
+    case 'friends': body=friendsView(); break;
     case 'group': body=groupView(); break;
     case 'franchise': body=franchiseView(); break;
     case 'taste': body=tasteView(); break;
@@ -2719,14 +2761,14 @@ function shell(){
 
 // PRD §8: a page reached from a tab (search, detail, user, person, studio,
 // Stats, the stepper) keeps that tab highlighted, so remember the tab lit
-// now; a friend comparison, and anything opened from it, belongs to Profile.
+// now; a friend comparison, and anything opened from it, belongs to Social.
 // Each Back target stores the tab lit when you left it, and backTo() puts it
 // back.
 function navTab(){
   const v=state.view;
   if(v==='library')return state.navTab=state.mediaType;
-  if(v==='discover'||v==='feed'||v==='achievements'||v==='profile')return state.navTab=v;
-  if(v==='compare'||v==='group'||v==='taste')return state.navTab='profile';
+  if(v==='discover'||v==='achievements'||v==='profile')return state.navTab=v;
+  if(v==='feed'||v==='friends'||v==='compare'||v==='group'||v==='taste')return state.navTab='social';
   return state.navTab;
 }
 function backTo(view,tab){if(tab)state.navTab=tab;go(view);}
@@ -2735,7 +2777,7 @@ function bottomNav(){
     {key:'anime',label:'Anime',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8"/></svg>'},
     {key:'manga',label:'Manga',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h7v16H4zM13 4h7v16h-7z"/></svg>'},
     {key:'discover',label:'Discover',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg>'},
-    {key:'feed',label:'Feed',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 11a9 9 0 019 9M4 4a16 16 0 0116 16"/><circle cx="5" cy="19" r="1.5" fill="currentColor"/></svg>'},
+    {key:'social',label:'Social',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0M16 4.8a3.5 3.5 0 010 6.4M18.5 14.6A6.5 6.5 0 0121.5 20"/></svg>'},
     {key:'achievements',label:'Achievements',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4h10v6a5 5 0 01-10 0zM7 6H4v1a4 4 0 003.5 4M17 6h3v1a4 4 0 01-3.5 4M12 15v5M8 20h8"/></svg>'},
     {key:'profile',label:'Profile',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0116 0"/></svg>'},
   ];
@@ -3261,23 +3303,35 @@ function feedSkeleton(){
     <div style="flex:0 0 46px;height:64px;border-radius:6px;background:var(--line);animation:rk-pulse 1.2s ease-in-out infinite;"></div>
   </div>`).join('');
 }
+// The four Social pages share one header, so moving between them only changes
+// what's under the tabs. `tools` sits at the right end of the tab row.
+const SOCIAL_TABS=[['feed','Activity'],['friends','Friends'],['taste','Recommended'],['group','Group ranking']];
+function socialPage(tab,tools,body){
+  return `<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
+    <h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;">Social</h1>
+    <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:12px 0 20px;">
+      <div role="tablist" style="display:flex;gap:26px;">${SOCIAL_TABS.map(([k,lbl])=>{const on=k===tab;return `<div data-act="openSocial" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:14px;color:${on?'var(--t1)':'var(--t3)'};">${lbl}</div>`;}).join('')}</div>
+      <div style="padding-bottom:8px;">${tools}</div>
+    </div>
+    ${body}
+  </div>`;
+}
+// The small two- or three-way switch at the end of a page's tab row.
+function segSwitch(act,opts,current){
+  return `<div style="display:flex;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:3px;gap:3px;">${opts.map(([k,lbl])=>{const on=k===current;return `<div data-act="${act}" data-arg="${k}" style="padding:7px 13px;border-radius:7px;cursor:pointer;font-weight:600;font-size:12.5px;background:${on?'var(--s3)':'transparent'};color:${on?'var(--t1)':'var(--t3)'};">${lbl}</div>`;}).join('')}</div>`;
+}
+const MEDIA_SEG=[['anime','Anime'],['manga','Manga']];
 function feedView(){
-  const tabs=[['your','Your Feed'],['following','Following'],['global','Global']];
+  const tabs=[['your','Yours'],['following','Following'],['global','Global']];
   const acts=_feedCache[state.feedType];
   const items=(acts||[]).map(a=>Object.assign({
     user:a.username,title:a.title,title_english:a.title_english,cover_url:a.cover_url,anilist_id:a.anilist_id,
     tsLabel:timeAgo(a.occurred_at),
   },feedPhrase(a)));
   const note=(msg)=>`<div style="text-align:center;padding:60px 20px;color:var(--t4);font-family:'Overpass Mono',monospace;font-size:12px;">${msg}</div>`;
-  return `<div style="max-width:680px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:18px;flex-wrap:wrap;">
-      <div><h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;">Feed</h1></div>
-      <div style="display:flex;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:4px;gap:4px;">
-        ${tabs.map(t=>{const on=state.feedType===t[0];return `<div data-act="setFeed" data-arg="${t[0]}" style="padding:8px 14px;border-radius:8px;cursor:pointer;font-weight:600;font-size:12.5px;background:${on?'var(--accent)':'transparent'};color:${on?'#04121d':'var(--t3)'};transition:all .14s;">${t[1]}</div>`;}).join('')}
-      </div>
-    </div>
+  return socialPage('feed',segSwitch('setFeed',tabs,state.feedType),`
     <div style="display:flex;flex-direction:column;">
-      ${acts===undefined?feedSkeleton():acts===false?note("Couldn't load activity -- open Feed again to retry."):!items.length?note('No activity yet'):''}
+      ${acts===undefined?feedSkeleton():acts===false?note("Couldn't load activity -- open Social again to retry."):!items.length?note('No activity yet'):''}
       ${items.map(a=>`<div ${a.anilist_id?`data-act="openRelation" data-arg="${a.anilist_id}" `:''}data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:14px;padding:14px 6px;border-bottom:1px solid var(--line2);${a.anilist_id?'cursor:pointer;':''}">
         <div style="min-width:0;flex:1;">
           <div style="font-size:13.5px;line-height:1.5;color:var(--t2);"><span style="font-weight:700;color:var(--t1);">${esc(a.user)}</span> ${esc(a.before)} <span style="font-weight:600;color:var(--t1);">${esc(displayTitle(a))}</span>${esc(a.after)}</div>
@@ -3285,8 +3339,7 @@ function feedView(){
         </div>
         <div style="flex:0 0 46px;height:64px;border-radius:6px;position:relative;overflow:hidden;background:${cover(a.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:12px;color:rgba(255,255,255,.82);">${esc(initials(displayTitle(a)))}</span>${povr(a.cover_url,displayTitle(a))}</div>
       </div>`).join('')}
-    </div>
-  </div>`;
+    </div>`);
 }
 
 /* ---- vertical list + search + On My List (Studio media, Character
@@ -3420,9 +3473,10 @@ function profileBanner(url,seed){
     <div style="position:absolute;inset:0;background:linear-gradient(180deg,transparent 30%,color-mix(in srgb,var(--bg1) 70%,transparent) 72%,var(--bg1));"></div>
   </div>`;
 }
-function realShelfCover(label,items,actFn){
+// title '' leaves the heading to the caller.
+function realShelfCover(label,items,actFn,title=label){
   return `<div style="margin-bottom:28px;">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;"><h2 style="font-size:16px;font-weight:700;">${label}</h2></div>
+    ${title?`<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;"><h2 style="font-size:16px;font-weight:700;">${title}</h2></div>`:''}
     <div data-shelf="${esc(label)}" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:10px;">
       ${items.map(it=>{const key=it.title||it.name;const name=displayTitle(it)||it.name;const img=it.cover_url||it.image_url;return `<div ${actFn(it)} style="flex:0 0 110px;width:110px;min-width:0;cursor:pointer;">
         <div style="aspect-ratio:2/3;border-radius:12px;position:relative;overflow:hidden;background:${cover(key)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:24px;color:rgba(255,255,255,.78);">${esc(initials(name))}</span>${povr(img,name)}</div>
@@ -3430,67 +3484,79 @@ function realShelfCover(label,items,actFn){
       </div>`;}).join('')}
     </div></div>`;
 }
+// Profile is about you only (PRD 4.10): who you are, a preview of Stats and of
+// this year, and one favorites shelf. Friends live on Social (PRD 4.36).
+function profileCard(act,title,link,body){
+  return `<div data-act="${act}" data-hover="border-color:var(--accent)" style="min-width:0;background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px 20px;cursor:pointer;">
+    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;"><h2 style="font-size:16px;font-weight:700;">${title}</h2><span style="font-size:13px;font-weight:600;color:var(--accent);">${link}</span></div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:20px;margin-top:14px;min-height:64px;">${body}</div>
+  </div>`;
+}
+function profileCardText(line,sub){
+  return `<div style="min-width:0;"><div style="font-size:18px;font-weight:700;line-height:1.3;">${line}</div>${sub?`<div style="font-size:13px;color:var(--t3);margin-top:5px;line-height:1.45;">${sub}</div>`:''}</div>`;
+}
+const cardNote=(msg)=>`<div style="font-size:13px;color:var(--t3);line-height:1.5;">${msg}</div>`;
+// The media type you've rated more of speaks for you in the preview.
+function statsPreview(){
+  const I=_insights;
+  if(!I)return cardNote(I===false?"Couldn't load your stats. Open Stats to try again.":'Loading your stats…');
+  const rated=(mt)=>library.filter(x=>x.media_type===mt&&x.rating);
+  const mt=rated('manga').length>rated('anime').length?'manga':'anime',mine=rated(mt);
+  if(!mine.length)return cardNote('Rate a few titles and your taste shows up here.');
+  const top=((I.taste_profile||{})[mt]||{}).top;
+  const avg=mine.reduce((n,x)=>n+x.rating.overall,0)/mine.length;
+  const buckets=(I.distribution||{})[mt]||[],max=Math.max(1,...buckets.map(b=>b.count));
+  const bars=`<div aria-hidden="true" style="flex:0 0 130px;display:flex;align-items:flex-end;gap:2px;height:62px;">${buckets.map(b=>`<div style="flex:1;height:${b.count?Math.max(6,b.count/max*100):3}%;border-radius:2px 2px 0 0;background:${b.count?'var(--accent)':'var(--s3)'};"></div>`).join('')}</div>`;
+  return profileCardText(top?`You're ${/^[AEIOU]/.test(duelCritLabel(mt,top))?'an':'a'} ${esc(duelCritLabel(mt,top))} person`:`${mine.length} ${mt} rated`,
+    `Your ${mt} average is ${fmtScore(avg)}`)+bars;
+}
+function reviewPreview(){
+  const R=_review.now;
+  if(!R)return cardNote(R===false?"Couldn't load your year. Open it to try again.":'Loading your year…');
+  if(!R.total)return cardNote(`Nothing rated in ${R.year} yet. Titles you rate here show up in this recap.`);
+  const top=[...R.anime.top,...R.manga.top].sort((a,b)=>b.your_score-a.your_score).slice(0,3);
+  return profileCardText(`${R.total} title${R.total===1?'':'s'} rated`,top.length?`Your top pick is ${esc(displayTitle(top[0]))}`:'')
+    +`<div style="flex:0 0 auto;display:flex;gap:6px;">${top.map(t=>titleThumb(t,44,62)).join('')}</div>`;
+}
+const FAV_TABS=[['anime','Anime'],['manga','Manga'],['characters','Characters'],['staff','Staff'],['studios','Studios']];
+// FR-40: one shelf with a switch between the categories that have a favorite.
+function favoritesShelf(f){
+  const have=FAV_TABS.filter(([k])=>f[k].length);
+  if(!have.length)return '';
+  const on=have.some(([k])=>k===state.favTab)?state.favTab:have[0][0],items=f[on];
+  const act={anime:it=>`data-act="openFavTitle" data-arg="${it.anilist_id}"`,manga:it=>`data-act="openFavTitle" data-arg="${it.anilist_id}"`,
+    characters:it=>`data-act="openPerson" data-arg="${it.anilist_id}" data-kind="character"`,staff:it=>`data-act="openPerson" data-arg="${it.anilist_id}" data-kind="staff"`}[on];
+  const shelf=on==='studios'
+    ?`<div style="display:flex;flex-wrap:wrap;gap:10px;">${items.map(st=>`<div data-act="openStudio" data-arg="${st.anilist_id}" data-hover="border-color:var(--accent)" style="cursor:pointer;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:12px 18px;font-weight:700;font-size:14px;">${esc(st.name)}</div>`).join('')}</div>`
+    :realShelfCover('fav-'+on,items,act,'');
+  return `<div style="display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px;"><h2 style="font-size:16px;font-weight:700;">Favorites</h2>
+    <div role="tablist" style="display:flex;gap:20px;">${have.map(([k,lbl])=>`<div data-act="setFavTab" data-arg="${k}" role="tab" aria-selected="${k===on}" ${k===on?'':'data-hover="color:var(--t1)"'} style="cursor:pointer;padding:4px 0;font-size:13px;font-weight:600;color:${k===on?'var(--accent)':'var(--t3)'};">${lbl} ${f[k].length}</div>`).join('')}</div></div>
+    ${shelf}`;
+}
 function profileView(){
-  const shelfChip=(label,arr,actFn)=>`<div style="margin-bottom:28px;"><h2 style="font-size:16px;font-weight:700;margin-bottom:12px;">${label}</h2>
-    <div style="display:flex;flex-wrap:wrap;gap:10px;">${arr.map(n=>`<div ${actFn?actFn(n):''} data-hover="border-color:var(--accent)" style="cursor:pointer;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:12px 18px;display:flex;align-items:center;"><span style="font-weight:700;font-size:14px;letter-spacing:.2px;">${esc(n.name)}</span></div>`).join('')}</div></div>`;
-
-  const username=state.username||'';
-  let shelves='',statsArr=[],statsLoading=false,avatarUrl=null,banner='';
-  if(_profileStats&&_profileFavorites){
-    const s=_profileStats;
-    avatarUrl=s.avatar_url;banner=profileBanner(s.banner_url,username);
-    statsArr=[
-      {label:'Anime',value:String(s.total_anime)},{label:'Manga',value:String(s.total_manga)},
-      {label:'Days Watched',value:String(s.days_watched)},{label:'Chapters Read',value:String(s.chapters_read)},
-      {label:'Followers',value:String(s.followers)},{label:'Following',value:String(s.following)},
-    ];
-    const f=_profileFavorites;
-    if(f.anime.length) shelves+=realShelfCover('Favorite Anime',f.anime,it=>`data-act="openFavTitle" data-arg="${it.anilist_id}"`);
-    if(f.manga.length) shelves+=realShelfCover('Favorite Manga',f.manga,it=>`data-act="openFavTitle" data-arg="${it.anilist_id}"`);
-    if(f.characters.length) shelves+=realShelfCover('Favorite Characters',f.characters,it=>`data-act="openPerson" data-arg="${it.anilist_id}" data-kind="character"`);
-    if(f.staff.length) shelves+=realShelfCover('Favorite Staff',f.staff,it=>`data-act="openPerson" data-arg="${it.anilist_id}" data-kind="staff"`);
-    if(f.studios.length) shelves+=shelfChip('Favorite Studios',f.studios,st=>`data-act="openStudio" data-arg="${st.anilist_id}"`);
-  }else{
-    // Live fetch hasn't resolved yet -- render a loading state.
-    statsLoading=true;
-  }
-
+  const username=state.username||'',s=_profileStats,loaded=s&&_profileFavorites;
+  const banner=loaded?profileBanner(s.banner_url,username):'';
+  const n=(v,one,many)=>`${fmtCount(v)} ${v===1?one:many}`;
+  const totals=loaded?[n(s.total_anime,'anime','anime'),n(s.total_manga,'manga','manga'),n(s.days_watched,'day watched','days watched'),n(s.chapters_read,'chapter read','chapters read')].join(' &nbsp;·&nbsp; ')
+    :`<span style="display:inline-block;width:280px;height:12px;border-radius:4px;background:var(--line);animation:rk-pulse 1.2s ease-in-out infinite;"></span>`;
   // With a banner the avatar grows and overlaps its bottom edge; without one
   // (or while stats load) the header is the plain row.
-  const av=banner?88:56,align=banner?'flex-end':'center';
-  return `<div style="max-width:900px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
+  const av=banner?88:76,align=banner?'flex-end':'center';
+  return `<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
     ${banner}
-    <div style="display:flex;align-items:${align};justify-content:space-between;gap:16px;margin-bottom:28px;${banner?`position:relative;margin-top:-${av/2}px;padding:0 20px;`:''}">
-      <div style="display:flex;align-items:${align};gap:14px;">
-        <div style="width:${av}px;height:${av}px;border-radius:${banner?18:14}px;position:relative;overflow:hidden;background:${cover(username)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)${banner?',0 10px 30px rgba(0,0,0,.45)':''};"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:${banner?28:20}px;color:rgba(255,255,255,.85);">${esc(initials(username))}</span>${povr(avatarUrl,username)}</div>
-        <div><div style="font-size:19px;font-weight:700;">${esc(username)}</div>
-        <div style="font-family:'Overpass Mono',monospace;font-size:11px;color:#6bd08a;margin-top:3px;">● Connected</div></div>
+    <div style="display:flex;align-items:${align};justify-content:space-between;gap:16px;margin-bottom:26px;${banner?`position:relative;margin-top:-${av/2}px;padding:0 20px;`:''}">
+      <div style="display:flex;align-items:${align};gap:18px;min-width:0;">
+        <div style="flex:0 0 ${av}px;height:${av}px;border-radius:18px;position:relative;overflow:hidden;background:${cover(username)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)${banner?',0 10px 30px rgba(0,0,0,.45)':''};"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:26px;color:rgba(255,255,255,.85);">${esc(initials(username))}</span>${povr(loaded?s.avatar_url:null,username)}</div>
+        <div style="min-width:0;"><h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(username)}</h1>
+        <div style="font-size:14px;color:var(--t3);margin-top:5px;">${totals}</div></div>
       </div>
-      <div data-act="openProfileSettings" title="Account & Sync" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);flex:0 0 auto;">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
-      </div>
+      ${actBtn('Settings','openProfileSettings','',false,false,'Account, sync, backups, export and app settings')}
     </div>
-    <div style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-bottom:32px;">
-      ${statsLoading?Array(6).fill(0).map(()=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:14px 8px;text-align:center;">
-        <div style="height:19px;width:32px;margin:0 auto;border-radius:4px;background:var(--line);animation:rk-pulse 1.2s ease-in-out infinite;"></div>
-        <div style="height:8.5px;width:48px;margin:6px auto 0;border-radius:3px;background:var(--line);animation:rk-pulse 1.2s ease-in-out infinite;"></div>
-      </div>`).join(''):statsArr.map(s=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:14px 8px;text-align:center;">
-        <div style="font-family:'Overpass Mono',monospace;font-size:19px;font-weight:700;">${esc(s.value)}</div>
-        <div style="font-family:'Overpass Mono',monospace;font-size:8.5px;letter-spacing:.5px;color:var(--t4);text-transform:uppercase;margin-top:6px;">${esc(s.label)}</div>
-      </div>`).join('')}
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;margin-bottom:30px;">
+      ${profileCard('openInsights','Stats','See all',statsPreview())}
+      ${profileCard('openReview',`${new Date().getFullYear()} in Review`,'Open',reviewPreview())}
     </div>
-    <div data-act="openInsights" data-hover="border-color:var(--accent)" style="display:flex;align-items:center;gap:10px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:30px;cursor:pointer;">
-      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
-      <span style="font-weight:600;font-size:14px;flex:1;">Stats</span>
-      <svg width="16" height="16" viewBox="0 0 24 24" style="color:var(--t3);"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </div>
-    <div data-act="openReview" data-hover="border-color:var(--accent)" style="display:flex;align-items:center;gap:10px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:-18px 0 30px;cursor:pointer;">
-      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
-      <span style="font-weight:600;font-size:14px;flex:1;">${new Date().getFullYear()} in Review</span>
-      <svg width="16" height="16" viewBox="0 0 24 24" style="color:var(--t3);"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </div>
-    ${friendsSection()}
-    ${shelves}
+    ${loaded?favoritesShelf(_profileFavorites):''}
   </div>`;
 }
 
@@ -6394,60 +6460,88 @@ function friendStatus(f){
   if(f.list_status==='pending')return 'Not fetched yet';
   return `${counts} · fetched ${timeAgo(f.fetched_at)}`;
 }
-// FR-70/FR-79: the Friends section on Profile.
-function friendsSection(){
+// FR-70/FR-79: Social's Friends tab. A row is one click to the comparison;
+// syncing, who counts as a friend, Refresh, Hide or Remove, View profile and
+// the Hidden list are under Manage.
+function friendsView(){
+  const mt=state.taste?state.taste.mediaType:'anime',T=_taste||null;
   const fr=_friends,sy=_friendSync,adding=state.friendBusy==='add',syncing=state.friendBusy==='sync';
-  const note=(msg)=>`<div style="font-size:12.5px;color:var(--t4);line-height:1.6;">${msg}</div>`;
+  const none=Array.isArray(fr)&&!fr.length,manage=state.friendsManage||none,addOpen=state.friendAddOpen||none;
+  const note=(msg)=>`<div style="font-size:13px;color:var(--t3);line-height:1.6;">${msg}</div>`;
+  // FR-161: closest taste first; then friends with too few shared titles for a
+  // match, then the rest by name.
+  const match={},short={};
+  if(T){T.leaderboard.forEach(f=>{match[f.anilist_user_id]=f;});T.below_threshold.forEach(f=>{short[f.anilist_user_id]=f;});}
+  const place=(f)=>match[f.anilist_user_id]?match[f.anilist_user_id].rank:short[f.anilist_user_id]?1e6-short[f.anilist_user_id].overlap:1e7;
+  const list=Array.isArray(fr)?fr.map((f,i)=>[f,i]).sort((a,b)=>place(a[0])-place(b[0])||a[1]-b[1]).map(x=>x[0]):[];
+  // Skew is yours minus theirs: positive means they score lower than you.
+  const lean=(k)=>k==null||Math.abs(k)<0.05?'scores like you':`scores ${fmtScore(Math.abs(k))} ${k>0?'harsher':'kinder'} than you`;
+  const row=(f)=>{
+    const id=f.anilist_user_id,busy=state.friendBusy===id,fromAl=f.source==='anilist',noList=f.list_status==='private'&&!f.fetched_at;
+    const m=match[id],sh=short[id];
+    const sub=manage?`${fromAl?'From AniList':'Added by you'} · ${friendStatus(f)}`
+      :m?`${m.overlap} ${mt} in common · ${lean(m.skew)}${f.list_status==='private'?' · private list now':''}`
+      :sh?`${sh.overlap} ${mt} in common, ${T.min_overlap} needed for a match`
+      :friendStatus(f);
+    const right=manage?`${actBtn('View profile','openUser',id,false)}
+        ${actBtn(busy?'Refreshing…':'Refresh','refreshFriend',id,false,busy)}
+        ${actBtn(fromAl?'Hide':'Remove','removeFriend',id,false,busy,fromAl?HIDE_HELP:'')}`
+      :`${m?`<div style="flex:0 0 180px;height:6px;border-radius:3px;background:var(--s3);overflow:hidden;"><div style="width:${Math.max(0,Math.min(100,m.taste_match))}%;height:100%;background:var(--friend);"></div></div>
+        <div title="${esc(TASTE_MATCH_HELP)}" style="flex:0 0 52px;text-align:right;font-family:'Overpass Mono',monospace;font-size:16px;font-weight:700;color:var(--friend);">${m.taste_match}%</div>`:''}
+        <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" style="flex:0 0 auto;color:var(--t3);"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    // A private friend with no stored list has nothing to compare, so the row
+    // opens their profile instead.
+    const act=manage?'':noList?`data-act="openUser" data-arg="${id}" title="Their list is private on AniList, so there's nothing to compare. Opens their profile." data-hover="background:var(--s2)"`
+      :`data-act="openCompare" data-arg="${id}" data-mt="${mt}" title="Compare lists with ${esc(f.name)}" data-hover="background:var(--s2)"`;
+    return `<div style="border-bottom:1px solid var(--line2);"><div ${act} data-friend="${id}" style="display:flex;align-items:center;gap:${manage?10:14}px;padding:13px 8px;border-radius:10px;${manage?'':'cursor:pointer;'}">
+      ${avatarBox(f.avatar_url,f.name,40)}
+      <div style="flex:1;min-width:0;"><div style="font-weight:600;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(f.name)}</div>
+        <div style="font-size:13px;color:var(--t3);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(sub)}</div></div>
+      ${right}</div>${friendErrorNote(id)?`<div style="padding:0 8px 12px;">${friendErrorNote(id)}</div>`:''}</div>`;
+  };
   const rows=fr===null?note('Loading friends…')
-    :fr===false?note("Couldn't load your friends -- open Profile again to retry.")
-    :!fr.length?note("No friends yet. Sync from AniList to add the people you follow, add someone by their AniList username, or use Compare lists on anyone's profile. Their list has to be public.")
-    :fr.map(f=>{const busy=state.friendBusy===f.anilist_user_id,fromAl=f.source==='anilist',noList=f.list_status==='private'&&!f.fetched_at;return `<div>
-      <div style="display:flex;align-items:center;gap:10px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:10px 12px;">
-        <div data-act="openUser" data-arg="${f.anilist_user_id}" title="View profile" style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;cursor:pointer;">
-          ${avatarBox(f.avatar_url,f.name,38)}
-          <div style="min-width:0;"><div style="display:flex;align-items:baseline;gap:8px;min-width:0;"><span style="font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(f.name)}</span><span style="flex:0 0 auto;font-size:11px;color:var(--t4);">${fromAl?'From AniList':'Added by you'}</span></div>
-          <div style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:${noList?'var(--t3)':'var(--t4)'};margin-top:3px;">${esc(friendStatus(f))}</div></div>
-        </div>
-        ${actBtn(busy?'Refreshing…':'Refresh','refreshFriend',f.anilist_user_id,false,busy)}
-        ${actBtn(fromAl?'Hide':'Remove','removeFriend',f.anilist_user_id,false,busy,fromAl?HIDE_HELP:'')}
-        ${actBtn('Compare','openCompare',f.anilist_user_id,true,noList,noList?"Their list is private on AniList, so there's nothing to compare.":'')}
-      </div>${friendErrorNote(f.anilist_user_id)}</div>`;}).join('');
+    :fr===false?note("Couldn't load your friends. Open this tab again to retry.")
+    :none?note("No friends yet. Sync from AniList to add the people you follow, add someone by their AniList username, or use Compare lists on anyone's profile. Their list has to be public.")
+    :list.map(row).join('');
+  const s=_profileStats,follow=s?`${fmtCount(s.following)} following · ${fmtCount(s.followers)} follower${s.followers===1?'':'s'} on AniList`:'';
+  const count=list.length?`${list.length} friend${list.length===1?'':'s'}, closest taste first. ${manage?'':'Click one to compare lists.'}`:'';
+  const add=!addOpen?'':`<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
+      <input id="in-friend" data-input="friendInput" data-enter="addFriend" value="${esc(state.friendInput)}" placeholder="AniList username" aria-label="Add a friend by AniList username" style="flex:1;min-width:0;height:40px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:0 14px;font-size:13px;color:var(--t1);outline:none;" />
+      ${actBtn(adding?'Adding…':'Add','addFriend','',true,adding)}
+    </div>${friendErrorNote('add')?`<div style="margin:-6px 0 14px;">${friendErrorNote('add')}</div>`:''}`;
+  return socialPage('friends',segSwitch('setTasteType',MEDIA_SEG,mt),`
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px;">
+      <div style="font-size:13px;color:var(--t3);line-height:1.6;">${count}${count&&follow?'<br>':''}${follow}</div>
+      ${none?'':`<div style="display:flex;gap:10px;">${actBtn(state.friendsManage?'Done':'Manage','toggleManageFriends','',false,false,state.friendsManage?'':'Sync, who counts as a friend, refresh, hide and view profiles')}${actBtn(state.friendAddOpen?'Cancel':'Add friend','toggleAddFriend','',!state.friendAddOpen)}</div>`}
+    </div>
+    ${add}
+    ${manage?friendsManagePanel(sy,syncing):''}
+    <div>${rows}</div>`);
+}
+function friendsManagePanel(sy,syncing){
   const info=`<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01" stroke-linecap="round"/></svg>`;
   const hid=_friendsHidden,chev=`<svg width="12" height="12" viewBox="0 0 24 24" style="transform:rotate(${state.hiddenOpen?90:0}deg);transition:transform .14s;"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   const hiddenSection=!hid.length&&!state.hiddenNote&&!(state.friendError&&state.friendError.id==='hidden')?'':`<div style="margin-top:12px;">
       ${hid.length?`<div data-act="toggleHidden" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12.5px;font-weight:600;color:var(--t3);">${chev}Hidden (${hid.length})</div>`:''}
-      ${state.hiddenOpen&&hid.length?`<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">${hid.map(h=>{const busy=state.friendBusy===`unhide-${h.anilist_user_id}`;return `<div style="display:flex;align-items:center;gap:10px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:8px 12px;">
+      ${state.hiddenOpen&&hid.length?`<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">${hid.map(h=>{const busy=state.friendBusy===`unhide-${h.anilist_user_id}`;return `<div style="display:flex;align-items:center;gap:10px;">
         ${avatarBox(h.avatar_url,h.name,28)}<span style="flex:1;min-width:0;font-size:13px;font-weight:600;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(h.name)}</span>
         ${actBtn(busy?'Unhiding…':'Unhide','unhideFriend',h.anilist_user_id,false,busy,"Shows them in your friends again if you still follow them on AniList; otherwise just forgets them.")}</div>`;}).join('')}</div>`:''}
       ${state.hiddenNote?`<div style="font-size:12.5px;color:var(--t3);margin-top:8px;">${esc(state.hiddenNote)}</div>`:''}
       ${friendErrorNote('hidden')}
     </div>`;
   const mutual=!!(sy&&sy.mutual_only);
-  const seg=(on,lbl)=>{const sel=mutual===on;return `<div data-act="${syncing?'':'setMutualOnly'}" data-arg="${on?1:0}" style="padding:6px 12px;border-radius:7px;cursor:${syncing?'default':'pointer'};font-weight:600;font-size:12px;background:${sel?'var(--accent)':'transparent'};color:${sel?'#04121d':'var(--t3)'};">${lbl}</div>`;};
-  return `<div style="margin-bottom:30px;">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
-      <h2 style="font-size:16px;font-weight:700;">Friends</h2>
-      <div style="display:flex;align-items:center;gap:10px;">
-        <span style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">${syncing?'Syncing…':sy&&sy.synced_at?`Synced ${esc(timeAgo(sy.synced_at))}`:'Not synced yet'}</span>
-        ${actBtn(syncing?'Syncing…':'Sync from AniList','syncFriends','',false,syncing)}
-        ${Array.isArray(fr)&&fr.length?actBtn('Taste & recs','openTaste','',false,false,"Every friend ranked by how close their taste is to yours, and what they loved that you haven't seen."):''}
-        ${Array.isArray(fr)&&fr.length?actBtn('Group consensus','openGroup','',true,false,'Pick a few friends: one combined ranking, and what none of you has seen yet that would suit the group.'):''}
-      </div>
-    </div>
-    <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;">
-      <div style="display:flex;background:var(--s1);border:1px solid var(--line);border-radius:9px;padding:3px;gap:3px;">${seg(false,'Everyone I follow')}${seg(true,'Only mutual follows')}</div>
-      <span title="${esc(FRIENDS_SETTING_HELP)}" style="display:inline-flex;color:var(--t4);cursor:help;">${info}</span>
+  return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:14px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:8px;">${segSwitch(syncing?'':'setMutualOnly',[['0','Everyone I follow'],['1','Only mutual follows']],mutual?'1':'0')}
+        <span title="${esc(FRIENDS_SETTING_HELP)}" style="display:inline-flex;color:var(--t3);cursor:help;">${info}</span></div>
+      <div style="display:flex;align-items:center;gap:10px;"><span style="font-size:12.5px;color:var(--t3);">${syncing?'':sy&&sy.synced_at?`Synced ${esc(timeAgo(sy.synced_at))}`:'Not synced yet'}</span>
+        ${actBtn(syncing?'Syncing…':'Sync from AniList','syncFriends','',false,syncing)}</div>
     </div>
     ${friendErrorNote('sync')}
-    <div style="display:flex;gap:10px;">
-      <input id="in-friend" data-input="friendInput" data-enter="addFriend" value="${esc(state.friendInput)}" placeholder="Add a friend by AniList username" style="flex:1;min-width:0;height:40px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:0 14px;font-size:13px;color:var(--t1);outline:none;" />
-      ${actBtn(adding?'Adding…':'Add','addFriend','',true,adding)}
-    </div>
-    ${friendErrorNote('add')}
-    <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px;">${rows}</div>
     ${hiddenSection}
   </div>`;
 }
+
 
 // FR-78: friends who scored this title, from their stored lists; nothing
 // when none have. Each chip opens that friend's comparison.
@@ -6520,7 +6614,7 @@ const TASTE_MATCH_HELP='Taste match = 100 × (1 − average gap ÷ 9). The gap i
 
 // FR-74 to FR-78: you vs one friend, one media type at a time.
 function compareView(){
-  const c=state.compare;if(!c)return profileView();
+  const c=state.compare;if(!c)return friendsView();
   const C=_compare;
   const known=Array.isArray(_friends)?_friends.find(f=>f.anilist_user_id===c.friendId):null;
   const friend=(C&&C.friend)||known||{name:'',avatar_url:null,fetched_at:null};
@@ -6710,21 +6804,15 @@ const GROUP_CONSENSUS_HELP='Group score = the average of everyone who scored it,
 const GROUP_FIT_HELP="Fit = what your other friends (the ones not in this group) scored it, pulled toward this group's own average, then nudged up or down by how the group usually rates its genres. A title only on someone's Planning list uses AniList's community score instead.";
 const GROUP_HARMONY_HELP='The average taste match over every pair in the group. Taste match is 100 × (1 − average gap ÷ 9) over the titles a pair both rated, and a pair needs 5 shared titles to count.';
 function groupView(){
-  const g=state.group;if(!g)return profileView();
+  const g=state.group;if(!g)return friendsView();
   const G=_group,mt=g.mediaType,fr=Array.isArray(_friends)?_friends:[];
-  const seg=(t,lbl)=>{const on=mt===t;return `<div data-act="setGroupType" data-arg="${t}" style="padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;background:${on?'var(--accent)':'transparent'};color:${on?'#04121d':'var(--t3)'};transition:all .14s;">${lbl}</div>`;};
   const chip=(f)=>{const on=g.ids.includes(f.anilist_user_id),noList=f.list_status==='private'&&!f.fetched_at,full=!on&&g.ids.length>=GROUP_MAX,off=noList||full;
     return `<div data-act="${off?'':'toggleGroupMember'}" data-arg="${f.anilist_user_id}" ${noList?`title="Their list is private on AniList." `:full?`title="A group holds up to ${GROUP_MAX} friends." `:''}${off?'':`data-hover="border-color:var(--friend)"`} style="display:flex;align-items:center;gap:7px;background:${on?'color-mix(in srgb,var(--friend) 16%,var(--s1))':'var(--s1)'};border:1px solid ${on?'var(--friend)':'var(--line)'};border-radius:999px;padding:3px 12px 3px 3px;cursor:${off?'default':'pointer'};${off?'opacity:.45;':''}">${avatarBox(f.avatar_url,f.name,24,'50%')}<span style="font-size:12.5px;font-weight:600;color:${on?'var(--t1)':'var(--t2)'};">${esc(f.name)}</span>${on?`<span style="font-size:12px;color:var(--friend);">✓</span>`:''}</div>`;};
-  const head=`<div style="display:flex;align-items:center;margin-bottom:24px;"><div data-act="backGroup" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
-      <div style="min-width:0;"><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">Group consensus</h1>
-      <div style="font-size:12.5px;color:var(--t4);margin-top:4px;">You plus up to ${GROUP_MAX} friends. Pick who's watching.</div></div>
-      <div style="display:flex;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:4px;gap:4px;">${seg('anime','Anime')}${seg('manga','Manga')}</div>
-    </div>
-    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:18px;">${fr.length?fr.map(chip).join(''):`<div style="font-size:12.5px;color:var(--t4);">No friends yet. Add some on Profile first.</div>`}</div>`;
-  const page=(body)=>`<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${head}<div style="margin-top:24px;">${body}</div></div>`;
+  const head=`<div style="font-size:13px;color:var(--t3);line-height:1.5;">You plus up to ${GROUP_MAX} friends. Pick who's watching for one combined ranking, and what none of you has seen yet.</div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:14px;">${fr.length?fr.map(chip).join(''):`<div style="font-size:13px;color:var(--t3);">No friends yet. Add some on the Friends tab first.</div>`}</div>`;
+  const page=(body)=>socialPage('group',segSwitch('setGroupType',MEDIA_SEG,mt),`${head}<div style="margin-top:24px;">${body}</div>`);
   const note=(msg)=>`<div style="font-size:13px;color:var(--t4);line-height:1.6;">${msg}</div>`;
-  if(!g.ids.length)return page(note('Pick at least one friend above to see the group ranking.'));
+  if(!g.ids.length)return page(fr.length?note('Pick at least one friend above to see the group ranking.'):'');
   if(G===undefined)return page(note('Working out the group…'));
   if(G===false)return page(`<div style="display:flex;align-items:center;gap:12px;">${note(state.groupError?esc(state.groupError):"Couldn't load the group.")}${actBtn('Retry','retryGroup','',false)}</div>`);
 
@@ -6782,42 +6870,19 @@ function groupView(){
     ${watch}`);
 }
 
-// PRD 4.26: every friend by taste match, and their picks merged into one list.
+// PRD 4.26: friends' picks merged into one list. The taste matches are on the
+// Friends tab (friendsView), from the same answer.
 const FRIEND_RECS_HELP="Titles a friend finished and scored 8 or higher that you haven't seen (or only plan to). The number is a weighted average of those friends' scores: a closer taste match counts for more (match squared), a friend with a known match is read on your scale (shifted by how much harsher or kinder they score), and your own average counts as half a vote, so a title with less support behind it is pulled further toward your usual score.";
 const TASTE_RECS_SHOWN=24;
 function tasteView(){
-  const t=state.taste;if(!t)return profileView();
+  const t=state.taste;if(!t)return friendsView();
   const T=_taste,mt=t.mediaType;
-  const seg=(k,lbl)=>{const on=mt===k;return `<div data-act="setTasteType" data-arg="${k}" style="padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;background:${on?'var(--accent)':'transparent'};color:${on?'#04121d':'var(--t3)'};transition:all .14s;">${lbl}</div>`;};
-  const head=`<div style="display:flex;align-items:center;margin-bottom:24px;"><div data-act="backTaste" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
-      <div style="min-width:0;"><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">Taste &amp; recs</h1>
-      <div style="font-size:12.5px;color:var(--t4);margin-top:4px;">Whose taste is closest to yours, and what your friends loved that you haven't seen.</div></div>
-      <div style="display:flex;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:4px;gap:4px;">${seg('anime','Anime')}${seg('manga','Manga')}</div>
-    </div>`;
-  const page=(body)=>`<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${head}<div style="margin-top:8px;">${body}</div></div>`;
+  const page=(body)=>socialPage('taste',segSwitch('setTasteType',MEDIA_SEG,mt),body);
   const note=(msg)=>`<div style="font-size:13px;color:var(--t4);line-height:1.6;margin-top:16px;">${msg}</div>`;
   if(T===undefined)return page(note('Comparing your lists…'));
   if(T===false)return page(`<div style="display:flex;align-items:center;gap:12px;">${note("Couldn't load your friends' lists.")}${actBtn('Retry','retryTaste','',false)}</div>`);
 
-  const h2=(title,sub,help)=>`<h2 ${help?`title="${esc(help)}" `:''}style="font-size:16px;font-weight:700;margin:28px 0 ${sub?4:12}px;${help?'cursor:help;':''}">${title}</h2>${sub?`<div style="font-size:12px;color:var(--t4);margin-bottom:12px;line-height:1.5;">${sub}</div>`:''}`;
   const empty=(msg)=>`<div style="font-size:12.5px;color:var(--t4);padding:10px;">${msg}</div>`;
-  // Skew is yours minus theirs: positive means they score lower than you.
-  const lean=(k)=>k==null||Math.abs(k)<0.05?'scores like you':`scores ${fmtScore(Math.abs(k))} ${k>0?'harsher':'kinder'} than you`;
-  const boardRow=(f)=>`<div data-act="openCompare" data-arg="${f.anilist_user_id}" data-mt="${mt}" title="Compare lists with ${esc(f.name)}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:8px 10px;border-radius:10px;cursor:pointer;">
-    <div style="flex:0 0 22px;text-align:right;font-family:'Overpass Mono',monospace;font-size:12px;color:${f.rank===1?'var(--friend)':'var(--t4)'};font-weight:${f.rank===1?700:400};">${f.rank}</div>
-    ${avatarBox(f.avatar_url,f.name,32,'50%')}
-    <div style="flex:1;min-width:0;"><div style="font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(f.name)}</div>
-      <div style="font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);margin-top:3px;">${f.overlap} shared · ${lean(f.skew)}</div></div>
-    <div style="flex:0 0 160px;height:6px;border-radius:3px;background:var(--s2);overflow:hidden;"><div style="width:${Math.max(0,Math.min(100,f.taste_match))}%;height:100%;background:linear-gradient(90deg,var(--friend-dim),var(--friend));"></div></div>
-    <div style="flex:0 0 52px;text-align:right;font-family:'Overpass Mono',monospace;font-size:16px;font-weight:700;color:var(--t1);">${f.taste_match}%</div></div>`;
-  const below=T.below_threshold,extra=[];
-  if(below.length)extra.push(`${below.length} friend${below.length===1?'':'s'} under ${T.min_overlap} shared rated ${mt}: ${below.map(f=>`${esc(f.name)} (${f.overlap})`).join(', ')}.`);
-  if(T.private)extra.push(`${T.private} friend${T.private===1?"'s list is":"s' lists are"} private.`);
-  if(T.not_fetched)extra.push(`${T.not_fetched} friend${T.not_fetched===1?"'s list hasn't":"s' lists haven't"} been fetched yet.`);
-  const board=`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:6px;">${T.leaderboard.length?T.leaderboard.map(boardRow).join(''):empty(`No friend shares ${T.min_overlap} rated ${mt} with you yet.`)}</div>
-    ${extra.length?`<div style="font-size:12px;color:var(--t4);margin-top:10px;line-height:1.6;">${extra.join(' ')}</div>`:''}`;
-
   const all=state.tasteShowAll,shown=all?T.recs:T.recs.slice(0,TASTE_RECS_SHOWN);
   const who=(r)=>{const rs=r.recommenders,first=rs.slice(0,2).map(x=>esc(x.name)).join(', ');return rs.length>2?`${first} +${rs.length-2}`:first;};
   const tip=(r)=>r.recommenders.map(x=>`${x.name}: ${fmtScore(x.score)}${x.taste_match!=null?` (${x.taste_match}% match)`:' (match not known yet)'}`).join('\n');
@@ -6833,9 +6898,7 @@ function tasteView(){
   const recs=T.recs.length?`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:16px 14px;">${shown.map(recCard).join('')}</div>${more}`
     :empty(`Nothing yet. Picks are ${mt} a friend finished and scored 8 or higher that you haven't seen.`);
 
-  return page(`${h2('Taste leaderboard',`Your friends by taste match on ${mt}, closest first. Click one to compare lists.`,TASTE_MATCH_HELP)}
-    ${board}
-    ${h2('Recommended by friends',"What your friends finished and loved that you haven't seen. Closer tastes count for more. Hover a title for who scored it.",FRIEND_RECS_HELP)}
+  return page(`<div title="${esc(FRIEND_RECS_HELP)}" style="font-size:13px;color:var(--t3);margin-bottom:16px;line-height:1.5;cursor:help;">What your friends finished and loved that you haven't seen. Closer tastes count for more. Hover a title for who scored it.</div>
     ${recs}`);
 }
 
