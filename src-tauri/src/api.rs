@@ -27,6 +27,7 @@ use crate::db::{self, AnchorError, Auth, HistoryCause, Media, MediaFields, Ratin
 use crate::backlog;
 use crate::duel::{self, Answer, Margin, Outcome};
 use crate::group;
+use crate::guess;
 use crate::reorder;
 use crate::limiter::Priority;
 use crate::predict;
@@ -228,6 +229,7 @@ pub fn router(st: Shared) -> Router {
         .route("/daily", get(daily_get))
         .route("/daily/answer", post(daily_answer))
         .route("/achievements", get(achievements_get))
+        .route("/guess/round", get(guess_round))
         .route("/backlog", get(backlog_get).delete(backlog_clear))
         .route("/backlog/round", get(backlog_round))
         .route("/backlog/answers", post(backlog_answers))
@@ -826,6 +828,95 @@ async fn achievements_get(State(st): State<Shared>) -> ApiResult {
     let mut out = achievements_payload(&st, &today)?;
     out["streak"] = daily_streak(&st, &today)?;
     ok(out)
+}
+
+// ------------------------------------------- guess the community score ----
+// PRD 4.33 (backlog idea 43). The page asks, scores and totals; this only
+// picks the titles and their averages. Nothing is stored.
+
+/// FR-193/FR-194: GET /guess/round?media_type=&source=library|catalog&roll=&exclude=1,2
+async fn guess_round(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    let source = q.get("source").map(String::as_str).unwrap_or("library");
+    let roll = required(&q, "roll")?
+        .parse::<f64>()
+        .ok()
+        .filter(|r| (0.0..1.0).contains(r))
+        .ok_or_else(|| ApiError::new(422, "roll must be at least 0 and less than 1"))?;
+    let recent = q
+        .get("exclude")
+        .map(String::as_str)
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<i64>())
+        .collect::<Result<HashSet<_>, _>>()
+        .map_err(|_| ApiError::new(422, "exclude must be a comma-separated list of ids"))?;
+    if recent.len() > guess::MAX_EXCLUDE {
+        return Err(ApiError::new(422, format!("exclude takes at most {} ids", guess::MAX_EXCLUDE)));
+    }
+    let mut draws = anilist::Draws::new(roll);
+    let library = st.db.get_library(Some(media_type), None, "title")?;
+    let has_score = |f: &MediaFields| f.avg_score.is_some_and(|a| a > 0.0);
+
+    let (mut pool, mut live) = (Vec::new(), true);
+    match source {
+        "library" => pool.extend(library.iter().map(|m| m.fields.clone()).filter(has_score)),
+        "catalog" => {
+            let mine: HashSet<i64> = library.iter().map(|m| m.fields.anilist_id).collect();
+            // A second page only when the first is mostly on your list.
+            for _ in 0..2 {
+                let page = 1 + draws.below(guess::CATALOG_PAGES);
+                let found = st.anilist.scored_page(media_type, page, guess::CATALOG_PER_PAGE).await;
+                let found = match found {
+                    Ok(f) => f,
+                    Err(_) if !pool.is_empty() => break,
+                    Err(e) => return Err(e.into()),
+                };
+                for f in found {
+                    if has_score(&f) && !mine.contains(&f.anilist_id) && !pool.iter().any(|p: &MediaFields| p.anilist_id == f.anilist_id) {
+                        pool.push(f);
+                    }
+                }
+                if pool.len() >= guess::ROUND {
+                    break;
+                }
+            }
+        }
+        _ => return Err(ApiError::new(400, "source must be 'library' or 'catalog'")),
+    }
+    let eligible = pool.len();
+    let ids: Vec<i64> = pool.iter().map(|f| f.anilist_id).collect();
+    let round = guess::pick(&ids, &recent, &mut draws);
+
+    // FR-194: a library title's stored average dates from when it was added,
+    // so the round asks AniList for today's. The stored one is left alone,
+    // and stands in when AniList can't be reached.
+    let mut now = HashMap::new();
+    if source == "library" && !round.is_empty() {
+        match st.anilist.community_scores(&round).await {
+            Ok(scores) => now = scores,
+            Err(e) => {
+                log::warn!("guess the score: using stored averages: {e}");
+                live = false;
+            }
+        }
+    }
+    let by_id: HashMap<i64, &MediaFields> = pool.iter().map(|f| (f.anilist_id, f)).collect();
+    let yours: HashMap<i64, f64> = library.iter().filter_map(|m| Some((m.fields.anilist_id, m.rating.as_ref()?.overall))).collect();
+    let titles: Vec<Value> = round
+        .iter()
+        .map(|id| {
+            let f = by_id[id];
+            json!({
+                "anilist_id": id, "title": f.title, "title_english": f.title_english, "cover_url": f.cover_url,
+                "year": f.year, "format": f.format, "genres": f.genres, "episodes": f.episodes, "chapters": f.chapters,
+                "avg_score": now.get(id).copied().flatten().or(f.avg_score), "your_score": yours.get(id),
+            })
+        })
+        .collect();
+    ok(json!({"media_type": media_type, "source": source, "eligible": eligible, "live": live, "titles": titles}))
 }
 
 // ------------------------------------------------------- rank your backlog ----

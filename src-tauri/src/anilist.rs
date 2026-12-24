@@ -4,7 +4,7 @@
 //! No MAL/Jikan calls anywhere: this is the ONLY module that talks to an
 //! external metadata API.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -452,6 +452,31 @@ impl AniList {
         );
         let data = self.graphql(&q, Some(vars), None, 15).await?;
         map_nodes(&data["Page"]["media"])
+    }
+
+    // ------------------------------------------- guess the community score ----
+
+    /// FR-193: one page of AniList's most popular titles that have an
+    /// average, music videos and adult titles left out.
+    pub async fn scored_page(&self, media_type: &str, page: usize, per_page: usize) -> AlResult<Vec<MediaFields>> {
+        let q = format!(
+            "query ($type: MediaType, $page: Int, $perPage: Int) {{ Page(page: $page, perPage: $perPage) {{
+               media(type: $type, isAdult: false, averageScore_greater: 0, format_not_in: [MUSIC], sort: POPULARITY_DESC) {{ {MEDIA_FIELDS} }} }} }}"
+        );
+        let vars = json!({"type": al_type(media_type), "page": page, "perPage": per_page});
+        let data = self.graphql(&q, Some(vars), None, 15).await?;
+        map_nodes(&data["Page"]["media"])
+    }
+
+    /// FR-194: today's AniList average (0-10) of each of `ids` (at most 50),
+    /// None for a title that has none.
+    pub async fn community_scores(&self, ids: &[i64]) -> AlResult<HashMap<i64, Option<f64>>> {
+        let q = "query ($idIn: [Int]) { Page(page: 1, perPage: 50) { media(id_in: $idIn) { id averageScore } } }";
+        let data = self.graphql(q, Some(json!({"idIn": ids})), None, 15).await?;
+        Ok(arr(&data["Page"]["media"])
+            .iter()
+            .filter_map(|m| Some((m["id"].as_i64()?, m["averageScore"].as_f64().map(|a| a / 10.0))))
+            .collect())
     }
 
     // ---------------------------------------------------------------- feed ----
@@ -1481,14 +1506,20 @@ struct PickRun<'a> {
 
 /// Every random choice of one pick: the client's roll first, then a
 /// splitmix64 sequence seeded from it, so a given roll always picks the same.
-struct Draws {
+/// Guess the community score's rounds draw from it too (PRD 4.33).
+pub struct Draws {
     first: Option<f64>,
     state: u64,
 }
 
 impl Draws {
-    fn new(roll: f64) -> Self {
+    pub fn new(roll: f64) -> Self {
         Draws { first: Some(roll), state: (roll * (1u64 << 53) as f64) as u64 }
+    }
+
+    /// A random index below `n` (`n` at least 1).
+    pub fn below(&mut self, n: usize) -> usize {
+        ((self.next() * n as f64) as usize).min(n - 1)
     }
 
     /// The next draw, 0 <= x < 1.
