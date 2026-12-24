@@ -417,8 +417,8 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
 
 /// Settles one criteria conflict the backfill found. "anilist": AniList's
 /// criteria replace the local ones (nothing is pushed). "local": the local
-/// criteria stay and are pushed to AniList as advanced scores right away
-/// (an explicit choice, so without push_now_guarded's conflict check).
+/// criteria stay and are pushed to AniList as advanced scores right away.
+/// The answer is about the rating alone: see `push_kept_rating`.
 pub async fn resolve_criteria(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Value> {
     let anilist = st
         .db
@@ -428,9 +428,87 @@ pub async fn resolve_criteria(st: &Shared, media_id: i64, winner: &str) -> SyncR
         st.db.set_criteria_from_anilist_as(media_id, &anilist, HistoryCause::Conflict)?;
         return Ok(json!({"pushed": false}));
     }
-    st.db.keep_local_criteria(media_id)?;
-    push_now(st, media_id, None, Priority::Interactive).await?;
+    let _turn = push_lock(st, media_id).await;
+    push_kept_rating(st, media_id).await?;
     Ok(json!({"pushed": true}))
+}
+
+/// Sends the rating the user kept over AniList's. When AniList's status,
+/// progress, repeats, dates or note are a conflict, or changed since the last
+/// sync, only the rating is sent and the rest is left as it was: an open
+/// conflict stays open, and any other change on AniList still comes in with
+/// the next Pull. Otherwise it's a push like any other. The rating question
+/// is closed once the rating is on AniList or its push is queued.
+async fn push_kept_rating(st: &Shared, media_id: i64) -> SyncResult<()> {
+    let auth = auth(st)?;
+    let anilist = st.anilist.at(Priority::Interactive);
+    let local = local(st, media_id)?;
+    let (remote, options) = match anilist
+        .get_list_entry(&auth.access_token, auth.anilist_user_id, local.fields.anilist_id, &local.fields.media_type)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // The retry checks for a conflict before it sends anything. One
+            // that's already open would take it off the queue again, so there
+            // the question stays instead, and the next Pull asks it again.
+            if e.is_network() && !local.pending_conflict {
+                enqueue(st, media_id);
+                st.db.keep_local_criteria(media_id)?;
+            }
+            return Err(e.into());
+        }
+    };
+    same_account(st, &auth)?;
+    if let Some(remote) = &remote {
+        let options = options.clone().unwrap_or_default();
+        let format = options.score_format.as_deref();
+        let notes = settle_notes(st, media_id, &remote.notes, remote.updated_at.as_deref())?;
+        let local = self::local(st, media_id)?;
+        let overall = local.rating.as_ref().map(|r| r.overall);
+        let only_rating_differs =
+            same_entry(&local, &remote.status, (remote.progress, remote.repeat_count), &remote.dates, &remote.notes, overall, format);
+        let outcome = detect_conflict_on_both_clocks(
+            local.updated_at.as_deref(),
+            remote.updated_at.as_deref(),
+            local.last_synced_at.as_deref(),
+            local.remote_synced_at.as_deref(),
+        );
+        let conflict = local.pending_conflict || notes == NotesStep::Ask || outcome == SyncOutcome::Conflict;
+        if !only_rating_differs && (conflict || outcome == SyncOutcome::Remote) {
+            let rating = local.rating.as_ref();
+            let score = format.filter(|f| scoring::can_push_in(Some(f))).and_then(|f| rating.and_then(|r| scoring::to_anilist_score(r.overall, f)));
+            let advanced = rating
+                .and_then(|r| scoring::advanced_scores(&local.fields.media_type, r, &options, remote.advanced_scores.as_ref()));
+            if let Some(score) = score {
+                anilist.push_rating(&auth.access_token, local.fields.anilist_id, score, advanced.as_deref()).await?;
+                same_account(st, &auth)?;
+                st.db.settle_local_criteria(media_id, rating.filter(|_| advanced.is_some()).map(|r| r.scores()).as_ref())?;
+            }
+            if conflict {
+                // As in push_guarded_locked: only the user can settle it.
+                st.db.set_pending_conflict(media_id, true)?;
+                st.db.unqueue_push(media_id)?;
+            }
+            return Ok(());
+        }
+    }
+    let was_conflict = local.pending_conflict;
+    enqueue(st, media_id);
+    st.db.keep_local_criteria(media_id)?;
+    let lookup = remote.map(|remote| PushLookup {
+        options: options.unwrap_or_default(),
+        remote_dates: Some(remote.dates),
+        remote_notes: Some(remote.notes),
+        remote_updated_at: remote.updated_at,
+        remote_advanced: remote.advanced_scores,
+    });
+    push_now_locked(st, media_id, lookup, Priority::Interactive).await?;
+    if was_conflict {
+        // Only the rating differed, and that has just been answered.
+        st.db.set_pending_conflict(media_id, false)?;
+    }
+    Ok(())
 }
 
 async fn find_remote(st: &Shared, auth: &crate::db::Auth, local: &Media) -> SyncResult<Option<ListEntry>> {

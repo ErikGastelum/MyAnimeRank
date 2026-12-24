@@ -1762,6 +1762,19 @@ impl Db {
         tx.commit()
     }
 
+    /// The local criteria were kept and AniList has them now: the question is
+    /// closed, and `sent` (when AniList took criteria too) is what both sides
+    /// agree on. Not a local edit: the title's sync state stays as it was.
+    pub fn settle_local_criteria(&self, media_id: i64, sent: Option<&Scores>) -> DbResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM criteria_conflict WHERE media_id = ?", [media_id])?;
+        if let Some(sent) = sent {
+            Self::write_criteria_synced(&tx, media_id, sent)?;
+        }
+        tx.commit()
+    }
+
     /// The criteria this app and AniList last agreed on (see criteria_synced).
     pub fn get_criteria_synced(&self, media_id: i64) -> DbResult<Option<Scores>> {
         self.conn()

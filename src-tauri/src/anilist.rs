@@ -431,6 +431,18 @@ impl AniList {
         })
     }
 
+    /// Changes only the rating of an entry already on the list: AniList leaves
+    /// every field that isn't sent as it was.
+    pub async fn push_rating(&self, token: &str, anilist_id: i64, score: f64, advanced_scores: Option<&[f64]>) -> AlResult<()> {
+        let q = "mutation ($mediaId: Int, $score: Float, $advancedScores: [Float]) {
+            SaveMediaListEntry(mediaId: $mediaId, score: $score, advancedScores: $advancedScores) { id } }";
+        let mut vars = json!({"mediaId": anilist_id, "score": score});
+        if let Some(advanced) = advanced_scores {
+            vars["advancedScores"] = json!(advanced);
+        }
+        self.graphql(q, Some(vars), Some(token), 15).await.map(|_| ())
+    }
+
     pub async fn delete_list_entry(&self, token: &str, list_entry_id: i64) -> AlResult<bool> {
         let q = "mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }";
         let data = self.graphql(q, Some(json!({"id": list_entry_id})), Some(token), 15).await?;
