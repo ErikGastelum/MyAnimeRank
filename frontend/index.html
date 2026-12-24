@@ -203,6 +203,7 @@ const api={
   pick:(body)=>apiFetch('/pick',{method:'POST',body:JSON.stringify(body)}),
   getInsights:()=>apiFetch('/insights'),
   getYearReview:(year)=>apiFetch(year?`/year-review?year=${year}`:'/year-review'),
+  getSeason:(s)=>apiFetch(s?`/season?season=${s.season}&year=${s.year}`:'/season'),
   getWrap:(year,group)=>apiFetch(`/wrap?year=${year}${group&&group.length?`&group=${group.join(',')}`:''}`),
   wrapCover:(url)=>apiFetch(`/wrap/cover?url=${encodeURIComponent(url)}`),
   getFriends:()=>apiFetch('/friends'),
@@ -284,7 +285,7 @@ async function loadAchievements(){
 // reload; refetch at once if it's on screen.
 // Score history and the rewatch log (whose re-rates read it) go stale the
 // same way, so they're dropped here too.
-function invalidateInsights(){ _insights=null; _history={}; _rewatches={}; _prediction={}; if(state.view==='insights')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); }
+function invalidateInsights(){ _insights=null; _history={}; _rewatches={}; _prediction={}; if(state.view==='insights')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -859,6 +860,7 @@ const state = {
   groupShowAll:false,
   taste:null,                // PRD 4.26: {mediaType}
   tasteShowAll:false,
+  season:null,               // PRD 4.34 seasonal tracker: {pick: null (the current season) | {season,year}, col: null (latest) | column index, back, backTab}
   compareSort:{key:'your_score',dir:-1}, compareReturn:null,
   // FR-77: which completed lists show everything, and where the page was
   // scrolled when a title was opened, so Back finds it as it was left.
@@ -1568,11 +1570,12 @@ H.startRatingChain = async ()=>{
 H.cancelRating = ()=>{
   // The unrated queue (FR-68) always goes back to the Library, even when an
   // older state.current is still around from a detail page opened earlier.
-  if(state.rating&&state.rating.queue){state.rating=null;go('library');return;}
+  if(state.rating&&state.rating.queue){const to=state.rating.season?'season':'library';state.rating=null;go(to);return;}
   if(state.rating&&state.rating.backTo==='compare'&&state.compare){state.rating=null;backToCompare();return;}
   const returnView=state.rating&&state.rating.returnView,returnTab=state.rating&&state.rating.returnTab;
   state.rating=null;
   if(state.current){openDetail(state.current);state.detailReturn=returnView;state.detailReturnTab=returnTab;}
+  else if(returnView==='season')backTo('season',returnTab);
   else{go('library');}
 };
 // Fast path, same reasoning as setMenuOpen: Track/Dial are both already in the DOM
@@ -1617,7 +1620,7 @@ H.nextStep = async ()=>{const r=state.rating;const cs=crits(curRatingItem().medi
   if(left.length){r.needAll=true;r.step=cs.findIndex(c=>c.key===left[0].key);updateCriterionPanel();return;}
   // finishing this item (or advancing to the next title in a chain) is a real
   // content change — title/poster/anchors all change — so it keeps the full render()
-  if(r.all&&scoresUntouched())keepScores(r,curRatingItem());
+  if((r.all||r.season)&&scoresUntouched())keepScores(r,curRatingItem());
   else{
     await commitRating();
     if(r.queue)r.queue[curRatingItem().id]='rated';
@@ -1702,7 +1705,7 @@ function scoresUntouched(){
 // changed on AniList. The criteria you haven't moved take the new values, so
 // finishing never writes the old ones back over them.
 function rebaseRateAll(){
-  const r=state.rating;if(state.view!=='rating'||!r||!r.all||r.done)return;
+  const r=state.rating;if(state.view!=='rating'||!r||!(r.all||r.season)||r.done)return;
   const it=curRatingItem();if(!it)return;
   const mine={},touched=r.touched;
   crits(it.media_type).forEach(c=>{if(r.copied?touched[c.key]:r.scores[c.key]!==r.opened[c.key])mine[c.key]=r.scores[c.key];});
@@ -2453,6 +2456,7 @@ function screenKey(){
   const sub={library:state.mediaType,detail:state.current&&state.current.item.anilist_id,
     person:state.person&&state.person.favType+state.person.anilist_id,studio:state.studio&&state.studio.anilist_id,
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
+    season:state.season&&state.season.pick&&state.season.pick.season+state.season.pick.year,
     compare:state.compare&&state.compare.friendId+state.compare.mediaType,
     group:state.group&&state.group.mediaType,franchise:state.franchise&&state.franchise.mediaId,
     taste:state.taste&&state.taste.mediaType,
@@ -2648,6 +2652,7 @@ function shell(){
     case 'detail': body=detailView(); break;
     case 'insights': body=insightsView(); break;
     case 'review': body=reviewView(); break;
+    case 'season': body=seasonView(); break;
     case 'person': body=personView(); break;
     case 'studio': body=studioView(); break;
     case 'user': body=userView(); break;
@@ -2732,7 +2737,10 @@ function libraryView(){
   };
 
   const header=`<div style="max-width:900px;margin:0 auto;padding:24px 24px 10px;animation:rk-fade .25s ease;">
-    <h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;margin-bottom:16px;">Your ${mt==='anime'?'Anime':'Manga'}</h1>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;">
+      <h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;">Your ${mt==='anime'?'Anime':'Manga'}</h1>
+      ${mt==='anime'?seasonLink('This season'):''}
+    </div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;">
       <div style="position:relative;flex:1;">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" style="position:absolute;left:13px;top:50%;transform:translateY(-50%);color:var(--t4);"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -2886,7 +2894,7 @@ function discoverView(){
       if(items===undefined)return head+`<div style="display:flex;gap:14px;overflow:hidden;padding-bottom:10px;">${skeletonShelf(8,150,210)}</div></div>`;
       if(items===false)return head+`<div style="font-size:12.5px;color:var(--t4);padding-bottom:10px;">Couldn't load this shelf -- open Discover again to retry.</div></div>`;
       return `<div style="margin-top:28px;">
-        <h2 style="font-size:16px;font-weight:700;margin-bottom:12px;">${esc(sec.label)}</h2>
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;"><h2 style="font-size:16px;font-weight:700;">${esc(sec.label)}</h2>${sec.key==='current_season'&&mt==='anime'?seasonLink('Your ranking'):''}</div>
         <div data-shelf="${sec.key}:${mt}" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:10px;">
           ${items.map(it=>`<div data-act="openDiscover" data-arg="${it.anilist_id}" style="flex:0 0 150px;cursor:pointer;">
             <div style="position:relative;height:210px;border-radius:12px;background:${cover(it.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);overflow:hidden;">
@@ -3757,13 +3765,13 @@ function pendingImportView(){
 // FR-68: end of the unrated queue. Each rating was saved as its title finished.
 function queueSummaryView(){
   const outcomes=Object.values(state.rating.queue);
-  const all=state.rating.all;
+  const all=state.rating.all,season=state.rating.season;
   const rated=outcomes.filter(v=>v==='rated').length,kept=outcomes.filter(v=>v==='kept').length,skipped=outcomes.filter(v=>v==='skipped').length;
   return `<div style="padding:60px 38px;max-width:520px;margin:0 auto;animation:rk-fade .25s ease;">
     <div style="background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:32px;text-align:center;">
-      <div style="font-weight:700;font-size:19px;">${all?`That's all your ${all}`:'Queue finished'}</div>
-      <div style="font-family:'Overpass Mono',monospace;font-size:13px;color:var(--t2);margin-top:10px;">Rated ${rated}${all?` &middot; Kept ${kept}`:''} &middot; Skipped ${skipped}</div>
-      <div data-act="cancelRating" style="display:inline-block;margin-top:24px;padding:13px 26px;border-radius:11px;background:var(--accent);color:#04121d;cursor:pointer;font-weight:700;font-size:14px;">Back to Library</div>
+      <div style="font-weight:700;font-size:19px;">${season?"That's this week's shows":all?`That's all your ${all}`:'Queue finished'}</div>
+      <div style="font-family:'Overpass Mono',monospace;font-size:13px;color:var(--t2);margin-top:10px;">Rated ${rated}${all||season?` &middot; Kept ${kept}`:''} &middot; Skipped ${skipped}</div>
+      <div data-act="cancelRating" style="display:inline-block;margin-top:24px;padding:13px 26px;border-radius:11px;background:var(--accent);color:#04121d;cursor:pointer;font-weight:700;font-size:14px;">${season?'Back to the season':'Back to Library'}</div>
     </div>
   </div>`;
 }
@@ -3854,10 +3862,10 @@ function ratingView(){
 
     ${isChain?`<div style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,var(--accent) 8%,var(--s1));border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));border-radius:12px;padding:10px 14px;margin-bottom:18px;">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M4 4v16l13-8z"/><path d="M18 4v16" stroke-linecap="round"/></svg>
-      <span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t2);font-weight:600;">${r.all?`Rate all ${r.all}`:r.queue?'Rate unrated':'Rate Series'} &middot; ${r.idx+1} of ${r.ids.length}${!r.queue&&it.format?` &middot; ${esc(enumLabel(it.format))}`:''}${r.all&&it.rating&&!r.copied?` &middot; scored ${fmtScore(it.rating.overall)}, stays unless you change it`:''}</span>
+      <span style="font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t2);font-weight:600;">${r.season?'This week':r.all?`Rate all ${r.all}`:r.queue?'Rate unrated':'Rate Series'} &middot; ${r.idx+1} of ${r.ids.length}${!r.queue&&it.format?` &middot; ${esc(enumLabel(it.format))}`:''}${(r.all||r.season)&&it.rating&&!r.copied?` &middot; scored ${fmtScore(it.rating.overall)}, stays unless you change it`:''}</span>
       <div style="flex:1;"></div>
       ${r.all&&r.idx>0?`<div data-act="restartRateAll" title="Go back to the first title. Your saved scores stay." data-hover="color:var(--t1)" style="cursor:pointer;font-size:11.5px;font-weight:700;color:var(--t3);white-space:nowrap;">Start over</div>`:''}
-      <div data-act="backSeason" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:${r.idx>0?'pointer':'default'};opacity:${r.idx>0?1:.4};font-size:11.5px;font-weight:700;color:var(--t2);"><svg width="12" height="12" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>${r.all?'Previous title':'Back a Season'}</div>
+      <div data-act="backSeason" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:${r.idx>0?'pointer':'default'};opacity:${r.idx>0?1:.4};font-size:11.5px;font-weight:700;color:var(--t2);"><svg width="12" height="12" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>${r.all||r.season?'Previous title':'Back a Season'}</div>
       <div data-act="${r.queue?'queueSkip':'chainSkipStep'}" title="Next title, nothing saved" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:6px;padding:7px 13px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:11.5px;font-weight:700;color:var(--t2);">Skip<svg width="12" height="12" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
     </div>`:''}
 
@@ -4359,6 +4367,170 @@ function reviewView(){
     ${monthChart}`);
 }
 
+
+/* ============================================================= seasonal tracker (PRD 4.34) */
+// One anime season's shows ranked week by week, from score history. The
+// backend works out every week's order (GET /season); picking a week only
+// cuts the same data off there.
+// _season[key]: {gen, day, data} -- data undefined while the first load runs,
+// false when it failed. A rating change or a new day makes it stale: it loads
+// again when next shown, with the old one on screen until then.
+let _season={},_seasonGen=0;
+const seasonKey=(p)=>p?p.season+p.year:'now';
+function invalidateSeason(){_seasonGen++;if(state.view==='season'&&state.season)seasonData(state.season.pick);}
+function seasonData(pick){
+  const key=seasonKey(pick),e=_season[key],day=localDay();
+  if(!e||e.gen!==_seasonGen||e.day!==day)loadSeason(pick,{gen:_seasonGen,day,data:e&&e.data||undefined});
+  return _season[key].data;
+}
+async function loadSeason(pick,entry){
+  const key=seasonKey(pick);_season[key]=entry;
+  let data;
+  try{ data=await api.getSeason(pick); }
+  catch(e){ console.error('season fetch failed:',e); data=entry.data||false; }
+  if(_season[key]!==entry)return; // a newer load took over
+  entry.data=data;
+  if(state.view==='season')render();
+}
+function seasonLink(label){
+  return `<div data-act="openSeason" title="Rank this season's shows week by week" data-hover="border-color:var(--accent);color:var(--accent)" style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:8px;border:1px solid var(--line);background:var(--s1);font-size:11.5px;font-weight:700;color:var(--t2);cursor:pointer;white-space:nowrap;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17l6-6 4 4 8-9"/><path d="M15 6h6v6"/></svg>${label}</div>`;
+}
+const seasonName=(s)=>`${enumLabel(s.season)} ${s.year}`;
+H.openSeason = ()=>{
+  if(_season.now&&_season.now.data===false)delete _season.now;
+  const backTab=navTab();
+  state.season={pick:null,col:null,back:state.view,backTab};
+  go('season');
+};
+H.backSeasonPage = ()=>{const s=state.season;backTo(s.back,s.backTab);};
+H.retrySeason = ()=>{delete _season[seasonKey(state.season.pick)];render();};
+H.setSeason = (el)=>{
+  const [season,year]=el.value.split(' ');
+  const pick={season,year:+year},now=_season.now&&_season.now.data;
+  state.season.pick=now&&now.season===season&&now.year===+year?null:pick;
+  state.season.col=null;
+  const e=_season[seasonKey(state.season.pick)];
+  if(e&&e.data===false)delete _season[seasonKey(state.season.pick)];
+  render();
+};
+H.seasonWeek = (el)=>{state.season.col=+el.dataset.arg;render();};
+H.seasonDiscover = ()=>{state.discoverType='anime';H.nav({dataset:{arg:'discover'}});};
+H.seasonRate = (el)=>openRating([+el.dataset.arg]);
+// The weekly check-in: this season's shows you're watching, plus any you've
+// started without scoring. Like Rate all, a score left as it is saves nothing.
+function seasonCheckIn(S){
+  return [...S.ranking.filter(e=>e.status==='watching'||e.status==='rewatching'),...S.unrated].map(e=>e.media_id).filter(id=>byId(id));
+}
+H.startSeasonRate = ()=>{
+  const S=seasonData(state.season.pick);if(!S)return;
+  const ids=seasonCheckIn(S);if(!ids.length)return;
+  state.season.col=null; // come back to this week
+  openRating(ids,{queue:{},season:true});
+};
+
+// Eight validated hues for the dark surface, for the season's top eight as it
+// stands now; the rest stay gray. They go by id, not by place, so a show keeps
+// its hue in every week you pick and while the top eight are the same shows.
+const SEASON_HUES=['#338ced','#e76624','#00a888','#d28e05','#e24d8b','#0aac23','#9887ef','#eb6263'];
+function seasonHues(S){
+  const out={};
+  S.ranking.forEach(e=>{out[e.media_id]='#7d8593';});
+  S.ranking.slice(0,SEASON_HUES.length).sort((a,b)=>a.media_id-b.media_id).forEach((e,i)=>{out[e.media_id]=SEASON_HUES[i];});
+  return out;
+}
+const SEASON_ROW=52;
+const seasonColName=(c)=>c.week?`Week ${c.week}`:'Now';
+function seasonDates(c){
+  if(!c.week)return 'Your scores today';
+  const f=(d)=>new Date(d+'T12:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric'});
+  return `${f(c.from)} to ${f(c.to)}`;
+}
+// A line per show, one row per place, ending level with that show's row in
+// the ranking beside it (so the rows name the lines).
+function seasonChart(S,rows,from,col,hues){
+  const n=col-from,x=(c)=>(c-from)/n*100,y=(rank)=>(rank-.5)*SEASON_ROW,h=rows.length*SEASON_ROW;
+  const grid=S.columns.slice(from,col+1).map((c,i)=>`<div style="position:absolute;top:0;bottom:0;left:${x(from+i)}%;width:1px;background:var(--line2);"></div>`).join('');
+  const lines=rows.map(e=>{
+    let d='',pen=false;
+    for(let c=from;c<=col;c++){const p=e.points[c];if(p){d+=`${pen?'L':'M'}${x(c).toFixed(2)} ${y(p.rank)}`;pen=true;}}
+    return `<path data-season-id="${e.media_id}" d="${d}" fill="none" stroke="${hues[e.media_id]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`;
+  }).join('');
+  const dots=rows.map(e=>e.points.slice(from,col+1).map((p,i)=>p?`<div data-season-id="${e.media_id}" data-season-col="${from+i}" style="position:absolute;left:${x(from+i)}%;top:${y(p.rank)}px;width:26px;height:26px;margin:-13px 0 0 -13px;display:flex;align-items:center;justify-content:center;cursor:pointer;" data-act="openDetail" data-arg="${e.media_id}"><span style="width:9px;height:9px;border-radius:50%;background:${hues[e.media_id]};box-shadow:0 0 0 2px var(--s1);"></span></div>`:'').join('')).join('');
+  const labels=S.columns.slice(from,col+1).map((c,i)=>`<span title="${esc(seasonDates(c))}" style="position:absolute;left:${x(from+i)}%;transform:translateX(-50%);font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t3);white-space:nowrap;">${c.week?'W'+c.week:'Now'}</span>`).join('');
+  return `<div id="season-chart" role="group" aria-label="Place of each show, week by week. Pick a week above to read its ranking." style="flex:1 1 0;min-width:0;padding:0 24px 0 18px;">
+    <div style="position:relative;height:26px;">${labels}</div>
+    <div style="position:relative;height:${h}px;">${grid}<svg width="100%" height="${h}" viewBox="0 0 100 ${h}" preserveAspectRatio="none" style="position:absolute;inset:0;overflow:visible;" aria-hidden="true">${lines}</svg>${dots}<div id="season-tip" style="position:absolute;z-index:5;pointer-events:none;opacity:0;background:var(--s3);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:12px;color:var(--t1);white-space:nowrap;box-shadow:0 8px 24px rgba(0,0,0,.45);"></div></div>
+  </div>`;
+}
+// Pointing at a line, a dot or a ranking row fades every other show.
+function seasonHover(el){
+  if(state.view!=='season')return;
+  const id=el&&el.dataset.seasonId;
+  screenEl.querySelectorAll('[data-season-id]').forEach(n=>{n.style.opacity=!id||n.dataset.seasonId===id?'':n.dataset.seasonRow?'.5':'.15';});
+  const tip=document.getElementById('season-tip');if(!tip)return;
+  const col=el&&el.dataset.seasonCol,S=seasonData(state.season.pick);
+  const e=col!=null&&S&&S.ranking.find(r=>r.media_id===+id),p=e&&e.points[+col];
+  if(!p){tip.style.opacity='0';return;}
+  tip.innerHTML=`<div style="font-weight:700;">${esc(displayTitle(e))}</div><div style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);margin-top:3px;">${seasonColName(S.columns[+col])} &middot; #${p.rank} &middot; ${fmtScore(p.score)}</div>`;
+  const box=tip.parentElement,left=el.offsetLeft+13,w=tip.offsetWidth;
+  tip.style.left=Math.max(0,Math.min(left-w/2,box.clientWidth-w))+'px';
+  tip.style.top=(el.offsetTop<tip.offsetHeight?el.offsetTop+28:el.offsetTop-tip.offsetHeight)+'px';
+  tip.style.opacity='1';
+}
+screenEl.addEventListener('mouseover',(e)=>{if(state.view==='season')seasonHover(e.target.closest('[data-season-id]'));});
+screenEl.addEventListener('mouseleave',()=>seasonHover(null));
+
+function seasonMove(prev,now){
+  const t=(txt,color,title)=>`<span title="${title}" style="flex:0 0 38px;text-align:center;font-family:'Overpass Mono',monospace;font-size:11px;font-weight:700;color:${color};">${txt}</span>`;
+  if(!prev)return t('NEW','var(--accent)','Not scored the week before');
+  const d=prev.rank-now.rank;
+  return d>0?t('▲'+d,'#6bd08a',`Up ${d}`):d<0?t('▼'+-d,'#e57373',`Down ${-d}`):t('–','var(--t4)','Same place');
+}
+function seasonView(){
+  const st=state.season,S=seasonData(st.pick);
+  const back=`<div data-act="backSeasonPage" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);margin-bottom:24px;"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>`;
+  const wrap=(inner)=>`<div style="padding:30px 38px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${back}${inner}</div>`;
+  const button=(act,text,primary)=>`<div data-act="${act}" data-hover="${primary?'filter:brightness(1.1)':'border-color:var(--accent);color:var(--t1)'}" style="display:inline-flex;align-items:center;height:38px;padding:0 15px;border-radius:10px;cursor:pointer;font-weight:700;font-size:13px;white-space:nowrap;${primary?'background:var(--accent);color:#04121d;':'background:var(--s1);border:1px solid var(--line);color:var(--t2);'}">${text}</div>`;
+  if(!S){
+    const h=`<h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;margin-bottom:16px;">${st.pick?esc(seasonName(st.pick)):'This season'}</h1>`;
+    return wrap(h+(S===false?`<div style="font-size:13px;color:var(--t3);margin-bottom:14px;">Couldn't load this season.</div>${button('retrySeason','Try again')}`:'<div style="font-size:13px;color:var(--t3);">Loading the season…</div>'));
+  }
+  const card='background:var(--s1);border:1px solid var(--line);border-radius:14px;';
+  const checkIn=S.current?seasonCheckIn(S).length:0;
+  const picker=S.seasons.length>1?`<div style="position:relative;"><select data-change="setSeason" aria-label="Season" style="height:38px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:0 34px 0 13px;font-size:13px;font-weight:700;color:var(--t2);cursor:pointer;outline:none;">${S.seasons.map(s=>`<option value="${s.season} ${s.year}"${s.season===S.season&&s.year===S.year?' selected':''} style="background:#131419;color:#eef1f6;">${esc(seasonName(s))}</option>`).join('')}</select><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true" style="position:absolute;right:12px;top:13px;pointer-events:none;color:var(--t3);"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`:'';
+  const header=`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:22px;">
+    <div><h1 style="font-size:26px;font-weight:700;letter-spacing:-.4px;">${esc(seasonName(S))}</h1><div style="font-size:12.5px;color:var(--t3);margin-top:6px;">${S.current?`Week ${S.week} of ${S.weeks}. `:''}Your shows from this season, ranked by the score each had when a week ended.</div></div>
+    <div style="display:flex;gap:10px;align-items:center;">${picker}${checkIn?button('startSeasonRate',`Score this week (${checkIn})`,true):''}</div>
+  </div>`;
+  const thumb=(e)=>`<div style="flex:0 0 28px;height:40px;border-radius:5px;position:relative;overflow:hidden;background:${cover(e.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:10px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(e)))}</span>${povr(e.cover_url,displayTitle(e))}</div>`;
+  const text=(e)=>`<div style="flex:1;min-width:0;"><div title="${esc(displayTitle(e))}" style="font-size:13px;font-weight:600;color:var(--t1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(e))}</div><div style="font-size:11px;color:var(--t3);margin-top:2px;white-space:nowrap;">${esc(STATUS_LABEL[e.status]||'')} &middot; ${e.progress}${e.episodes?` / ${e.episodes}`:''} eps</div></div>`;
+  const unrated=S.unrated.length?`<div style="font-family:'Overpass Mono',monospace;font-size:11px;letter-spacing:1.5px;color:var(--t3);text-transform:uppercase;margin:28px 0 12px;">Not scored yet</div><div style="${card}padding:8px 14px;">${S.unrated.map(e=>`<div style="display:flex;align-items:center;gap:12px;height:${SEASON_ROW}px;"><div data-act="openDetail" data-arg="${e.media_id}" style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;cursor:pointer;">${thumb(e)}${text(e)}</div><div data-act="seasonRate" data-arg="${e.media_id}" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:6px 12px;border-radius:8px;border:1px solid var(--line);font-size:12px;font-weight:700;color:var(--t2);cursor:pointer;">Rate</div></div>`).join('')}</div>`:'';
+  if(!S.ranking.length){
+    const msg=S.unrated.length?'Score a show below and the ranking starts here.':`No ${esc(seasonName(S))} shows you've started or scored yet. Shows that air weekly appear here once you do.`;
+    return wrap(`${header}<div style="${card}padding:26px;"><div style="font-size:13.5px;color:var(--t2);${S.current&&!S.unrated.length?'margin-bottom:16px;':''}">${msg}</div>${S.current&&!S.unrated.length?button('seasonDiscover','See what\'s airing in Discover'):''}</div>${unrated}`);
+  }
+  // Weeks before the first score have nothing to show.
+  const last=S.columns.length-1,from=S.columns.findIndex((c,i)=>S.ranking.some(e=>e.points[i]));
+  const col=st.col==null?last:Math.max(from,Math.min(st.col,last));
+  const rows=S.ranking.filter(e=>e.points[col]).sort((a,b)=>a.points[col].rank-b.points[col].rank);
+  const moved=col>from,hues=seasonHues(S);
+  const chips=last>from?`<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px;">${S.columns.map((c,i)=>i<from?'':`<div data-act="seasonWeek" data-arg="${i}" title="${esc(seasonDates(c))}" data-hover="border-color:var(--accent)" style="padding:6px 11px;border-radius:999px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;border:1px solid ${i===col?'var(--accent)':'var(--line)'};color:${i===col?'var(--accent)':'var(--t3)'};background:${i===col?'color-mix(in srgb,var(--accent) 12%,transparent)':'var(--s1)'};">${seasonColName(c)}</div>`).join('')}</div>`:'';
+  const list=rows.map(e=>{
+    const p=e.points[col],prev=moved?e.points[col-1]:null,d=prev?Math.round((p.score-prev.score)*10)/10:0;
+    return `<div data-season-id="${e.media_id}" data-season-row="1" data-act="openDetail" data-arg="${e.media_id}" style="display:flex;align-items:center;gap:10px;height:${SEASON_ROW}px;cursor:pointer;">
+      ${moved?`<span style="flex:0 0 9px;height:9px;border-radius:50%;background:${hues[e.media_id]};"></span>`:''}
+      <span style="flex:0 0 22px;text-align:right;font-family:'Overpass Mono',monospace;font-size:14px;font-weight:700;color:var(--t1);">${p.rank}</span>
+      ${moved?seasonMove(prev,p):''}${thumb(e)}${text(e)}
+      <div style="flex:0 0 44px;text-align:right;font-family:'Overpass Mono',monospace;"><div style="font-size:14px;font-weight:700;color:var(--t1);">${fmtScore(p.score)}</div>${d?`<div style="font-size:10.5px;color:${deltaColor(d)};margin-top:1px;">${fmtDelta(d)}</div>`:''}</div>
+    </div>`;}).join('');
+  const note=moved?'':last>from?'This is the first week with scores. Pick a later week to see how the ranking moved.'
+    :S.current?'From next week, this page also charts how each show moves.':'None of these were scored while the season was airing, so there is no weekly movement to show.';
+  return wrap(`${header}${chips}
+    <div style="${card}padding:16px 18px;">
+      ${note?`<div style="font-size:12.5px;color:var(--t3);margin-bottom:10px;">${note}</div>`:''}
+      <div style="display:flex;">${moved?seasonChart(S,rows,from,col,hues):''}<div style="${moved?'flex:0 0 400px;padding-top:26px;':'flex:1;'}min-width:0;">${list}</div></div>
+    </div>${unrated}`);
+}
 
 /* ============================================================= anime wrap (PRD 4.32) */
 // A full-screen, tap-through recap of one year, opened from Year in Review.
