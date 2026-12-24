@@ -7,7 +7,7 @@
 //! users until a release is published.
 //!
 //! The page drives it through two commands: `check_update` on launch (and
-//! from Account & Sync), then `install_update` when the user accepts.
+//! from Settings), then `install_update` when the user accepts.
 
 use std::sync::Mutex;
 
