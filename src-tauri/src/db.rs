@@ -2197,15 +2197,28 @@ impl Db {
 
     /// Taste leaderboard and friend recommendations (PRD 4.26) for one media
     /// type, from stored data only: your library and every visible friend's
-    /// stored list.
-    pub fn friend_circle(&self, media_type: &str) -> DbResult<Value> {
+    /// stored list. `links` is what AniList says about the picks' series;
+    /// without it the picks are left out.
+    pub fn friend_circle(&self, media_type: &str, links: Option<&crate::circle::SeriesLinks>) -> DbResult<Value> {
+        let (yours, friends) = self.circle_rows(media_type)?;
+        Ok(crate::circle::build(media_type, &yours, &friends, links))
+    }
+
+    /// The titles FR-162's cutoff lets through, best first.
+    pub fn friend_pick_ids(&self, media_type: &str) -> DbResult<Vec<i64>> {
+        let (yours, friends) = self.circle_rows(media_type)?;
+        Ok(crate::circle::pick_ids(&yours, &friends))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn circle_rows(&self, media_type: &str) -> DbResult<(Vec<Media>, Vec<(Friend, Vec<FriendEntry>)>)> {
         let yours = self.get_library(Some(media_type), None, "overall")?;
         let mut friends = Vec::new();
         for f in self.get_friends()? {
             let list = self.friend_entries(f.anilist_user_id, media_type)?;
             friends.push((f, list));
         }
-        Ok(crate::circle::build(media_type, &yours, &friends))
+        Ok((yours, friends))
     }
 
     // ------------------------------------------------- predicted score ----

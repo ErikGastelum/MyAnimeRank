@@ -479,6 +479,25 @@ impl AniList {
             .collect())
     }
 
+    /// FR-162: what links each of `ids` (at most 50) to the rest of its
+    /// series, and when it started. Sharing a character isn't sharing a series.
+    pub async fn series_links(&self, ids: &[i64]) -> AlResult<crate::circle::SeriesLinks> {
+        let q = "query ($idIn: [Int]) { Page(page: 1, perPage: 50) { media(id_in: $idIn) {
+                   id startDate { year month day } relations { edges { relationType node { id } } } } } }";
+        let data = self.graphql(q, Some(json!({"idIn": ids})), None, 15).await?;
+        Ok(arr(&data["Page"]["media"])
+            .iter()
+            .filter_map(|m| {
+                let related = arr(&m["relations"]["edges"])
+                    .iter()
+                    .filter(|e| !["CHARACTER", "OTHER"].contains(&e["relationType"].as_str().unwrap_or_default()))
+                    .filter_map(|e| e["node"]["id"].as_i64())
+                    .collect();
+                Some((m["id"].as_i64()?, crate::circle::SeriesLink { related, start: fuzzy_date(&m["startDate"]) }))
+            })
+            .collect())
+    }
+
     // ---------------------------------------------------------------- feed ----
 
     /// FR-34..36. Carries the token: isFollowing is relative to the viewer.
