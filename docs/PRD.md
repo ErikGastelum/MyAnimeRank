@@ -512,7 +512,7 @@ The first title started 417 pixels down a 760-pixel window, below ten controls, 
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-207 | **Rank menu.** One button holds every way to rate and rank, each with a line saying what it does: Rate N unrated (FR-68), This or That? (FR-94), Rank your backlog (FR-143) and Rate all (FR-191). An entry shows only when it applies, and with none the button is left out. The button shows how many titles are unrated, or a dot when none are and This or That? has new ratings to check. |
-| FR-208 | **Header and Filter.** The first row has the tab's name, This season (Anime only, FR-198), Rank and Pick an anime or manga (FR-84, FR-171), the only solid button. The second has the search field, Filter, Sort and Add. Filter lists genres and years side by side and stays open while you choose; the button then names what's set, and Clear filters resets both. Both rows sit on one grid, so each top button has the same edges as the one below it: This season, Rank and Pick an anime over Filter, Sort and Add; on Manga, Rank over Sort and Pick a manga over Add. Only one menu is open at a time; a click elsewhere or Escape closes it. When a search or filter matches nothing, the page says so with a button to clear it; an empty library offers Add. |
+| FR-208 | **Header and Filter.** The first row has the tab's name, This season (Anime only, FR-198), Rank and Pick an anime or manga (FR-84, FR-171), the only solid button. The second has the search field, Filter, Sort, Select (FR-252) and Add. Filter lists genres and years side by side and stays open while you choose; the button then names what's set, and Clear filters resets both. Both rows sit on one grid, so each top button has the same edges as the one below it: This season, Rank and Pick an anime over Sort, Select and Add; on Manga, Rank over Select and Pick a manga over Add. Only one menu is open at a time; a click elsewhere or Escape closes it. When a search or filter matches nothing, the page says so with a button to clear it; an empty library offers Add. |
 | FR-209 | **Daily duel line.** The daily duel is one line with its question, the streak, Answer, and × to hide it until tomorrow. A click opens the pair in place (FR-177), and Close folds it again. Answering leaves it open for the result; folded, it then offers Show result until the app closes. |
 
 ## 4.38 Shared Style
@@ -625,6 +625,19 @@ Ctrl+K (Cmd+K on a Mac) opens a search box over any page, to jump to any title o
 | FR-249 | **Pages and actions.** Before anything is typed it lists them all: what the open title can do (rate, +1, status, favorite, franchise), every page, the Rank menu and Pick for both types, Pull, the dialogs in Settings, and the themes. Each does what its button does, so a rewatch that would reset progress still asks first. Deleting a title and disconnecting AniList don't ask today, so they aren't offered. |
 | FR-250 | **Keys.** The arrows choose, Enter opens. The page beneath gets none of the keys. A redraw keeps the text and the chosen row. |
 | FR-251 | **Typing while the title changes.** A date or progress number being typed belongs to its own title: when another title opens in its place, such as one that was slow to load, it's saved on the title it was typed for (a half-typed date is dropped, FR-246). A page that was slow to open doesn't open any more once you've gone elsewhere. |
+
+## 4.48 Bulk Edit
+
+One status for many titles at once, from the Anime or Manga tab (backlog idea 37). Status only. Two new endpoints, no schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-252 | **Selecting.** "Select" on the Anime and Manga tabs turns the rows into tick boxes: a click ticks a title instead of opening it, and +1 and dragging wait until it's over. Each status has "Select all", which takes only what the search and the filter list. A bar that stays in view says how many are selected, and how many of those aren't listed now, and has the statuses. Cancel or going to another tab ends the selection. |
+| FR-253 | **Asking first.** Choosing a status changes nothing yet. A dialog says how many titles will change, lists each with the status it has now, and says whose progress is reset, which get today's date, which have the status already and stay as they are, and about how long AniList takes. |
+| FR-254 | **What it does.** Each title gets what the same change on its own page does: progress stays, except that Rewatching and Rereading set it to 0 (FR-56); a missing start or finish date is stamped and a rewatch opens in the log (FR-181); no rating is asked for. All the titles change here or none does. |
+| FR-255 | **Sending.** All of them are on the saved push queue (FR-26) before the answer comes, and go to AniList one after another in the background (FR-86), about 9 a minute, each checked for a change made there right before its own save (FR-58). If AniList can't be reached or says to slow down, the rest wait for the retries. |
+| FR-256 | **What didn't change.** A line on both tabs follows it: how many are done, and by name every title AniList refused (with its reason), that also changed there (with Review), or that hasn't gone out yet. It goes away once those are settled. The line isn't kept over a restart; the queue, the conflicts and the "AniList refused" marks are. |
+| FR-257 | **Keyboard.** The rows are check boxes: the arrows move, Space or Enter ticks. The command palette (4.47) starts a selection, and sets the selected titles from anywhere in the list, asking first as the bar does. |
 
 # 5. Data Model
 
@@ -891,6 +904,14 @@ Body: { "status": string }  // one of the FR-17 values for that media_type
 Response: { "status": string, "started_at": string|null, "completed_at": string|null }  // FR-181
 ```
 
+## PUT /library/status
+
+```
+Body: { "ids": [number], "status": string }  // bulk edit (4.48). 422, and nothing changes, unless the status is valid for every title
+Response: { "changed": [ { "id": number, "status": string, "progress": number, "updated_at": string, "started_at": string|null, "completed_at": string|null } ] }
+// Titles that are gone or have the status already are left out. Rewatching and Rereading set progress to 0. The changed ones are queued and pushed in the background.
+```
+
 ## PUT /media/{id}/progress
 
 ```
@@ -1046,6 +1067,13 @@ Response: { "conflicts": [ { media_id, title, local: {status,progress,updated_at
 Pushes current status/progress/overall for one entry to AniList.
 Response: { "synced_at": string }
 // Called automatically per FR-24/FR-25/FR-28; exposed here for manual retry after a failure.
+```
+
+## GET /sync/unsent
+
+```
+Response: { "waiting": [number], "refused": [ { "id": number, "reason": string } ], "conflicts": [number] }
+// Every title AniList doesn't have as it is here, by media id, each listed once (4.48). Reads only the library, never AniList.
 ```
 
 ## GET /rankings?media_type=&genre=&year=&sort=&q=
@@ -1760,6 +1788,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M42 | Themes (4.45, FR-235 to FR-239, backlog idea 40): six themes over every screen, the wrap and its share image, and the mini-player, from one list of colors; no endpoint or schema change. |
 | M43 | Keyboard access (4.46, FR-240 to FR-246): every control and the mini-player from the keyboard, a focus outline in every theme, and a rating page whose Next button stays put; no endpoint or schema change. |
 | M44 | Command palette (4.47, FR-247 to FR-251, backlog idea 34): Ctrl+K to jump to any title, page or action; no endpoint or schema change. |
+| M45 | Bulk edit (4.48, FR-252 to FR-257, backlog idea 37): one status for many titles from the Anime and Manga tabs; PUT /library/status and GET /sync/unsent, no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

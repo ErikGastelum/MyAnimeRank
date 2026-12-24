@@ -246,6 +246,7 @@ pub fn router(st: Shared) -> Router {
         .route("/sync/pending-conflicts", get(sync_pending_conflicts))
         .route("/sync/resolve/{id}", post(sync_resolve))
         .route("/sync/push/{id}", post(sync_push))
+        .route("/sync/unsent", get(sync_unsent))
         .route("/sync/criteria-conflicts", get(sync_criteria_conflicts))
         .route("/sync/criteria-conflicts/{id}", post(sync_resolve_criteria))
         .route("/discover", get(get_discover))
@@ -265,6 +266,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/series", get(media_series))
         .route("/media/{id}/franchise", get(media_franchise))
         .route("/library", get(get_library))
+        .route("/library/status", put(put_statuses))
         .route("/insights", get(get_insights))
         .route("/year-review", get(get_year_review))
         .route("/season", get(get_season))
@@ -1232,6 +1234,39 @@ async fn put_status(State(st): State<Shared>, Id(id): Id, Body(body): Body<Statu
     ok(out)
 }
 
+#[derive(Deserialize)]
+struct StatusesIn {
+    ids: Vec<i64>,
+    status: String,
+}
+
+/// PUT /library/status (bulk edit, PRD 4.48): one status for many titles,
+/// with the same checks and effects as PUT /media/{id}/status for each. A
+/// status that isn't valid for every one of them changes none. Answers with
+/// the titles that changed, as they are now.
+async fn put_statuses(State(st): State<Shared>, Body(body): Body<StatusesIn>) -> ApiResult {
+    for &id in &body.ids {
+        if let Some(m) = st.db.get_media_by_id(id)? {
+            validate_status(&m.fields.media_type, &body.status)?;
+        }
+    }
+    let ids = st.db.update_statuses(&body.ids, &body.status)?;
+    let mut changed = Vec::new();
+    for &id in &ids {
+        if predict::STARTED.contains(&body.status.as_str()) {
+            keep_prediction(&st, id);
+        }
+        if let Some(m) = st.db.get_media_by_id(id)? {
+            changed.push(json!({
+                "id": id, "status": m.status, "progress": m.progress, "updated_at": m.updated_at,
+                "started_at": m.dates.started_at, "completed_at": m.dates.completed_at,
+            }));
+        }
+    }
+    sync::spawn_pushes(&st, ids);
+    ok(json!({"changed": changed}))
+}
+
 /// Backlog idea 36: a status or progress change can stamp a start or
 /// finish date, so the response carries the title's dates as they are now.
 fn with_dates(st: &Shared, id: i64, out: &mut Value) -> Result<(), ApiError> {
@@ -1389,6 +1424,12 @@ async fn sync_resolve(State(st): State<Shared>, Id(id): Id, Body(body): Body<Res
         return Err(ApiError::new(400, "winner must be 'local' or 'remote'"));
     }
     ok(sync::resolve(&st, id, &body.winner).await?)
+}
+
+/// GET /sync/unsent: which titles AniList doesn't have yet, and why. Local
+/// only, so the page can ask often.
+async fn sync_unsent(State(st): State<Shared>) -> ApiResult {
+    ok(st.db.unsent()?)
 }
 
 async fn sync_criteria_conflicts(State(st): State<Shared>) -> ApiResult {

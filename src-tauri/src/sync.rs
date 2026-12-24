@@ -577,10 +577,11 @@ fn enqueue(st: &Shared, media_id: i64) -> bool {
 /// flagged with AniList's reason for the user to see. The local edit stays.
 fn reject(st: &Shared, media_id: i64, queued_at: Option<&str>, e: &AlError) {
     log::warn!("AniList refused the push for media_id={media_id}; not retrying: {e}");
-    dequeue(st, media_id, queued_at);
+    // Flagged before it leaves the queue, so it never looks sent (Db::unsent).
     if let Err(db) = st.db.set_push_rejected(media_id, Some(&e.to_string())) {
         log::error!("could not flag media_id={media_id} as refused by AniList: {db}");
     }
+    dequeue(st, media_id, queued_at);
 }
 
 /// Takes a push that's settled off the queue. `queued_at` is the title's
@@ -787,10 +788,11 @@ async fn push_inner(
     if local.anilist_list_entry_id.is_none() {
         st.db.set_anilist_list_entry_id(local.id, entry_id)?;
     }
-    dequeue(st, local.id, queued_at);
+    // Before it leaves the queue, so it never looks refused (Db::unsent).
     if local.push_rejected.is_some() {
         st.db.set_push_rejected(local.id, None)?;
     }
+    dequeue(st, local.id, queued_at);
     Ok(json!({"synced_at": now, "score_format_drift": false}))
 }
 
@@ -953,6 +955,33 @@ pub fn spawn_push_at(st: &Shared, media_id: i64, priority: Priority) {
         };
         if let Err(e) = pushed {
             log::warn!("background push for media_id={media_id} failed: {e}");
+        }
+    });
+}
+
+/// Bulk edit (PRD 4.48): sends titles already on the push queue in the
+/// background, one after another. Each is looked up right before its own save,
+/// so a change made on AniList meanwhile is still found (FR-58), and at
+/// background priority a long list never holds up what you're doing (FR-86).
+/// When AniList can't be reached, says to slow down, or would answer the same
+/// for every title, the rest stay queued for `retry_loop`.
+pub fn spawn_pushes(st: &Shared, ids: Vec<i64>) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        for (i, &media_id) in ids.iter().enumerate() {
+            let stop = match push_queued(&st, media_id, Priority::Background).await {
+                Ok(Some(v)) => v["score_format_drift"] == true,
+                Ok(None) => false, // sent meanwhile, or the title is gone
+                Err(e) => {
+                    log::warn!("background push for media_id={media_id} failed: {e}");
+                    // What only this title gets was refused, and left the queue.
+                    st.db.push_queued_at(media_id).map_or(true, |at| at.is_some())
+                }
+            };
+            if stop {
+                log::info!("{} push(es) of a bulk edit are left to the retries", ids.len() - i);
+                break;
+            }
         }
     });
 }
