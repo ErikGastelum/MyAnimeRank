@@ -12,10 +12,10 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;700&family=Overpass+Mono:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
-  :root{--bg1:#0c0d10;--s1:#131419;--s2:#181a21;--s3:#1e212a;--line:#262a35;--line2:#1b1e27;--accent:#34a8f0;--t1:#eef1f6;--t2:#c2c8d2;--t3:#7d8593}
+  :root{--bg1:#0c0d10;--s1:#131419;--s2:#181a21;--s3:#1e212a;--line:#262a35;--line2:#1b1e27;--accent:#34a8f0;--t1:#eef1f6;--t2:#c2c8d2;--t3:#a3abb8}
   *{box-sizing:border-box;margin:0;padding:0}
   html,body{height:100%;overflow:hidden}
-  body{font-family:'Overpass',system-ui,sans-serif;font-size:13px;color:var(--t1);background:var(--bg1);border:1px solid var(--line);display:flex;flex-direction:column;user-select:none;-webkit-user-select:none;cursor:default}
+  body{font-family:'Overpass',system-ui,sans-serif;font-size:14px;color:var(--t1);background:var(--bg1);border:1px solid var(--line);display:flex;flex-direction:column;user-select:none;-webkit-user-select:none;cursor:default}
   button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
   ::-webkit-scrollbar{width:9px}
@@ -24,22 +24,22 @@
   header button{flex:1;padding:7px;border-radius:8px;font-weight:600;color:var(--t3)}
   header button:hover{color:var(--t1)}
   header button[aria-selected=true]{background:var(--s3);color:var(--t1)}
-  header span{font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t3);margin-left:5px}
+  header span{font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t3);margin-left:5px}
   main{flex:1;min-height:0;overflow-y:auto}
   .row{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--line2)}
-  .cover{position:relative;flex:0 0 34px;height:48px;border-radius:5px;overflow:hidden;background:var(--s3);display:flex;align-items:center;justify-content:center;font-family:'Overpass Mono',monospace;font-size:11px;font-weight:700;color:var(--t2)}
+  .cover{position:relative;flex:0 0 34px;height:48px;border-radius:5px;overflow:hidden;background:var(--s3);display:flex;align-items:center;justify-content:center;font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:var(--t2)}
   .cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
   .info{flex:1;min-width:0}
   .title{display:block;width:100%;text-align:left;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .title:hover{color:var(--accent)}
-  .count{font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t3);margin-top:3px}
+  .count{font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t3);margin-top:3px}
   .bar{height:3px;border-radius:2px;background:var(--s3);margin-top:5px;overflow:hidden}
   .bar i{display:block;height:100%;background:var(--accent)}
-  .note{font-size:11px;margin-top:3px;color:#e0a24a}
-  .step{flex:0 0 auto;width:30px;height:30px;border-radius:8px;border:1px solid var(--line);background:var(--s1);color:var(--t3);font-size:17px;line-height:1}
+  .note{font-size:12px;margin-top:3px;color:#e0a24a}
+  .step{flex:0 0 auto;width:30px;height:30px;border-radius:8px;border:1px solid var(--line);background:var(--s1);color:var(--t3);font-size:16px;line-height:1}
   .step:hover{border-color:var(--accent);color:var(--t1)}
   .step:disabled{opacity:.35;pointer-events:none}
-  .plus{width:36px;background:var(--accent);border-color:var(--accent);color:#04121d;font-weight:700;font-size:13px}
+  .plus{width:36px;background:var(--accent);border-color:var(--accent);color:#04121d;font-weight:700;font-size:14px}
   .plus:hover{color:#04121d;filter:brightness(1.1)}
   .link{flex:0 0 auto;padding:7px 10px;border-radius:8px;background:var(--s3);color:var(--accent);font-weight:600;font-size:12px}
   .empty{padding:56px 28px;text-align:center;color:var(--t3);line-height:1.6}
