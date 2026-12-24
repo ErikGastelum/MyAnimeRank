@@ -48,6 +48,9 @@ on **Keep running in the tray when closed** in Settings.
 
 Settings also has six themes: four dark, two light.
 
+Everything works from the keyboard too: Tab to move, Enter or Space to press,
+the arrows within a list or menu, Escape to close.
+
 ## Setup (Windows)
 
 1. Install Rust from <https://rustup.rs> (it sets up the MSVC build tools it
@@ -132,7 +135,8 @@ cargo clippy --all-targets     # lint; kept warning-free
 ```
 
 The UI tests open the app's pages in a real browser and click through them:
-every page, rating, This or That, sync conflicts, notes, themes and settings.
+every page, rating, This or That, sync conflicts, notes, themes, settings and
+the keyboard.
 Each test starts the real app (`--serve`) on a new, empty library with its own
 fake AniList, so they never touch your library or anyone's AniList account.
 They need Node 22.13 or newer.

@@ -17,6 +17,14 @@ async function isSound(ui) {
         if (name && typeof H[name] !== 'function') found.push(`nothing handles data-${kind}="${name}"`);
       }
     }
+    // Everything on screen that can be clicked can be reached with Tab, and says what it is.
+    for (const el of document.querySelectorAll('#app [data-act]:not([data-act=""]):not([data-act="stop"]):not([id^="modal-"]), #app a[href], #app button, #app input, #app select, #app textarea')) {
+      if (el.closest('[inert]') || !el.checkVisibility()) continue;
+      const what = `${el.tagName.toLowerCase()} ${el.dataset.act ?? el.id}`;
+      if (el.tabIndex < 0) found.push(`Tab skips ${what}`);
+      const name = el.ariaLabel || el.title || el.placeholder || el.labels?.[0]?.textContent || el.textContent;
+      if (!/[\p{L}\p{N}]/u.test(name)) found.push(`${what} "${name.trim()}" has no name`);
+    }
     const main = document.getElementById('main-scroll');
     if (main && main.scrollWidth > main.clientWidth) found.push(`the page is ${main.scrollWidth - main.clientWidth}px too wide`);
     for (const el of document.querySelectorAll('#app *')) {

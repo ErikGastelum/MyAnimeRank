@@ -1,0 +1,357 @@
+// The app without a mouse: every control can be reached, seen and pressed.
+
+const { test, expect } = require('../lib/test');
+
+const THEMES = ['midnight', 'twilight', 'sakura', 'lantern', 'daylight', 'manga'];
+const CONTROLS = '[data-act]:not([data-act=""]):not([data-act="stop"]):not([id^="modal-"]), a[href], button, input, select, textarea';
+
+/** Presses Tab all the way round, and returns the controls it never stopped at. */
+async function skippedByTab(page) {
+  // By place, not by element: an answer from AniList can redraw the page meanwhile.
+  const now = () => page.evaluate((controls) => {
+    const all = [...document.querySelectorAll(controls)].filter((el) => el.checkVisibility() && !el.closest('[inert]') && !el.disabled);
+    return { at: all.indexOf(document.activeElement), names: all.map((el) => `${el.dataset.act ?? el.id} ${el.textContent.trim().slice(0, 40)}`) };
+  }, CONTROLS);
+  await page.evaluate(() => document.activeElement.blur());
+  const { names } = await now();
+  expect(names.length).toBeGreaterThan(3);
+  const left = new Set(names.keys());
+  // A date field takes several.
+  for (let i = 0; left.size && i < names.length + 25; i++) {
+    await page.keyboard.press('Tab');
+    left.delete((await now()).at);
+  }
+  return [...left].map((i) => names[i]);
+}
+
+/** Presses Tab until the control has the focus. */
+async function tabTo(page, control) {
+  for (let i = 0; i < 150; i++) {
+    if (await control.evaluate((el) => el === document.activeElement)) return;
+    await page.keyboard.press('Tab');
+  }
+  throw new Error(`Tab never reached ${control}`);
+}
+
+test('Tab reaches every control on the main pages', async ({ ui, page }) => {
+  await ui.open();
+  for (const go of [
+    async () => {},
+    () => ui.nav('discover'),
+    () => ui.nav('social'),
+    () => ui.nav('profile'),
+    () => ui.openTitle('Harbor of Glass'),
+    () => ui.act('editCurrent').click(),
+  ]) {
+    await go();
+    await ui.settle();
+    expect(await skippedByTab(page)).toEqual([]);
+  }
+});
+
+for (const theme of THEMES) {
+  test(`what has the focus stands out in ${theme}`, async ({ ui, page }) => {
+    await page.addInitScript((t) => localStorage.setItem('mar_theme', t), theme);
+    await ui.open();
+    const problems = new Set();
+    const check = async (presses) => {
+      for (let i = 0; i < presses; i++) {
+        await page.keyboard.press('Tab');
+        const problem = await page.evaluate(() => {
+          const pen = document.createElement('canvas').getContext('2d');
+          const light = (color) => {
+            pen.fillStyle = color;
+            pen.fillRect(0, 0, 1, 1);
+            const [r, g, b] = [...pen.getImageData(0, 0, 1, 1).data].map((c) => c / 255).map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          };
+          const el = document.activeElement;
+          if (el === document.body) return null;
+          const name = `${el.dataset.act ?? el.id}`;
+          const drawn = el.type === 'range' ? el.parentElement.querySelector('[id$="thumb"]') : el;
+          const { outlineStyle, outlineWidth, outlineColor } = getComputedStyle(drawn);
+          if (outlineStyle !== 'solid' || parseFloat(outlineWidth) < 2) return `${name} has no outline`;
+          let behind = drawn.parentElement;
+          while (behind && getComputedStyle(behind).backgroundColor === 'rgba(0, 0, 0, 0)') behind = behind.parentElement;
+          const [a, b] = [light(outlineColor), light(getComputedStyle(behind ?? document.body).backgroundColor)];
+          const contrast = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+          return contrast < 3 ? `the outline on ${name} is ${contrast.toFixed(1)} to 1` : null;
+        });
+        if (problem) problems.add(problem);
+      }
+    };
+    await check(25);
+    await ui.openTitle('Harbor of Glass');
+    await check(25);
+    await ui.act('editCurrent').click();
+    await check(25);
+    await ui.act('cancelRating').click();
+    await ui.openSettings();
+    await check(15);
+    expect([...problems]).toEqual([]);
+  });
+}
+
+test('a click draws no outline', async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('manga');
+  await expect(ui.act('nav', 'manga')).toBeFocused();
+  await expect(ui.act('nav', 'manga')).toHaveCSS('outline-style', 'none');
+  await page.keyboard.press('Tab');
+  await expect(ui.act('nav', 'discover')).toHaveCSS('outline-style', 'solid');
+});
+
+test('rates a title from the library to the last score', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await tabTo(page, ui.act('nav', 'manga'));
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#main-scroll')).toContainText('Your Manga');
+  // Still on the tab just pressed, though the page was redrawn.
+  await expect(ui.act('nav', 'manga')).toBeFocused();
+  await tabTo(page, page.locator('#in-libSearch'));
+  await page.keyboard.type('Long Corridor');
+  await expect(page.locator('#in-libSearch')).toHaveValue('Long Corridor');
+  await tabTo(page, ui.row('The Long Corridor'));
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'The Long Corridor' })).toBeVisible();
+  await ui.settle();
+  await tabTo(page, ui.act('editCurrent'));
+  await page.keyboard.press(' ');
+  for (let i = 0; i < 4; i++) {
+    await tabTo(page, page.locator('#rs-track-input'));
+    // From 5.0, half a point each.
+    for (let n = 0; n < 6; n++) await page.keyboard.press('ArrowRight');
+    await expect(page.locator('#rs-score-track')).toHaveText('8.0');
+    await tabTo(page, ui.act('nextStep'));
+    await page.keyboard.press('Enter');
+  }
+  await expect(ui.act('editCurrent')).toHaveText('Your score 8.0');
+  await expect.poll(() => anilist.entry(2005)).toMatchObject({ score: 8, advanced: [8, 8, 8, 8] });
+});
+
+test('+1 keeps the focus, and Back returns to the same row', async ({ ui, page, anilist }) => {
+  await ui.open();
+  const plus = ui.act('incProgress', undefined, ui.row('Paper Comets'));
+  await tabTo(page, plus);
+  await page.keyboard.press('Enter');
+  await expect(ui.row('Paper Comets')).toContainText('4 / 12 eps');
+  await expect(plus).toBeFocused();
+  await page.keyboard.press(' ');
+  await expect.poll(() => anilist.entry(1010).progress).toBe(5);
+  await ui.settle();
+  await expect(plus).toBeFocused();
+
+  await page.keyboard.press('Shift+Tab');
+  await expect(ui.row('Paper Comets')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Paper Comets' })).toBeVisible();
+  await ui.settle();
+  await tabTo(page, ui.act('backView'));
+  await page.keyboard.press('Enter');
+  await expect(ui.row('Paper Comets')).toBeFocused();
+});
+
+test('a menu opens, takes the arrows and closes, and is skipped while shut', async ({ ui, page }) => {
+  await ui.open();
+  const button = ui.act('toggleLibMenu', 'Sort');
+  const menu = page.locator('#menu-libSort');
+  await tabTo(page, button);
+  await expect(button).toHaveAttribute('aria-expanded', 'false');
+  await page.keyboard.press('Tab');
+  expect(await menu.evaluate((el) => el.contains(document.activeElement))).toBe(false);
+  await page.keyboard.press('Shift+Tab');
+
+  await page.keyboard.press('Enter');
+  await expect(button).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Tab');
+  await expect(ui.act('setLibSort', 'score')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(ui.act('setLibSort', 'title')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCSS('opacity', '0');
+  await expect(button).toBeFocused();
+
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(button).toContainText('Title');
+  await expect(button).toBeFocused();
+
+  // Tabbing away closes it.
+  await page.keyboard.press('Enter');
+  await expect(menu).toHaveCSS('opacity', '1');
+  await page.keyboard.press('Shift+Tab');
+  await expect(menu).toHaveCSS('opacity', '0');
+});
+
+test("a title's status and progress change from their menus", async ({ ui, page, anilist }) => {
+  await ui.open();
+  await ui.openTitle('Paper Comets');
+  await tabTo(page, ui.act('toggleProgressEditor'));
+  await page.keyboard.press('Enter');
+  await tabTo(page, page.locator('#in-dprogress'));
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('7');
+  await page.keyboard.press('Tab');
+  await expect.poll(() => anilist.entry(1010).progress).toBe(7);
+  await page.keyboard.press('Escape');
+  await tabTo(page, ui.act('toggleStatusEditor'));
+  await page.keyboard.press('Enter');
+  await tabTo(page, ui.act('setStatus', 'dropped'));
+  await page.keyboard.press('Enter');
+  await expect(ui.act('toggleStatusEditor')).toBeFocused();
+  await expect.poll(() => anilist.entry(1010).status).toBe('DROPPED');
+});
+
+test('a dialog holds the focus, closes on Escape and gives it back', async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('profile');
+  await ui.settle();
+  const gear = ui.act('openProfileSettings');
+  await tabTo(page, gear);
+  await page.keyboard.press('Enter');
+  await ui.isOpen('#modal-profileSettings');
+  await expect(page.getByRole('dialog', { name: 'Settings' })).toBeFocused();
+  const inside = () => page.evaluate(() => !!document.activeElement.closest('#modal-profileSettings, #titlebar') || document.activeElement === document.body);
+  for (let i = 0; i < 25; i++) {
+    await page.keyboard.press('Tab');
+    expect(await inside()).toBe(true);
+  }
+  await tabTo(page, ui.act('setTheme', 'manga'));
+  await page.keyboard.press('Enter');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'manga');
+  await expect(ui.act('setTheme', 'manga')).toBeFocused();
+
+  // One dialog opens another.
+  await tabTo(page, ui.act('openBackups'));
+  await page.keyboard.press('Enter');
+  await ui.isOpen('#modal-backups');
+  await expect(ui.act('createBackup')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await ui.isClosed('#modal-backups');
+  await expect(gear).toBeFocused();
+});
+
+test('the search dialog is ready to type in', async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('discover');
+  await ui.settle();
+  await tabTo(page, ui.act('openDiscoverSearch'));
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#in-dquery')).toBeFocused();
+  await page.keyboard.type('lantern');
+  const result = page.locator('#modal-search [data-act="openImport"]').first();
+  await expect(result).toBeVisible();
+  await ui.settle();
+  await tabTo(page, result);
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog', { name: 'Add to list' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#modal-import')).toHaveCount(0);
+  await expect(page.locator('#modal-search')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#modal-search')).toHaveCount(0);
+  await expect(ui.act('openDiscoverSearch')).toBeFocused();
+});
+
+test('Enter on a button in Guess the score presses only that button', async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('discover');
+  await ui.act('openGuess').click();
+  await expect(page.locator('#guess-progress')).toContainText('1 /');
+  await tabTo(page, ui.act('guessLock'));
+  await page.keyboard.press('Enter');
+  // The answer is showing: the same press didn't go on to the next title.
+  await expect(ui.act('guessNext')).toBeVisible();
+  await expect(page.locator('#guess-progress')).toContainText('1 /');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#guess-progress')).toContainText('2 /');
+});
+
+test('Alt and the arrows move a title in your ranking', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await ui.unfold('anime:completed');
+  const order = () => page.locator('[data-rank-id]').evaluateAll((rows) => rows.map((r) => r.dataset.rankId));
+  const before = await order();
+  const row = page.locator('[data-rank-id][draggable]').nth(1);
+  const id = await row.getAttribute('data-rank-id');
+  const moved = page.locator(`[data-rank-id="${id}"]`);
+  await tabTo(page, moved);
+  await page.keyboard.press('Alt+ArrowDown');
+  expect(await order()).not.toEqual(before);
+  await expect(moved).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect.poll(order).toEqual(before);
+
+  await expect(moved).toBeFocused();
+  await page.keyboard.press('Alt+ArrowUp');
+  await page.keyboard.press('Enter');
+  await expect(ui.act('reorderApply')).toBeVisible();
+  expect(anilist.saved).toEqual([]);
+});
+
+test('This or That still answers to the arrows', async ({ ui, page }) => {
+  await ui.open();
+  await ui.act('toggleLibMenu', 'Rank').click();
+  await ui.act('openDuel').click();
+  await expect(ui.act('duelPick', 'left')).toBeVisible();
+  const main = page.locator('#main-scroll');
+  await expect(main).toContainText(/1 \/ \d/);
+  await tabTo(page, ui.act('duelPick', 'left'));
+  await page.keyboard.press('ArrowRight');
+  await expect(main).toContainText(/2 \/ \d/);
+  await expect(ui.act('duelPick', 'left')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(main).toContainText(/3 \/ \d/);
+});
+
+test('the Next button stays put whatever the score', async ({ ui, page }) => {
+  await ui.open();
+  for (const [title, tab] of [['Quiet Signal', 'anime'], ['The Long Corridor', 'manga']]) {
+    await ui.openTitle(title, tab);
+    await ui.act('editCurrent').click();
+    for (const size of [{ width: 1180, height: 760 }, { width: 900, height: 600 }]) {
+      await page.setViewportSize(size);
+      const places = new Set();
+      for (const scope of ['genre', 'all']) {
+        await ui.act('setAnchorScope', scope).last().click();
+        const inScope = new Set();
+        for (let score = 1; score <= 10; score += 1.5) {
+          await page.locator('#rs-track-input').fill(String(score));
+          await ui.placed(score);
+          inScope.add(await ui.act('nextStep').evaluate((el) => el.offsetTop));
+        }
+        expect([...inScope]).toHaveLength(1);
+        places.add(...inScope);
+      }
+    }
+    await page.setViewportSize({ width: 1180, height: 760 });
+    await ui.act('cancelRating').click();
+  }
+});
+
+test.describe('the mini-player', () => {
+  test('counts, moves and switches lists', async ({ ui, page, anilist }) => {
+    await ui.open();
+    await page.goto(`${ui.url}/mini.html`);
+    const row = page.locator('.row', { hasText: 'Paper Comets' });
+    await expect(row).toBeVisible();
+    expect(await skippedByTab(page)).toEqual([]);
+    const plus = row.getByRole('button', { name: 'One more on Paper Comets' });
+    await tabTo(page, plus);
+    await expect(plus).toHaveCSS('outline-style', 'solid');
+    for (let n = 3; n < 12; n++) {
+      await page.keyboard.press('Enter');
+      await expect(row.locator('.count')).toContainText(`${n + 1} / 12`);
+    }
+    await expect.poll(() => anilist.entry(1010).progress).toBe(12);
+    // Finished, so +1 is gone: the focus stays on its row.
+    await expect(row.locator('.title')).toBeFocused();
+    await tabTo(page, page.getByRole('tab', { name: 'Watching' }));
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('tab', { name: 'Reading' })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByRole('tab', { name: 'Reading' })).toBeFocused();
+  });
+});

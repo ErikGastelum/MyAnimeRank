@@ -139,8 +139,8 @@ fn every_color_name_the_pages_use_exists() {
     for (page, html) in [("index.html", INDEX), ("mini.html", MINI)] {
         for (i, _) in html.match_indices("var(--") {
             let name: String = html[i + 6..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-            // Text sizes and the wrap's cover color are set by the page.
-            let own = name.starts_with("fs-") || name == "wr-accent";
+            // Text sizes, the wrap's cover color and the focus outline's are set by the page.
+            let own = name.starts_with("fs-") || name == "wr-accent" || name == "focus";
             // `var(--hue${n})`: the rest of the name is worked out later.
             let own = own || html[i + 6 + name.len()..].starts_with('$');
             assert!(own || names.contains_key(&name), "{page} uses --{name}, which themes.css doesn't have");
