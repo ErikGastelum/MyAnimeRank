@@ -32,6 +32,7 @@ use crate::reorder;
 use crate::limiter::Priority;
 use crate::predict;
 use crate::sync::{self, SyncError};
+use crate::season::Season;
 use crate::{oauth, Shared};
 
 const FRONTEND_HTML: &str = include_str!("../../frontend/index.html");
@@ -257,6 +258,7 @@ pub fn router(st: Shared) -> Router {
         .route("/library", get(get_library))
         .route("/insights", get(get_insights))
         .route("/year-review", get(get_year_review))
+        .route("/season", get(get_season))
         .route("/wrap", get(get_wrap))
         .route("/wrap/cover", get(get_wrap_cover))
         .route("/rankings", get(get_rankings))
@@ -1558,6 +1560,25 @@ async fn get_year_review(State(st): State<Shared>, q: Params) -> ApiResult {
         Some(_) => return Err(ApiError::new(422, "query parameter 'year' is out of range")),
     };
     ok(st.db.get_year_review(year, current)?)
+}
+
+/// Seasonal tracker (backlog idea 15): the season under way, or `season` and
+/// `year` together for an earlier one. Stored data only.
+async fn get_season(State(st): State<Shared>, q: Params) -> ApiResult {
+    let today = chrono::Local::now().date_naive();
+    let current = Season::of(today);
+    let season = match (q.get("season"), optional_int(&q, "year")?) {
+        (None, None) => current,
+        (Some(name), Some(year)) => i32::try_from(year)
+            .ok()
+            .and_then(|year| Season::new(name, year))
+            .ok_or_else(|| ApiError::new(422, format!("season must be one of {:?}, with a valid year", anilist::SEASONS)))?,
+        _ => return Err(ApiError::new(422, "season and year go together")),
+    };
+    if season > current {
+        return Err(ApiError::new(422, "that season hasn't started yet"));
+    }
+    ok(st.db.get_season(season, today)?)
 }
 
 /// Anime Wrap (PRD 4.32): `year` defaults to the current local year;

@@ -473,6 +473,17 @@ Backlog idea 43. A mini-game: see a title, guess its AniList average, get points
 | FR-194 | **Which average counts.** `media.avg_score` dates from when a title was added, so a "My list" round asks AniList for the current averages of its titles, in one request. The stored values are left as they are. If AniList can't be reached the stored ones are used, and the page says so. |
 | FR-195 | **Points.** 100 for the exact average, 10 fewer for every 0.1 off, 0 from 1.0 away; compared in tenths. The best total per media type and source is kept on this computer (localStorage), and only a full round of 10 can set it. |
 
+## 4.34 Seasonal Tracker
+
+Backlog idea 15. Ranks the current anime season's shows week by week and charts how each one moved. It reads score history (4.16), so nothing new is stored and there is no schema change; it never calls AniList. The logic lives in `src-tauri/src/season.rs`.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-196 | **Shows and weeks.** A season is AniList's quarter (Winter is January to March), the one Discover's Current Season shelf shows, split into 13 weeks of 7 days counted from its first day in the computer's time zone; week 13 takes the days left over. The shows are library anime of a weekly format (TV, TV Short, ONA) whose AniList season is that one, with any status; an unrated Planning title is left out. A show running into the next season stays in the one it started in. |
+| FR-197 | **Ranking.** A show's place in a week comes from the last overall it had when that week ended, AniList-only scores (FR-82) included; one scored before the season counts from week 1. The newest column always uses today's scores: the week under way, or "Now" once the season is over. Equal scores keep the order the shows had the week before, so a tie moves nobody. |
+| FR-198 | **Page.** "This season" on the Anime tab, and "Your ranking" on Discover's Current Season shelf, open it. A line per show, one row per place, ends level with that show's row in the ranking beside it: place, places gained or lost since the week before (or NEW), title, status, episodes, score and its change. Picking a week shows the ranking and the chart as of then; pointing at a show fades the others, and a dot tells its week, place and score. The current top 8 have colors, the rest are gray. A season picker goes back to earlier seasons with shows you rated or started. Shows not scored yet are listed below with a Rate button. With one column of scores there is no chart, and the page says why. |
+| FR-199 | **Weekly check-in.** "Score this week" walks the current season's shows you're watching, plus any started but unscored, through the rating stepper, best first. As in Rate all (FR-191), a scored title opens on its scores, finishing it unchanged writes and pushes nothing, and Skip never saves. The end returns to the season page. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1124,6 +1135,19 @@ Pair = { a, b, match }
 // media_id is set when the title is in your library. Everything is rounded to one decimal; sorting uses the unrounded values.
 ```
 
+## GET /season?season=FALL&year=2026
+
+```
+Response: {
+  season: "WINTER" | "SPRING" | "SUMMER" | "FALL", year, current: boolean, week: number | null, weeks: 13,
+  columns: [ { week, from, to } ],   // the weeks so far; a finished season has all 13, then { week: null, from: null, to: null } for now
+  ranking: [ Show + { score, points: [ { rank, score } | null ] } ],   // best first as of the last column; one point per column, null while unscored
+  unrated: [ Show ], seasons: [ { season, year } ]   // newest first, the current one always included
+}
+Show = { media_id, anilist_id, title, title_english, cover_url, format, status, progress, episodes }
+// PRD 4.34 (FR-196 to FR-198). Without parameters, the current season. 422 for one parameter without the other, an unknown season, a bad year or a season that hasn't started.
+```
+
 ## GET /wrap?year=2026&group=42,43
 
 ```
@@ -1526,6 +1550,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M27 | Dates and rewatch log (4.31, FR-181 to FR-185, backlog idea 36): start and finish dates synced with AniList, a dated rewatch log, and the Detail Dates card (schema version 8).
 | M28 | Anime wrap (4.32, FR-186 to FR-190): the full-screen, tap-through recap launched from Year in Review, the friend group card from the Group Consensus group and the 1080 x 1920 share image; GET /wrap, GET /wrap/cover and the save_share_image command; no schema change. |
 | M29 | Guess the community score (4.33, FR-192 to FR-195, backlog idea 43): the mini-game opened from Discover, on your own titles or popular ones you don't have; GET /guess/round, no schema change. |
+| M30 | Seasonal tracker (4.34, FR-196 to FR-199, backlog idea 15): the season page with its weekly ranking and movement chart, and the weekly check-in through the stepper; GET /season, no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
