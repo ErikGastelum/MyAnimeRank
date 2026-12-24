@@ -6,8 +6,9 @@
 //! as the main window's, so they're saved and pushed the same way.
 //!
 //! For the icon to be there when the app isn't on screen, closing the main
-//! window can hide it instead of quitting. The first close asks which; the
-//! answer is kept in `settings.json` in the app's config folder.
+//! window can hide it instead of quitting. That's a setting in Account &
+//! Sync, off until it's turned on, kept in `settings.json` in the app's
+//! config folder.
 //!
 //! Desktop only: `--serve` has the mini-player's page at /mini.html, and no
 //! tray.
@@ -39,12 +40,12 @@ const STALE_AFTER: Duration = Duration::from_secs(15 * 60);
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
-    /// None until the first close has asked.
-    close_to_tray: Option<bool>,
+    /// Closing the main window hides it instead of quitting.
+    close_to_tray: bool,
 }
 
 impl Settings {
-    /// A missing or unreadable file is the defaults: the next close asks.
+    /// A missing or unreadable file is the defaults.
     fn load(path: &Path) -> Settings {
         let Ok(text) = std::fs::read_to_string(path) else { return Settings::default() };
         serde_json::from_str(&text).unwrap_or_else(|e| {
@@ -68,8 +69,6 @@ pub struct Tray {
     available: AtomicBool,
     settings: Mutex<Settings>,
     settings_path: Mutex<Option<PathBuf>>,
-    /// The first-close question is on screen.
-    asking: AtomicBool,
     /// When the main window was hidden to the tray; None while it's shown.
     main_hidden_at: Mutex<Option<SystemTime>>,
     /// When the main window was last started over while hidden.
@@ -316,14 +315,12 @@ pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
         (MAIN, WindowEvent::CloseRequested { api, .. }) => {
             let tray = app.state::<Tray>();
             let keep = locked(&tray.settings).close_to_tray;
-            if !tray.available.load(Ordering::Relaxed) || keep == Some(false) {
+            if keep && tray.available.load(Ordering::Relaxed) {
+                api.prevent_close();
+                hide_main(app);
+            } else {
                 // A hidden mini-player would otherwise keep the app alive.
-                return app.exit(0);
-            }
-            api.prevent_close();
-            match keep {
-                Some(_) => hide_main(app),
-                None => ask_on_close(app),
+                app.exit(0);
             }
         }
         (MINI, WindowEvent::CloseRequested { api, .. }) => {
@@ -343,61 +340,6 @@ fn hide_main(app: &AppHandle) {
     }
 }
 
-fn ask_on_close(app: &AppHandle) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
-    const KEEP: &str = "Keep in tray";
-    const QUIT: &str = "Quit";
-    let tray = app.state::<Tray>();
-    if tray.asking.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    let mut dialog = app
-        .dialog()
-        .message(
-            "Keep MyAnimeRank running in the system tray?\n\n\
-             Click its tray icon to add an episode or chapter without opening the app. \
-             You can change this later in Account & Sync.",
-        )
-        .title("Close MyAnimeRank")
-        .buttons(MessageDialogButtons::YesNoCancelCustom(KEEP.into(), QUIT.into(), "Cancel".into()));
-    if let Some(window) = app.get_webview_window(MAIN) {
-        dialog = dialog.parent(&window);
-    }
-    let app = app.clone();
-    dialog.show_with_result(move |answer| {
-        let tray = app.state::<Tray>();
-        tray.asking.store(false, Ordering::Relaxed);
-        let keep = match answer {
-            MessageDialogResult::Yes => true,
-            MessageDialogResult::No => false,
-            MessageDialogResult::Custom(label) if label == KEEP => true,
-            MessageDialogResult::Custom(label) if label == QUIT => false,
-            // Cancel, or closed without an answer: the app stays as it is.
-            _ => return,
-        };
-        // An answer that can't be saved still counts now; the next launch asks again.
-        let _ = save_close_to_tray(&tray, keep);
-        if keep {
-            hide_main(&app);
-        } else {
-            app.exit(0);
-        }
-    });
-}
-
-fn save_close_to_tray(tray: &Tray, keep: bool) -> Result<(), String> {
-    let settings = {
-        let mut s = locked(&tray.settings);
-        s.close_to_tray = Some(keep);
-        *s
-    };
-    let path = locked(&tray.settings_path).clone().ok_or("no config folder")?;
-    settings.save(&path).map_err(|e| {
-        log::error!("could not save {}: {e}", path.display());
-        e.to_string()
-    })
-}
-
 /// Tells the other window that `from` changed the library through `path`.
 pub fn library_changed(from: &WebviewWindow, path: &str) {
     let to = if from.label() == MINI { MAIN } else { MINI };
@@ -413,8 +355,7 @@ pub fn library_changed(from: &WebviewWindow, path: &str) {
 #[derive(Serialize)]
 pub struct TrayInfo {
     available: bool,
-    /// None: not asked yet.
-    close_to_tray: Option<bool>,
+    close_to_tray: bool,
 }
 
 #[tauri::command]
@@ -424,7 +365,16 @@ pub fn tray_info(tray: tauri::State<'_, Tray>) -> TrayInfo {
 
 #[tauri::command]
 pub fn set_close_to_tray(tray: tauri::State<'_, Tray>, keep: bool) -> Result<(), String> {
-    save_close_to_tray(&tray, keep)
+    let settings = {
+        let mut s = locked(&tray.settings);
+        s.close_to_tray = keep;
+        *s
+    };
+    let path = locked(&tray.settings_path).clone().ok_or("no config folder")?;
+    settings.save(&path).map_err(|e| {
+        log::error!("could not save {}: {e}", path.display());
+        e.to_string()
+    })
 }
 
 #[tauri::command]
@@ -497,14 +447,14 @@ mod tests {
     fn settings_survive_a_restart_and_a_bad_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config").join("settings.json");
-        assert_eq!(Settings::load(&path).close_to_tray, None);
+        assert!(!Settings::load(&path).close_to_tray);
         for keep in [true, false] {
-            Settings { close_to_tray: Some(keep) }.save(&path).unwrap();
-            assert_eq!(Settings::load(&path).close_to_tray, Some(keep));
+            Settings { close_to_tray: keep }.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).close_to_tray, keep);
         }
         std::fs::write(&path, "{ nope").unwrap();
-        assert_eq!(Settings::load(&path).close_to_tray, None);
+        assert!(!Settings::load(&path).close_to_tray);
         std::fs::write(&path, "{}").unwrap();
-        assert_eq!(Settings::load(&path).close_to_tray, None);
+        assert!(!Settings::load(&path).close_to_tray);
     }
 }

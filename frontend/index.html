@@ -994,9 +994,9 @@ H.toggleCloseToTray = async ()=>{
 };
 function traySettingsRow(){
   if(!state.tray||!state.tray.available)return '';
-  const on=!!state.tray.close_to_tray;
+  const on=state.tray.close_to_tray;
   return `<div data-act="toggleCloseToTray" role="switch" aria-checked="${on}" style="display:flex;align-items:center;gap:10px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;cursor:pointer;">
-      <div style="flex:1;min-width:0;"><div style="color:var(--t2);">Keep running in the tray when closed</div><div style="color:var(--t3);margin-top:2px;">Add episodes from the tray icon without opening the app</div></div>
+      <div style="flex:1;min-width:0;"><div style="color:var(--t2);">Keep running in the tray when closed</div><div style="color:var(--t3);margin-top:2px;">The tray icon stays, ready to add episodes</div></div>
       <div style="flex:0 0 34px;height:20px;border-radius:10px;padding:3px;background:${on?'var(--accent)':'var(--s3)'};"><div style="width:14px;height:14px;border-radius:50%;background:${on?'#04121d':'var(--t3)'};margin-left:${on?14:0}px;"></div></div>
     </div>`;
 }
