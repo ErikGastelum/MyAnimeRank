@@ -564,6 +564,18 @@ Settings (called "Account & Sync" until 2026-12) was a stack of same-looking but
 | FR-222 | **Groups.** Sync: the connected account with Pull from AniList (FR-23), and, when there are any, conflicts (FR-58) and ratings that differ from AniList, each with Review. Your data: Backups & restore (FR-104) and Export rankings. App: the tray switch (FR-202), the version with its update check (FR-100), and App logs. Disconnect AniList (FR-27) is last, on its own. |
 | FR-223 | **Rows.** Each row has a name, a short note on what it does where that isn't obvious, and its control at the end. Rows that only the desktop app supports are left out in browser dev mode. A window too short for the panel scrolls it. |
 
+## 4.43 Sequel Radar and Airing Calendar
+
+Backlog ideas 28 and 29. Two tabs on the season page (4.34) next to its ranking: when the shows you're watching air next, and which sequels to titles you rated are coming. AniList is only asked while the app is open: there is no background service and no OS notification. The logic lives in `src-tauri/src/upcoming.rs`; the last answers are stored, so both tabs open at once and offline.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-224 | **Season page tabs.** Ranking (FR-196 to FR-199), Airing next and Sequels. "This season" on the Anime tab opens the tab last used in this session, "Your ranking" on Discover always the ranking. The season picker and "Score this week" belong to Ranking. |
+| FR-225 | **Airing next.** Every Watching or Rewatching anime with episodes left to air, grouped by day in the computer's time zone, soonest first: the next episode's number, its time and how long until then, and for a Watching show how many aired episodes you haven't watched. Shows AniList has no date for come last under "No date yet". |
+| FR-226 | **Sequel radar.** The direct SEQUEL relations, same media type and not music videos, of every rated anime and manga that are announced, airing or on a break. A sequel leaves the list once it's in the library with any status but Planning, when AniList cancels it, or when none of the titles it follows is rated any more; one that finishes stays as "Out now". Three groups: Out now, Coming up (by date) and Announced, no date yet. Each row names the rated title it follows (the best rated of several) and your score, opens the title, and has "+ Planning" and a hide button; hidden ones can be shown and brought back. |
+| FR-227 | **News.** A sequel that turned up since the title it follows was last checked is "New", and one that has started since is "Now out". Until seen, news is one line on the Anime or Manga tab and a dot on the Sequels tab; opening the tab or dismissing the line clears it. What a title's first check finds is listed without being news. A sequel that is already out, airing or on a break counts as news only if it came out since the last check; otherwise AniList added the link late, and it's listed quietly. One already in Planning is only news when it starts. |
+| FR-228 | **Checks.** The page asks at launch after the Pull, every 30 minutes, and when a tab is opened; the backend sends a request only for what is due. Air dates: after 6 hours, for a show just started, or once an episode has aired (then at most every 10 minutes), 50 shows a request, at normal priority (FR-86). Sequels: each rated title once a day, 50 titles a request, at background priority. A failed check keeps what was stored, says so on the tab with "Try again", and goes on where it stopped. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -771,9 +783,20 @@ FR-183. The rewatch log: one row per rewatch that has a date. Created on open if
 | number | INTEGER | 1 for the first rewatch, like repeat_count; PK with media_id |
 | started_at / finished_at | TEXT | "YYYY-MM-DD"; NULL when not known |
 
+## airing, sequel, sequel_link, sequel_check
+
+FR-225 to FR-228. Created on open if missing; schema version 10. All keyed by AniList id, with no foreign keys, so deleting a title and adding it back doesn't make an old sequel news again. Times are Unix seconds.
+
+| **Table** | **Fields** |
+| --- | --- |
+| airing | anilist_id (PK), status, episode and airing_at (the next episode; NULL without a date), checked_at |
+| sequel | anilist_id (PK), media_type, title, title_english, cover_url, format, status (AniList's), start_date ("YYYY-MM-DD", or less when only part is known), episode, airing_at, news ('announced', 'released' or NULL), dismissed |
+| sequel_link | source_id (the rated title), sequel_id; PK both |
+| sequel_check | source_id (PK), checked_at |
+
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 8: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 10: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -1228,6 +1251,36 @@ Show = { media_id, anilist_id, title, title_english, cover_url, format, status, 
 // PRD 4.34 (FR-196 to FR-198). Without parameters, the current season. 422 for one parameter without the other, an unknown season, a bad year or a season that hasn't started.
 ```
 
+## GET /upcoming
+
+```
+Response: {
+  airing: [ { media_id, anilist_id, title, title_english, cover_url, status, progress, episodes, next_episode, airing_at } ],   // airing_at: Unix seconds; both null without a date
+  sequels: [ { anilist_id, media_type, title, title_english, cover_url, format, airing_status, start_date, next_episode, airing_at,
+               news: "announced" | "released" | null, hidden, in_planning, source: { title, title_english, score } } ],
+  airing_due, sequels_due: boolean
+}
+// PRD 4.43. Stored data only. Every route below answers with the same body.
+```
+
+## POST /upcoming/airing, POST /upcoming/sequels
+
+```
+// FR-228: asks AniList for what's due, if anything. Sequels does one request (50 titles) a call; call again while sequels_due. 502 when AniList can't be reached.
+```
+
+## POST /upcoming/seen
+
+```
+Request: { anilist_ids: [int] }   // clears those sequels' news
+```
+
+## PUT /upcoming/sequels/{anilist_id}
+
+```
+Request: { hidden: boolean }   // 404 when it isn't a stored sequel
+```
+
 ## GET /wrap?year=2026&group=42,43
 
 ```
@@ -1641,6 +1694,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M37 | Stats tabs (4.40, FR-217 to FR-219): Taste, Scoring and Habits, one media type at a time; `by_type` on GET /insights, no schema change. |
 | M38 | Friend comparison tabs (4.41, FR-220 and FR-221): Overview, Categories and genres, All titles; UI only. |
 | M39 | Settings groups (4.42, FR-222 and FR-223): Sync, Your data and App, with Disconnect last; UI only. |
+| M40 | Sequel radar and airing calendar (4.43, FR-224 to FR-228, backlog ideas 28 and 29): the season page's Airing next and Sequels tabs and the sequel news line; the additive `airing`, `sequel`, `sequel_link` and `sequel_check` tables (schema version 10). |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
@@ -1654,7 +1708,7 @@ You asked for MyAniList (a third-party AniList client) to be used as a reference
 | Follow friends, see their lists/favorites | In scope — v2 | Activity is on the Social tab (4.8) — live pass-through to AniList's Activity API, scoped to the connected account's own follow graph. Comparing your list against a friend's public list is 4.12. Following/unfollowing stays out of scope (FR-67). |
 | Mark series/characters/VAs as favorites | In scope — v2 | Section 4.9 — favoriting is a live toggle on the real AniList account, not local state. |
 | Custom app theme / list style / icon | Non-goal — v2 | The app has one established dark theme (Section 8) that's intentionally being carried forward, not made user-configurable, for this rebuild. |
-| Live broadcast/episode-airing notifications | Non-goal — v2 | Needs background polling of AniList's airing schedule plus OS-level notifications — separate subsystem, not part of the Rust/SQLite/Tauri core being rebuilt here. |
+| Live broadcast/episode-airing notifications | Partly — 4.43 | Air dates and sequel news show inside the app, checked while it's open. OS-level notifications and checking while it's closed stay out of scope. |
 
 *If any "Non-goal" row above is actually wanted for v2, say so explicitly and it goes into the data model and API contract before frontend work starts on it — that's the discipline this rebuild is meant to enforce.*
 
