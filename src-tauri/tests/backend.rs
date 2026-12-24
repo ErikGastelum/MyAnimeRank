@@ -9517,3 +9517,109 @@ fn each_side_of_a_sync_is_compared_on_its_own_clock() {
         O::Remote
     );
 }
+
+// ------------------------------------------- guess the community score ----
+// PRD 4.33 (backlog idea 43).
+
+fn seed_guess_library(st: &Shared, n: i64) {
+    for id in 1..=n {
+        st.db.insert_or_update_media(&MediaFields { avg_score: Some(6.0), ..fields(id, "anime") }, None).unwrap();
+    }
+}
+
+fn guess_ids(round: &Value) -> Vec<i64> {
+    round["titles"].as_array().unwrap().iter().map(|t| t["anilist_id"].as_i64().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_guess_round_from_the_library_uses_todays_averages_and_stores_nothing() {
+    let fake = fake_anilist(|q, v| {
+        assert!(q.contains("id_in"), "{q}");
+        // 3 has lost its average since: the stored one stands in.
+        let media: Vec<Value> = v["idIn"].as_array().unwrap().iter()
+            .map(|id| json!({"id": id, "averageScore": if id == 3 { Value::Null } else { json!(82) }})).collect();
+        (200, json!({"data": {"Page": {"media": media}}}), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    seed_guess_library(&st, 10);
+    // No average, and the other media type: neither is ever asked.
+    st.db.insert_or_update_media(&fields(50, "anime"), None).unwrap();
+    st.db.insert_or_update_media(&MediaFields { avg_score: Some(9.0), ..fields(60, "manga") }, None).unwrap();
+    let rated = st.db.get_media_by_anilist_id(5).unwrap().unwrap().id;
+    st.db.upsert_rating(rated, &scores(9.0)).unwrap();
+
+    let (s, r) = call(&st, "GET", "/guess/round?media_type=anime&source=library&roll=0.4", None).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!((&r["eligible"], &r["live"]), (&json!(10), &json!(true)));
+    let mut ids = guess_ids(&r);
+    ids.sort();
+    assert_eq!(ids, (1..=10).collect::<Vec<_>>());
+    for t in r["titles"].as_array().unwrap() {
+        assert_eq!(t["avg_score"], json!(if t["anilist_id"] == 3 { 6.0 } else { 8.2 }));
+        assert_eq!(t["your_score"], if t["anilist_id"] == 5 { json!(9.0) } else { Value::Null });
+    }
+    assert_eq!(fake.calls_containing("id_in").len(), 1);
+    assert_eq!(st.db.get_media_by_anilist_id(1).unwrap().unwrap().fields.avg_score, Some(6.0));
+
+    let (_, r) = call(&st, "GET", "/guess/round?media_type=manga&roll=0.4", None).await;
+    assert_eq!(guess_ids(&r), [60]);
+}
+
+#[tokio::test]
+async fn a_guess_round_falls_back_to_stored_averages_and_leaves_recent_titles_out() {
+    let st = offline_state().await;
+    login(&st);
+    let (s, r) = call(&st, "GET", "/guess/round?media_type=anime&roll=0", None).await;
+    assert_eq!((s, &r["titles"], &r["eligible"]), (200, &json!([]), &json!(0)));
+
+    seed_guess_library(&st, 15);
+    let (s, r) = call(&st, "GET", "/guess/round?media_type=anime&roll=0.9&exclude=1,2,3,4,5", None).await;
+    assert_eq!((s, &r["live"]), (200, &json!(false)));
+    let mut ids = guess_ids(&r);
+    ids.sort();
+    assert_eq!(ids, (6..=15).collect::<Vec<_>>());
+    assert_eq!(r["titles"][0]["avg_score"], json!(6.0));
+
+    for (path, code) in [
+        ("/guess/round?roll=0.5", 422),
+        ("/guess/round?media_type=both&roll=0.5", 400),
+        ("/guess/round?media_type=anime&roll=0.5&source=friends", 400),
+        ("/guess/round?media_type=anime", 422),
+        ("/guess/round?media_type=anime&roll=1", 422),
+        ("/guess/round?media_type=anime&roll=NaN", 422),
+        ("/guess/round?media_type=anime&roll=0.5&exclude=1,x", 422),
+    ] {
+        assert_eq!(call(&st, "GET", path, None).await.0, code, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_guess_round_from_the_catalog_skips_titles_on_the_list() {
+    // Every page holds ids 1 to 14; the first 6 are on the list.
+    let fake = fake_anilist(|q, _| {
+        assert!(q.contains("averageScore_greater: 0") && q.contains("isAdult: false"), "{q}");
+        let media: Vec<Value> = (1..=14).map(|id| media_node(id, "ANIME")).collect();
+        (200, json!({"data": {"Page": {"media": media}}}), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    seed_guess_library(&st, 6);
+    let (s, r) = call(&st, "GET", "/guess/round?media_type=anime&source=catalog&roll=0.2", None).await;
+    assert_eq!(s, 200, "{r}");
+    let mut ids = guess_ids(&r);
+    ids.sort();
+    assert_eq!(ids, (7..=14).collect::<Vec<_>>());
+    assert_eq!(r["titles"][0]["avg_score"], json!(7.5));
+    // Short of a full round, it looked at a second page and no more.
+    let pages = fake.calls_containing("averageScore_greater");
+    assert_eq!(pages.len(), 2);
+    assert!(pages.iter().all(|v| (1..=20).contains(&v["page"].as_i64().unwrap())));
+
+    let st = offline_state().await;
+    login(&st);
+    let (s, _) = call(&st, "GET", "/guess/round?media_type=anime&source=catalog&roll=0.2", None).await;
+    assert!(s >= 500, "{s}");
+}
