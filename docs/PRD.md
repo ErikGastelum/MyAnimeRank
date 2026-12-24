@@ -564,6 +564,17 @@ Settings (called "Account & Sync" until 2026-12) was a stack of same-looking but
 | FR-222 | **Groups.** Sync: the connected account with Pull from AniList (FR-23), and, when there are any, conflicts (FR-58) and ratings that differ from AniList, each with Review. Your data: Backups & restore (FR-104) and Export rankings. App: the tray switch (FR-202), the version with its update check (FR-100), and App logs. Disconnect AniList (FR-27) is last, on its own. |
 | FR-223 | **Rows.** Each row has a name, a short note on what it does where that isn't obvious, and its control at the end. Rows that only the desktop app supports are left out in browser dev mode. A window too short for the panel scrolls it. |
 
+## 4.44 Notes
+
+Backlog idea 35. One note per title, kept with the title's AniList list entry (`MediaList.notes`), so it's the same note on AniList's site and in other AniList apps.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-230 | **Writing.** The title page's "Your rating" tab has a Notes box for every title in the library. What's typed is a draft until "Save note"; Cancel goes back to the saved note. A draft survives moving around the app, not closing it. A note is plain text, at most 6,000 characters (AniList's limit; an emoji counts as 9, see FR-233), with a counter for the last 500. |
+| FR-231 | **Who can read it.** AniList shows a list entry's notes to anyone who can see the list, signed in or not. The line under the box always says so. |
+| FR-232 | **Sync, and never losing a note.** Pull and every push's lookup read AniList's note and compare both sides with the note they last agreed on (`media.notes_synced`), not with updatedAt. Only AniList's changed (or was cleared): it's taken here. Only this app's changed: the push sends it. Both changed: neither is touched, the title is a conflict (FR-23, FR-58), and the conflict dialog shows both notes. Until the first comparison, a note on one side only is kept, and two different ones are a conflict, so notes already on AniList come in before anything is sent. A push includes the note only when it changed here. "Keep this app's" replaces only the AniList note the user was shown; if AniList's changed again, the title stays a conflict. Saving over a note that a sync changed while it was being written is refused (409) and the page shows both. |
+| FR-233 | **Emoji.** AniList's text fields store emoji as "??", so they're sent as character references (`&#x1f525;`), as notes on AniList already hold them, and turned back into emoji when read. What AniList says it stored is what the next comparison uses, so a note it altered never replaces the one written here. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -598,6 +609,9 @@ FR-77 and FR-82 add four columns the same way (ALTER TABLE ADD COLUMN, no existi
 | remote_synced_at | TEXT | AniList's updatedAt for the entry as of that sync, on AniList's clock. Compared against AniList's current updatedAt to tell whether it changed there since (FR-58); NULL until the next push or Pull, falling back to last_synced_at. |
 | pending_conflict | INTEGER | 0/1, default 0. Set to 1 when an automatic push (FR-58) detects AniList changed independently and skips pushing; cleared by sync/resolve. |
 | started_at / completed_at | TEXT | FR-181: when you started and finished the title, "YYYY-MM-DD" (or AniList's partial "YYYY-MM" / "YYYY"); NULL for none. Synced with AniList's startedAt/completedAt (FR-182) |
+| notes | TEXT | FR-230: your note, plain text; empty for none. Synced with AniList's `notes` (FR-232) |
+| notes_synced | TEXT | The note this app and AniList last agreed on; NULL until they've been compared (FR-232) |
+| notes_conflict | TEXT | AniList's note while a note changed on both sides waits for the user; else NULL |
 | dates_synced | INTEGER | 0/1, default 0. 1 once the dates have been compared with AniList's (FR-182); until then a NULL date means unknown, not none |
 | popularity | INTEGER | AniList popularity (members with the title on their list), used only to break ties in FR-77. Written when a title is added (`POST /media`, from the same AniList lookup that sets `media_type`, never from the client) or imported by Pull, and refreshed by every Pull for titles already in the library; an AniList answer without it leaves the stored value. NULL for titles added before this column until their next Pull. |
 
@@ -773,7 +787,7 @@ FR-183. The rewatch log: one row per rewatch that has a date. Created on open if
 
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 8: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 11: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -836,6 +850,14 @@ Response: { "repeat_count": number }
 Body: { "started_at": string|null, "completed_at": string|null }  // "YYYY-MM-DD" (or "YYYY-MM" / "YYYY"); null or "" for none
 Response: { "started_at", "completed_at", "changed": bool }
 // FR-181/FR-182. 422 for a bad date or a start after the finish. A change pushes like a status change.
+```
+
+## PUT /media/{id}/notes
+
+```
+Body: { "notes": string, "expected": string }  // expected: the note the page showed when writing began
+Response: { "notes": string, "changed": bool }
+// FR-230/FR-232. 409 when the note is no longer `expected`; 422 over 6,000 characters. A change pushes like a status change.
 ```
 
 ## GET /media/{id}/rewatches and PUT /media/{id}/rewatches
@@ -1641,6 +1663,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M37 | Stats tabs (4.40, FR-217 to FR-219): Taste, Scoring and Habits, one media type at a time; `by_type` on GET /insights, no schema change. |
 | M38 | Friend comparison tabs (4.41, FR-220 and FR-221): Overview, Categories and genres, All titles; UI only. |
 | M39 | Settings groups (4.42, FR-222 and FR-223): Sync, Your data and App, with Disconnect last; UI only. |
+| M41 | Notes (4.44, FR-230 to FR-233, backlog idea 35): a note per title, synced with AniList's list-entry notes; PUT /media/{id}/notes, schema version 11. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

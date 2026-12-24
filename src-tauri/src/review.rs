@@ -214,6 +214,8 @@ mod tests {
             dates: Default::default(),
             dates_synced: false,
             push_rejected: None,
+            notes: String::new(),
+            notes_synced: None,
             rating: Some(Rating {
                 story: overall,
                 characters: overall + 1.0,

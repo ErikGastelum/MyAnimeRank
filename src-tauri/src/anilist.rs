@@ -101,6 +101,8 @@ pub struct ListEntry {
     /// Backlog idea 36: startedAt/completedAt.
     pub dates: ListDates,
     pub score: Option<f64>,
+    /// Backlog idea 35: the entry's note (read_notes); empty for none.
+    pub notes: String,
     pub updated_at: Option<String>,
     pub media: MediaFields,
     /// FR-23: AniList's advanced scores as this app's criteria, mapped by
@@ -118,6 +120,8 @@ pub struct EntryState {
     /// Backlog idea 36: startedAt/completedAt.
     pub dates: ListDates,
     pub score: Option<f64>,
+    /// Backlog idea 35: the entry's note (read_notes); empty for none.
+    pub notes: String,
     pub updated_at: Option<String>,
     /// `MediaList.advancedScores` as AniList has them (category -> score,
     /// in the account's format). Read only by the push lookup.
@@ -316,7 +320,7 @@ impl AniList {
         let q = format!(
             "query ($userId: Int, $type: MediaType) {{ MediaListCollection(userId: $userId, type: $type) {{
                user {{ {LIST_OPTIONS_FIELDS} }}
-               lists {{ entries {{ id status progress repeat score(format: POINT_10_DECIMAL) advancedScores updatedAt {LIST_DATES_FIELDS}
+               lists {{ entries {{ id status progress repeat score(format: POINT_10_DECIMAL) advancedScores notes updatedAt {LIST_DATES_FIELDS}
                  media {{ {MEDIA_FIELDS} }} }} }} }} }}"
         );
         let vars = json!({"userId": user_id, "type": al_type(media_type)});
@@ -335,6 +339,7 @@ impl AniList {
                     repeat_count: state.repeat_count,
                     dates: state.dates,
                     score: state.score,
+                    notes: state.notes,
                     updated_at: state.updated_at,
                     media: map_media(&e["media"])?,
                     criteria,
@@ -352,7 +357,7 @@ impl AniList {
         let q = format!(
             "query ($userId: Int, $mediaId: Int) {{
             Viewer {{ {LIST_OPTIONS_FIELDS} }}
-            MediaList(userId: $userId, mediaId: $mediaId) {{ id status progress repeat score(format: POINT_10_DECIMAL) advancedScores updatedAt {LIST_DATES_FIELDS} }} }}"
+            MediaList(userId: $userId, mediaId: $mediaId) {{ id status progress repeat score(format: POINT_10_DECIMAL) advancedScores notes updatedAt {LIST_DATES_FIELDS} }} }}"
         );
         match self.graphql(&q, Some(json!({"userId": user_id, "mediaId": anilist_id})), Some(token), 15).await {
             Err(AlError::NotFound(_)) => Ok((None, None)),
@@ -376,7 +381,8 @@ impl AniList {
     /// but accepts the key absent, and an absent `advancedScores` leaves
     /// AniList's as they are. `dates` (backlog idea 36) are only the dates
     /// to change: Some(Some(d)) sets one, Some(None) clears it (a FuzzyDate
-    /// of nulls), None leaves AniList's as it is.
+    /// of nulls), None leaves AniList's as it is. `notes` (backlog idea 35)
+    /// is the note to write, empty to clear it; None leaves AniList's as it is.
     #[allow(clippy::too_many_arguments)]
     pub async fn push_list_entry(
         &self,
@@ -388,12 +394,13 @@ impl AniList {
         dates: &DateChanges,
         score: Option<f64>,
         advanced_scores: Option<&[f64]>,
+        notes: Option<&str>,
     ) -> AlResult<SavedEntry> {
         let q = "mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $repeat: Int, $score: Float, $advancedScores: [Float],
-            $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
+            $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput, $notes: String) {
             SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, repeat: $repeat, score: $score, advancedScores: $advancedScores,
-              startedAt: $startedAt, completedAt: $completedAt) {
-              id status progress updatedAt } }";
+              startedAt: $startedAt, completedAt: $completedAt, notes: $notes) {
+              id status progress notes updatedAt } }";
         let mut vars = json!({
             "mediaId": anilist_id,
             "status": local_to_al_status(local_status),
@@ -412,11 +419,15 @@ impl AniList {
         if let Some(d) = &dates.completed_at {
             vars["completedAt"] = fuzzy_date_input(d.as_deref());
         }
+        if let Some(notes) = notes {
+            vars["notes"] = json!(notes_input(notes));
+        }
         let data = self.graphql(q, Some(vars), Some(token), 15).await?;
         let saved = &data["SaveMediaListEntry"];
         Ok(SavedEntry {
             id: saved["id"].as_i64().ok_or_else(|| unexpected("SaveMediaListEntry.id missing"))?,
             updated_at: saved["updatedAt"].as_i64().filter(|t| *t != 0).map(iso_from_unix),
+            notes: saved.get("notes").map(read_notes),
         })
     }
 
@@ -1887,6 +1898,66 @@ fn season_year(offset: i32) -> (&'static str, i32) {
 pub struct SavedEntry {
     pub id: i64,
     pub updated_at: Option<String>,
+    /// The note as AniList stored it; None when it didn't say.
+    pub notes: Option<String>,
+}
+
+/// AniList's limit for a list entry's notes, as sent (notes_input).
+pub const NOTES_MAX: usize = 6000;
+
+/// A note as this app keeps it: plain line breaks, nothing around it.
+pub fn clean_notes(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n").trim().to_string()
+}
+
+/// `MediaList.notes` (null for none) as this app keeps it, with numeric
+/// character references (`&#x1f525;`, `&#039;`) turned back into characters:
+/// that's how emoji are stored there (see notes_input).
+fn read_notes(v: &Value) -> String {
+    let raw = v.as_str().unwrap_or_default();
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find("&#") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        match char_reference(rest) {
+            Some((c, len)) => {
+                out.push(c);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push_str("&#");
+                rest = &rest[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    clean_notes(&out)
+}
+
+/// The numeric character reference `s` starts with, and its length.
+fn char_reference(s: &str) -> Option<(char, usize)> {
+    let end = s.find(';').filter(|end| *end <= 10)?;
+    let body = &s[2..end];
+    let code = match body.strip_prefix(['x', 'X']) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => body.parse().ok()?,
+    };
+    char::from_u32(code).filter(|c| !c.is_control() || *c == '\n').map(|c| (c, end + 1))
+}
+
+/// A note as AniList takes it. Its text fields turn characters above U+FFFF
+/// (emoji) into "??", so those go as numeric character references, the way
+/// notes written on AniList hold them (docs/anilist-api-notes.md #32).
+pub fn notes_input(s: &str) -> String {
+    s.chars().fold(String::with_capacity(s.len()), |mut out, c| {
+        if c as u32 > 0xFFFF {
+            out.push_str(&format!("&#x{:x};", c as u32));
+        } else {
+            out.push(c);
+        }
+        out
+    })
 }
 
 fn iso_from_unix(ts: i64) -> String {
@@ -1947,6 +2018,7 @@ fn list_entry(e: &Value, media_type: &str) -> EntryState {
         repeat_count: e["repeat"].as_i64().unwrap_or(0),
         dates: ListDates { started_at: fuzzy_date(&e["startedAt"]), completed_at: fuzzy_date(&e["completedAt"]) },
         score: e["score"].as_f64(),
+        notes: read_notes(&e["notes"]),
         updated_at: e["updatedAt"].as_i64().filter(|t| *t != 0).map(iso_from_unix),
         advanced_scores: None,
     }

@@ -30,7 +30,7 @@
   ::-webkit-scrollbar-thumb{background:#232733;border-radius:6px;border:3px solid #0c0d10}
   ::-webkit-scrollbar-thumb:hover{background:#2e3340}
   input,select,button{font-family:inherit;color:inherit}
-  input::placeholder{color:var(--t4)}
+  input::placeholder,textarea::placeholder{color:var(--t4)}
   select{-webkit-appearance:none;appearance:none}
   input[type="number"]::-webkit-outer-spin-button,
   input[type="number"]::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
@@ -173,6 +173,7 @@ const api={
   putProgress:(id,progress)=>pushes(id,apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})}).then(r=>takeDates(id,r))),
   putRepeat:(id,repeat_count)=>pushes(id,apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})}).then(r=>takeDates(id,r))),
   putDates:(id,dates)=>pushes(id,apiFetch(`/media/${id}/dates`,{method:'PUT',body:JSON.stringify(dates)})),
+  putNotes:(id,notes,expected)=>pushes(id,apiFetch(`/media/${id}/notes`,{method:'PUT',body:JSON.stringify({notes,expected})})),
   getRewatches:(id)=>apiFetch(`/media/${id}/rewatches`),
   putRewatch:(id,body)=>apiFetch(`/media/${id}/rewatches`,{method:'PUT',body:JSON.stringify(body)}),
   deleteMedia:(id)=>apiFetch(`/media/${id}`,{method:'DELETE'}).then(r=>{invalidateInsights();return r;}),
@@ -953,6 +954,8 @@ function watchPush(id){
   const check=async(i)=>{
     let row=null;
     try{row=await api.getMedia(id);}catch(e){console.error('push check failed:',e);}
+    // The push compares notes first, and brings in one AniList had.
+    if(row&&takeNote(id,row.notes||'')&&state.view==='detail'&&state.current&&state.current.item.id===id)render();
     if(row&&row.pending_conflict){_pushChecks.delete(id);showSkippedPush(row);}
     else if(row&&row.push_rejected){_pushChecks.delete(id);showRefusedPush(row);}
     else if(i+1<PUSH_CHECKS_MS.length)_pushChecks.set(id,setTimeout(()=>check(i+1),PUSH_CHECKS_MS[i+1]-PUSH_CHECKS_MS[i]));
@@ -2672,6 +2675,13 @@ function conflictDatesHtml(c,side){
   const line=(label,key)=>(l[key]||null)!==(r[key]||null)?`<div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">${label}: ${x[key]?esc(fmtListDate(x[key])):'none'}</div>`:'';
   return line('Started','started_at')+line('Finished','completed_at');
 }
+// Backlog idea 35: likewise the notes, in full.
+function conflictNotesHtml(c,side){
+  const mine=(c.local||{}).notes||'',theirs=(c.remote||{}).notes||'';
+  if(mine===theirs)return '';
+  const text=side==='local'?mine:theirs;
+  return `<div style="font-size:var(--fs-small);color:var(--t4);margin-top:8px;">Note</div><div style="max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--fs-small);color:var(--t2);line-height:1.5;margin-top:2px;">${text?esc(text):'none'}</div>`;
+}
 function conflictDialog(){
   // Always rendered (see profileSettingsModal's convention) -- open/closed is
   // a pure opacity/pointer-events flip via setMenuOpen, never a render().
@@ -2693,15 +2703,15 @@ function conflictDialog(){
       <p style="font-size:var(--fs-body);font-weight:700;margin-bottom:10px;">${esc(displayTitle(c))}</p>
       <p style="font-size:var(--fs-small);color:var(--t3);line-height:1.5;margin-bottom:16px;">This title changed both here and on AniList since the last sync. Pick which version to keep.</p>
       <div style="display:flex;gap:10px;margin-bottom:20px;">
-        <div style="flex:1;background:var(--s2);border:1px solid var(--line2);border-radius:11px;padding:12px;">
+        <div style="flex:1;min-width:0;background:var(--s2);border:1px solid var(--line2);border-radius:11px;padding:12px;">
           <div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:6px;">This app</div>
           <div style="font-size:var(--fs-body);font-weight:600;">${esc(STATUS_LABEL[c.local.status]||c.local.status)}</div>
-          <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">Progress: ${esc(c.local.progress)}</div>${conflictDatesHtml(c,'local')}
+          <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">Progress: ${esc(c.local.progress)}</div>${conflictDatesHtml(c,'local')}${conflictNotesHtml(c,'local')}
         </div>
-        <div style="flex:1;background:var(--s2);border:1px solid var(--line2);border-radius:11px;padding:12px;">
+        <div style="flex:1;min-width:0;background:var(--s2);border:1px solid var(--line2);border-radius:11px;padding:12px;">
           <div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:6px;">AniList</div>
           <div style="font-size:var(--fs-body);font-weight:600;">${esc(STATUS_LABEL[c.remote.status]||c.remote.status)}</div>
-          <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">Progress: ${esc(c.remote.progress)}</div>${conflictDatesHtml(c,'remote')}
+          <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">Progress: ${esc(c.remote.progress)}</div>${conflictDatesHtml(c,'remote')}${conflictNotesHtml(c,'remote')}
         </div>
       </div>
       <div style="display:flex;gap:10px;">
@@ -4198,6 +4208,7 @@ function detailView(){
       <div>
         ${rated?`<div style="display:flex;flex-direction:column;gap:18px;padding-top:9px;">${cs.map(c=>{const v=it.rating[c.key];return `<div title="${esc(c.desc)}" style="display:flex;align-items:center;gap:16px;"><span style="flex:0 0 96px;width:96px;font-size:var(--fs-body);font-weight:600;">${c.label}</span><div style="flex:1;min-width:0;height:6px;border-radius:3px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${pct(v||0,10)};background:var(--accent);border-radius:3px;"></div></div><span style="flex:0 0 38px;width:38px;text-align:right;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;">${v==null?'—':fmtScore(v)}</span></div>`;}).join('')}</div>`
           :`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.6;padding-top:9px;">${inLib?'Not rated yet. Your score for each category will show here.':`Add this ${it.media_type} to your library to rate and track it.`}</div>`}
+        ${inLib?noteCard(it):''}
         ${friendScoresRow(it)}
         ${predictionCard(it,inLib)}
         ${inLib?scoreHistoryHtml(it):''}
@@ -6625,6 +6636,78 @@ function friendScoresRow(it){
   </div>`;
 }
 
+// Notes (backlog idea 35): one note per title, kept with its AniList list
+// entry. What's typed stays a draft until Save, since saving puts it where
+// others can read it. _noteDrafts[media_id] = {text, base}: base is the note
+// it was started from, so a note AniList got meanwhile is never overwritten
+// unseen. A draft outlives leaving the page, not closing the app.
+let _noteDrafts={};
+const NOTES_MAX=6000;
+// Emoji are sent as "&#x1f525;", which counts as 9 of AniList's 6000.
+function noteLength(s){let n=0;for(const c of s.trim())n+=c.codePointAt(0)>0xFFFF?c.codePointAt(0).toString(16).length+4:1;return n;}
+function noteChanged(it){const d=_noteDrafts[it.id];return !!d&&d.text.trim()!==(it.notes||'');}
+function noteFooter(it){
+  const d=_noteDrafts[it.id],changed=noteChanged(it),busy=state.noteBusy===it.id;
+  const err=state.noteError&&state.noteError.id===it.id?state.noteError:null;
+  const n=d?noteLength(d.text):0,over=n>NOTES_MAX;
+  const btn='flex:0 0 auto;padding:7px 14px;border-radius:8px;font-size:var(--fs-small);font-weight:700;';
+  const can=!busy&&!over;
+  return `<div id="note-footer">
+    ${err?`<div role="alert" style="font-size:var(--fs-small);color:#e57373;margin-top:8px;line-height:1.5;">${esc(err.message)}</div>${err.theirs!=null?`<div style="max-height:140px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--fs-small);color:var(--t2);background:var(--s2);border:1px solid var(--line2);border-radius:8px;padding:8px 10px;margin-top:6px;line-height:1.5;">${err.theirs?esc(err.theirs):'No note'}</div>`:''}`:''}
+    <div style="display:flex;align-items:center;gap:10px;margin-top:8px;min-height:32px;">
+      <span style="flex:1;min-width:0;font-size:var(--fs-small);color:var(--t4);line-height:1.5;">Syncs to AniList, where anyone who can see your list can read it.</span>
+      ${n>NOTES_MAX-500?`<span style="flex:0 0 auto;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:${over?'#e57373':'var(--t4)'};">${fmtCount(n)} / ${fmtCount(NOTES_MAX)}</span>`:''}
+      ${changed?`<div data-act="cancelNote" data-hover="color:var(--t1)" style="${btn}color:var(--t3);cursor:pointer;">Cancel</div>
+      <div data-act="saveNote" aria-disabled="${!can}" ${can?'data-hover="border-color:var(--accent)"':''} style="${btn}background:var(--s2);border:1px solid var(--line);color:${can?'var(--accent)':'var(--t4)'};cursor:${can?'pointer':'default'};">${busy?'Saving…':'Save note'}</div>`:''}
+    </div>
+  </div>`;
+}
+function noteCard(it){
+  const d=_noteDrafts[it.id];
+  // The line break after the tag is dropped by the parser, so one the note starts with isn't.
+  return `<div id="note-card" style="margin-top:22px;">
+    <label for="in-note" style="display:block;font-size:var(--fs-head);font-weight:700;margin-bottom:8px;">Notes</label>
+    <textarea id="in-note" data-input="noteInput" data-keep-scroll rows="3" placeholder="Write a note about this ${it.media_type}" ${state.noteBusy===it.id?'readonly':''} style="display:block;width:100%;box-sizing:border-box;min-height:78px;max-height:320px;field-sizing:content;resize:vertical;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-family:inherit;font-size:var(--fs-body);line-height:1.5;color:var(--t1);outline-color:var(--accent);">
+${esc(d?d.text:it.notes||'')}</textarea>
+    ${noteFooter(it)}
+  </div>`;
+}
+// Typing redraws only the footer: a render() would rebuild the box itself.
+H.noteInput=(el)=>{
+  const it=state.current&&state.current.item;if(!it)return;
+  const d=_noteDrafts[it.id]||(_noteDrafts[it.id]={base:it.notes||''});
+  d.text=el.value;
+  // Typed back to what's saved: nothing to keep.
+  if(!noteChanged(it)&&d.text===(it.notes||''))delete _noteDrafts[it.id];
+  refreshModal('note-footer',()=>noteFooter(it));
+  wireHover(document.getElementById('note-footer'));
+};
+H.cancelNote=()=>{const it=state.current&&state.current.item;if(!it||state.noteBusy===it.id)return;delete _noteDrafts[it.id];state.noteError=null;render();};
+H.saveNote=async()=>{
+  const it=state.current&&state.current.item;const d=it&&_noteDrafts[it.id];
+  if(!d||state.noteBusy||noteLength(d.text)>NOTES_MAX)return;
+  state.noteBusy=it.id;state.noteError=null;render();
+  try{
+    takeNote(it.id,(await api.putNotes(it.id,d.text,d.base)).notes);
+    delete _noteDrafts[it.id];
+  }catch(e){
+    console.error('note save failed:',e);
+    let theirs=null;
+    if(e.status===409)try{theirs=(await api.getMedia(it.id)).notes;}catch(_){}
+    if(theirs!=null){takeNote(it.id,theirs);d.base=theirs;}
+    state.noteError={id:it.id,theirs,message:theirs!=null?'This note changed on AniList while you were writing, so yours isn’t saved yet. Save again to replace the one below, or Cancel to keep it.':'Couldn’t save the note. Try again.'};
+  }
+  state.noteBusy=null;render();
+};
+// The note as the backend has it now, on the library's row and on the open
+// title's, which can be an older copy of it. True when it changed.
+function takeNote(id,notes){
+  const open=state.current&&state.current.item.id===id?state.current.item:null;
+  let changed=false;
+  [byId(id),open].forEach(x=>{if(x&&(x.notes||'')!==notes){x.notes=notes;changed=true;}});
+  return changed;
+}
+
 // Predicted score (backlog idea 24): before you've scored a title, the
 // app's guess from similar titles you rated, the community score and
 // friends whose taste matches yours. Once you score it, the guess kept when
@@ -7011,6 +7094,8 @@ async function loadRealLibrary(){
     resp.results.forEach(x=>library.push(x));
     rebaseRateAll();
     _uid=library.reduce((m,x)=>Math.max(m,x.id||0),_uid);
+    const open=state.current&&state.current.source==='lib'&&byId(state.current.item.id);
+    if(open){open._fav=state.current.item._fav;state.current.item=open;}
   }catch(e){console.error('failed to load real library:',e);}
   await loadRerateDue();
   invalidateInsights();

@@ -29,7 +29,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -64,7 +64,10 @@ CREATE TABLE IF NOT EXISTS media (
     started_at TEXT,
     completed_at TEXT,
     dates_synced INTEGER NOT NULL DEFAULT 0,
-    push_rejected TEXT
+    push_rejected TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    notes_synced TEXT,
+    notes_conflict TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rating (
@@ -399,6 +402,13 @@ pub struct Media {
     /// rejection, e.g. HTTP 400). Such a push is not retried; the app shows
     /// this until a push of the title goes through.
     pub push_rejected: Option<String>,
+    /// Backlog idea 35: your note on the title, AniList's list-entry notes.
+    /// Empty = no note.
+    pub notes: String,
+    /// The note this app and AniList last agreed on. None = never compared,
+    /// so a note AniList has may not be known here yet.
+    #[serde(skip)]
+    pub notes_synced: Option<String>,
     pub rating: Option<Rating>,
 }
 
@@ -464,6 +474,17 @@ pub struct RewatchEntry {
     /// "Keep my scores" was chosen for this rewatch (backlog idea 5) and
     /// the rating hasn't changed at its count since.
     pub kept: bool,
+}
+
+/// What saving a note did (Db::set_notes).
+#[derive(Debug, PartialEq)]
+pub enum NotesEdit {
+    NoMedia,
+    Unchanged,
+    /// Not saved: the note is no longer the one the user was editing. Holds
+    /// the note as it is now.
+    Changed(String),
+    Saved,
 }
 
 /// What setting a rewatch's dates did (Db::set_rewatch_dates).
@@ -709,6 +730,8 @@ fn row_to_media(row: &Row) -> DbResult<Media> {
         dates: ListDates { started_at: row.get("started_at")?, completed_at: row.get("completed_at")? },
         dates_synced: row.get::<_, i64>("dates_synced")? != 0,
         push_rejected: row.get("push_rejected")?,
+        notes: row.get("notes")?,
+        notes_synced: row.get("notes_synced")?,
         rating: None,
     })
 }
@@ -1114,6 +1137,67 @@ impl Db {
             "UPDATE media SET started_at = COALESCE(?, started_at), completed_at = COALESCE(?, completed_at), dates_synced = 1
              WHERE id = ? AND dates_synced = 0",
             params![remote.started_at, remote.completed_at, media_id],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- notes ----
+
+    /// Backlog idea 35: saves the user's note. `expected` is the note the
+    /// user was looking at while writing: when a sync has changed it since,
+    /// nothing is saved, so a note brought in from AniList is never
+    /// overwritten unseen. A change is a local edit: it bumps updated_at and
+    /// pushes like status does.
+    pub fn set_notes(&self, media_id: i64, notes: &str, expected: &str) -> DbResult<NotesEdit> {
+        let conn = self.conn();
+        let current: Option<String> = conn.query_row("SELECT notes FROM media WHERE id = ?", [media_id], |r| r.get(0)).optional()?;
+        let Some(current) = current else { return Ok(NotesEdit::NoMedia) };
+        if current == notes {
+            return Ok(NotesEdit::Unchanged);
+        }
+        if current != expected {
+            return Ok(NotesEdit::Changed(current));
+        }
+        conn.execute("UPDATE media SET notes = ?, updated_at = ? WHERE id = ?", params![notes, now_iso(), media_id])?;
+        Ok(NotesEdit::Saved)
+    }
+
+    /// AniList's note becomes the title's note, agreed on by both sides.
+    /// Not a local edit: updated_at stays. With `over`, only while the note
+    /// here is still that one: false when the user edited it meanwhile.
+    pub fn take_notes(&self, media_id: i64, remote: &str, over: Option<&str>) -> DbResult<bool> {
+        let n = self.conn().execute(
+            "UPDATE media SET notes = ?1, notes_synced = ?1, notes_conflict = NULL
+             WHERE id = ?2 AND (?3 IS NULL OR notes = ?3)",
+            params![remote, media_id, over],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Remembers the note AniList has as the agreed one; the note here stays.
+    pub fn set_notes_synced(&self, media_id: i64, remote: &str) -> DbResult<()> {
+        self.conn().execute(
+            "UPDATE media SET notes_synced = ?, notes_conflict = NULL WHERE id = ?",
+            params![remote, media_id],
+        )?;
+        Ok(())
+    }
+
+    /// Both sides changed the note: AniList's is kept beside this app's until
+    /// the user picks one.
+    pub fn save_notes_conflict(&self, media_id: i64, remote: &str) -> DbResult<()> {
+        self.conn().execute("UPDATE media SET notes_conflict = ? WHERE id = ?", params![remote, media_id])?;
+        Ok(())
+    }
+
+    /// The user kept this app's note over the AniList one they were shown.
+    /// That one counts as agreed, so the next push replaces it, and only it:
+    /// a note AniList got since is a new conflict.
+    pub fn keep_local_notes(&self, media_id: i64) -> DbResult<()> {
+        self.conn().execute(
+            "UPDATE media SET notes_synced = notes_conflict, notes_conflict = NULL
+             WHERE id = ? AND notes_conflict IS NOT NULL",
+            [media_id],
         )?;
         Ok(())
     }
@@ -2872,6 +2956,18 @@ fn migrate_existing_media_columns(conn: &Connection) -> DbResult<()> {
     if !cols.contains("dates_synced") {
         conn.execute_batch("ALTER TABLE media ADD COLUMN dates_synced INTEGER NOT NULL DEFAULT 0")?;
         log::info!("migrated: added media.dates_synced");
+    }
+    // Backlog idea 35: notes start empty and never compared (notes_synced
+    // NULL), so AniList's come in before anything here is sent.
+    if !cols.contains("notes") {
+        conn.execute_batch("ALTER TABLE media ADD COLUMN notes TEXT NOT NULL DEFAULT ''")?;
+        log::info!("migrated: added media.notes");
+    }
+    for col in ["notes_synced", "notes_conflict"] {
+        if !cols.contains(col) {
+            conn.execute_batch(&format!("ALTER TABLE media ADD COLUMN {col} TEXT"))?;
+            log::info!("migrated: added media.{col}");
+        }
     }
     Ok(())
 }

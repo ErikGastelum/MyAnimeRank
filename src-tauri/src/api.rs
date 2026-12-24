@@ -226,6 +226,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/progress", put(put_progress))
         .route("/media/{id}/repeat", put(put_repeat))
         .route("/media/{id}/dates", put(put_dates))
+        .route("/media/{id}/notes", put(put_notes))
         .route("/media/{id}/rewatches", get(get_rewatches).put(put_rewatch))
         .route("/duel/round", get(duel_round))
         .route("/duel/answers", post(duel_answers))
@@ -1297,6 +1298,35 @@ async fn put_dates(State(st): State<Shared>, Id(id): Id, Body(body): Body<DatesI
         sync::spawn_push(&st, id);
     }
     ok(json!({"started_at": dates.started_at, "completed_at": dates.completed_at, "changed": changed}))
+}
+
+#[derive(Deserialize)]
+struct NotesIn {
+    notes: String,
+    /// The note the page was showing when the user started writing.
+    expected: String,
+}
+
+/// PUT /media/{id}/notes (backlog idea 35): the title's note, empty to clear
+/// it. A change pushes to AniList like a status change (FR-24, guarded by
+/// FR-58). 409, with the note as it is now, when a sync changed it since
+/// `expected`.
+async fn put_notes(State(st): State<Shared>, Id(id): Id, Body(body): Body<NotesIn>) -> ApiResult {
+    let notes = anilist::clean_notes(&body.notes);
+    let length = anilist::notes_input(&notes).chars().count();
+    if length > anilist::NOTES_MAX {
+        return Err(ApiError::new(422, format!("notes can be at most {} characters, this is {length}", anilist::NOTES_MAX)));
+    }
+    let changed = match st.db.set_notes(id, &notes, &body.expected)? {
+        db::NotesEdit::NoMedia => return Err(ApiError::new(404, "media not found")),
+        db::NotesEdit::Changed(_) => return Err(ApiError::new(409, "the note changed on AniList since you started writing")),
+        db::NotesEdit::Unchanged => false,
+        db::NotesEdit::Saved => true,
+    };
+    if changed {
+        sync::spawn_push(&st, id);
+    }
+    ok(json!({"notes": notes, "changed": changed}))
 }
 
 /// GET /media/{id}/rewatches: the rewatch log, newest first.
