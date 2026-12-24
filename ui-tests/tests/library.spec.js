@@ -135,3 +135,18 @@ test('dates and favorites reach AniList', async ({ ui, page, anilist }) => {
   await ui.act('toggleFav').click();
   await expect.poll(() => anilist.favourites.anime).toEqual([1001, 1003]);
 });
+
+test('leaving while the new scores are being applied still shows them', async ({ ui, page }) => {
+  await ui.open();
+  await ui.unfold('anime:completed');
+  await ui.row('Salt and Thunder').dragTo(ui.row('Harbor of Glass'), { targetPosition: { x: 200, y: 8 } });
+  let answer;
+  const held = new Promise((ok) => { answer = ok; });
+  await page.route('**/reorder/apply', async (route) => { await held; await route.continue(); });
+  await ui.act('reorderApply').click();
+  await expect(page.locator('#main-scroll')).toContainText('Updating scores');
+  await ui.act('reorderExit').click();
+  await expect(ui.row('Harbor of Glass')).toBeVisible();
+  answer();
+  await expect.poll(async () => (await titles(ui)).filter((t) => ['Salt and Thunder', 'Harbor of Glass'].includes(t))).toEqual(['Salt and Thunder', 'Harbor of Glass']);
+});

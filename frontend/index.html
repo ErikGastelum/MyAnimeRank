@@ -5904,6 +5904,13 @@ async function startReorder(mt,sort,order,movedId){
 }
 H.reorderExit=()=>{state.reorder=null;backTo('library');};
 H.reorderToggle=(el)=>{const r=state.reorder;const i=+el.dataset.arg;r.accept[i]=!r.accept[i];render();};
+// The same in-memory update the rating stepper makes after a save. The scores
+// are saved whether or not you're still on the page that asked, so this comes
+// before checking that.
+function takeScores(applied){
+  applied.forEach(a=>{const it=byId(a.media_id);if(it&&a.rating){it.rating=a.rating;it.updated_at=a.rating.updated_at;}});
+  invalidateInsights();
+}
 H.reorderApply=async()=>{
   const r=state.reorder;if(!r||r.phase!=='review')return;
   const changes=r.result.suggestions.filter((s,i)=>r.accept[i])
@@ -5912,10 +5919,9 @@ H.reorderApply=async()=>{
   r.phase='applying';render();
   try{
     const res=await api.reorderApply(changes);
-    if(state.reorder!==r)return;
-    res.applied.forEach(a=>{const it=byId(a.media_id);if(it&&a.rating){it.rating=a.rating;it.updated_at=a.rating.updated_at;}});
+    takeScores(res.applied);
+    if(state.reorder!==r){if(state.view==='library')render();return;}
     r.applied=res;r.phase='done';
-    invalidateInsights();
   }catch(e){
     if(state.reorder!==r)return;
     r.phase='review';r.error="Couldn't apply the changes. Nothing was changed; try again.";
@@ -6072,11 +6078,9 @@ H.duelApply=async()=>{
   d.phase='applying';render();
   try{
     const r=await api.duelApply(changes);
-    if(state.duel!==d)return;
-    // Same in-memory update the rating stepper makes after a save.
-    r.applied.forEach(a=>{const it=byId(a.media_id);if(it&&a.rating){it.rating=a.rating;it.updated_at=a.rating.updated_at;}});
+    takeScores(r.applied);
+    if(state.duel!==d){if(state.view==='library')render();return;}
     d.applied=r;d.phase='done';
-    invalidateInsights();
   }catch(e){
     if(state.duel!==d)return;
     d.phase='review';d.error="Couldn't apply the changes. Nothing was changed; try again.";
