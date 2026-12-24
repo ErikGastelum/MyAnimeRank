@@ -27,6 +27,7 @@ pub mod oauth;
 pub mod predict;
 pub mod review;
 pub mod scoring;
+pub mod season;
 pub mod sync;
 pub mod tray;
 pub mod updater;

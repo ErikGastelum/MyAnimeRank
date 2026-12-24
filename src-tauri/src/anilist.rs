@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, Local, SecondsFormat};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -1824,8 +1824,9 @@ pub fn authorize_url(client_id: &str) -> String {
 
 pub const SEASONS: [&str; 4] = ["WINTER", "SPRING", "SUMMER", "FALL"];
 
+/// By the computer's local date, like the seasonal tracker.
 fn season_year(offset: i32) -> (&'static str, i32) {
-    let now = Utc::now();
+    let now = Local::now();
     let idx = (now.month() as i32 - 1) / 3 + offset;
     (SEASONS[(idx % 4) as usize], now.year() + idx / 4)
 }

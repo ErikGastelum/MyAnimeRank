@@ -2591,6 +2591,25 @@ impl Db {
         Ok(crate::review::build(&rated, year, current_year, self.year_review_risers(year)?))
     }
 
+    /// Seasonal tracker (backlog idea 15): one season's shows, week by week.
+    pub fn get_season(&self, season: crate::season::Season, today: chrono::NaiveDate) -> DbResult<Value> {
+        let library = self.select_media("SELECT * FROM media WHERE media_type = 'anime'", &[])?;
+        let mut history: HashMap<i64, Vec<crate::season::Point>> = HashMap::new();
+        {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT h.media_id, h.changed_at, h.overall FROM rating_history h JOIN media m ON m.id = h.media_id
+                 WHERE m.media_type = 'anime' AND m.year = ?1 ORDER BY h.id",
+            )?;
+            let rows = stmt.query_map([season.year], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            for row in rows {
+                let (id, point) = row?;
+                history.entry(id).or_default().push(point);
+            }
+        }
+        Ok(crate::season::build(&library, &history, season, today))
+    }
+
     /// Year in Review and the Anime Wrap: a rating whose latest change came from AniList (a Pull,
     /// or the import that first brought the title in) is dated by when you
     /// finished the title on AniList, since when it was pulled says nothing

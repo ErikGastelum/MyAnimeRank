@@ -13,6 +13,7 @@ use myanimerank_lib::anilist::{self, AlError, AniList, EntryState};
 use myanimerank_lib::config::{self, Config};
 use myanimerank_lib::db::{self, Db, FriendEntry, FriendList, MediaFields, Scores, SyncOutcome};
 use myanimerank_lib::limiter::{self, Priority};
+use myanimerank_lib::season::Season;
 use myanimerank_lib::{api, oauth, sync, AppState, Shared};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -2032,6 +2033,39 @@ async fn year_review_defaults_to_this_year_and_validates_the_year() {
     assert_eq!((s, r["total"].as_i64()), (200, Some(0)));
     assert_eq!(call(&st, "GET", "/year-review?year=abc", None).await.0, 422);
     assert_eq!(call(&st, "GET", "/year-review?year=99999", None).await.0, 422);
+}
+
+#[tokio::test]
+async fn season_ranks_the_shows_airing_now_and_validates_its_season() {
+    let st = offline_state().await;
+    login(&st);
+    let now = Season::of(chrono::Local::now().date_naive());
+    let airing = |n: i64| MediaFields { season: Some(now.name().into()), year: Some(now.year as i64), format: Some("TV".into()), ..fields(n, "anime") };
+    let low = st.db.insert_or_update_media(&airing(1), Some("watching")).unwrap();
+    let top = st.db.insert_or_update_media(&airing(2), Some("watching")).unwrap();
+    let unrated = st.db.insert_or_update_media(&airing(3), Some("watching")).unwrap();
+    st.db.insert_or_update_media(&airing(4), Some("planning")).unwrap();
+    st.db.upsert_rating(low, &scores(6.0)).unwrap();
+    st.db.upsert_rating(top, &scores(7.0)).unwrap();
+    st.db.upsert_rating(top, &scores(8.0)).unwrap();
+
+    let (s, r) = call(&st, "GET", "/season", None).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!((r["season"].as_str(), r["year"].as_i64(), r["current"].as_bool()), (Some(now.name()), Some(now.year as i64), Some(true)));
+    let ids: Vec<i64> = r["ranking"].as_array().unwrap().iter().map(|x| x["media_id"].as_i64().unwrap()).collect();
+    assert_eq!(ids, vec![top, low]);
+    let last = r["ranking"][0]["points"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last, json!({"rank": 1, "score": 8.0}));
+    assert_eq!(r["unrated"][0]["media_id"], unrated);
+    assert_eq!(r["unrated"].as_array().unwrap().len(), 1);
+
+    // An earlier season is empty, but still answers with every week and "now".
+    let (s, r) = call(&st, "GET", "/season?season=SPRING&year=2020", None).await;
+    assert_eq!((s, r["columns"].as_array().unwrap().len(), r["ranking"].clone()), (200, 14, json!([])));
+
+    for bad in ["season=SPRING", "year=2020", "season=AUTUMN&year=2020", "season=FALL&year=abc", "season=FALL&year=99999999999", "season=FALL&year=9000"] {
+        assert_eq!(call(&st, "GET", &format!("/season?{bad}"), None).await.0, 422, "{bad}");
+    }
 }
 
 #[tokio::test]

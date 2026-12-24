@@ -59,6 +59,7 @@ src-tauri/src/lib.rs      app state, Tauri setup, `api` and `start_login` comman
 src-tauri/src/api.rs      every route (same paths/JSON/status codes as PRD §7), auth gate
 src-tauri/src/db.rs       schema, migration of older DBs, rating math, queries
 src-tauri/src/review.rs   Year in Review: the yearly recap built from stored ratings
+src-tauri/src/season.rs   Seasonal tracker (idea 15, PRD 4.34): a season ranked week by week from score history
 src-tauri/src/insights.rs Insights batch (ideas 19-23): taste profile, studios, tags, drops, bias trends
 src-tauri/src/group.rs    Group consensus (idea 31, PRD 4.20): group ranking, harmony, watch together
 src-tauri/src/calibration.rs  Calibration health and cross-genre anchors (ideas 11, 12, PRD 4.21)
