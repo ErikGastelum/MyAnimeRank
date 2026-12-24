@@ -206,6 +206,11 @@ const api={
   getInsights:()=>apiFetch('/insights'),
   getYearReview:(year)=>apiFetch(year?`/year-review?year=${year}`:'/year-review'),
   getSeason:(s)=>apiFetch(s?`/season?season=${s.season}&year=${s.year}`:'/season'),
+  getUpcoming:()=>apiFetch('/upcoming'),
+  checkAiring:()=>apiFetch('/upcoming/airing',{method:'POST'}),
+  checkSequels:()=>apiFetch('/upcoming/sequels',{method:'POST'}),
+  sequelsSeen:(ids)=>apiFetch('/upcoming/seen',{method:'POST',body:JSON.stringify({anilist_ids:ids})}),
+  hideSequel:(anilistId,hidden)=>apiFetch(`/upcoming/sequels/${anilistId}`,{method:'PUT',body:JSON.stringify({hidden})}),
   getWrap:(year,group)=>apiFetch(`/wrap?year=${year}${group&&group.length?`&group=${group.join(',')}`:''}`),
   wrapCover:(url)=>apiFetch(`/wrap/cover?url=${encodeURIComponent(url)}`),
   getFriends:()=>apiFetch('/friends'),
@@ -288,7 +293,7 @@ async function loadAchievements(){
 // reload; refetch at once if it's on screen.
 // Score history and the rewatch log (whose re-rates read it) go stale the
 // same way, so they're dropped here too.
-function invalidateInsights(){ _insights=null; _history={}; _rewatches={}; _prediction={}; if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); }
+function invalidateInsights(){ _insights=null; _history={}; _rewatches={}; _prediction={}; if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -872,6 +877,7 @@ const state = {
   groupShowAll:false,
   taste:null,                // PRD 4.26: {mediaType}
   tasteShowAll:false,
+  seasonTab:'ranking',       // the season page's tab: ranking, airing or sequels (PRD 4.43)
   season:null,               // PRD 4.34 seasonal tracker: {pick: null (the current season) | {season,year}, col: null (latest) | column index, back, backTab}
   compareTab:'overview', compareSort:{key:'your_score',dir:-1}, compareReturn:null,
   // FR-77: which completed lists show everything, and where the page was
@@ -2906,7 +2912,7 @@ function libraryView(){
 
   // Both rows sit on one grid, so each button lines up with the one below it.
   // The top row fills from the right: Manga has no This season.
-  const top=[mt==='anime'?btn('data-act="openSeason" title="Rank this season\'s shows week by week"','This season'):'',rankMenu,
+  const top=[mt==='anime'?btn('data-act="openSeason" title="Your season ranking, what airs next and the sequels coming up"','This season'):'',rankMenu,
     `<div data-act="openPick" data-arg="${mt}" title="Pick a random ${mt} to ${mt==='manga'?'read':'watch'} next" data-hover="filter:brightness(1.1)" style="height:40px;padding:0 15px;border-radius:10px;background:var(--accent);color:#04121d;display:flex;align-items:center;justify-content:center;cursor:pointer;font-weight:700;font-size:var(--fs-body);white-space:nowrap;">${mt==='manga'?'Pick a manga':'Pick an anime'}</div>`].filter(Boolean);
   const header=`<div style="max-width:1000px;margin:0 auto;padding:24px 24px 10px;animation:rk-fade .25s ease;">
     <div data-libhead style="display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:12px 8px;align-items:center;">
@@ -2920,7 +2926,7 @@ function libraryView(){
       ${sortMenu}
       ${btn(`data-act="openSearch" title="Search AniList for ${mt==='anime'?'an anime':'a manga'} to add"`,'+ Add')}
     </div>
-    ${dailyCard(mt)}
+    ${sequelNews(mt)}${dailyCard(mt)}
   </div>`;
 
   const order=STATUS[mt];
@@ -4580,15 +4586,18 @@ async function loadSeason(pick,entry){
   if(state.view==='season')render();
 }
 function seasonLink(label){
-  return `<div data-act="openSeason" title="Rank this season's shows week by week" data-hover="border-color:var(--accent);color:var(--accent)" style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:8px;border:1px solid var(--line);background:var(--s1);font-size:var(--fs-small);font-weight:700;color:var(--t2);cursor:pointer;white-space:nowrap;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17l6-6 4 4 8-9"/><path d="M15 6h6v6"/></svg>${label}</div>`;
+  return `<div data-act="openSeason" data-arg="ranking" title="Rank this season's shows week by week" data-hover="border-color:var(--accent);color:var(--accent)" style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:8px;border:1px solid var(--line);background:var(--s1);font-size:var(--fs-small);font-weight:700;color:var(--t2);cursor:pointer;white-space:nowrap;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17l6-6 4 4 8-9"/><path d="M15 6h6v6"/></svg>${label}</div>`;
 }
 const seasonName=(s)=>`${enumLabel(s.season)} ${s.year}`;
-H.openSeason = ()=>{
+H.openSeason = (el)=>{
   if(_season.now&&_season.now.data===false)delete _season.now;
   const backTab=navTab();
   state.season={pick:null,col:null,back:state.view,backTab};
+  if(el&&el.dataset.arg)state.seasonTab=el.dataset.arg;
+  openSeasonTab();
   go('season');
 };
+H.setSeasonTab = (el)=>{state.seasonTab=el.dataset.arg;openSeasonTab();render();};
 H.backSeasonPage = ()=>{const s=state.season;backTo(s.back,s.backTab);};
 H.retrySeason = ()=>{delete _season[seasonKey(state.season.pick)];render();};
 H.setSeason = (el)=>{
@@ -4675,28 +4684,38 @@ function seasonMove(prev,now){
   const d=prev.rank-now.rank;
   return d>0?t('▲'+d,'#6bd08a',`Up ${d}`):d<0?t('▼'+-d,'#e57373',`Down ${-d}`):t('–','var(--t4)','Same place');
 }
-function seasonView(){
-  const st=state.season,S=seasonData(st.pick);
+const SEASON_TABS=[['ranking','Ranking'],['airing','Airing next'],['sequels','Sequels']];
+function seasonPage(st,title,tools,body){
   const back=`<div data-act="backSeasonPage" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);margin-bottom:24px;"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>`;
-  const wrap=(inner)=>`<div style="padding:24px 24px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${back}${inner}</div>`;
+  const fresh=((_upcoming||{}).sequels||[]).some(s=>s.news&&!s.hidden);
+  return `<div style="padding:24px 24px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${back}
+    <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">${esc(title)}</h1>
+    <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:12px 0 18px;">
+      <div role="tablist" style="display:flex;gap:26px;">${SEASON_TABS.map(([k,lbl])=>{const on=k===state.seasonTab;return `<div data-act="setSeasonTab" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="display:flex;align-items:center;gap:7px;padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${lbl}${k==='sequels'&&fresh&&!on?'<span style="width:8px;height:8px;border-radius:50%;background:var(--accent);"></span>':''}</div>`;}).join('')}</div>
+      ${tools?`<div style="padding-bottom:8px;">${tools}</div>`:''}
+    </div>
+    ${body}
+  </div>`;
+}
+function seasonView(){
+  const st=state.season;
+  if(state.seasonTab!=='ranking')return seasonPage(st,'This season','',state.seasonTab==='airing'?airingBody():sequelsBody());
+  const S=seasonData(st.pick);
   const button=(act,text,primary)=>`<div data-act="${act}" data-hover="${primary?'filter:brightness(1.1)':'border-color:var(--accent);color:var(--t1)'}" style="display:inline-flex;align-items:center;height:38px;padding:0 15px;border-radius:10px;cursor:pointer;font-weight:700;font-size:var(--fs-body);white-space:nowrap;${primary?'background:var(--accent);color:#04121d;':'background:var(--s1);border:1px solid var(--line);color:var(--t2);'}">${text}</div>`;
   if(!S){
-    const h=`<h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;margin-bottom:16px;">${st.pick?esc(seasonName(st.pick)):'This season'}</h1>`;
-    return wrap(h+(S===false?`<div style="font-size:var(--fs-body);color:var(--t3);margin-bottom:14px;">Couldn't load this season.</div>${button('retrySeason','Try again')}`:'<div style="font-size:var(--fs-body);color:var(--t3);">Loading the season…</div>'));
+    return seasonPage(st,st.pick?seasonName(st.pick):'This season','',(S===false?`<div style="font-size:var(--fs-body);color:var(--t3);margin-bottom:14px;">Couldn't load this season.</div>${button('retrySeason','Try again')}`:'<div style="font-size:var(--fs-body);color:var(--t3);">Loading the season…</div>'));
   }
   const card='background:var(--s1);border:1px solid var(--line);border-radius:14px;';
   const checkIn=S.current?seasonCheckIn(S).length:0;
   const picker=S.seasons.length>1?`<div style="position:relative;"><select data-change="setSeason" aria-label="Season" style="height:38px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:0 34px 0 13px;font-size:var(--fs-body);font-weight:700;color:var(--t2);cursor:pointer;outline:none;">${S.seasons.map(s=>`<option value="${s.season} ${s.year}"${s.season===S.season&&s.year===S.year?' selected':''} style="background:#131419;color:#eef1f6;">${esc(seasonName(s))}</option>`).join('')}</select><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true" style="position:absolute;right:12px;top:13px;pointer-events:none;color:var(--t3);"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`:'';
-  const header=`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:22px;">
-    <div><h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">${esc(seasonName(S))}</h1><div style="font-size:var(--fs-small);color:var(--t3);margin-top:6px;">${S.current?`Week ${S.week} of ${S.weeks}. `:''}Your shows from this season, ranked by the score each had when a week ended.</div></div>
-    <div style="display:flex;gap:10px;align-items:center;">${picker}${checkIn?button('startSeasonRate',`Score this week (${checkIn})`,true):''}</div>
-  </div>`;
+  const intro=`<div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:18px;">${S.current?`${esc(seasonName(S))}, week ${S.week} of ${S.weeks}. `:''}Your shows from this season, ranked by the score each had when a week ended.</div>`;
+  const wrap=(inner)=>seasonPage(st,S.current?'This season':seasonName(S),`<div style="display:flex;gap:10px;align-items:center;">${picker}${checkIn?button('startSeasonRate',`Score this week (${checkIn})`,true):''}</div>`,intro+inner);
   const thumb=(e)=>`<div style="flex:0 0 28px;height:40px;border-radius:5px;position:relative;overflow:hidden;background:${cover(e.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-small);color:rgba(255,255,255,.8);">${esc(initials(displayTitle(e)))}</span>${povr(e.cover_url,displayTitle(e))}</div>`;
   const text=(e)=>`<div style="flex:1;min-width:0;"><div title="${esc(displayTitle(e))}" style="font-size:var(--fs-body);font-weight:600;color:var(--t1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(e))}</div><div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;white-space:nowrap;">${esc(STATUS_LABEL[e.status]||'')} &middot; ${e.progress}${e.episodes?` / ${e.episodes}`:''} eps</div></div>`;
   const unrated=S.unrated.length?`<div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin:28px 0 12px;">Not scored yet</div><div style="${card}padding:8px 14px;">${S.unrated.map(e=>`<div style="display:flex;align-items:center;gap:12px;height:${SEASON_ROW}px;"><div data-act="openDetail" data-arg="${e.media_id}" style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;cursor:pointer;">${thumb(e)}${text(e)}</div><div data-act="seasonRate" data-arg="${e.media_id}" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:6px 12px;border-radius:8px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t2);cursor:pointer;">Rate</div></div>`).join('')}</div>`:'';
   if(!S.ranking.length){
     const msg=S.unrated.length?'Score a show below and the ranking starts here.':`No ${esc(seasonName(S))} shows you've started or scored yet. Shows that air weekly appear here once you do.`;
-    return wrap(`${header}<div style="${card}padding:26px;"><div style="font-size:var(--fs-body);color:var(--t2);${S.current&&!S.unrated.length?'margin-bottom:16px;':''}">${msg}</div>${S.current&&!S.unrated.length?button('seasonDiscover','See what\'s airing in Discover'):''}</div>${unrated}`);
+    return wrap(`<div style="${card}padding:26px;"><div style="font-size:var(--fs-body);color:var(--t2);${S.current&&!S.unrated.length?'margin-bottom:16px;':''}">${msg}</div>${S.current&&!S.unrated.length?button('seasonDiscover','See what\'s airing in Discover'):''}</div>${unrated}`);
   }
   // Weeks before the first score have nothing to show.
   const last=S.columns.length-1,from=S.columns.findIndex((c,i)=>S.ranking.some(e=>e.points[i]));
@@ -4714,12 +4733,214 @@ function seasonView(){
     </div>`;}).join('');
   const note=moved?'':last>from?'This is the first week with scores. Pick a later week to see how the ranking moved.'
     :S.current?(S.week<S.weeks?'From next week, this page also charts how each show moves.':'The first scores came in the last week, so there is no weekly movement to show.'):'None of these were scored while the season was airing, so there is no weekly movement to show.';
-  return wrap(`${header}${chips}
+  return wrap(`${chips}
     <div style="${card}padding:16px 18px;">
       ${note?`<div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:10px;">${note}</div>`:''}
       <div style="display:flex;">${moved?seasonChart(S,rows,from,col,hues):''}<div style="${moved?'flex:0 0 400px;padding-top:26px;':'flex:1;'}min-width:0;">${list}</div></div>
     </div>${unrated}`);
 }
+
+/* ============================================================= sequel radar, airing calendar (PRD 4.43) */
+// Two tabs of the season page. The backend stores what AniList last said and
+// decides what's due a check; this page asks for one at launch, every half
+// hour, and when a tab is opened, so nothing is checked while the app is closed.
+// _upcoming: undefined until the first answer, then GET /upcoming.
+const UPCOMING_EVERY_MS=30*60*1000;
+let _upcoming,_upcomingSeq=0,_upcomingShown=0;
+const _checking={airing:false,sequels:false},_checkFailed={airing:false,sequels:false};
+// The sequels whose news is on screen: seen as far as the backend goes, but
+// still marked New until the page is next opened.
+let _sequelsNew=new Map();
+// Requests are numbered as they're sent. An answer older than what's shown is
+// dropped (false); one that never came doesn't hold back an earlier one.
+function setUpcoming(r,seq){
+  if(seq<_upcomingShown)return false;
+  _upcomingShown=seq;
+  const same=JSON.stringify(r)===JSON.stringify(_upcoming);
+  _upcoming=r;
+  if(state.view==='season'&&state.seasonTab==='sequels')markSequelsSeen();
+  if(!same)renderUpcoming();
+  return true;
+}
+function renderUpcoming(){if(!_drag&&(state.view==='season'||state.view==='library'))render();}
+// Any edit can change both lists (a show started, a title rated), so they're
+// read again; that never asks AniList.
+async function loadUpcoming(){
+  const seq=++_upcomingSeq;
+  try{setUpcoming(await api.getUpcoming(),seq);}
+  catch(e){console.error('upcoming fetch failed:',e);}
+  // A show just started has no date yet.
+  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&state.view==='season'&&state.seasonTab==='airing')runCheck('airing');
+}
+async function runCheck(kind){
+  if(_checking[kind]||!state.connected)return;
+  _checking[kind]=true;_checkFailed[kind]=false;
+  try{
+    // Sequels come 50 rated titles at a time.
+    for(;;){
+      const seq=++_upcomingSeq,r=await (kind==='airing'?api.checkAiring():api.checkSequels());
+      if(!state.connected)break;
+      if(!setUpcoming(r,seq))loadUpcoming();
+      if(kind==='airing'||!r.sequels_due)break;
+    }
+  }catch(e){console.error(`${kind} check failed:`,e);_checkFailed[kind]=true;}
+  _checking[kind]=false;
+  if(state.view==='season'&&state.seasonTab===kind)renderUpcoming();
+}
+function checkUpcoming(){runCheck('airing');runCheck('sequels');}
+setInterval(checkUpcoming,UPCOMING_EVERY_MS);
+// Times left tick on their own, without a render; an episode that has aired
+// is looked up again.
+setInterval(()=>{
+  if(state.view!=='season')return;
+  screenEl.querySelectorAll('[data-airs]').forEach(n=>{n.textContent=airsIn(+n.dataset.airs);});
+  if(state.seasonTab==='airing'&&((_upcoming||{}).airing||[]).some(a=>a.airing_at&&a.airing_at*1000<=Date.now()&&!a._aired)){
+    _upcoming.airing.forEach(a=>{a._aired=a.airing_at&&a.airing_at*1000<=Date.now();});
+    render();runCheck('airing');
+  }
+},60*1000);
+function openSeasonTab(){
+  if(state.seasonTab==='sequels'){_sequelsNew=new Map();markSequelsSeen();}
+  if(state.seasonTab!=='ranking')runCheck(state.seasonTab);
+}
+async function markSequelsSeen(){
+  const fresh=((_upcoming||{}).sequels||[]).filter(s=>s.news&&!s.hidden);if(!fresh.length)return;
+  fresh.forEach(s=>{_sequelsNew.set(s.anilist_id,s.news);s.news=null;});
+  try{await api.sequelsSeen(fresh.map(s=>s.anilist_id));}catch(e){console.error('marking sequels seen failed:',e);}
+}
+
+function airsIn(at){
+  const min=Math.round((at*1000-Date.now())/60000);
+  if(min<=0)return 'Aired';
+  if(min<60)return `in ${min} min`;
+  const h=Math.floor(min/60);
+  if(h<24)return `in ${h}h${min%60?` ${min%60}m`:''}`;
+  const d=Math.floor(h/24);return `in ${d} day${d===1?'':'s'}`;
+}
+const airTime=(at)=>new Date(at*1000).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'});
+// Calendar days between now and `date`, by this computer's clock.
+function daysAway(date){const a=new Date(),b=new Date(date);a.setHours(12,0,0,0);b.setHours(12,0,0,0);return Math.round((b-a)/864e5);}
+function dayName(date){
+  const n=daysAway(date),d=new Date(date),md=d.toLocaleDateString('en-US',{month:'short',day:'numeric',...(d.getFullYear()!==new Date().getFullYear()&&Math.abs(n)>60?{year:'numeric'}:{})});
+  return [n===0?'Today':n===1?'Tomorrow':n===-1?'Yesterday':d.toLocaleDateString('en-US',{weekday:'long'}),md];
+}
+function upcomingThumb(e){return `<div style="flex:0 0 40px;height:56px;border-radius:6px;position:relative;overflow:hidden;background:${cover(e.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-small);color:rgba(255,255,255,.8);">${esc(initials(displayTitle(e)))}</span>${povr(e.cover_url,displayTitle(e))}</div>`;}
+const upcomingTitle=(e)=>`<div title="${esc(displayTitle(e))}" style="font-size:var(--fs-body);font-weight:600;color:var(--t1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(e))}</div>`;
+const upcomingCard=(rows)=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:4px 16px;">${rows}</div>`;
+const upcomingNote=(text)=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:26px;font-size:var(--fs-body);color:var(--t2);line-height:1.5;">${text}</div>`;
+const checkFailedLine=(kind)=>_checkFailed[kind]?`<div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:14px;">Couldn't reach AniList, so this may be out of date. <span data-act="retryUpcoming" data-arg="${kind}" data-hover="filter:brightness(1.15)" style="color:var(--accent);font-weight:600;cursor:pointer;">Try again</span></div>`:'';
+H.retryUpcoming = (el)=>{const p=runCheck(el.dataset.arg);render();return p;};
+
+/* ---- airing next ---- */
+function airingBody(){
+  const intro=`<div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:18px;">When the next episode of everything you're watching airs, in your time zone.</div>${checkFailedLine('airing')}`;
+  const list=(_upcoming||{}).airing||[];
+  if(!list.length)return intro+upcomingNote(!_upcoming||_checking.airing?'Checking AniList…':_checkFailed.airing?'No air dates yet.':"Nothing you're watching has episodes left to air. Shows appear here once you set them to Watching.");
+  const row=(a)=>{
+    const aired=a.airing_at&&a.airing_at*1000<=Date.now();
+    // Episodes out that you haven't watched; a rewatch counts from its own start.
+    const out=a.next_episode?a.next_episode-(aired?0:1):0,behind=a.status==='watching'?Math.max(0,out-a.progress):0;
+    const sub=[a.next_episode?`Episode ${a.next_episode}${a.episodes?` of ${a.episodes}`:''}`:`${a.progress}${a.episodes?` / ${a.episodes}`:''} watched`,behind?`<span style="color:var(--t2);">${behind} to catch up on</span>`:''].filter(Boolean).join(' &middot; ');
+    return `<div data-act="openDetail" data-arg="${a.media_id}" class="airing-row" style="display:flex;align-items:center;gap:14px;padding:10px 0;border-top:1px solid var(--line2);cursor:pointer;">${upcomingThumb(a)}
+      <div style="flex:1;min-width:0;">${upcomingTitle(a)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${sub}</div></div>
+      ${a.airing_at?`<div style="flex:0 0 auto;text-align:right;"><div style="font-size:var(--fs-body);font-weight:700;color:var(--t1);">${airTime(a.airing_at)}</div><div data-airs="${a.airing_at}" style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${airsIn(a.airing_at)}</div></div>`:''}
+    </div>`;
+  };
+  const days=[];
+  list.forEach(a=>{
+    const key=a.airing_at?new Date(a.airing_at*1000).toDateString():'';
+    let d=days.find(x=>x.key===key);
+    if(!d)days.push(d={key,name:key?dayName(a.airing_at*1000):['No date yet','On a break, or not scheduled'],rows:[]});
+    d.rows.push(a);
+  });
+  return `${intro}${upcomingCard(days.map((d,i)=>`<div style="display:flex;gap:20px;${i?'border-top:1px solid var(--line);':''}padding:8px 0;">
+    <div style="flex:0 0 120px;padding-top:12px;"><div style="font-size:var(--fs-body);font-weight:700;color:${d.name[0]==='Today'?'var(--accent)':'var(--t1)'};">${d.name[0]}</div><div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${d.name[1]}</div></div>
+    <div class="airing-day" style="flex:1;min-width:0;">${d.rows.map((a,j)=>j?row(a):row(a).replace('border-top:1px solid var(--line2);','')).join('')}</div>
+  </div>`).join(''))}`;
+}
+
+/* ---- sequels ---- */
+// "2027-01-09", "2027-01" or "2027" as AniList knows it.
+function startText(d){
+  const [y,m,day]=String(d).split('-').map(Number);
+  if(!m)return String(y);
+  if(!day)return `${_MONTH_NAMES[m]} ${y}`;
+  return new Date(y,m-1,day,12).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
+}
+function sequelWhen(s){
+  const anime=s.media_type==='anime';
+  if(s.airing_status==='RELEASING')return s.airing_at&&s.airing_at*1000>Date.now()?`Episode ${s.next_episode} airs ${dayName(s.airing_at*1000).join(', ')}`:anime?'Airing now':'Publishing now';
+  if(s.airing_status==='HIATUS')return 'On a break';
+  if(s.airing_status==='FINISHED')return 'Out now';
+  if(s.airing_at)return `Starts ${dayName(s.airing_at*1000).join(', ')}, ${airTime(s.airing_at)}`;
+  return s.start_date?`Starts ${startText(s.start_date)}`:'No date yet';
+}
+// "You gave Season 2 an 8.5"
+function sequelSource(s){const n=fmtScore(s.source.score);return `You gave ${esc(displayTitle(s.source))} a${n[0]==='8'?'n':''} ${n}`;}
+function sequelRow(s){
+  const news=_sequelsNew.get(s.anilist_id)||s.news;
+  const small=(act,text,title)=>`<div data-act="${act}" data-arg="${s.anilist_id}" title="${title}" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:6px 12px;border-radius:8px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t2);cursor:pointer;white-space:nowrap;">${text}</div>`;
+  const meta=[s.format?enumLabel(s.format):'',sequelWhen(s)].filter(Boolean).map(esc).join(' &middot; ');
+  return `<div class="sequel-row" data-anilist-id="${s.anilist_id}" style="display:flex;align-items:center;gap:14px;padding:10px 0;border-top:1px solid var(--line2);">
+    <div data-act="openRelation" data-arg="${s.anilist_id}" style="display:flex;align-items:center;gap:14px;flex:1;min-width:0;cursor:pointer;">${upcomingThumb(s)}
+      <div style="flex:1;min-width:0;"><div style="display:flex;align-items:center;gap:8px;min-width:0;">${upcomingTitle(s)}${news&&!s.hidden?`<span style="flex:0 0 auto;padding:2px 7px;border-radius:999px;background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent);font-size:var(--fs-small);font-weight:700;">${news==='announced'?'New':'Now out'}</span>`:''}</div>
+        <div style="font-size:var(--fs-small);color:var(--t2);margin-top:3px;">${meta}</div>
+        <div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${sequelSource(s)}</div></div></div>
+    ${s.hidden?small('unhideSequel','Unhide','Put it back on the list'):`${s.in_planning?'<span style="font-size:var(--fs-small);color:var(--t3);white-space:nowrap;">In Planning</span>':_sequelAdding===s.anilist_id?'<span style="font-size:var(--fs-small);color:var(--t3);">Adding…</span>':small('planSequel','+ Planning','Add it to your Planning list')}
+    <span data-act="hideSequel" data-arg="${s.anilist_id}" title="Hide this sequel" data-hover="color:var(--t1)" style="cursor:pointer;color:var(--t3);font-size:var(--fs-head);line-height:1;padding:4px;">&times;</span>`}
+  </div>`;
+}
+function sequelsBody(){
+  const all=(_upcoming||{}).sequels||[],shown=all.filter(s=>!s.hidden),hidden=all.filter(s=>s.hidden);
+  const checking=_checking.sequels&&_upcoming&&_upcoming.sequels_due;
+  const intro=`<div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:18px;">Sequels to anime and manga you rated that are announced or just out. Checked once a day while the app is open.${checking?' Checking your list now…':''}</div>${checkFailedLine('sequels')}`;
+  const at=(s)=>s.airing_at?new Date(s.airing_at*1000).toISOString():s.start_date||'';
+  // An unknown day or month sorts after the known ones in that month or year.
+  const byDate=(a,b)=>(at(a)+'~').localeCompare(at(b)+'~');
+  const out=shown.filter(s=>s.airing_status!=='NOT_YET_RELEASED').sort((a,b)=>b.source.score-a.source.score);
+  const coming=shown.filter(s=>s.airing_status==='NOT_YET_RELEASED');
+  const group=(name,list)=>list.length?`<div style="margin-bottom:22px;"><h2 style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">${name}</h2>${upcomingCard(list.map((s,i)=>i?sequelRow(s):sequelRow(s).replace('border-top:1px solid var(--line2);','')).join(''))}</div>`:'';
+  const none=shown.length?'':upcomingNote(!_upcoming||checking?'Looking for sequels to the titles you rated…':_checkFailed.sequels?'No sequels found yet.':hidden.length?'Every sequel found so far is hidden.':'No new sequels to anything you rated right now. New ones show up here, and on your Anime or Manga tab.')+'<div style="height:22px;"></div>';
+  return `${intro}${none}${group('Out now',out)}${group('Coming up',coming.filter(at).sort(byDate))}${group('Announced, no date yet',coming.filter(s=>!at(s)).sort((a,b)=>b.source.score-a.source.score))}
+    ${hidden.length?`<div data-act="toggleHiddenSequels" data-hover="color:var(--t1)" style="display:inline-block;font-size:var(--fs-small);font-weight:600;color:var(--t3);cursor:pointer;margin-bottom:12px;">${_sequelHiddenOpen?'Hide':'Show'} ${hidden.length} hidden</div>${_sequelHiddenOpen?upcomingCard(hidden.map(sequelRow).join('')):''}`:''}`;
+}
+let _sequelAdding=null,_sequelHiddenOpen=false;
+H.toggleHiddenSequels = ()=>{_sequelHiddenOpen=!_sequelHiddenOpen;render();};
+async function setSequelHidden(id,hidden){
+  const seq=++_upcomingSeq;
+  try{if(!setUpcoming(await api.hideSequel(id,hidden),seq))loadUpcoming();}
+  catch(e){console.error('hiding a sequel failed:',e);}
+}
+H.hideSequel = (el)=>setSequelHidden(+el.dataset.arg,true);
+H.unhideSequel = (el)=>setSequelHidden(+el.dataset.arg,false);
+H.planSequel = async (el)=>{
+  const id=+el.dataset.arg;if(_sequelAdding)return;
+  _sequelAdding=id;render();
+  try{
+    const {in_library,...item}=await api.getMediaByAnilist(id);
+    await importToLibrary(item,'planning');
+    await loadUpcoming();
+  }catch(e){console.error('adding a sequel failed:',e);alert('Could not add this title. Try again.');}
+  _sequelAdding=null;render();
+};
+// One line on the Anime or Manga tab, only while there's news you haven't seen.
+function sequelNews(mt){
+  const fresh=((_upcoming||{}).sequels||[]).filter(s=>s.news&&!s.hidden&&s.media_type===mt);
+  if(!fresh.length)return '';
+  const s=fresh[0],verb=s.news==='announced'?'was announced':mt==='manga'?'is out':s.airing_status==='RELEASING'?'started airing':'is out';
+  const text=fresh.length===1?`<b style="color:var(--t1);">${esc(displayTitle(s))}</b> ${verb}. ${sequelSource(s)}.`:`<b style="color:var(--t1);">${esc(displayTitle(s))}</b> and ${fresh.length-1} more, from titles you rated.`;
+  return `<div class="sequel-news" style="margin-top:10px;background:var(--s1);border:1px solid color-mix(in srgb,var(--accent) 45%,var(--line));border-radius:10px;padding:11px 14px;display:flex;align-items:center;gap:10px;">
+    <span style="font-size:var(--fs-body);color:var(--t1);font-weight:700;white-space:nowrap;">${fresh.length===1?'Sequel news':`${fresh.length} sequel updates`}</span>
+    <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-body);color:var(--t2);">${text}</span>
+    <span data-act="openSeason" data-arg="sequels" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--accent);">${fresh.length===1?'See it':'See them'}</span>
+    <span data-act="sequelNewsSeen" data-arg="${mt}" title="Dismiss" data-hover="color:var(--t1)" style="cursor:pointer;color:var(--t3);font-size:var(--fs-head);line-height:1;padding:0 2px;">&times;</span>
+  </div>`;
+}
+H.sequelNewsSeen = async (el)=>{
+  const fresh=((_upcoming||{}).sequels||[]).filter(s=>s.news&&s.media_type===el.dataset.arg);
+  fresh.forEach(s=>{s.news=null;});_upcomingShown=++_upcomingSeq;render();
+  try{await api.sequelsSeen(fresh.map(s=>s.anilist_id));}catch(e){console.error('marking sequels seen failed:',e);}
+};
 
 /* ============================================================= anime wrap (PRD 4.32) */
 // A full-screen, tap-through recap of one year, opened from Year in Review.
@@ -7022,6 +7243,7 @@ async function pullThenLoadLibrary(){
   try{ const resp=await api.syncPull(); state.pendingConflicts=resp.conflicts||[]; state.criteriaConflicts=resp.criteria_conflicts||[]; }
   catch(e){ /* non-fatal -- a slow/unreachable AniList never blocks login or the library from loading */ }
   await loadRealLibrary();
+  checkUpcoming();
   // Ask about differing criteria once per session, without waiting for the
   // user to find them under Settings.
   if(state.criteriaConflicts&&state.criteriaConflicts.length&&!state.criteriaAsked){state.criteriaAsked=true;state.criteriaIdx=0;render();}

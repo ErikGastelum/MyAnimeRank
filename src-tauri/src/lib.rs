@@ -31,6 +31,7 @@ pub mod scoring;
 pub mod season;
 pub mod sync;
 pub mod tray;
+pub mod upcoming;
 pub mod updater;
 pub mod wrap;
 
