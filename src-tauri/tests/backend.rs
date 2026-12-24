@@ -6370,6 +6370,163 @@ async fn an_open_criteria_conflict_keeps_the_rating_off_every_push() {
     assert_eq!(criteria_of(&st, 7).0, vec![9.0, 8.0, 8.0, 7.0, 7.5]);
 }
 
+/// Title 7 on a fake AniList that keeps what's saved to it, rated there with
+/// other criteria than `neverland()`. `down` makes its lookups fail.
+struct RatedEntry {
+    progress: i64,
+    score: f64,
+    advanced: Value,
+    updated_at: i64,
+    down: bool,
+}
+
+async fn rated_entry(progress: i64) -> (Fake, Arc<Mutex<RatedEntry>>) {
+    let advanced = json!({"Story": 9, "Characters": 8, "Visuals": 8, "Audio": 7, "Enjoyment": 7.5});
+    let entry = Arc::new(Mutex::new(RatedEntry { progress, score: 7.9, advanced, updated_at: 1_700_000_000, down: false }));
+    let e = entry.clone();
+    let fake = fake_anilist(move |q, v| {
+        let mut e = e.lock().unwrap();
+        if q.contains("SaveMediaListEntry") {
+            e.updated_at += 10;
+            if let Some(p) = v["progress"].as_i64() {
+                e.progress = p;
+            }
+            if let Some(s) = v["score"].as_f64() {
+                e.score = s;
+            }
+            if let Some(a) = v["advancedScores"].as_array() {
+                e.advanced = DEFAULT_CATEGORIES.iter().zip(a).map(|(c, s)| (c.to_string(), s.clone())).collect::<serde_json::Map<_, _>>().into();
+            }
+            return (200, json!({"data": {"SaveMediaListEntry": {"id": 1007, "updatedAt": e.updated_at}}}), None);
+        }
+        if q.contains("MediaListCollection") {
+            let mut node = advanced_node(7, "ANIME", e.updated_at, e.score, e.advanced.clone());
+            node["progress"] = json!(e.progress);
+            return (200, collection_with(if v["type"] == "ANIME" { vec![node] } else { vec![] }, "POINT_10_DECIMAL", true), None);
+        }
+        if e.down {
+            return (503, json!({}), None);
+        }
+        let mut reply = on_list_advanced("POINT_10_DECIMAL", "animeList", json!(DEFAULT_CATEGORIES), true, e.advanced.clone());
+        for (key, value) in [("progress", json!(e.progress)), ("score", json!(e.score)), ("updatedAt", json!(e.updated_at))] {
+            reply.1["data"]["MediaList"][key] = value;
+        }
+        reply
+    })
+    .await;
+    (fake, entry)
+}
+
+/// Title 7 rated here with `neverland()`, one episode in, never compared with
+/// this AniList account.
+fn never_compared(st: &Shared) -> i64 {
+    let id = st.db.insert_or_update_media(&fields(7, "anime"), Some("watching")).unwrap();
+    st.db.update_progress(id, 1).unwrap();
+    st.db.set_dates(id, &db::ListDates::default()).unwrap(); // not the date that just stamped
+    st.db.upsert_rating(id, &neverland()).unwrap();
+    id
+}
+
+async fn keep_my_rating(st: &Shared, id: i64) -> u16 {
+    call(st, "POST", &format!("/sync/criteria-conflicts/{id}"), Some(json!({"winner": "local"}))).await.0
+}
+
+#[tokio::test]
+async fn keeping_my_rating_leaves_an_open_conflict_open_and_sends_nothing_else() {
+    for winner in ["remote", "local"] {
+        let (fake, entry) = rated_entry(21).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = never_compared(&st);
+        let out = sync::pull(&st).await.unwrap();
+        assert_eq!((out["conflicts"].as_array().unwrap().len(), out["criteria_conflicts"].as_array().unwrap().len()), (1, 1), "{out}");
+
+        assert_eq!(keep_my_rating(&st, id).await, 200);
+        assert_eq!(fake.calls_containing("SaveMediaListEntry"), [json!({"mediaId": 7, "score": 7.9, "advancedScores": [8.5, 8.0, 8.0, 7.0, 8.0]})]);
+        assert_eq!(entry.lock().unwrap().progress, 21);
+        // The rating is settled, the conflict isn't, through retries and Pulls.
+        sync::retry_pushes(&st, Duration::from_millis(10)).await;
+        let out = sync::pull(&st).await.unwrap();
+        assert_eq!((out["conflicts"][0]["remote"]["progress"].clone(), out["criteria_conflicts"].clone()), (json!(21), json!([])), "{out}");
+        assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), 1);
+
+        sync::resolve(&st, id, winner).await.unwrap();
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        let kept = if winner == "remote" { 21 } else { 1 };
+        assert_eq!((m.progress, entry.lock().unwrap().progress, m.pending_conflict), (kept, kept, false));
+        assert_eq!(criteria_of(&st, 7).0, vec![8.5, 8.0, 8.0, 7.0, 8.0]);
+    }
+}
+
+#[tokio::test]
+async fn keeping_my_rating_never_overwrites_a_change_anilist_got_since_the_last_sync() {
+    for edited_here in [false, true] {
+        let (fake, entry) = rated_entry(1).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = never_compared(&st);
+        st.db.set_synced(id, &db::now_iso(), Some("2023-11-14T22:13:20+00:00")).unwrap();
+        assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+        if edited_here {
+            st.db.update_progress(id, 2).unwrap();
+        }
+        {
+            let mut e = entry.lock().unwrap();
+            (e.progress, e.updated_at) = (21, 1_700_001_000);
+        }
+        assert_eq!(keep_my_rating(&st, id).await, 200);
+        let saves = fake.calls_containing("SaveMediaListEntry");
+        assert!(saves.len() == 1 && saves[0].get("progress").is_none() && saves[0].get("status").is_none(), "{saves:?}");
+        let out = sync::pull(&st).await.unwrap();
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        // Changed only there: it comes in. Changed here too: the user picks.
+        assert_eq!((m.progress, m.pending_conflict), if edited_here { (2, true) } else { (21, false) }, "{out}");
+        assert_eq!(out["criteria_conflicts"], json!([]));
+        assert_eq!(criteria_of(&st, 7).0, vec![8.5, 8.0, 8.0, 7.0, 8.0]);
+    }
+}
+
+#[tokio::test]
+async fn keeping_my_rating_settles_a_conflict_that_was_only_about_the_rating() {
+    let (fake, _entry) = rated_entry(1).await;
+    let st = state_with(&fake);
+    login(&st);
+    let id = never_compared(&st);
+    assert_eq!(sync::pull(&st).await.unwrap()["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(keep_my_rating(&st, id).await, 200);
+    assert!(!st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+    let out = sync::pull(&st).await.unwrap();
+    assert_eq!((&out["conflicts"], &out["criteria_conflicts"]), (&json!([]), &json!([])));
+    assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), 1);
+}
+
+#[tokio::test]
+async fn a_kept_rating_isnt_lost_when_anilist_cant_be_reached() {
+    for conflict in [false, true] {
+        let (fake, entry) = rated_entry(if conflict { 21 } else { 1 }).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = never_compared(&st);
+        if !conflict {
+            st.db.set_synced(id, &db::now_iso(), Some("2023-11-14T22:13:20+00:00")).unwrap();
+        }
+        sync::pull(&st).await.unwrap();
+        entry.lock().unwrap().down = true;
+        assert!(keep_my_rating(&st, id).await >= 500);
+        entry.lock().unwrap().down = false;
+        assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+        // With a conflict open the question waits; otherwise the push does.
+        assert_eq!((st.db.get_criteria_conflict(id).unwrap().is_some(), st.db.queued_pushes().unwrap().len()), (conflict, usize::from(!conflict)));
+        if conflict {
+            assert_eq!(keep_my_rating(&st, id).await, 200);
+        } else {
+            sync::retry_pushes(&st, Duration::from_millis(10)).await;
+        }
+        let e = entry.lock().unwrap();
+        assert_eq!((e.advanced["Story"].clone(), e.progress), (json!(8.5), if conflict { 21 } else { 1 }));
+    }
+}
+
 #[tokio::test]
 async fn duel_change_that_keeps_the_overall_pushes_criteria_already_on_anilist() {
     let fake = fake_anilist(|q, _| {
