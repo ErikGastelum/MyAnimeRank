@@ -222,6 +222,7 @@ const api={
   daily:(mediaType)=>apiFetch(`/daily?media_type=${mediaType}`),
   dailyAnswer:(body)=>apiFetch('/daily/answer',{method:'POST',body:JSON.stringify(body)}),
   getAchievements:()=>apiFetch('/achievements'),
+  guessRound:(mediaType,source,exclude)=>apiFetch(`/guess/round?media_type=${mediaType}&source=${source}&roll=${Math.random()}&exclude=${exclude.join(',')}`),
   reorderSuggest:(body)=>apiFetch('/reorder/suggest',{method:'POST',body:JSON.stringify(body)}),
   reorderApply:(changes)=>apiFetch('/reorder/apply',{method:'POST',body:JSON.stringify({changes})}),
   backlogGet:(mediaType)=>apiFetch(`/backlog?media_type=${mediaType}`),
@@ -867,6 +868,7 @@ const state = {
   reorder:null,              // drag to reorder (PRD 4.18): {mt, sort, movedId, phase, result, accept, applied, error}
   franchise:null,            // PRD 4.24/4.25 franchise view: {mediaId, title, from:{current,detailReturn,detailReturnTab}}
   backlog:null,              // PRD 4.22 rank your backlog: {mt, phase, data, pairs, idx, answers, flips, error, moved, confirmClear, lastRound}
+  guess:null,                // PRD 4.33 guess the community score: {mt, source, phase, titles, idx, value, guesses, live, best, newBest, error}
   duel:null,                 // PRD 4.13 This or That?: {mt, scope, phase, pairs, idx, answers, flips, result, accept, applied, error}
 };
 function persistExpanded(){localStorage.setItem('mar_expanded',JSON.stringify(state.expanded));}
@@ -2456,6 +2458,7 @@ function screenKey(){
     compare:state.compare&&state.compare.friendId+state.compare.mediaType,
     group:state.group&&state.group.mediaType,franchise:state.franchise&&state.franchise.mediaId,
     taste:state.taste&&state.taste.mediaType,
+    guess:state.guess&&state.guess.idx+(state.guess.phase==='done'?'done':''),
     duel:state.duel&&state.duel.phase+state.duel.idx,backlog:state.backlog&&state.backlog.phase+state.backlog.idx,reorder:state.reorder&&state.reorder.phase}[v];
   return `${state.connected}:${v}:${sub}`;
 }
@@ -2656,6 +2659,7 @@ function shell(){
     case 'franchise': body=franchiseView(); break;
     case 'taste': body=tasteView(); break;
     case 'duel': body=duelView(); break;
+    case 'guess': body=guessView(); break;
     case 'backlog': body=backlogView(); break;
     case 'reorder': body=reorderView(); break;
     default: body=libraryView();
@@ -2870,6 +2874,7 @@ function discoverView(){
         <h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;">Discover</h1>
       </div>
       <div style="display:flex;align-items:center;gap:10px;">
+        <div data-act="openGuess" title="A quick game: guess each title's AniList average" data-hover="border-color:var(--accent);color:var(--t1)" style="height:42px;padding:0 14px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--t2);font-weight:700;font-size:13px;white-space:nowrap;"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg>Guess the score</div>
         <div style="display:flex;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:4px;gap:4px;">
           ${seg('anime','Anime','<div style=\"width:7px;height:7px;border-radius:2px;background:currentColor;transform:rotate(45deg);\"></div>')}
           ${seg('manga','Manga','<div style=\"width:7px;height:7px;border-radius:50%;border:1.5px solid currentColor;\"></div>')}
@@ -5477,6 +5482,166 @@ function achievementsView(){
   const streak=s.best?`<span style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:#f0a35b;">${FLAME}Daily duel streak ${s.current||0} (best ${s.best})</span>`:'';
   return page(`<span style="font-size:13px;color:var(--t3);">${A.unlocked} of ${A.total} earned</span>${streak}`,
     `<div class="achievements" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;">${badges.map(tile).join('')}</div>`);
+}
+
+/* ============================================================= guess the community score (PRD 4.33) */
+// A mini-game (backlog idea 43): ten titles, one at a time, guess each one's
+// AniList average. The backend only picks the titles; guesses and points stay
+// here, and the best round per media type and source is kept on this computer.
+const GUESS_ROUND=10;    // as guess.rs ROUND
+const GUESS_RECENT=100;  // titles remembered per media type and source, so rounds don't repeat
+const GUESS_START=7;
+// FR-195: 100 for the exact score, 10 less for every 0.1 off, so 0 from 1.0
+// away. In tenths, because 8.2-7.2 isn't exactly 1.
+function guessPoints(guess,actual){return Math.max(0,100-10*Math.abs(Math.round(guess*10)-Math.round(actual*10)));}
+function guessKey(kind,g){return `mar_guess_${kind}_${g.mt}_${g.source}`;}
+function guessBest(g){try{const n=+localStorage.getItem(guessKey('best',g));return n>0?n:0;}catch(e){return 0;}}
+function guessRecent(g){try{const a=JSON.parse(localStorage.getItem(guessKey('recent',g)));return Array.isArray(a)?a.filter(Number.isInteger).slice(-GUESS_RECENT):[];}catch(e){return [];}}
+function guessTotal(g){return g.guesses.reduce((n,x)=>n+x.points,0);}
+async function startGuess(mt,source){
+  const g=state.guess={mt,source,phase:'loading',titles:[],idx:0,value:GUESS_START,guesses:[],live:true,best:0,newBest:false,error:null};
+  g.best=guessBest(g);
+  go('guess');
+  try{
+    const r=await api.guessRound(mt,source,guessRecent(g));
+    if(state.guess!==g)return;
+    g.titles=r.titles;g.live=r.live;
+    g.phase=r.titles.length?'guess':'empty';
+  }catch(e){
+    console.error('guess round failed:',e);
+    if(state.guess!==g)return;
+    g.phase='error';g.error=source==='catalog'?"Couldn't get titles from AniList. Try again in a moment, or play with your own list.":"Couldn't load a round. Try again in a moment.";
+  }
+  if(state.view==='guess')render();
+}
+H.openGuess=()=>startGuess(state.discoverType,(state.guess&&state.guess.source)||'library');
+H.guessSource=(el)=>{const g=state.guess;if(g&&!g.guesses.length&&g.phase!=='loading'&&el.dataset.arg!==g.source)startGuess(g.mt,el.dataset.arg);};
+H.guessAgain=()=>{const g=state.guess;if(g)startGuess(g.mt,g.source);};
+H.guessExit=()=>{state.guess=null;backTo('discover','discover');loadDiscoverType();};
+// Dragging updates the number and the bar in place: a render() would replace
+// the slider under the pointer.
+function setGuess(v){
+  const g=state.guess;if(!g||g.phase!=='guess')return;
+  g.value=Math.max(1,Math.min(10,Math.round(v*10)/10));
+  const n=document.getElementById('guess-value'),f=document.getElementById('guess-fill'),t=document.getElementById('guess-thumb'),i=document.getElementById('guess-input');
+  if(n)n.textContent=fmtScore(g.value);
+  if(f)f.style.width=pct(g.value-1,9);
+  if(t)t.style.left=pct(g.value-1,9);
+  if(i&&+i.value!==g.value)i.value=g.value;
+}
+H.guessSlide=(el)=>setGuess(+el.value);
+H.guessNudge=(el)=>{const g=state.guess;if(g)setGuess(g.value+(+el.dataset.arg));};
+H.guessLock=()=>{
+  const g=state.guess;if(!g||g.phase!=='guess')return;
+  const t=g.titles[g.idx];
+  g.guesses.push({guess:g.value,points:guessPoints(g.value,t.avg_score)});
+  try{localStorage.setItem(guessKey('recent',g),JSON.stringify([...guessRecent(g).filter(id=>id!==t.anilist_id),t.anilist_id].slice(-GUESS_RECENT)));}catch(e){}
+  g.phase='reveal';render();
+};
+H.guessNext=()=>{
+  const g=state.guess;if(!g||g.phase!=='reveal')return;
+  if(g.idx+1<g.titles.length){g.idx++;g.value=GUESS_START;g.phase='guess';render();return;}
+  g.phase='done';
+  // Only a full round can set the best: a short one is out of fewer points.
+  const total=guessTotal(g);
+  if(g.titles.length===GUESS_ROUND&&total>g.best){g.newBest=true;try{localStorage.setItem(guessKey('best',g),String(total));}catch(e){}}
+  render();
+};
+H.guessOpen=(el)=>{const g=state.guess;if(g&&(g.phase==='reveal'||g.phase==='done'))openTitleByAnilistId(+el.dataset.arg);};
+document.addEventListener('keydown',(e)=>{
+  const g=state.guess;
+  if(state.view!=='guess'||!g||e.isComposing||e.ctrlKey||e.metaKey||e.altKey)return;
+  // The slider's own arrow keys would move it too, so it's handled here.
+  if(e.target&&e.target.id!=='guess-input'&&/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
+  if(e.key==='Enter'){
+    if(g.phase!=='guess'&&g.phase!=='reveal')return;
+    e.preventDefault();
+    if(!e.repeat)(g.phase==='guess'?H.guessLock:H.guessNext)();
+    return;
+  }
+  const dir={ArrowLeft:-1,ArrowDown:-1,ArrowRight:1,ArrowUp:1}[e.key];
+  if(dir&&g.phase==='guess'){e.preventDefault();setGuess(g.value+dir*(e.shiftKey?.5:.1));}
+});
+function guessColor(points){return points>=70?'#6bd08a':points>=30?'#f0a35b':'#e57373';}
+function guessMiss(guess,actual){
+  const d=Math.round(guess*10)-Math.round(actual*10);
+  return d?`${(Math.abs(d)/10).toFixed(1)} too ${d>0?'high':'low'}`:'Exactly right';
+}
+function guessView(){
+  const g=state.guess;
+  const mtLabel=g&&g.mt==='manga'?'manga':'anime';
+  const mid=g&&(g.phase==='guess'||g.phase==='reveal');
+  const shell=(inner)=>`<div style="padding:26px 30px 60px;max-width:820px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;">
+      <div data-act="guessExit" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>${mid&&g.guesses.length?'Leave (ends this round)':'Back'}</div>
+      ${mid?`<div id="guess-progress" style="font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t3);">${g.idx+1} / ${g.titles.length} &middot; ${guessTotal(g)} pts</div>`:''}
+    </div>
+    <h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;margin-bottom:4px;">Guess the score</h1>
+    ${inner}
+  </div>`;
+  if(!g)return shell('');
+  if(g.phase==='loading')return shell(`<div style="padding:40px 0;">${syncingBlock('Picking titles…')}</div>`);
+  const btn=(act,label,primary,arg)=>`<div data-act="${act}"${arg!=null?` data-arg="${arg}"`:''} style="padding:11px 18px;border-radius:11px;font-weight:700;font-size:13px;cursor:pointer;text-align:center;${primary?'background:var(--accent);color:#04121d;':'background:var(--s3);border:1px solid var(--line);color:var(--t2);'}">${label}</div>`;
+  const started=g.guesses.length>0&&g.phase!=='done';
+  const sourcePill=(k,label)=>`<span data-act="guessSource" data-arg="${k}" style="padding:5px 11px;border-radius:7px;font-size:11.5px;font-weight:600;white-space:nowrap;cursor:${started?'default':'pointer'};${g.source===k?'background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent);':'color:var(--t3);'}">${label}</span>`;
+  const top=`<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:22px;">
+      <div style="font-size:12.5px;color:var(--t4);">What does AniList rate it? 100 points for the exact average, 10 fewer for every 0.1 you're off.${g.best?` Your best round: ${g.best}.`:''}</div>
+      <div title="${started?'Fixed once the round starts':`Which ${mtLabel} to guess`}" style="display:flex;gap:2px;background:var(--s1);border:1px solid var(--line);border-radius:9px;padding:3px;opacity:${started?.55:1};">${sourcePill('library','My list')}${sourcePill('catalog','Not on my list')}</div>
+    </div>`;
+  if(g.phase==='error')return shell(top+`<div style="font-size:13px;color:#e57373;">${esc(g.error)}</div><div style="display:flex;gap:10px;margin-top:16px;">${btn('guessAgain','Try again',true)}${btn('guessExit','Back',false)}</div>`);
+  if(g.phase==='empty')return shell(top+`<div style="font-size:13.5px;color:var(--t3);line-height:1.6;">${g.source==='library'?`None of the ${mtLabel} on your list has an AniList average yet.`:`Didn't find ${mtLabel} that aren't on your list this time.`}</div><div style="display:flex;gap:10px;margin-top:16px;">${g.source==='library'?btn('guessSource','Try titles not on my list',true,'catalog'):btn('guessAgain','Try again',true)}${btn('guessExit','Back',false)}</div>`);
+  const poster=(t,w)=>`<div style="position:relative;width:${w}px;aspect-ratio:2/3;flex:0 0 auto;border-radius:${w>100?12:6}px;overflow:hidden;background:${cover(t.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:${w>100?32:12}px;color:rgba(255,255,255,.8);">${esc(initials(displayTitle(t)))}</span>${povr(t.cover_url,displayTitle(t))}</div>`;
+  const stale=g.live?'':`<div class="guess-stale" style="margin-top:14px;font-size:12px;color:var(--t4);">AniList couldn't be reached, so these are the averages saved when you added each title.</div>`;
+  if(g.phase==='done'){
+    const total=guessTotal(g),n=g.titles.length;
+    const off=g.guesses.reduce((s,x,i)=>s+Math.abs(Math.round(x.guess*10)-Math.round(g.titles[i].avg_score*10)),0)/10/n;
+    return shell(`<div style="margin-top:18px;background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:22px;display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;">
+        <div><div style="font-family:'Overpass Mono',monospace;font-size:10px;letter-spacing:1.5px;color:var(--t4);text-transform:uppercase;">${g.source==='library'?'My list':'Not on my list'} &middot; ${mtLabel}</div>
+          <div style="margin-top:8px;font-family:'Overpass Mono',monospace;"><span id="guess-total" style="font-size:52px;font-weight:700;line-height:.9;letter-spacing:-2px;color:var(--accent);">${total}</span><span style="font-size:16px;color:var(--t4);"> / ${n*100}</span></div></div>
+        <div style="text-align:right;font-size:13px;color:var(--t3);line-height:1.6;"><div id="guess-best" style="${g.newBest?'color:#f0a35b;font-weight:700;':''}">${g.newBest?`New best round${g.best?` (was ${g.best})`:''}`:g.best?`Best round: ${g.best}`:''}</div><div>Off by ${off.toFixed(2)} on average</div></div>
+      </div>
+      <div style="display:flex;gap:10px;margin:16px 0 20px;">${btn('guessAgain','Play again',true)}${btn('guessExit','Done',false)}</div>
+      ${g.titles.map((t,i)=>{const x=g.guesses[i];return `<div class="guess-row" data-act="guessOpen" data-arg="${t.anilist_id}" data-hover="border-color:var(--accent)" style="display:flex;align-items:center;gap:12px;padding:8px 14px 8px 8px;margin-bottom:6px;border-radius:11px;background:var(--s1);border:1px solid var(--line);cursor:pointer;">
+        ${poster(t,34)}<div style="flex:1;min-width:0;font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(t))}</div>
+        <div style="font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t3);white-space:nowrap;">you ${fmtScore(x.guess)} &middot; AniList <span style="color:var(--t1);">${fmtScore(t.avg_score)}</span></div>
+        <div style="width:44px;text-align:right;font-family:'Overpass Mono',monospace;font-size:14px;font-weight:700;color:${guessColor(x.points)};">${x.points}</div>
+      </div>`;}).join('')}${stale}`);
+  }
+  const t=g.titles[g.idx],shown=g.phase==='reveal',x=g.guesses[g.idx];
+  const length=g.mt==='manga'?(t.chapters?`${t.chapters} ch`:null):(t.episodes?`${t.episodes} ep`:null);
+  const nudge=(d,label)=>`<div data-act="guessNudge" data-arg="${d}" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t2);font-size:22px;">${label}</div>`;
+  const big=(label,v,color,id)=>`<div><div style="font-family:'Overpass Mono',monospace;font-size:10px;letter-spacing:1px;color:var(--t4);text-transform:uppercase;">${label}</div><div${id?` id="${id}"`:''} style="margin-top:6px;font-family:'Overpass Mono',monospace;font-size:44px;font-weight:700;line-height:1;letter-spacing:-1.5px;color:${color};">${fmtScore(v)}</div></div>`;
+  // Both marks on the 1-10 line, so the miss is something you can see.
+  const mark=(v,color,z)=>`<div style="position:absolute;left:${pct(v-1,9)};top:50%;transform:translate(-50%,-50%);width:18px;height:18px;border-radius:50%;background:${color};border:3px solid var(--s1);z-index:${z};"></div>`;
+  const panel=shown?`
+      <div style="display:flex;gap:34px;align-items:flex-end;">${big('Your guess',x.guess,'var(--t2)')}${big('AniList',t.avg_score,'var(--accent)','guess-actual')}</div>
+      <div style="position:relative;height:30px;margin-top:18px;"><div style="position:absolute;left:0;right:0;top:11px;height:8px;border-radius:5px;background:var(--s3);"></div>${mark(x.guess,'var(--t2)',1)}${mark(t.avg_score,'var(--accent)',2)}</div>
+      <div style="margin-top:14px;font-size:15px;font-weight:700;color:${guessColor(x.points)};"><span id="guess-points">+${x.points}</span> <span style="font-weight:600;color:var(--t3);font-size:13px;">${guessMiss(x.guess,t.avg_score)}</span></div>
+      ${t.your_score!=null?`<div style="margin-top:6px;font-size:12.5px;color:var(--t4);">You scored it ${fmtScore(t.your_score)}.</div>`:''}
+      <div style="display:flex;gap:10px;margin-top:22px;flex-wrap:wrap;">${btn('guessNext',g.idx+1<g.titles.length?'Next title':'See your total',true)}${btn('guessOpen','Open title',false,t.anilist_id)}</div>`:`
+      <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:12px;">
+        <div style="display:flex;align-items:baseline;gap:3px;"><span id="guess-value" style="font-family:'Overpass Mono',monospace;font-size:64px;font-weight:700;line-height:.9;letter-spacing:-2px;">${fmtScore(g.value)}</span><span style="font-family:'Overpass Mono',monospace;font-size:20px;color:var(--t4);">/10</span></div>
+        <div style="display:flex;gap:8px;">${nudge(-.1,'&minus;')}${nudge(.1,'+')}</div>
+      </div>
+      <div style="position:relative;height:46px;margin-top:14px;display:flex;align-items:center;user-select:none;">
+        <div style="position:absolute;left:0;right:0;height:8px;border-radius:5px;background:var(--s3);overflow:hidden;pointer-events:none;"><div id="guess-fill" style="position:absolute;left:0;top:0;bottom:0;width:${pct(g.value-1,9)};background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 55%,#000),var(--accent));border-radius:5px;"></div></div>
+        <div id="guess-thumb" style="position:absolute;left:${pct(g.value-1,9)};top:50%;transform:translate(-50%,-50%);width:26px;height:26px;border-radius:50%;background:var(--t1);box-shadow:0 2px 8px rgba(0,0,0,.5);border:3px solid var(--accent);pointer-events:none;"></div>
+        <input id="guess-input" aria-label="Your guess" type="range" min="1" max="10" step="0.1" value="${g.value}" data-input="guessSlide" style="position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;opacity:0;cursor:pointer;-webkit-appearance:none;appearance:none;background:transparent;" />
+      </div>
+      <div style="display:flex;justify-content:space-between;font-family:'Overpass Mono',monospace;font-size:10px;color:var(--t4);"><span>1</span><span>10</span></div>
+      <div style="display:flex;margin-top:18px;">${btn('guessLock','Lock in guess',true)}</div>`;
+  return shell(top+`
+    <div style="display:flex;gap:28px;align-items:flex-start;">
+      ${poster(t,220)}
+      <div style="flex:1;min-width:0;">
+        <div id="guess-title" style="font-size:22px;font-weight:700;line-height:1.25;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(displayTitle(t))}</div>
+        <div style="margin-top:6px;font-family:'Overpass Mono',monospace;font-size:11.5px;color:var(--t3);">${esc(joinMeta([t.year,t.format?enumLabel(t.format):null,length]))}</div>
+        <div style="margin-top:4px;font-size:12px;color:var(--t4);">${esc((t.genres||[]).slice(0,4).join(', '))}</div>
+        <div style="margin-top:18px;background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:20px;">${panel}</div>
+      </div>
+    </div>
+    ${stale}
+    <div style="text-align:center;margin-top:18px;font-family:'Overpass Mono',monospace;font-size:10.5px;color:var(--t4);">${shown?'Enter to continue':'&larr; / &rarr; move by 0.1 (Shift 0.5) &middot; Enter to lock in'}</div>`);
 }
 
 function duelView(){

@@ -20,6 +20,7 @@ pub mod duel;
 pub mod export;
 pub mod franchise;
 pub mod group;
+pub mod guess;
 pub mod reorder;
 pub mod insights;
 pub mod limiter;

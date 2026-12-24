@@ -462,6 +462,17 @@ Built on Year in Review (backlog idea 13) and Group Consensus (4.20). A full-scr
 | FR-189 | **Your friend group** (anime only). Uses the Group Consensus group the page last picked (kept on this computer), stored lists only; friends no longer visible are left out, and with none left, or nothing shared at all, the card is skipped. All-time data with highlights from the year: the group's No.1 among the anime you rated that year (FR-133's order and score) with each member's score; the title that split the group most (FR-134), preferring one you rated that year, on a 1 to 10 line; your role, by your average gap to the rest of the group over titles you and at least one other scored ("The harsh critic" at -0.05 or lower, "The softie" at +0.05 or higher, else "Right in the middle", and whether that's the lowest or highest in the group); group harmony with the most and least in-sync pairs (FR-134); shows you all watched that year and shared all time (on every member's list with any status but Planning); and the first watch-together pick (FR-135). Never on the share image. |
 | FR-190 | **Share image.** The last card previews a 1080 x 1920 PNG drawn on a canvas at twice a 540 x 960 layout: whose year it is and the personality (or "<year>, rated."), the No.1 with cover and score, the rest of the top 5, the hottest take, the biggest riser, the genre with the most titles, and titles rated, hours watched and the year's average. Missing parts are left out. The No.1's cover comes through `GET /wrap/cover`, which fetches AniList's own image hosts only (HTTPS, `anilist.co` or a subdomain, no port or credentials, an image of at most 5 MB) and returns it as a data URL, so the canvas can be exported; the cover's most colorful tone, lifted to 4.5:1 or better against the card, is the No.1 card's accent. Without the cover, a gradient and the title's initials stand in and the accent stays blue. Save image opens a save dialog for `MyAnimeRank-wrap-<year>.png` (the `save_share_image` command; browser dev mode downloads it). |
 
+## 4.33 Guess the Community Score
+
+Backlog idea 43. A mini-game: see a title, guess its AniList average, get points for being close. The backend (`src-tauri/src/guess.rs`, `GET /guess/round`) only picks the titles; guesses are never stored in the library or sent to AniList.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-192 | **The game.** A "Guess the score" button in the Discover header starts a round of 10 titles of the media type Discover is on, one at a time: cover, title, year, format, length and genres, and a slider from 1.0 to 10.0 in 0.1 steps that starts at 7.0 (drag, the −/+ buttons, or the arrow keys, Shift for 0.5; Enter locks in). Locking in shows the average beside the guess, both on one line, the points, and your own score if you have one. The round ends with the total, how far off you were on average, and every title with its guess. A title can be opened once it's been revealed, and Back returns to the round. Leaving the screen any other way ends the round. |
+| FR-193 | **Where titles come from.** "My list" (the default) draws from every library title of that media type with a stored average, whatever its status. "Not on my list" draws from a random page of 50 among AniList's 1,000 most popular titles that have an average (no adult titles or music videos), leaving out what's in the library, with one more page if that isn't enough for a round. The switch is fixed once the first guess is locked in. The last 100 titles asked per media type and source are remembered on this computer and come back only when a round can't be filled without them. A round is shorter than 10 when there aren't enough titles. |
+| FR-194 | **Which average counts.** `media.avg_score` dates from when a title was added, so a "My list" round asks AniList for the current averages of its titles, in one request. The stored values are left as they are. If AniList can't be reached the stored ones are used, and the page says so. |
+| FR-195 | **Points.** 100 for the exact average, 10 fewer for every 0.1 off, 0 from 1.0 away; compared in tenths. The best total per media type and source is kept on this computer (localStorage), and only a full round of 10 can set it. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1278,6 +1289,15 @@ Response: { badges: [ { id, name, description, target, progress, unlocked, unloc
 // FR-179/FR-180. Records newly met badges (listed in new).
 ```
 
+## GET /guess/round?media_type=anime|manga&source=library|catalog&roll=&exclude=1,2
+
+```
+Response: { media_type, source, eligible, live: boolean, titles: [ { anilist_id, title, title_english, cover_url, year, format,
+  genres, episodes, chapters, avg_score, your_score } ] }
+// FR-193/FR-194. Up to 10 titles. roll (0 <= x < 1, required) makes every random choice; exclude is up to 200 AniList ids to avoid.
+// live is false when AniList couldn't be reached and avg_score is the stored average. A catalog round that can't reach AniList is an error.
+```
+
 ## POST /reorder/suggest
 
 ```
@@ -1505,6 +1525,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M26 | Daily duel and achievements (4.30, FR-177 to FR-180, backlog ideas 42 and 45): one This or That pair a day per media type, the streak, and the badges; the `daily_duel` and `achievement` tables (schema version 7).
 | M27 | Dates and rewatch log (4.31, FR-181 to FR-185, backlog idea 36): start and finish dates synced with AniList, a dated rewatch log, and the Detail Dates card (schema version 8).
 | M28 | Anime wrap (4.32, FR-186 to FR-190): the full-screen, tap-through recap launched from Year in Review, the friend group card from the Group Consensus group and the 1080 x 1920 share image; GET /wrap, GET /wrap/cover and the save_share_image command; no schema change. |
+| M29 | Guess the community score (4.33, FR-192 to FR-195, backlog idea 43): the mini-game opened from Discover, on your own titles or popular ones you don't have; GET /guess/round, no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
