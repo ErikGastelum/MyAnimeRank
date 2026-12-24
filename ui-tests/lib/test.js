@@ -89,7 +89,16 @@ class Ui {
     await this.settle();
     await this.page.locator('#rs-track-input').fill(String(value));
     await expect(this.page.locator('#rs-score-track')).toHaveText(value.toFixed(1));
+    await this.placed(value);
     await this.act('nextStep').click();
+  }
+
+  /**
+   * Waits for the titles beside the score to follow it, a moment later. That
+   * can move the Next button up or down, out from under a click.
+   */
+  async placed(value) {
+    await expect(this.page.locator('#rs-anchor-divider')).toHaveText(`— ${value.toFixed(1)} —`);
   }
 
   // Dialogs are always on the page, and only fade in when open.

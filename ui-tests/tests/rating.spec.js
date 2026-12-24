@@ -108,6 +108,7 @@ test('Previous goes back, and the dial sets a score too', async ({ ui, page, ani
   await ui.act('setVariant', 'dial').click();
   await ui.act('nudge', '0.5', page.locator('#score-widget-dial')).click();
   await expect(page.locator('#rs-score-dial')).toHaveText('7.5');
+  await ui.placed(7.5);
   for (let i = 0; i < 5; i++) await ui.act('nextStep').click();
   await expect.poll(() => anilist.entry(1005).advanced).toEqual([7.5, 6, 6.5, 6, 5.5]);
 });
