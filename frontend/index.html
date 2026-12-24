@@ -50,6 +50,9 @@
      so slider gestures anywhere else never move the window. The no-drag on
      #screen is belt-and-braces for any -webkit-app-region-aware WebView. */
   #screen{flex:1;display:flex;flex-direction:column;min-height:0;-webkit-app-region:no-drag}
+/* The login warning sits above the sync warning when both show. */
+#login-warning{bottom:16px;}
+#sync-warning[role=alert]~#login-warning{bottom:68px;}
 </style>
 </head>
 <body>
@@ -714,11 +717,14 @@ const MANGA_CRITS = [
   {key:'enjoyment',label:'Enjoyment',desc:'How much you personally enjoyed reading it.'},
 ];
 function crits(mt){return mt==='manga'?MANGA_CRITS:ANIME_CRITS;}
+// The backend's round1() (db.rs): one decimal, exact halves to the even digit
+// (7.25 -> 7.2, 7.75 -> 7.8). Math.round() alone would show 7.3 and save 7.2.
+function round1(x){const t=x*10,f=Math.floor(t);return (t-f===.5?f+f%2:Math.round(t))/10;}
 function computeOverall(mt,r){
   if(!r)return null;
   const ks = crits(mt).map(c=>c.key);
   const sum = ks.reduce((a,k)=>a+(r[k]||0),0);
-  return Math.round((sum/ks.length)*10)/10;
+  return round1(sum/ks.length);
 }
 
 const STATUS = {
@@ -1111,6 +1117,53 @@ function syncWarning(){
   </div>`;
 }
 
+// AniList logins last a year and can't be renewed without logging in again, so
+// the last LOGIN_WARN_DAYS say so. Hiding it lasts a week while the login still
+// works, and until the next launch once it has expired.
+const LOGIN_WARN_DAYS=30,LOGIN_HIDE_KEY='mar_login_warning_hidden_until';
+// null when there's nothing to warn about, else {expired, text}.
+function loginExpiry(){
+  const at=state.connected?Date.parse(state.loginExpiresAt||''):NaN,left=at-Date.now();
+  if(isNaN(at)||left>LOGIN_WARN_DAYS*864e5)return null;
+  if(left<=0)return {expired:true,text:'Your AniList login has expired'};
+  const days=Math.floor(left/864e5);
+  return {expired:false,text:`Your AniList login expires in ${days<1?'less than a day':days===1?'1 day':days+' days'}`};
+}
+function loginWarningHidden(){
+  if(state.loginWarningHidden)return true;
+  try{return Date.now()<+(localStorage.getItem(LOGIN_HIDE_KEY)||0);}catch(e){return false;}
+}
+// Hidden means hidden, whatever the bar is saying: after "Log in again" too. A
+// login finished in the browser later is still picked up (startAuthPolling).
+H.hideLoginWarning = ()=>{
+  state.loginWarningHidden=true;state.loginWaiting=false;state.loginError=null;
+  const x=loginExpiry();
+  if(x&&!x.expired)try{localStorage.setItem(LOGIN_HIDE_KEY,String(Math.min(Date.now()+7*864e5,Date.parse(state.loginExpiresAt))));}catch(e){}
+  refreshModal('login-warning',loginWarning);
+};
+// Fixed over every screen like the sync warning, and moves up when both show.
+function loginWarning(){
+  const x=loginExpiry(),err=state.loginError,waiting=state.loginWaiting;
+  if(!x||(loginWarningHidden()&&!waiting&&!err))return `<div id="login-warning" style="display:none;"></div>`;
+  const text=err?"Couldn't open the AniList login":waiting?'Finish logging in to AniList in your browser':x.text+(x.expired?', so changes are not syncing':'');
+  return `<div id="login-warning" role="alert" title="${err?esc(err):''}" style="position:fixed;left:50%;transform:translateX(-50%);z-index:85;display:flex;align-items:center;gap:12px;width:max-content;max-width:calc(100vw - 32px);padding:10px 12px 10px 14px;border-radius:11px;background:var(--s1);border:1px solid color-mix(in srgb,#e0a24a 55%,transparent);box-shadow:0 12px 40px rgba(0,0,0,.5);font-size:var(--fs-small);color:var(--t2);">
+    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${text}</span>
+    <span data-act="connect" style="flex:0 0 auto;color:#e0a24a;font-weight:700;cursor:pointer;">${waiting?'Open it again':'Log in again'}</span>
+    <span data-act="hideLoginWarning" aria-label="Hide" title="Hide" style="flex:0 0 auto;color:var(--t4);cursor:pointer;padding:0 2px;">&times;</span>
+  </div>`;
+}
+function refreshLoginUI(){
+  refreshModal('login-warning',loginWarning);
+  refreshModal('modal-profileSettings',profileSettingsModal);
+}
+// Logged in again while still connected: the library on screen stays.
+function loginRenewed(status,wasExpired){
+  if(status.username!==state.username){location.reload();return;} // another account: start over
+  state.loginExpiresAt=status.token_expires_at;state.loginWarningHidden=false;
+  refreshLoginUI();
+  if(wasExpired)H.pull(); // nothing synced while it was expired
+}
+
 // Login can't navigate this page to AniList and back: AniList redirects to
 // the fixed OAuth listener port (8931), not to this page. So login opens
 // elsewhere (the system browser in the desktop app, a new tab in browser dev)
@@ -1121,9 +1174,13 @@ function startAuthPolling(){
   _authPollTimer=setInterval(async()=>{
     try{
       const status=await api.authStatus();
-      if(status.connected){
+      // Logging in again while connected (loginWarning): done once the stored
+      // login is a new one.
+      if(status.connected&&(!state.connected||status.token_expires_at!==state.loginExpiresAt)){
         clearInterval(_authPollTimer);_authPollTimer=null;
-        state.connected=true;state.username=status.username;
+        state.loginWaiting=false;
+        if(state.connected){loginRenewed(status,(loginExpiry()||{}).expired);return;}
+        state.connected=true;state.username=status.username;state.loginExpiresAt=status.token_expires_at;
         _profileStats=null;_profileFavorites=null;
         // Leave the login screen now: the pull can take several seconds, and a
         // login screen that stays up just invites another Connect click.
@@ -1138,11 +1195,13 @@ H.connect = async ()=>{
   if(TAURI){
     // Shown in the page, not alert(): alert() does nothing in the macOS Tauri window.
     try{await TAURI.core.invoke('start_login');}
-    catch(e){console.error('login failed to start:',e);state.loginError=String(e);render();return;}
+    catch(e){console.error('login failed to start:',e);state.loginError=String(e);if(state.connected)refreshLoginUI();else render();return;}
   }else{
     window.open(API_BASE+'/auth/anilist/login','_blank');
   }
-  if(state.loginError){state.loginError=null;render();}
+  const hadError=state.loginError;state.loginError=null;
+  if(state.connected){state.loginWaiting=true;refreshLoginUI();}
+  else if(hadError)render();
   startAuthPolling();
 };
 H.retryBackend = ()=>{location.reload();};
@@ -1445,7 +1504,7 @@ H.openProfileSettings = ()=>{
 H.closeProfileSettings = ()=>{state.profileSettingsOpen=false;setMenuOpen('modal-profileSettings',false);};
 H.disconnect = async ()=>{
   try{await api.authLogout();}catch(e){}
-  state.connected=false;state.profileSettingsOpen=false;
+  state.connected=false;state.profileSettingsOpen=false;state.loginExpiresAt=null;state.loginWaiting=false;state.loginError=null;
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.friendError=null;state.friendInput='';
@@ -1534,6 +1593,21 @@ function backToCompare(){
   loadCompare(true);go('compare');
   const sc=document.getElementById('main-scroll');if(sc)sc.scrollTop=state.compareScroll||0;
 }
+// A press anywhere outside one of the title page's menus, or Escape, closes it;
+// `keep` is the menu the press was in. On pointerdown, not click: leaving the
+// progress field saves and redraws the page before any click arrives.
+const DETAIL_MENUS={status:'editStatus',progress:'editProgress',detail:'detailMenuOpen'};
+function closeDetailMenus(keep){
+  for(const k in DETAIL_MENUS)if(k!==keep&&state[DETAIL_MENUS[k]]){state[DETAIL_MENUS[k]]=false;setMenuOpen('menu-'+k,false);}
+}
+document.addEventListener('pointerdown',(e)=>{const m=e.target.closest('[data-detailmenu]');closeDetailMenus(m&&m.dataset.detailmenu);},true);
+document.addEventListener('keydown',(e)=>{
+  if(e.key!=='Escape')return;
+  // Escape drops a number typed but not saved yet, so leaving the field saves nothing.
+  const n=e.target;
+  if(n.id==='in-dprogress'){n.value=state.current.item.progress;n.blur();}
+  closeDetailMenus();
+});
 H.toggleDetailMenu = (el,e)=>{e.stopPropagation();state.detailMenuOpen=!state.detailMenuOpen;setMenuOpen('menu-detail',state.detailMenuOpen);};
 H.setDetailTab = (el)=>{state.detailTab=el.dataset.arg;render();};
 H.toggleSynopsis = ()=>{state.synopsisOpen=!state.synopsisOpen;render();};
@@ -1585,7 +1659,7 @@ H.rewatchConfirm = ()=>{const it=state.current.item;it.status=state.rewatchConfi
 H.rewatchCancel = ()=>{state.rewatchConfirm=null;setMenuOpen('modal-rewatch',false);};
 H.dIncProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress+1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
 H.dDecProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress-1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
-H.setProgressManual = (el)=>{const it=state.current.item;const n=parseInt(el.value,10);if(!isNaN(n)){applyProgress(it,n);backgroundSync(()=>api.putProgress(it.id,it.progress));}render();};
+H.setProgressManual = (el)=>{const it=state.current.item;const n=parseInt(el.value,10);if(!isNaN(n)&&n!==it.progress){applyProgress(it,n);backgroundSync(()=>api.putProgress(it.id,it.progress));}render();};
 // FR-52: import the currently-viewed (unimported) title with a chosen status,
 // then switch the detail view into its normal in-library state.
 H.addStatus = async (el)=>{const added=await addFromCatalog(state.current.item,el.dataset.arg);if(!added)return;state.current={source:'lib',item:added};render();};
@@ -2364,7 +2438,7 @@ function liveOverall(it){
   if(!r.copied)return computeOverall(it.media_type,r.scores);
   const ks=crits(it.media_type).map(c=>c.key).filter(k=>r.touched[k]);
   if(!ks.length)return null;
-  return Math.round(ks.reduce((a,k)=>a+r.scores[k],0)/ks.length*10)/10;
+  return round1(ks.reduce((a,k)=>a+r.scores[k],0)/ks.length);
 }
 function touchCrit(){const r=state.rating;r.touched[curCrit().key]=true;if(!untouchedCrits(curRatingItem().media_type).length)r.needAll=false;}
 // The line under the criterion text: what "~" means, or why Finish didn't save.
@@ -2629,7 +2703,7 @@ function render(){
 function view(){
   if(state.backendUnreachable)return backendDownView();
   if(state.booting)return bootView();
-  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning() + updateBanner();
+  return (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + syncWarning() + loginWarning() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -3657,7 +3731,9 @@ function profileSettingsModal(){
   const open=state.profileSettingsOpen;
   const chevron='<svg width="14" height="14" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const link=(title,sub,act)=>settingsRow(title,sub,chevron,`data-act="${act}"`);
-  const review=(text,act)=>settingsRow(`<span style="color:#e0a24a;">${text}</span>`,'',`<span style="font-size:var(--fs-small);font-weight:700;color:#e0a24a;">Review</span>`,`data-act="${act}"`);
+  const review=(text,act,label)=>settingsRow(`<span style="color:#e0a24a;">${text}</span>`,'',`<span style="font-size:var(--fs-small);font-weight:700;color:#e0a24a;">${label||'Review'}</span>`,`data-act="${act}"`);
+  const expiry=loginExpiry(),until=new Date(state.loginExpiresAt||NaN);
+  const loginUntil=isNaN(until)?'':until.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'});
   const conflicts=(state.pendingConflicts||[]).length,differ=(state.criteriaConflicts||[]).length;
   return `<div id="modal-profileSettings" data-act="closeProfileSettings" style="position:fixed;inset:0;z-index:70;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(4,5,7,.78);backdrop-filter:blur(4px);opacity:${open?'1':'0'};pointer-events:${open?'auto':'none'};">
     <div data-act="stop" style="width:460px;max-width:100%;max-height:100%;overflow-y:auto;background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:20px 22px 22px;box-shadow:0 30px 80px rgba(0,0,0,.6);">
@@ -3666,7 +3742,8 @@ function profileSettingsModal(){
         <div data-act="closeProfileSettings" title="Close" data-hover="background:var(--s3);color:var(--t1)" style="width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
       </div>
       ${settingsGroup('Sync',[
-        settingsRow(`<span style="display:flex;align-items:center;gap:9px;"><span style="flex:0 0 8px;width:8px;height:8px;border-radius:50%;background:#6bd08a;"></span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Connected as ${esc(state.username)}</span></span>`,'AniList, token valid',actBtn(state.pulling?'Pulling…':'Pull from AniList','pull','',false,state.pulling,'Bring in changes made on AniList')),
+        settingsRow(`<span style="display:flex;align-items:center;gap:9px;"><span style="flex:0 0 8px;width:8px;height:8px;border-radius:50%;background:${expiry?'#e0a24a':'#6bd08a'};"></span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Connected as ${esc(state.username)}</span></span>`,expiry?'AniList':loginUntil?`AniList login valid until ${loginUntil}`:'AniList',actBtn(state.pulling?'Pulling…':'Pull from AniList','pull','',false,state.pulling,'Bring in changes made on AniList')),
+        expiry?review(expiry.text,'connect','Log in again'):'',
         conflicts?review(`${conflicts} conflict${conflicts===1?' needs':'s need'} review`,'openConflicts'):'',
         differ?review(`${differ} rating${differ===1?' differs':'s differ'} from AniList`,'openCriteriaConflicts'):'',
       ])}
@@ -4238,8 +4315,8 @@ function detailView(){
             ${inLib?`${hasFranchise?`<div data-act="openFranchise" title="Rank every entry of this franchise, and see it beside its adaptation" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h10M4 12h16M4 18h7"/></svg>Franchise</div>`:''}
             ${hasSeries?`<div data-act="startRatingChain" title="Rate every entry in this series, in order" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:${state.chainLoading?'default':'pointer'};color:var(--t2);font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4v16l13-8z"/><path d="M18 4v16" stroke-linecap="round"/></svg>${state.chainLoading?'Loading series…':'Rate Series'}</div>`:''}`:''}
             ${heart}
-            ${inLib?`<div data-act="toggleDetailMenu" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;">More${caret}</div>
-            <div id="menu-detail" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);min-width:190px;opacity:${state.detailMenuOpen?'1':'0'};pointer-events:${state.detailMenuOpen?'auto':'none'};"><div data-act="deleteCurrent" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:#e57373;">Remove from library</div></div>`:''}
+            ${inLib?`<div data-detailmenu="detail" style="position:relative;"><div data-act="toggleDetailMenu" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;">More${caret}</div>
+            <div id="menu-detail" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);min-width:190px;opacity:${state.detailMenuOpen?'1':'0'};pointer-events:${state.detailMenuOpen?'auto':'none'};"><div data-act="deleteCurrent" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:#e57373;">Remove from library</div></div></div>`:''}
           </div>
         </div>
 
@@ -4251,9 +4328,9 @@ function detailView(){
             ${it.synopsis?`<p id="synopsis" style="font-size:var(--fs-body);color:var(--t2);line-height:1.6;margin-top:10px;${state.synopsisOpen?'':'overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;'}">${state.synopsisOpen?fmtSynopsis(it.synopsis):fmtSynopsis(it.synopsis).replace(/(<br>)+/g,' ')}</p>
             <div id="synopsis-more" data-act="toggleSynopsis" data-hover="filter:brightness(1.2)" style="width:fit-content;margin-top:2px;font-size:var(--fs-body);font-weight:600;color:var(--accent);cursor:pointer;">${state.synopsisOpen?'Less':'More'}</div>`:''}
             ${inLib?`<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px;">
-              <div style="position:relative;"><div data-act="toggleStatusEditor" title="Change status" data-hover="border-color:var(--accent)" style="${quiet}">${STATUS_LABEL[it.status]}${caret}</div>
+              <div data-detailmenu="status" style="position:relative;"><div data-act="toggleStatusEditor" title="Change status" data-hover="border-color:var(--accent)" style="${quiet}">${STATUS_LABEL[it.status]}${caret}</div>
               <div id="menu-status" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);min-width:150px;opacity:${state.editStatus?'1':'0'};pointer-events:${state.editStatus?'auto':'none'};">${STATUS[it.media_type].map(s=>`<div data-act="setStatus" data-arg="${s}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:${it.status===s?'var(--accent)':'var(--t2)'};">${STATUS_LABEL[s]}</div>`).join('')}</div></div>
-              <div style="position:relative;"><div data-act="toggleProgressEditor" title="Change progress" data-hover="border-color:var(--accent)" style="${quiet}">${esc(progressLabel(it))}${caret}</div>
+              <div data-detailmenu="progress" style="position:relative;"><div data-act="toggleProgressEditor" title="Change progress" data-hover="border-color:var(--accent)" style="${quiet}">${esc(progressLabel(it))}${caret}</div>
               <div id="menu-progress" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;white-space:nowrap;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:12px;box-shadow:0 16px 40px rgba(0,0,0,.5);display:flex;align-items:center;gap:10px;opacity:${state.editProgress?'1':'0'};pointer-events:${state.editProgress?'auto':'none'};"><div data-act="dDecProgress" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">−</div><input id="in-dprogress" data-change="setProgressManual" type="number" min="0" ${totalCount(it)!=null?`max="${totalCount(it)}" `:''}value="${it.progress}" style="width:52px;height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;text-align:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--t1);outline:none;" style-focus="border-color:var(--accent)" /><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);min-width:46px;">${totalCount(it)!=null?`/ ${totalCount(it)} `:''}${it.media_type==='anime'?'eps':'ch'}</span><div data-act="dIncProgress" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">+</div><div data-act="closeEditors" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:var(--accent);color:#04121d;font-weight:700;font-size:var(--fs-small);cursor:pointer;">Done</div></div></div>
               <div data-act="editCurrent" title="${rated?'Edit your rating':'Rate this '+it.media_type}" data-hover="${solidScore?'filter:brightness(1.1)':'border-color:var(--accent)'}" style="${solidScore?pillBox+'background:var(--accent);color:#04121d;font-weight:700;':quiet}">${rated?`Your score ${fmtScore(it.rating.overall)}`:`Rate this ${it.media_type}`}</div>
               ${rated||it.repeat_count>0?`<span style="font-size:var(--fs-body);color:var(--t3);margin-left:6px;">${[rated?`#${rank} in your rankings`:null,it.repeat_count>0?`${anime?'Rewatched':'Reread'} ${it.repeat_count}×`:null].filter(Boolean).join(dot)}</span>`:''}
@@ -7040,7 +7117,7 @@ async function pullThenLoadLibrary(){
   try{ status=await api.authStatus(); }
   catch(e){ console.error('backend unreachable:',e); state.booting=false; state.backendUnreachable=true; render(); return; }
   if(status.connected){
-    state.connected=true;state.username=status.username;
+    state.connected=true;state.username=status.username;state.loginExpiresAt=status.token_expires_at;
     render(); // splash now reads "Syncing with AniList…"
     await pullThenLoadLibrary(); // real Pull on every app open, not just the manual button
   }

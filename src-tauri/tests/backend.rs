@@ -496,7 +496,7 @@ async fn every_route_but_the_login_flow_is_401_without_login() {
 #[tokio::test]
 async fn public_routes_work_without_login() {
     let st = offline_state().await;
-    assert_eq!(call(&st, "GET", "/auth/status", None).await, (200, json!({"connected": false, "username": null})));
+    assert_eq!(call(&st, "GET", "/auth/status", None).await, (200, json!({"connected": false, "username": null, "token_expires_at": null})));
     assert_eq!(call(&st, "POST", "/auth/logout", None).await, (200, json!({"connected": false})));
     let req = Request::builder().uri("/").body(Body::empty()).unwrap();
     let resp = api::router(st.clone()).oneshot(req).await.unwrap();
@@ -2794,6 +2794,45 @@ async fn pull_records_popularity_for_titles_already_in_the_library() {
 }
 
 #[tokio::test]
+async fn pull_refreshes_community_scores_without_extra_requests_or_edits() {
+    let fake = fake_anilist(|q, v| {
+        let node = |id: i64, avg: Value| {
+            let mut n = list_node(id, "ANIME", 1_700_000_000, 0.0);
+            n["media"]["averageScore"] = avg;
+            n
+        };
+        match (q.contains("MediaListCollection"), v["type"].as_str()) {
+            (true, Some("ANIME")) => (200, collection(vec![node(1, json!(82)), node(2, Value::Null)]), None),
+            (true, Some("MANGA")) => (200, collection(vec![]), None),
+            _ => (500, json!({}), None),
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    for id in [1, 2] {
+        let local = st.db.insert_or_update_media(&MediaFields { avg_score: Some(6.0), ..fields(id, "anime") }, Some("completed")).unwrap();
+        st.db.upsert_rating(local, &scores(9.0)).unwrap();
+    }
+    let get = |id| st.db.get_media_by_anilist_id(id).unwrap().unwrap();
+    let before = get(1);
+
+    sync::pull(&st).await.unwrap();
+    assert_eq!(get(1).fields.avg_score, Some(8.2));
+    assert_eq!(get(2).fields.avg_score, Some(6.0)); // no average right now: the last one stays
+    // Not an edit of yours: nothing to push, and your rating is untouched.
+    assert_eq!(get(1).updated_at, before.updated_at);
+    assert_eq!(get(1).rating.unwrap().overall, 9.0);
+    // One list request per media type, as before.
+    assert_eq!(fake.calls().len(), 2);
+
+    let (_, insights) = call(&st, "GET", "/insights", None).await;
+    let above = &insights["community_divergence"]["by_type"]["anime"]["most_above"];
+    let row = above.as_array().unwrap().iter().find(|e| e["media_id"] == get(1).id).unwrap();
+    assert_eq!(row["avg_score"], json!(8.2));
+}
+
+#[tokio::test]
 async fn disagreements_are_always_the_five_largest_gaps_and_close_friends_rarely_disagree() {
     let st = offline_state().await;
     login(&st);
@@ -3574,9 +3613,12 @@ async fn token_from_the_callback_page_is_checked_with_anilist_then_saved() {
     let st = state_with(&fake);
     let (s, _, closed) = oauth_call(&st, "/token?access_token=good-token&expires_in=31536000").await;
     assert_eq!((s, closed), (200, true));
-    assert_eq!(call(&st, "GET", "/auth/status", None).await, (200, json!({"connected": true, "username": "Alice"})));
-
     let auth = st.db.get_auth().unwrap().unwrap();
+    // The page warns before this date (FR-22).
+    assert_eq!(
+        call(&st, "GET", "/auth/status", None).await,
+        (200, json!({"connected": true, "username": "Alice", "token_expires_at": auth.token_expires_at}))
+    );
     assert_eq!((auth.access_token.as_str(), auth.anilist_user_id), ("good-token", 42));
     let expires = chrono::DateTime::parse_from_rfc3339(auth.token_expires_at.as_deref().unwrap()).unwrap();
     assert!((expires.timestamp() - chrono::Utc::now().timestamp() - 31_536_000).abs() < 60);
@@ -3594,7 +3636,7 @@ async fn a_token_anilist_rejects_saves_nothing() {
     assert!(body.contains("Invalid token"), "{body}");
     assert!(closed);
     assert!(st.db.get_auth().unwrap().is_none());
-    assert_eq!(call(&st, "GET", "/auth/status", None).await, (200, json!({"connected": false, "username": null})));
+    assert_eq!(call(&st, "GET", "/auth/status", None).await, (200, json!({"connected": false, "username": null, "token_expires_at": null})));
 
     let (s, _, _) = oauth_call(&st, "/token").await;
     assert_eq!(s, 400);
