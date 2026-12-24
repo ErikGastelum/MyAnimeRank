@@ -2,6 +2,7 @@
 
 const { test, expect, PIXEL } = require('../lib/test');
 const { YEAR } = require('../lib/catalog');
+const { isSound } = require('../lib/looks');
 
 test('compares lists with a friend', async ({ ui, page }) => {
   await ui.open();
@@ -17,9 +18,12 @@ test('compares lists with a friend', async ({ ui, page }) => {
   await expect(page.locator('#main-scroll')).toContainText(/Rated by both\s*6/);
   await ui.act('setCompareTab', 'categories').click();
   await expect(page.locator('#main-scroll')).toContainText('By category');
+  await isSound(ui);
   await ui.act('setCompareTab', 'titles').click();
   await ui.act('toggleCompareRow').filter({ hasText: 'Moth Parade' }).click();
   await expect(ui.act('openRelation', 1005)).toHaveText('Open details');
+  await expect(page.locator('#main-scroll')).toContainText('Animation · high');
+  await isSound(ui);
 });
 
 test('hides a sequel, brings it back and plans it', async ({ ui, page, anilist }) => {

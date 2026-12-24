@@ -16,12 +16,34 @@ class Ui {
     this.url = url;
     this.errors = [];
     this.expected = [];
+    this.loading = new Set();
+    const isApp = (request) => new URL(request.url()).origin === url && request.resourceType() !== 'document';
+    page.on('request', (r) => { if (isApp(r)) this.loading.add(r); });
+    for (const end of ['requestfinished', 'requestfailed']) page.on(end, (r) => this.loading.delete(r));
+    page.on('framenavigated', () => this.loading.clear());
   }
 
   /** Opens the app and waits for its first Pull to fill the library. */
   async open() {
     await this.page.goto(this.url);
     await expect(this.act('nav', 'anime')).toBeVisible();
+    await this.settle();
+  }
+
+  /** Opens it again, as closing and starting it would. */
+  async reload() {
+    await this.page.reload();
+    await expect(this.act('nav', 'anime')).toBeVisible();
+    await this.settle();
+  }
+
+  /**
+   * Waits until the page has everything it asked the app for. Each answer can
+   * redraw the page, and a click is lost when its button is redrawn between
+   * press and release.
+   */
+  async settle() {
+    for (let quiet = 0; quiet < 3; quiet = this.loading.size ? 0 : quiet + 1) await this.page.waitForTimeout(20);
   }
 
   /** Whatever runs this action when clicked, e.g. act('nav', 'manga'). */
@@ -53,6 +75,7 @@ class Ui {
     }
     await this.row(title).click();
     await expect(this.page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+    await this.settle();
   }
 
   async openSettings() {
@@ -63,6 +86,7 @@ class Ui {
 
   /** Moves the criterion on screen to a score with the slider, then goes on. */
   async score(value) {
+    await this.settle();
     await this.page.locator('#rs-track-input').fill(String(value));
     await expect(this.page.locator('#rs-score-track')).toHaveText(value.toFixed(1));
     await this.act('nextStep').click();
@@ -110,7 +134,9 @@ const test = base.test.extend({
   ui: async ({ page, app }, use) => {
     const ui = new Ui(page, app.url);
     // Only the app itself is reachable: covers are a dot, and fonts are left out.
-    await page.route((url) => url.origin !== app.url, (route) => (
+    // Logging in opens a tab that would go on to AniList, so it stays blank.
+    await page.context().route(`${app.url}/auth/anilist/login`, (route) => route.fulfill({ contentType: 'text/html', body: 'AniList login' }));
+    await page.context().route((url) => url.origin !== app.url, (route) => (
       route.request().resourceType() === 'image' ? route.fulfill({ contentType: 'image/png', body: PIXEL }) : route.abort()));
     page.on('pageerror', (e) => ui.errors.push(e.stack));
     page.on('console', (m) => {

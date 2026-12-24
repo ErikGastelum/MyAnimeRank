@@ -50,6 +50,13 @@ test('status and progress change from the title page', async ({ ui, page, anilis
   await page.locator('#in-dprogress').press('Enter');
   await expect(ui.act('toggleProgressEditor')).toHaveText('7 / 12 eps');
   await expect.poll(() => anilist.entry(1010)).toMatchObject({ progress: 7, status: 'PAUSED' });
+
+  // The box is still open, for its buttons.
+  await ui.act('dDecProgress').click();
+  await ui.act('dDecProgress').click();
+  await ui.act('dIncProgress').click();
+  await expect(ui.act('toggleProgressEditor')).toHaveText('6 / 12 eps');
+  await expect.poll(() => anilist.entry(1010).progress).toBe(6);
 });
 
 test('a rewatch asks before it resets the progress', async ({ ui, anilist }) => {
@@ -83,6 +90,8 @@ test('adds a title found on AniList, then removes it', async ({ ui, page, anilis
 
   await ui.row('Tin Whale').click();
   await ui.act('toggleDetailMenu').click();
+  // The app looks at a title again shortly after a change; this one is gone by then.
+  ui.expectError(/status of 404|push check failed: .* 404/);
   await ui.act('deleteCurrent').click();
   await expect(page.getByRole('heading', { name: 'Your Anime' })).toBeVisible();
   await expect(ui.row('Tin Whale')).toHaveCount(0);
@@ -101,4 +110,28 @@ test('dragging a title up suggests scores, and applies them', async ({ ui, page,
   await ui.act('reorderExit').last().click();
   await expect.poll(async () => (await titles(ui)).filter((t) => ['Salt and Thunder', 'Harbor of Glass'].includes(t))).toEqual(['Salt and Thunder', 'Harbor of Glass']);
   await expect.poll(() => anilist.entry(1004).score).toBeGreaterThan(9);
+});
+
+test('filters by year', async ({ ui }) => {
+  await ui.open();
+  await ui.unfold('anime:completed');
+  await ui.act('toggleLibMenu', 'Filter').click();
+  await ui.act('setLibYear', 2017).click();
+  await expect.poll(() => titles(ui)).toEqual(['Last Train to Hoshimi']);
+});
+
+test('dates and favorites reach AniList', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await ui.openTitle('Clockwork Orchard');
+  await page.getByRole('tab', { name: 'Tags & details' }).click();
+  await page.locator('[data-change="setStartedAt"]').fill('2020-02-03');
+  await expect.poll(() => anilist.entry(1003).startedAt).toEqual({ year: 2020, month: 2, day: 3 });
+  await ui.settle();
+  await page.locator('[data-change="setCompletedAt"]').fill('2020-03-04');
+  await expect.poll(() => anilist.entry(1003)).toMatchObject({
+    startedAt: { year: 2020, month: 2, day: 3 }, completedAt: { year: 2020, month: 3, day: 4 },
+  });
+  await ui.settle();
+  await ui.act('toggleFav').click();
+  await expect.poll(() => anilist.favourites.anime).toEqual([1001, 1003]);
 });

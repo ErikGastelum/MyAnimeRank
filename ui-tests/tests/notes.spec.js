@@ -16,7 +16,7 @@ test('saves to AniList, and Cancel goes back to what was saved', async ({ ui, pa
   await note(page).fill('never mind');
   await ui.act('cancelNote').click();
   await expect(note(page)).toHaveValue('Two lines,\nand <b>no</b> markup');
-  await page.reload();
+  await ui.reload();
   await ui.openTitle('Paper Comets');
   await expect(note(page)).toHaveValue('Two lines,\nand <b>no</b> markup');
 });
@@ -74,4 +74,23 @@ test('notes changed on both sides are a conflict', async ({ ui, page, anilist })
   await ui.act('resolveConflict', 'remote').click();
   await expect(note(page)).toHaveValue('theirs');
   expect(anilist.saved).toEqual([]);
+});
+
+test('a note that fails to save is kept, exactly as written', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await ui.openTitle('Paper Comets');
+  const text = '\nstarts with a blank line </textarea><b id="loose">and markup</b>';
+  await note(page).fill(text);
+  await page.route('**/media/*/notes', (route) => route.abort());
+  ui.expectError(/note save failed|ERR_FAILED/);
+  await ui.act('saveNote').click();
+  await expect(page.locator('#note-footer')).toContainText('Couldn’t save the note. Try again.');
+  await expect(note(page)).toHaveValue(text);
+  await expect(page.locator('#loose')).toHaveCount(0);
+
+  await page.unroute('**/media/*/notes');
+  await ui.act('saveNote').click();
+  await expect.poll(() => anilist.entry(1010).notes).toBe(text.trim());
+  await expect(ui.act('saveNote')).toHaveCount(0);
+  await expect(note(page)).toHaveValue(text.trim());
 });

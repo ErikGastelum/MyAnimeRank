@@ -143,9 +143,12 @@ npm ci                                              # once
 npx playwright install chromium-headless-shell      # once
 npm test                       # builds the app, then takes about a minute
 npm test -- notes              # only tests/notes.spec.js
-npm test -- --headed --workers 1    # watch it happen (needs `npx playwright install chromium`)
+npx playwright test --headed --workers 1    # watch it happen (needs `npx playwright install chromium`)
 npm run report                 # screenshots and logs of the last run's failures
 ```
+
+If a debug copy of the app is open on Windows, close it first: the build can't
+replace a running program.
 
 They also run on every pull request. When you change what the app asks AniList
 for, update `ui-tests/lib/anilist.graphql` and `anilist.js` to match: a request

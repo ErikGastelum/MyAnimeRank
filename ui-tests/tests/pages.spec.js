@@ -2,28 +2,7 @@
 
 const { test, expect } = require('../lib/test');
 const { YEAR } = require('../lib/catalog');
-
-/** What must hold on any page, whatever it shows. */
-async function isSound(ui) {
-  const { page } = ui;
-  // A value that didn't make it into the markup.
-  await expect(page.locator('#app')).not.toContainText(/undefined|NaN|\[object |Infinity/);
-  const broken = await page.evaluate(() => {
-    /* global H */
-    const found = [];
-    // Everything that looks clickable or editable does something.
-    for (const kind of ['act', 'input', 'change', 'enter']) {
-      for (const el of document.querySelectorAll(`#app [data-${kind}]`)) {
-        const name = el.dataset[kind];
-        if (name && typeof H[name] !== 'function') found.push(`nothing handles data-${kind}="${name}"`);
-      }
-    }
-    const main = document.getElementById('main-scroll');
-    if (main && main.scrollWidth > main.clientWidth) found.push(`the page is ${main.scrollWidth - main.clientWidth}px too wide`);
-    return found;
-  });
-  expect(broken).toEqual([]);
-}
+const { isSound } = require('../lib/looks');
 
 // name, how to get there from the Anime tab, what it must show.
 const PAGES = [
@@ -83,7 +62,7 @@ test('AniList being down still opens your library', async ({ ui, page, anilist }
   await ui.open();
   anilist.down = true;
   ui.expectError(/Failed to load resource|could not reach AniList/);
-  await page.reload();
+  await ui.reload();
   await expect(ui.row('Paper Comets')).toBeVisible();
   await isSound(ui);
 });

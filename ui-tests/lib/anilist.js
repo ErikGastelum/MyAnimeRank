@@ -50,6 +50,9 @@ class FakeAniList {
 
   async start() {
     this.server = http.createServer((req, res) => this.answer(req, res));
+    // Node hangs up on a connection left idle for 5 seconds, often just as the app
+    // sends its next request on it. That one fails, and is only retried 30 seconds on.
+    this.server.keepAliveTimeout = 0;
     await new Promise((ok) => this.server.listen(0, '127.0.0.1', ok));
     this.url = `http://127.0.0.1:${this.server.address().port}`;
   }

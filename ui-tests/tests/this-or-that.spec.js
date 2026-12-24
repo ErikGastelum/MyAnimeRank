@@ -64,6 +64,9 @@ test('picks against your scores suggest changes; only the ones left ticked are a
   await ui.act('duelAdjust', `0:${step}`).click();
   const mine = Number(to) + step;
   await expect(rows.first()).toContainText(`Suggested ${to}`);
+  await ui.act('duelAdjust', '0:0').click();
+  await expect(rows.first()).toContainText(`→ ${to}`);
+  await ui.act('duelAdjust', `0:${step}`).click();
 
   await ui.act('duelApply').click();
   await expect(page.getByText('Updated 1 title.')).toBeVisible();
@@ -101,13 +104,91 @@ test('works from the keyboard, with undo', async ({ ui, page }) => {
   await expect(page.getByText(/^\d of 4 picks matched your scores\.$/)).toBeVisible();
 });
 
+test('one pick moves its own two titles, the right way', async ({ ui }) => {
+  await startRound(ui);
+  const { left, right } = await pairOnScreen(ui);
+  const [side, winner, loser] = left.score <= right.score ? ['left', left, right] : ['right', right, left];
+  await ui.act('duelPickMargin', `${side}:way`).click();
+  await ui.act('duelFinish').click();
+  const row = ui.act('duelToggle');
+  await expect(row).toHaveCount(1);
+  const lines = (await row.innerText()).split('\n').map((line) => line.trim());
+  const [, from, to] = lines.join(' ').match(/ ([\d.]+) → ([\d.]+)/).map(Number);
+  // Either the one you picked goes up, or the other comes down.
+  expect(lines).toContain(nameOf(to > from ? winner.id : loser.id));
+});
+
+test('each answer is sent as given', async ({ ui, page }) => {
+  await startRound(ui);
+  const { results } = await (await page.request.get(`${ui.url}/library`)).json();
+  const idHere = (anilistId) => results.find((m) => m.anilist_id === anilistId).id;
+  const counter = page.getByText(/^\d+ \/ \d+$/);
+  const given = [];
+  const answer = async (action, arg) => {
+    const pair = await pairOnScreen(ui);
+    const before = await counter.innerText();
+    await ui.act(action, arg).first().click();
+    await expect(counter).not.toHaveText(before);
+    const [side, margin] = arg.split(':');
+    const winner = pair[side] && idHere(pair[side].id);
+    given.push(winner ? { winner, margin: margin ?? 'slightly' } : { result: side });
+  };
+  await answer('duelPick', 'left');
+  await answer('duelPick', 'right');
+  await ui.act('duelUndo').click();
+  given.pop();
+  await answer('duelPickMargin', 'left:clearly');
+  await answer('duelPickMargin', 'right:way');
+  await answer('duelPick', 'tie');
+
+  const sent = page.waitForRequest('**/duel/answers');
+  await ui.act('duelFinish').click();
+  const { answers } = (await sent).postDataJSON();
+  expect(answers.map(({ a_id, b_id, result, margin }) => (
+    result === 'a' || result === 'b' ? { winner: result === 'a' ? a_id : b_id, margin } : { result }))).toEqual(given);
+});
+
+test('a manga round asks about manga', async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('manga');
+  await ui.act('toggleLibMenu', 'Rank').click();
+  await ui.act('openDuel').click();
+  const manga = ENTRIES.filter(([id, , , scores]) => id > 2000 && scores).map(([id]) => nameOf(id));
+  const counter = page.getByText(/^\d+ \/ \d+$/);
+  const total = Number((await counter.innerText()).split(' / ')[1]);
+  expect(total).toBeGreaterThan(1);
+  for (let i = 1; i <= total; i++) {
+    await expect(counter).toHaveText(`${i} / ${total}`);
+    for (const side of ['left', 'right']) {
+      const card = await ui.act('duelPick', side).first().innerText();
+      expect(manga.some((name) => card.includes(name)), card).toBe(true);
+    }
+    await ui.act('duelPick', 'left').first().click();
+  }
+});
+
 test('the daily duel takes one answer a day', async ({ ui, page }) => {
   await ui.open();
   await ui.act('dailyToggle', 'anime').first().click();
   await ui.act('dailyPick', 'anime:tie').click();
   await expect(page.locator('.daily-duel')).toContainText(/Your pick matches your scores|Your pick disagrees|Noted/);
-  await page.reload();
+  await ui.reload();
   await expect(page.locator('.daily-duel')).toContainText('Done for today');
+});
+
+test("the daily duel's change is applied", async ({ ui, page, anilist }) => {
+  await ui.open();
+  const { pair } = await (await page.request.get(`${ui.url}/daily?media_type=anime`)).json();
+  const { results } = await (await page.request.get(`${ui.url}/library`)).json();
+  const [a, b] = [pair.a, pair.b].map(({ id }) => results.find((m) => m.id === id));
+  await ui.act('dailyToggle', 'anime').first().click();
+  await ui.act('dailyPick', `anime:${a.rating[pair.criterion] <= b.rating[pair.criterion] ? 'a' : 'b'}:way`).click();
+  await ui.act('dailyApply').click();
+  await expect(page.locator('.daily-duel')).toContainText('Score updated.');
+  await expect.poll(() => anilist.saved.length).toBe(1);
+  const [{ mediaId, advancedScores }] = anilist.saved;
+  expect([a.anilist_id, b.anilist_id]).toContain(mediaId);
+  expect(advancedScores).not.toEqual(ENTRIES.find(([id]) => id === mediaId)[3]);
 });
 
 test('ranking the backlog orders Planning and touches nothing else', async ({ ui, page, anilist }) => {

@@ -18,6 +18,9 @@ module.exports = defineConfig({
     // The desktop window's own size (tauri.conf.json).
     viewport: { width: 1180, height: 760 },
     locale: 'en-US',
+    // Nothing listens there, so whatever a page or pop-up opens besides the app
+    // under test goes nowhere, AniList's own login page included.
+    proxy: { server: 'http://127.0.0.1:9', bypass: '127.0.0.1' },
     actionTimeout: 10_000,
     contextOptions: { reducedMotion: 'reduce' },
     screenshot: 'only-on-failure',

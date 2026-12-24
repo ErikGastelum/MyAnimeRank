@@ -50,7 +50,7 @@ test.describe('a title changed here and on AniList', () => {
   test('left open, it is still there after a restart', async ({ ui, page, anilist }) => {
     await ui.act('closeConflicts').click({ position: { x: 5, y: 5 } });
     await ui.isClosed('#modal-conflict');
-    await page.reload();
+    await ui.reload();
     await expect(page.locator('#sync-warning')).toContainText('Paper Comets also changed there');
     await ui.openSettings();
     await expect(page.locator('#modal-profileSettings')).toContainText('1 conflict needs review');
@@ -73,7 +73,7 @@ test.describe('criteria that differ on both sides', () => {
     await expect.poll(() => anilist.requests.some((r) => r.includes('"mediaId":1003'))).toBe(true);
     anilist.edit(1003, { advanced: THEIRS, score: 8.6 });
     anilist.down = false;
-    await page.reload();
+    await ui.reload();
     await ui.isOpen('#modal-criteria');
     await expect(page.locator('#modal-criteria')).toContainText('Clockwork Orchard');
     await expect(page.locator('#modal-criteria')).toContainText(/Story\s*6\.0\s*9\.0/);
@@ -107,4 +107,70 @@ test('a change AniList refuses says so, and can be sent again', async ({ ui, pag
   await ui.act('retryRefusedPush').click();
   await expect(page.locator('#push-refused-banner')).toHaveCount(0);
   expect(anilist.entry(1010).progress).toBe(4);
+});
+
+test('Pull lists every conflict, and answering one leaves the rest', async ({ ui, page, anilist }) => {
+  await ui.open();
+  const { results } = await (await page.request.get(`${ui.url}/library`)).json();
+  // Another window of the app changes both while AniList can't be reached. A
+  // change made on this page would be followed up here, with or without a Pull.
+  anilist.down = true;
+  for (const id of [1010, 1011]) {
+    const { id: here } = results.find((m) => m.anilist_id === id);
+    expect((await page.request.put(`${ui.url}/media/${here}/status`, { data: { status: 'paused' } })).ok()).toBe(true);
+    await expect.poll(() => anilist.requests.some((r) => r.includes(`"mediaId":${id}`))).toBe(true);
+  }
+  anilist.edit(1010, { progress: 8 });
+  anilist.edit(1011, { progress: 9 });
+  anilist.down = false;
+
+  await ui.openSettings();
+  await ui.act('pull').click();
+  const settings = page.locator('#modal-profileSettings');
+  await expect(settings).toContainText('2 conflicts need review');
+  await ui.act('openConflicts', undefined, settings).click();
+  const dialog = page.locator('#modal-conflict');
+  await expect(dialog).toContainText('Sync conflict (1/2)');
+  const first = (await dialog.innerText()).includes('Paper Comets') ? 1010 : 1011;
+  const second = 1010 + 1011 - first;
+  await ui.act('resolveConflict', 'local').click();
+  await expect(dialog).toContainText('Sync conflict (1/1)');
+  await expect(dialog).toContainText(second === 1010 ? 'Paper Comets' : 'Nine Lives of Mio');
+  await ui.act('resolveConflict', 'remote').click();
+  await ui.isClosed('#modal-conflict');
+  await expect.poll(() => anilist.entry(first)).toMatchObject({ status: 'PAUSED', progress: first === 1010 ? 3 : 11 });
+  expect(anilist.entry(second)).toMatchObject({ status: 'CURRENT', progress: second === 1010 ? 8 : 9 });
+});
+
+test('Pull lists every rating that differs, and answering one leaves the rest', async ({ ui, page, anilist }) => {
+  await ui.open();
+  // Titles opened while AniList is down have nothing of its own to show.
+  ui.expectError(/status of 502|could not reach AniList/);
+  anilist.down = true;
+  for (const [id, title] of [[1003, 'Clockwork Orchard'], [1005, 'Moth Parade']]) {
+    await ui.openTitle(title);
+    await ui.act('editCurrent').click();
+    for (const value of [6, 6, 6, 6, 7]) await ui.score(value);
+    await expect(ui.act('editCurrent')).toHaveText('Your score 6.2');
+    await expect.poll(() => anilist.requests.some((r) => r.includes(`"mediaId":${id}`))).toBe(true);
+    anilist.edit(id, { advanced: [9, 9, 9, 9, 9], score: 9 });
+  }
+  anilist.down = false;
+
+  await ui.openSettings();
+  await ui.act('pull').click();
+  await ui.act('openCriteriaConflicts').click();
+  await ui.isOpen('#modal-criteria');
+  const dialog = page.locator('#modal-criteria');
+  await expect(dialog).toContainText('Rating differs from AniList (1/2)');
+  const first = (await dialog.innerText()).includes('Clockwork Orchard') ? 1003 : 1005;
+  const second = 1003 + 1005 - first;
+  await ui.act('resolveCriteria', 'local').click();
+  await expect(dialog).toContainText('Rating differs from AniList (1/1)');
+  await ui.act('resolveCriteria', 'anilist').click();
+  await ui.isClosed('#modal-criteria');
+  await expect.poll(() => anilist.entry(first).advanced).toEqual([6, 6, 6, 6, 7]);
+  expect(anilist.entry(second).advanced).toEqual([9, 9, 9, 9, 9]);
+  await ui.openTitle(second === 1003 ? 'Clockwork Orchard' : 'Moth Parade');
+  await expect(ui.act('editCurrent')).toHaveText('Your score 9.0');
 });
