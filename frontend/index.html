@@ -324,7 +324,30 @@ async function loadAchievements(){
 // reload; refetch at once if it's on screen.
 // Score history and the rewatch log (whose re-rates read it) go stale the
 // same way, so they're dropped here too.
-function invalidateInsights(){ _insights=null; _history={}; _rewatches={}; _prediction={}; if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); }
+// What the title page asks about one title (its score history, rewatch log and
+// prediction) changes with most edits. What's on screen stays until the new
+// answer is in: taking it away meanwhile would take the focus, and whatever is
+// being typed there, with it.
+const _outdated=new Map(); // each of those caches -> the keys to ask for again
+function outdate(cache,key){
+  const old=_outdated.get(cache)||new Set();_outdated.set(cache,old);
+  (key==null?Object.keys(cache):[String(key)]).forEach(k=>{if(cache[k]!==undefined)old.add(k);});
+}
+const isWanted=(cache,key)=>cache[key]===undefined||!!(_outdated.get(cache)&&_outdated.get(cache).has(String(key)));
+const _asks=new Map(); // each of those caches -> the newest ask by key
+async function askAgain(cache,key,ask){
+  const asks=_asks.get(cache)||{};_asks.set(cache,asks);
+  const mine=asks[key]={};
+  if(_outdated.has(cache))_outdated.get(cache).delete(String(key));
+  if(!cache[key])cache[key]=null;
+  let got;
+  try{got=await ask();}
+  catch(e){console.error('title details fetch failed:',e);got=cache[key]||false;}
+  if(asks[key]!==mine)return; // asked again since: that answer is newer
+  cache[key]=got;
+  if(state.view==='detail')render();
+}
+function invalidateInsights(){ _insights=null; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -398,24 +421,14 @@ async function loadFriendScores(anilistId){
 // not asked yet, null = in flight, false = failed, object = the response.
 // It's computed from your scores and friends' lists, so any rating or status
 // edit drops it (invalidateInsights), and opening Detail asks again.
-let _prediction={};
-async function loadPrediction(it,inLib){
-  const key=it.anilist_id;_prediction[key]=null;
-  try{ _prediction[key]=await api.getPrediction(it,inLib); }
-  catch(e){ console.error('prediction fetch failed:',e); _prediction[key]=false; }
-  if(state.view==='detail')render();
-}
+const _prediction={};
+function loadPrediction(it,inLib){return askAgain(_prediction,it.anilist_id,()=>api.getPrediction(it,inLib));}
 // Score history (backlog idea 4). _history[media_id]: undefined = not asked
 // yet, null = in flight, false = failed, array = the timeline, newest first.
 // Every rating write is recorded by the backend, so opening Detail always
 // asks again rather than tracking each write site here.
-let _history={};
-async function loadHistory(id){
-  _history[id]=null;
-  try{ _history[id]=(await api.getRatingHistory(id)).history; }
-  catch(e){ console.error('score history fetch failed:',e); _history[id]=false; }
-  if(state.view==='detail')render();
-}
+const _history={};
+function loadHistory(id){return askAgain(_history,id,async()=>(await api.getRatingHistory(id)).history);}
 // Undo (no historyId) or restore one snapshot; either is a local edit that pushes.
 async function restoreHistory(id,historyId){
   if(state.historyBusy)return;
@@ -437,20 +450,15 @@ async function restoreHistory(id,historyId){
 // title's dates back, and the rewatch log is asked for again on the next look.
 // _rewatches[media_id]: undefined = not asked yet, null = in flight, false =
 // failed, array = the log, newest first.
-let _rewatches={};
+const _rewatches={};
 function takeDates(id,r){
   const it=byId(id);
   if(it&&r&&'started_at' in r){it.started_at=r.started_at;it.completed_at=r.completed_at;}
-  delete _rewatches[id];
+  outdate(_rewatches,id);
   if(state.view==='detail'&&state.current&&state.current.item.id===id)render();
   return r;
 }
-async function loadRewatches(id){
-  _rewatches[id]=null;
-  try{ _rewatches[id]=(await api.getRewatches(id)).items; }
-  catch(e){ console.error('rewatch log fetch failed:',e); _rewatches[id]=false; }
-  if(state.view==='detail')render();
-}
+function loadRewatches(id){return askAgain(_rewatches,id,async()=>(await api.getRewatches(id)).items);}
 // A full date reads as "Mar 7, 2026"; AniList's partial ones as "Mar 2026" or "2026".
 function fmtListDate(d){
   if(!d)return '';
@@ -483,7 +491,7 @@ function rewatchRerateNote(it,e){
 function watchDatesHtml(it){
   const w=rewatchWord(it);const W=w==='reread'?'Reread':'Rewatch';
   const log=_rewatches[it.id];
-  if(log===undefined)loadRewatches(it.id);
+  if(isWanted(_rewatches,it.id))loadRewatches(it.id);
   const shown=(n,at,field)=>{const u=unsavedDate(it,n,field);return u===undefined?at[field]:u;};
   const rows=Array.isArray(log)?log.map(e=>`<div style="padding:10px 0;border-top:1px solid var(--line2);">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
@@ -496,7 +504,7 @@ function watchDatesHtml(it){
   return `<div id="watch-dates" style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;">
     <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Dates</div>
     <div style="display:flex;gap:10px;">${dateField('Started',shown('',it,'started_at'),'setStartedAt','')}${dateField('Finished',shown('',it,'completed_at'),'setCompletedAt','')}</div>
-    ${unsavedDatesHtml(it,'')}
+    ${unsavedDatesHtml(it,'')}${[..._unsavedDates.keys()].map(k=>k.split(':')).filter(([id,n])=>+id===it.id&&n&&!(log||[]).some(e=>e.number===+n)).map(([,n])=>unsavedDatesHtml(it,n)).join('')}
     ${Array.isArray(log)&&log.length?`<div style="font-size:var(--fs-small);color:var(--t4);margin:16px 0 2px;">${W} log</div>${rows}`
       :log===false?`<div style="font-size:var(--fs-small);color:var(--t4);margin-top:12px;">Couldn't load the ${w} log.</div>`:''}
   </div>`;
@@ -508,40 +516,52 @@ function watchDatesHtml(it){
 // save failed, stays in its field with a message, and goes out again with the
 // next change to its pair: moving both dates later works in either order.
 const DATE_FIELDS={setStartedAt:'started_at',setCompletedAt:'completed_at',setRewatchStart:'started_at',setRewatchEnd:'finished_at'};
-const _unsavedDates=new Map(); // "title:rewatch" (no rewatch for the title's own) -> {it, dates, refused, hidden}
-const unsavedDate=(it,n,field)=>{const u=_unsavedDates.get(it.id+':'+n);return u&&field in u.dates?u.dates[field]:undefined;};
+const _unsavedDates=new Map(); // "title:rewatch" (no rewatch for the title's own) -> {id, dates, refused, hidden, dropped}
+const _savingDates=new Map(); // the same keys -> the dates on their way, so a redraw meanwhile doesn't show the old ones
+const unsavedDate=(it,n,field)=>{const key=it.id+':'+n,u=_unsavedDates.get(key);return {...(u&&!u.dropped&&u.dates),..._savingDates.get(key)}[field];};
 let _dateSaves=Promise.resolve();
-function saveDates(it,n,change){
-  const log=_rewatches[it.id];
-  const at=n===''?it:Array.isArray(log)&&log.find(x=>x.number===+n);if(!at)return;
-  const key=it.id+':'+n;
+function saveDates(id,n,change){
+  const key=id+':'+n,saving={..._savingDates.get(key),...change};
+  _savingDates.set(key,saving);
   _dateSaves=_dateSaves.then(async()=>{
+    const done=()=>{if(_savingDates.get(key)===saving)_savingDates.delete(key);};
     const before=_unsavedDates.get(key),dates={...(before&&before.dates),...change};
+    if(!byId(id)||!Object.keys(dates).length)return done(); // the title is gone, or it was put back
+    // Looked up at each step: a Pull can replace the title or the log meanwhile.
+    const at=()=>n===''?byId(id):(_rewatches[id]||[]).find(x=>x.number===+n);
+    const put=async(d)=>{
+      const r=n===''?await api.putDates(id,d):await api.putRewatch(id,{number:+n,...d}),now=at();
+      if(now)Object.assign(now,n===''?{started_at:r.started_at,completed_at:r.completed_at,updated_at:new Date().toISOString()}:r);
+    };
+    const end=n===''?'completed_at':'finished_at';
     try{
-      const r=n===''?await api.putDates(it.id,{started_at:it.started_at||null,completed_at:it.completed_at||null,...dates})
-        :await api.putRewatch(it.id,{number:+n,started_at:at.started_at||null,finished_at:at.finished_at||null,...dates});
-      if(n===''){it.started_at=r.started_at;it.completed_at=r.completed_at;it.updated_at=new Date().toISOString();}else Object.assign(at,r);
+      const now=at();if(!now)throw new Error('that rewatch is no longer in the log');
+      const saved={started_at:now.started_at||null,[end]:now[end]||null};
+      await put({...saved,...dates});
       _unsavedDates.delete(key);
+      if(before&&before.dropped)await put(saved); // put back while it was being tried again
     }catch(e){
       console.error('date save failed:',e);
-      _unsavedDates.set(key,{it,dates,refused:/can't be after/.test(e.detail||'')});
+      if(before&&before.dropped)_unsavedDates.delete(key);
+      else _unsavedDates.set(key,{id,dates,refused:/can't be after/.test(e.detail||'')});
     }
+    done();
     renderSoon();
   });
 }
 function setDate(el){
   const it=state.current&&state.current.item;
-  if(it)saveDates(it,el.dataset.arg,{[DATE_FIELDS[el.dataset.change]]:el.value||null});
+  if(it)saveDates(it.id,el.dataset.arg,{[DATE_FIELDS[el.dataset.change]]:el.value||null});
 }
 function unsavedDatesHtml(it,n){
-  const key=it.id+':'+n,u=_unsavedDates.get(key);if(!u)return '';
+  const key=it.id+':'+n,u=_unsavedDates.get(key);if(!u||u.dropped)return '';
   const link=(act,text)=>`<span data-act="${act}" data-arg="${key}" style="color:var(--accent);font-weight:600;cursor:pointer;white-space:nowrap;">${text}</span>`;
   return `<div role="alert" style="display:flex;flex-wrap:wrap;gap:4px 12px;font-size:var(--fs-small);color:var(--bad);margin-top:8px;"><span>${u.refused?"Not saved: the start date can't be after the finish date.":"Couldn't save the date."}</span>${u.refused?'':link('retryDates','Try again')}${link('dropDates','Put it back')}</div>`;
 }
 // Left the page before the answer came: the bar at the bottom says so instead.
 function unsavedDatesElsewhere(){
   const here=state.view==='detail'&&state.detailTab==='details'&&state.current&&state.current.item.id;
-  return [..._unsavedDates].find(([,u])=>!u.hidden&&u.it.id!==here&&byId(u.it.id));
+  return [..._unsavedDates].find(([,u])=>!u.hidden&&!u.dropped&&u.id!==here&&byId(u.id));
 }
 // A date field reports a change at every key: a year half typed is a date in
 // the year 202, and a part not filled in yet is no date at all. So a typed date
@@ -553,9 +573,8 @@ function finishDate(keep){
   const {el,erased}=_typedDate,shown=el.defaultValue;_typedDate=null;
   // Empty means "no date" only when it was erased; half a date is badInput.
   const whole=el.value?el.value>='1900':erased&&!el.validity.badInput;
-  if(!keep||!whole)el.value=shown;
+  if(!keep||!whole){el.value=shown;if(el._behind)renderSoon();}
   else if(el.value!==shown){setDate(el);el.defaultValue=el.value;}
-  if(_heldRender)renderSoon();
 }
 document.addEventListener('keydown',(e)=>{
   const el=e.target;
@@ -605,7 +624,7 @@ function settleRerate(it,kept){
   _ratedRepeat[it.id]=it.repeat_count||0;
   // The rewatch log is asked for again, so its row shows the re-rate or the
   // kept scores (once the library has saved them).
-  const relog=()=>{delete _rewatches[it.id];if(state.view==='detail'&&state.current&&state.current.item.id===it.id)render();};
+  const relog=()=>{outdate(_rewatches,it.id);if(state.view==='detail'&&state.current&&state.current.item.id===it.id)render();};
   if(!kept){relog();return;}
   api.keepRerate(it.id,it.repeat_count||0).then(relog,e=>console.error('saving Keep my scores failed:',e));
 }
@@ -631,7 +650,7 @@ function historyLine(e,mt){
 }
 function scoreHistoryHtml(it){
   const h=_history[it.id];
-  if(h===undefined)loadHistory(it.id);
+  if(isWanted(_history,it.id))loadHistory(it.id);
   if(!Array.isArray(h)||!h.length){
     if(h===false)return `<div style="margin-top:22px;font-size:var(--fs-small);color:var(--t4);">Couldn't load the score history.</div>`;
     return '';
@@ -1089,7 +1108,7 @@ async function takeTrayEdit(path){
     applyProgress(it,row.progress); // offers the re-rate when it finished a rewatch
     Object.assign(it,row);
   }catch(e){console.error('tray edit refresh failed:',e);return;}
-  delete _rewatches[id];
+  outdate(_rewatches,id);
   watchPush(id);invalidateInsights();render();
 }
 async function openTrayTitle(){
@@ -1184,7 +1203,7 @@ function syncWarning(){
   const failed=state.conflictLoadFailed;
   const dates=state.connected&&unsavedDatesElsewhere();
   if(!dates&&(!state.connected||state.syncWarningHidden||!(list.length||failed)))return `<div id="sync-warning" style="display:none;"></div>`;
-  if(dates)return syncBar('Date not saved',`${esc(displayTitle(dates[1].it))}${dates[1].refused?": the start can't be after the finish":''}`,'openUnsavedDates','Review','hideUnsavedDates');
+  if(dates)return syncBar('Date not saved',`${esc(displayTitle(byId(dates[1].id)))}${dates[1].refused?": the start can't be after the finish":''}`,'openUnsavedDates','Review','hideUnsavedDates');
   const what=list.length===1?displayTitle(list[0]):list.length?`${list.length} titles`:failed;
   const verb=list.length>1?'changed':'also changed';
   return syncBar('Not synced to AniList',`${esc(what)} ${verb} there`,list.length?'openConflicts':'pull',list.length?'Review':'Pull','hideSyncWarning');
@@ -1746,7 +1765,7 @@ H.rewatchConfirm = ()=>{const it=state.current.item;it.status=state.rewatchConfi
 H.rewatchCancel = ()=>{state.rewatchConfirm=null;setMenuOpen('modal-rewatch',false);};
 H.dIncProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress+1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
 H.dDecProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress-1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
-H.setProgressManual = (el)=>{const it=state.current.item;const n=parseInt(el.value,10);if(!isNaN(n)&&n!==it.progress){applyProgress(it,n);backgroundSync(()=>api.putProgress(it.id,it.progress));}render();};
+H.setProgressManual = (el)=>{const it=state.current.item;const n=parseInt(el.value,10);if(!isNaN(n)&&n!==it.progress){applyProgress(it,n);backgroundSync(()=>api.putProgress(it.id,it.progress));}el.defaultValue=el.value;render();};
 // FR-52: import the currently-viewed (unimported) title with a chosen status,
 // then switch the detail view into its normal in-library state.
 H.addStatus = async (el)=>{const added=await addFromCatalog(state.current.item,el.dataset.arg);if(!added)return;state.current={source:'lib',item:added};render();};
@@ -1765,11 +1784,17 @@ H.undoHistory=()=>{const it=state.current&&state.current.item;if(it)restoreHisto
 H.restoreHistory=(el)=>{const it=state.current&&state.current.item;if(it)restoreHistory(it.id,+el.dataset.arg);};
 // Dates and rewatch log on Detail (watchDatesHtml).
 for(const act in DATE_FIELDS)H[act]=setDate;
-H.retryDates=(el)=>{const [id,n]=el.dataset.arg.split(':');const u=_unsavedDates.get(el.dataset.arg);if(u&&byId(+id))saveDates(u.it,n,{});};
-H.dropDates=(el)=>{_unsavedDates.delete(el.dataset.arg);render();};
+H.retryDates=(el)=>{const [id,n]=el.dataset.arg.split(':');saveDates(+id,n,{});};
+H.dropDates=(el)=>{
+  // Kept, marked, until any try still running is over; see saveDates.
+  const key=el.dataset.arg,u=_unsavedDates.get(key);if(!u)return;
+  _savingDates.delete(key);
+  u.dropped=true;render();
+  _dateSaves=_dateSaves.then(()=>{if(_unsavedDates.get(key)===u)_unsavedDates.delete(key);});
+};
 H.openUnsavedDates=()=>{
   const found=unsavedDatesElsewhere();if(!found)return;
-  openDetail({source:'lib',item:byId(found[1].it.id)});state.detailTab='details';render();
+  openDetail({source:'lib',item:byId(found[1].id)});state.detailTab='details';render();
 };
 H.hideUnsavedDates=()=>{const found=unsavedDatesElsewhere();if(found)found[1].hidden=true;render();};
 H.toggleHistoryAll=()=>{const it=state.current&&state.current.item;if(!it)return;state.historyAll=state.historyAll===it.id?null:it.id;render();};
@@ -2755,6 +2780,7 @@ function fitSynopsis(){
 window.addEventListener('resize',fitSynopsis);
 function wireHover(container){
   container.querySelectorAll('[data-hover]').forEach(el=>{
+    if(el._hovers)return;el._hovers=true;
     el.addEventListener('mouseenter',()=>{el._o=el.getAttribute('style')||'';el.setAttribute('style',el._o+';'+el.dataset.hover);});
     el.addEventListener('mouseleave',()=>{el.setAttribute('style',el._o||'');});
   });
@@ -2779,12 +2805,35 @@ function screenKey(){
   return `${state.connected}:${v}:${sub}`;
 }
 
-// A redraw would throw away a half-typed date, or the place a title is being
-// moved to with the keyboard, so on the same page it waits for either to end.
+// A redraw would lose the place a title is being moved to with the keyboard, so
+// on the same page it waits for that to end.
 let _heldRender=false;
-function isMidEdit(){
-  const el=(_typedDate&&_typedDate.el)||_keyMove;
-  return !!el&&el.isConnected&&screenKey()===_screenKey;
+const isMidMove=()=>!!_keyMove&&_keyMove.isConnected&&screenKey()===_screenKey;
+// A date or number field can't be redrawn while it has the focus: what's typed
+// so far, and which part of the date you're on, can't be put back into a new
+// one. So the page is redrawn around it. False when the field isn't on the new
+// page in the same place.
+function redrawAround(field,html){
+  const fresh=document.createElement('template');fresh.innerHTML=html;
+  const like=field.id?'#'+CSS.escape(field.id):`[data-change="${CSS.escape(field.dataset.change||'')}"][data-arg="${CSS.escape(field.dataset.arg||'')}"]`;
+  const next=fresh.content.querySelector(like);if(!next||next.disabled)return false;
+  const path=(el,top)=>{const p=[];for(let n=el;n!==top;n=n.parentNode)p.unshift(n);return p;};
+  const kept=path(field,screenEl),news=path(next,fresh.content);
+  if(kept.length!==news.length||kept.some((n,i)=>n.tagName!==news[i].tagName))return false;
+  kept.forEach((n,i)=>{
+    const m=news[i];
+    while(n.previousSibling)n.previousSibling.remove();
+    while(n.nextSibling)n.nextSibling.remove();
+    // Collected first: taking them out one by one would skip some.
+    const all=[...m.parentNode.childNodes],at=all.indexOf(m);
+    n.before(...all.slice(0,at));n.after(...all.slice(at+1));
+    if(n!==field)for(const a of m.attributes)n.setAttribute(a.name,a.value);
+  });
+  const typing=_typedDate?_typedDate.el===field:field.value!==field.defaultValue||field.validity.badInput;
+  // Even the same defaultValue again would wipe a half-typed date.
+  if(typing)field._behind=field.defaultValue!==next.defaultValue;
+  else{field._behind=false;field.defaultValue=next.defaultValue;if(field.value!==next.value)field.value=next.value;}
+  return true;
 }
 // Not between a press and its click either: the click would be lost. Dragging
 // the window by its title bar never reports the release, so it doesn't count.
@@ -2793,7 +2842,7 @@ for(const [type,down] of [['pointerdown',true],['pointerup',false],['pointercanc
 function renderSoon(){setTimeout(()=>{if(_pressed)document.addEventListener('pointerup',renderSoon,{once:true});else render();});}
 
 function render(){
-  if(isMidEdit()){_heldRender=true;return;}
+  if(isMidMove()){_heldRender=true;return;}
   _heldRender=false;
   // preserve focus + caret for inputs across re-render
   const act=document.activeElement;
@@ -2809,9 +2858,10 @@ function render(){
   if(samePage)screenEl.querySelectorAll('[data-shelf]').forEach(n=>{shelves[n.dataset.shelf]=n.scrollLeft;});
   if(samePage)screenEl.querySelectorAll('[data-keep-scroll]').forEach(n=>{kept[n.id]=n.scrollTop;});
 
-  screenEl.innerHTML = view();
+  const html=view(),around=samePage&&act&&screenEl.contains(act)&&act.matches('input[type="date"],input[type="number"]')&&redrawAround(act,html);
+  if(!around)screenEl.innerHTML=html;
 
-  if(focusId){const n=document.getElementById(focusId);if(n){n.focus();try{n.setSelectionRange(selStart,selEnd);}catch(e){}}}
+  if(focusId&&!around){const n=document.getElementById(focusId);if(n){n.focus();try{n.setSelectionRange(selStart,selEnd);}catch(e){}}}
   if(top){const n=document.getElementById('main-scroll');if(n)n.scrollTop=top;}
   screenEl.querySelectorAll('[data-shelf]').forEach(n=>{if(shelves[n.dataset.shelf])n.scrollLeft=shelves[n.dataset.shelf];});
   Object.keys(kept).forEach(id=>{const n=document.getElementById(id);if(n)n.scrollTop=kept[id];});
@@ -3624,7 +3674,7 @@ function listFilterBar(opts){
   return `<div style="display:flex;gap:10px;align-items:center;margin-bottom:14px;">
     <div style="position:relative;flex:1;">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" style="position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--t4);"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-      <input data-input="${opts.searchAct}" value="${esc(opts.searchValue||'')}" placeholder="Search…" style="width:100%;height:36px;background:var(--s1);border:1px solid var(--line);border-radius:9px;padding:0 12px 0 32px;font-size:var(--fs-small);color:var(--t1);outline:none;" />
+      <input id="in-${opts.searchAct}" data-input="${opts.searchAct}" value="${esc(opts.searchValue||'')}" placeholder="Search…" style="width:100%;height:36px;background:var(--s1);border:1px solid var(--line);border-radius:9px;padding:0 12px 0 32px;font-size:var(--fs-small);color:var(--t1);outline:none;" />
     </div>
     ${checkbox}
   </div>`;
@@ -7184,7 +7234,7 @@ const PREDICTION_SIGNAL={similar:'Similar titles',community:'Community',friends:
 const PREDICTION_HELP='A blend of: your scores for the rated titles that share the most genres, tags and studios with this one; AniList\'s average, shifted by how far above or below the community you usually score; and friends with a taste match over 60%, shifted by how much harsher or kinder they score than you. Everything is pulled toward your own average, more so when there is little to go on.';
 function predictionCard(it,inLib){
   const P=_prediction[it.anilist_id];
-  if(P===undefined)loadPrediction(it,inLib);
+  if(isWanted(_prediction,it.anilist_id))loadPrediction(it,inLib);
   if(!P)return '';
   const rated=inLib&&!!it.rating;
   const box=(inner)=>`<div id="prediction-card" style="margin-top:14px;max-width:520px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:12px 15px;">${inner}</div>`;

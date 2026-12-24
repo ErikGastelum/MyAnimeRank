@@ -19,7 +19,10 @@ async function skippedByTab(page) {
   // A date field takes several.
   for (let i = 0; left.size && i < names.length + 25; i++) {
     await page.keyboard.press('Tab');
-    left.delete((await now()).at);
+    const { at, names: seen } = await now();
+    // More of the page came in, such as Discover's shelves: start over with all of it.
+    if (seen.length !== names.length) return skippedByTab(page);
+    left.delete(at);
   }
   return [...left].map((i) => names[i]);
 }
@@ -491,6 +494,7 @@ test.describe('typing a date', () => {
     await page.keyboard.press('Enter');
     await expect.poll(() => anilist.entry(1003).startedAt).toEqual(date(2024, 6, 4));
     await ui.settle();
+    await page.keyboard.press('ArrowLeft'); // still on the day; back to the month
     for (let i = 0; i < 3; i++) {
       await page.keyboard.press('Backspace');
       await page.keyboard.press('ArrowRight');
@@ -499,12 +503,63 @@ test.describe('typing a date', () => {
     await expect.poll(() => anilist.entry(1003).startedAt?.year ?? null).toBe(null);
   });
 
-  test('a redraw waits until the date is typed', async ({ page }) => {
+  test('a redraw leaves what is typed, and the part you are on', async ({ page }) => {
     await page.keyboard.type('0315');
     await page.evaluate('render()');
     await page.keyboard.type('2024');
     await expect(start(page)).toHaveValue('2024-03-15');
-    await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+    // On the day, with nothing typed yet.
+    await page.keyboard.press('ArrowLeft');
+    await page.evaluate('render()');
+    await page.keyboard.type('20');
+    await expect(start(page)).toHaveValue('2024-03-20');
+  });
+
+  test('"Put it back" wins over a try that is still running', async ({ ui, page, anilist }) => {
+    ui.expectError(/500|date save failed/);
+    const alert = page.locator('#watch-dates [role="alert"]');
+    for (const status of [500, 200]) {
+      let answer;
+      let tries = 0;
+      const held = new Promise((ok) => { answer = ok; });
+      await page.route('**/dates', async (route) => {
+        tries += 1;
+        if (tries === 1) return route.fulfill({ status: 500, json: { detail: 'no' } });
+        if (tries === 2) {
+          await held;
+          if (status === 500) return route.fulfill({ status, json: { detail: 'no' } });
+        }
+        return route.continue();
+      });
+      await start(page).focus();
+      await page.keyboard.type('03152024');
+      await page.keyboard.press('Enter');
+      await ui.act('retryDates').click();
+      await expect.poll(() => tries).toBe(2);
+      await ui.act('dropDates').click();
+      await expect(start(page)).toHaveValue('2024-06-01');
+      answer();
+      await expect.poll(() => tries).toBe(status === 200 ? 3 : 2);
+      await ui.settle();
+      await expect(alert).toHaveCount(0);
+      await expect(start(page)).toHaveValue('2024-06-01');
+      await expect.poll(() => anilist.entry(1003).startedAt).toEqual(date(2024, 6, 1));
+      await page.unroute('**/dates');
+    }
+  });
+
+  test('"Try again" keeps a newer date that came in meanwhile', async ({ ui, page, anilist }) => {
+    ui.expectError(/500|date save failed/);
+    await page.route('**/dates', (route) => route.fulfill({ status: 500, json: { detail: 'no' } }), { times: 1 });
+    await page.keyboard.type('03152024');
+    await page.keyboard.press('Enter');
+    await expect(ui.act('retryDates')).toBeVisible();
+    anilist.edit(1003, { completedAt: date(2024, 9, 9) });
+    await page.evaluate('api.syncPull().then(loadRealLibrary)');
+    await ui.act('retryDates').click();
+    await expect.poll(() => anilist.entry(1003)).toMatchObject({ startedAt: date(2024, 3, 15), completedAt: date(2024, 9, 9) });
+    await expect(finish(page)).toHaveValue('2024-09-09');
   });
 
   test("the outline stays on the field at its calendar button", async ({ page }) => {
@@ -538,4 +593,91 @@ test('a redraw waits until a title is dropped with the keyboard', async ({ ui, p
   await page.evaluate('render()');
   await page.keyboard.press('Enter');
   await expect(page.getByRole('heading', { name: 'Move it here?' })).toBeVisible();
+});
+
+test.describe('a save finishing', () => {
+  test("keeps a rewatch's date being typed, and its field", async ({ ui, page, anilist }) => {
+    Object.assign(anilist.entry(1003), { repeat: 1, startedAt: { year: 2024, month: 6, day: 1 }, completedAt: { year: 2024, month: 7, day: 1 } });
+    await ui.open();
+    await ui.openTitle('Clockwork Orchard');
+    await page.getByRole('tab', { name: 'Tags & details' }).click();
+    const finish = page.locator('[data-change="setCompletedAt"]');
+    const again = page.locator('[data-change="setRewatchStart"]');
+    await expect(again).toBeVisible();
+    await ui.settle();
+    const sent = [];
+    page.on('request', (r) => { if (r.method() === 'PUT' && r.url().endsWith('/rewatches')) sent.push(r.postDataJSON().started_at); });
+    // Typed at once; after the save is in; and on either side of it.
+    for (const [day, before, midway] of [['11', 0, 0], ['12', 400, 0], ['13', 0, 400]]) {
+      await finish.focus();
+      await page.keyboard.type(`07${day}2024`);
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Tab');
+      await page.waitForTimeout(before);
+      await expect(again).toBeFocused();
+      await page.keyboard.type(`08${day}`);
+      await page.waitForTimeout(midway);
+      await page.evaluate('render()');
+      await page.keyboard.type('2025');
+      await page.keyboard.press('Enter');
+      await expect.poll(() => sent.at(-1)).toBe(`2025-08-${day}`);
+      await expect.poll(() => anilist.entry(1003).completedAt).toEqual({ year: 2024, month: 7, day: Number(day) });
+      await ui.settle();
+      await expect(again).toHaveValue(`2025-08-${day}`);
+      await expect(again).toBeFocused();
+    }
+    expect(sent).toHaveLength(3);
+  });
+
+  test('keeps the focus wherever it is on a title', async ({ ui, page }) => {
+    await ui.open();
+    await ui.openTitle('Moth Parade');
+    await ui.act('editCurrent').click();
+    for (let i = 0; i < 5; i++) await ui.score(9);
+    await ui.act('toggleScoreHistory').click();
+    for (const tab of ['rating', 'details']) {
+      await page.locator(`[role="tab"][data-arg="${tab}"]`).click();
+      await ui.settle();
+      const controls = page.locator('#main-scroll').locator(CONTROLS);
+      const count = await controls.count();
+      for (let i = 0; i < count; i++) {
+        const control = controls.nth(i);
+        if (!(await control.isVisible()) || (await control.evaluate((el) => !!el.closest('[inert]') || el.disabled))) continue;
+        await control.focus();
+        await page.evaluate('invalidateInsights(); render()');
+        await ui.settle();
+        await expect(control).toBeFocused();
+      }
+    }
+  });
+
+  test('keeps a half-typed progress number', async ({ ui, page, anilist }) => {
+    await ui.open();
+    await ui.openTitle('Paper Comets');
+    await ui.act('toggleProgressEditor').click();
+    const field = page.locator('#in-dprogress');
+    await field.focus();
+    await page.keyboard.press('ControlOrMeta+a');
+    await page.keyboard.type('1');
+    await page.evaluate('render()');
+    await page.keyboard.type('0');
+    await expect(field).toHaveValue('10');
+    await page.keyboard.press('Enter');
+    await expect.poll(() => anilist.entry(1010).progress).toBe(10);
+    // Too high is put right in the field.
+    await page.keyboard.press('ControlOrMeta+a');
+    await page.keyboard.type('99');
+    await page.keyboard.press('Enter');
+    await expect(field).toHaveValue('12');
+  });
+});
+
+test("a studio's list can be searched", async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('profile');
+  await ui.act('openStudio', 5001).click();
+  const field = page.locator('[data-input="workListSearch"]');
+  await field.click();
+  await page.keyboard.type('lantern');
+  await expect(field).toHaveValue('lantern');
 });
