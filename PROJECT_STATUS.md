@@ -31,7 +31,8 @@ Comparison, M11 Pick an anime).
 | Frontend | single vanilla HTML/JS file, no build step |
 | Login | AniList implicit grant, built-in client ID, no secret |
 | Tests / lint | `cargo test` (338), `cargo clippy --all-targets` (clean) |
-| UI tests | Playwright in `ui-tests/`: `npm test`, and on every pull request |
+| UI tests | Playwright in `ui-tests/`: `npm test` |
+| On GitHub | both run on every pull request (`.github/workflows/tests.yml`) |
 
 Platforms: Windows (WebView2), macOS (WebKit), Linux (WebKitGTK).
 
