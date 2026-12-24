@@ -1023,6 +1023,53 @@ impl AniList {
         Series { entries, side_anilist_ids, side_entries, adaptations, adaptation_links: links.into_iter().collect(), error }
     }
 
+    // ----------------------------------------- sequel radar, airing calendar ----
+
+    /// Backlog idea 28: the direct sequels of `ids` (at most 50) of the same
+    /// media type, music videos left out, with what's known of their release.
+    pub async fn sequels(&self, ids: &[i64]) -> AlResult<Vec<SequelsOf>> {
+        let q = format!(
+            "query ($idIn: [Int]) {{ Page(page: 1, perPage: 50) {{ media(id_in: $idIn) {{ id type
+               relations {{ edges {{ relationType node {{ id type format status title {{ romaji english native }} coverImage {{ large }}
+                 startDate {{ year month day }} {NEXT_EPISODE} }} }} }} }} }} }}"
+        );
+        let data = self.graphql(&q, Some(json!({"idIn": ids})), None, 20).await?;
+        Ok(arr(&data["Page"]["media"])
+            .iter()
+            .filter_map(|m| {
+                let sequels = arr(&m["relations"]["edges"])
+                    .iter()
+                    .filter(|e| e["relationType"] == "SEQUEL" && e["node"]["type"] == m["type"] && e["node"]["format"] != "MUSIC")
+                    .filter_map(|e| {
+                        let n = &e["node"];
+                        Some(Sequel {
+                            anilist_id: n["id"].as_i64()?,
+                            media_type: to_media_type(&n["type"]).ok()?,
+                            title: pick_title(&n["title"]),
+                            title_english: str_of(&n["title"]["english"]),
+                            cover_url: str_of(&n["coverImage"]["large"]),
+                            format: str_of(&n["format"]),
+                            status: str_of(&n["status"])?,
+                            start_date: fuzzy_date(&n["startDate"]),
+                            next: next_episode(n),
+                        })
+                    })
+                    .collect();
+                Some(SequelsOf { anilist_id: m["id"].as_i64()?, sequels })
+            })
+            .collect())
+    }
+
+    /// Backlog idea 29: when the next episode of each of `ids` (at most 50) airs.
+    pub async fn airing(&self, ids: &[i64]) -> AlResult<Vec<AiringShow>> {
+        let q = format!("query ($idIn: [Int]) {{ Page(page: 1, perPage: 50) {{ media(id_in: $idIn) {{ id status {NEXT_EPISODE} }} }} }}");
+        let data = self.graphql(&q, Some(json!({"idIn": ids})), None, 15).await?;
+        Ok(arr(&data["Page"]["media"])
+            .iter()
+            .filter_map(|m| Some(AiringShow { anilist_id: m["id"].as_i64()?, status: str_of(&m["status"]), next: next_episode(m) }))
+            .collect())
+    }
+
     // -------------------------------------------------------------- profile ----
 
     /// FR-42: all six stats live from AniList, not local library counts. The
@@ -1288,6 +1335,43 @@ pub struct Series {
     pub adaptation_links: Vec<(i64, i64)>,
     /// Set when a request failed, so `entries` may be short.
     pub error: Option<String>,
+}
+
+const NEXT_EPISODE: &str = "nextAiringEpisode { episode airingAt }";
+
+/// (episode, Unix time it airs)
+fn next_episode(node: &Value) -> Option<(i64, i64)> {
+    let next = &node["nextAiringEpisode"];
+    Some((next["episode"].as_i64()?, next["airingAt"].as_i64()?))
+}
+
+/// One title's direct sequels (AniList::sequels).
+#[derive(Debug, Clone, Default)]
+pub struct SequelsOf {
+    pub anilist_id: i64,
+    pub sequels: Vec<Sequel>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Sequel {
+    pub anilist_id: i64,
+    pub media_type: String,
+    pub title: Option<String>,
+    pub title_english: Option<String>,
+    pub cover_url: Option<String>,
+    pub format: Option<String>,
+    /// AniList's MediaStatus.
+    pub status: String,
+    pub start_date: Option<String>,
+    pub next: Option<(i64, i64)>,
+}
+
+/// A show's release status and next episode (AniList::airing).
+#[derive(Debug, Clone, Default)]
+pub struct AiringShow {
+    pub anilist_id: i64,
+    pub status: Option<String>,
+    pub next: Option<(i64, i64)>,
 }
 
 const SERIES_FIELDS: &str = "id type format title { romaji english native } coverImage { large } startDate { year month day }";
@@ -1948,7 +2032,7 @@ fn char_reference(s: &str) -> Option<(char, usize)> {
 
 /// A note as AniList takes it. Its text fields turn characters above U+FFFF
 /// (emoji) into "??", so those go as numeric character references, the way
-/// notes written on AniList hold them (docs/anilist-api-notes.md #32).
+/// notes written on AniList hold them (docs/anilist-api-notes.md #33).
 pub fn notes_input(s: &str) -> String {
     s.chars().fold(String::with_capacity(s.len()), |mut out, c| {
         if c as u32 > 0xFFFF {

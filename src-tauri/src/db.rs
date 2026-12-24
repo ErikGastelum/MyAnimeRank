@@ -279,6 +279,45 @@ CREATE TABLE IF NOT EXISTS achievement (
     id TEXT PRIMARY KEY,
     unlocked_at TEXT NOT NULL
 );
+
+-- Airing calendar (backlog idea 29): what AniList last said about each show
+-- being watched. Times are Unix seconds; `airing_at` is when `episode`, the
+-- next one, airs.
+CREATE TABLE IF NOT EXISTS airing (
+    anilist_id INTEGER PRIMARY KEY,
+    status TEXT,
+    episode INTEGER,
+    airing_at INTEGER,
+    checked_at INTEGER NOT NULL
+);
+
+-- Sequel radar (backlog idea 28). `sequel` is every sequel seen coming, as
+-- AniList last had it; `sequel_link` which titles it follows; `sequel_check`
+-- when each rated title was last looked up. All by AniList id. `news` is what
+-- you haven't been shown yet: 'announced', 'released' or NULL.
+CREATE TABLE IF NOT EXISTS sequel (
+    anilist_id INTEGER PRIMARY KEY,
+    media_type TEXT NOT NULL,
+    title TEXT,
+    title_english TEXT,
+    cover_url TEXT,
+    format TEXT,
+    status TEXT NOT NULL,
+    start_date TEXT,
+    episode INTEGER,
+    airing_at INTEGER,
+    news TEXT,
+    dismissed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sequel_link (
+    source_id INTEGER NOT NULL,
+    sequel_id INTEGER NOT NULL,
+    PRIMARY KEY (source_id, sequel_id)
+);
+CREATE TABLE IF NOT EXISTS sequel_check (
+    source_id INTEGER PRIMARY KEY,
+    checked_at INTEGER NOT NULL
+);
 ";
 
 pub const ANIME_CRITERIA: [&str; 5] = ["story", "characters", "animation", "audio", "enjoyment"];
@@ -876,7 +915,7 @@ impl Db {
         Ok(())
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         // A panic while holding the lock can't leave SQLite half-written
         // (statements are atomic), so a poisoned lock is safe to reuse.
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
@@ -971,6 +1010,13 @@ impl Db {
     /// FR-77: Pull refreshes a title's popularity; nothing else about it changes.
     pub fn set_media_popularity(&self, media_id: i64, popularity: i64) -> DbResult<()> {
         self.conn().execute("UPDATE media SET popularity = ? WHERE id = ?", params![popularity, media_id])?;
+        Ok(())
+    }
+
+    /// FR-62: Pull refreshes a title's community score; nothing else about
+    /// it changes, `updated_at` included, so it never reads as a local edit.
+    pub fn set_media_avg_score(&self, media_id: i64, avg_score: f64) -> DbResult<()> {
+        self.conn().execute("UPDATE media SET avg_score = ? WHERE id = ?", params![avg_score, media_id])?;
         Ok(())
     }
 

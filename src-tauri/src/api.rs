@@ -33,7 +33,7 @@ use crate::limiter::Priority;
 use crate::predict;
 use crate::sync::{self, SyncError};
 use crate::season::Season;
-use crate::{oauth, Shared};
+use crate::{oauth, upcoming, Shared};
 
 const FRONTEND_HTML: &str = include_str!("../../frontend/index.html");
 /// The tray mini-player's page, for `--serve`.
@@ -266,6 +266,11 @@ pub fn router(st: Shared) -> Router {
         .route("/insights", get(get_insights))
         .route("/year-review", get(get_year_review))
         .route("/season", get(get_season))
+        .route("/upcoming", get(get_upcoming))
+        .route("/upcoming/airing", post(check_airing))
+        .route("/upcoming/sequels", post(check_sequels))
+        .route("/upcoming/seen", post(sequels_seen))
+        .route("/upcoming/sequels/{id}", put(hide_sequel))
         .route("/wrap", get(get_wrap))
         .route("/wrap/cover", get(get_wrap_cover))
         .route("/rankings", get(get_rankings))
@@ -323,9 +328,12 @@ async fn auth_login(State(st): State<Shared>) -> Redirect {
     Redirect::temporary(&begin_login(&st))
 }
 
+/// `token_expires_at` lets the page warn before the login runs out (FR-22).
 async fn auth_status(State(st): State<Shared>) -> ApiResult {
     let auth = st.db.get_auth()?;
-    ok(json!({"connected": auth.is_some(), "username": auth.and_then(|a| a.anilist_username)}))
+    let connected = auth.is_some();
+    let (username, expires) = auth.map(|a| (a.anilist_username, a.token_expires_at)).unwrap_or_default();
+    ok(json!({"connected": connected, "username": username, "token_expires_at": expires}))
 }
 
 async fn auth_logout(State(st): State<Shared>) -> ApiResult {
@@ -895,7 +903,7 @@ async fn guess_round(State(st): State<Shared>, q: Params) -> ApiResult {
     let ids: Vec<i64> = pool.iter().map(|f| f.anilist_id).collect();
     let round = guess::pick(&ids, &recent, &mut draws);
 
-    // FR-194: a library title's stored average dates from when it was added,
+    // FR-194: a library title's stored average dates from the last Pull,
     // so the round asks AniList for today's. The stored one is left alone,
     // and stands in when AniList can't be reached.
     let mut now = HashMap::new();
@@ -1616,6 +1624,59 @@ async fn get_season(State(st): State<Shared>, q: Params) -> ApiResult {
         return Err(ApiError::new(422, "that season hasn't started yet"));
     }
     ok(st.db.get_season(season, today)?)
+}
+
+// ---------------------------------------- sequel radar, airing calendar ----
+
+/// PRD 4.43: both lists as last checked. Stored data only.
+async fn get_upcoming(State(st): State<Shared>) -> ApiResult {
+    ok(st.db.upcoming(chrono::Utc::now())?)
+}
+
+/// FR-225: asks AniList when the shows you're watching air next, if that's
+/// due; answers like GET /upcoming either way.
+async fn check_airing(State(st): State<Shared>) -> ApiResult {
+    let due = st.db.airing_due(chrono::Utc::now())?;
+    let anilist = st.anilist.at(Priority::Normal);
+    for ids in due.chunks(upcoming::BATCH) {
+        let shows = anilist.airing(ids).await?;
+        st.db.save_airing(ids, &shows, chrono::Utc::now())?;
+    }
+    get_upcoming(State(st)).await
+}
+
+/// FR-227: looks up the sequels of the next 50 rated titles that are due, at
+/// background priority. The page asks again while `sequels_due` says there
+/// are more.
+async fn check_sequels(State(st): State<Shared>) -> ApiResult {
+    let due = st.db.sequels_due(chrono::Utc::now())?;
+    if !due.is_empty() {
+        let found = st.anilist.at(Priority::Background).sequels(&due).await?;
+        st.db.save_sequels(&due, &found, chrono::Utc::now())?;
+    }
+    get_upcoming(State(st)).await
+}
+
+#[derive(Deserialize)]
+struct SeenBody {
+    anilist_ids: Vec<i64>,
+}
+
+async fn sequels_seen(State(st): State<Shared>, Body(body): Body<SeenBody>) -> ApiResult {
+    st.db.sequels_seen(&body.anilist_ids)?;
+    get_upcoming(State(st)).await
+}
+
+#[derive(Deserialize)]
+struct HideBody {
+    hidden: bool,
+}
+
+async fn hide_sequel(State(st): State<Shared>, Id(anilist_id): Id, Body(body): Body<HideBody>) -> ApiResult {
+    if !st.db.hide_sequel(anilist_id, body.hidden)? {
+        return Err(ApiError::new(404, "not on the sequel radar"));
+    }
+    get_upcoming(State(st)).await
 }
 
 /// Anime Wrap (PRD 4.32): `year` defaults to the current local year;

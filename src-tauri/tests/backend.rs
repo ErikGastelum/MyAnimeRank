@@ -496,7 +496,7 @@ async fn every_route_but_the_login_flow_is_401_without_login() {
 #[tokio::test]
 async fn public_routes_work_without_login() {
     let st = offline_state().await;
-    assert_eq!(call(&st, "GET", "/auth/status", None).await, (200, json!({"connected": false, "username": null})));
+    assert_eq!(call(&st, "GET", "/auth/status", None).await, (200, json!({"connected": false, "username": null, "token_expires_at": null})));
     assert_eq!(call(&st, "POST", "/auth/logout", None).await, (200, json!({"connected": false})));
     let req = Request::builder().uri("/").body(Body::empty()).unwrap();
     let resp = api::router(st.clone()).oneshot(req).await.unwrap();
@@ -878,7 +878,7 @@ async fn get_list_entry_returns_the_entry_and_score_format_in_one_request() {
         repeat_count: 1,
         dates: Default::default(),
         notes: String::new(),
-            score: Some(8.5),
+        score: Some(8.5),
         updated_at: Some("2026-01-01T00:00:00+00:00".into()),
         advanced_scores: Some([("Art".to_string(), 7.5), ("Story".to_string(), 9.0)].into()),
     };
@@ -2795,6 +2795,45 @@ async fn pull_records_popularity_for_titles_already_in_the_library() {
 }
 
 #[tokio::test]
+async fn pull_refreshes_community_scores_without_extra_requests_or_edits() {
+    let fake = fake_anilist(|q, v| {
+        let node = |id: i64, avg: Value| {
+            let mut n = list_node(id, "ANIME", 1_700_000_000, 0.0);
+            n["media"]["averageScore"] = avg;
+            n
+        };
+        match (q.contains("MediaListCollection"), v["type"].as_str()) {
+            (true, Some("ANIME")) => (200, collection(vec![node(1, json!(82)), node(2, Value::Null)]), None),
+            (true, Some("MANGA")) => (200, collection(vec![]), None),
+            _ => (500, json!({}), None),
+        }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    for id in [1, 2] {
+        let local = st.db.insert_or_update_media(&MediaFields { avg_score: Some(6.0), ..fields(id, "anime") }, Some("completed")).unwrap();
+        st.db.upsert_rating(local, &scores(9.0)).unwrap();
+    }
+    let get = |id| st.db.get_media_by_anilist_id(id).unwrap().unwrap();
+    let before = get(1);
+
+    sync::pull(&st).await.unwrap();
+    assert_eq!(get(1).fields.avg_score, Some(8.2));
+    assert_eq!(get(2).fields.avg_score, Some(6.0)); // no average right now: the last one stays
+    // Not an edit of yours: nothing to push, and your rating is untouched.
+    assert_eq!(get(1).updated_at, before.updated_at);
+    assert_eq!(get(1).rating.unwrap().overall, 9.0);
+    // One list request per media type, as before.
+    assert_eq!(fake.calls().len(), 2);
+
+    let (_, insights) = call(&st, "GET", "/insights", None).await;
+    let above = &insights["community_divergence"]["by_type"]["anime"]["most_above"];
+    let row = above.as_array().unwrap().iter().find(|e| e["media_id"] == get(1).id).unwrap();
+    assert_eq!(row["avg_score"], json!(8.2));
+}
+
+#[tokio::test]
 async fn disagreements_are_always_the_five_largest_gaps_and_close_friends_rarely_disagree() {
     let st = offline_state().await;
     login(&st);
@@ -3575,9 +3614,12 @@ async fn token_from_the_callback_page_is_checked_with_anilist_then_saved() {
     let st = state_with(&fake);
     let (s, _, closed) = oauth_call(&st, "/token?access_token=good-token&expires_in=31536000").await;
     assert_eq!((s, closed), (200, true));
-    assert_eq!(call(&st, "GET", "/auth/status", None).await, (200, json!({"connected": true, "username": "Alice"})));
-
     let auth = st.db.get_auth().unwrap().unwrap();
+    // The page warns before this date (FR-22).
+    assert_eq!(
+        call(&st, "GET", "/auth/status", None).await,
+        (200, json!({"connected": true, "username": "Alice", "token_expires_at": auth.token_expires_at}))
+    );
     assert_eq!((auth.access_token.as_str(), auth.anilist_user_id), ("good-token", 42));
     let expires = chrono::DateTime::parse_from_rfc3339(auth.token_expires_at.as_deref().unwrap()).unwrap();
     assert!((expires.timestamp() - chrono::Utc::now().timestamp() - 31_536_000).abs() < 60);
@@ -3595,7 +3637,7 @@ async fn a_token_anilist_rejects_saves_nothing() {
     assert!(body.contains("Invalid token"), "{body}");
     assert!(closed);
     assert!(st.db.get_auth().unwrap().is_none());
-    assert_eq!(call(&st, "GET", "/auth/status", None).await, (200, json!({"connected": false, "username": null})));
+    assert_eq!(call(&st, "GET", "/auth/status", None).await, (200, json!({"connected": false, "username": null, "token_expires_at": null})));
 
     let (s, _, _) = oauth_call(&st, "/token").await;
     assert_eq!(s, 400);
@@ -9707,6 +9749,213 @@ async fn a_guess_round_from_the_catalog_skips_titles_on_the_list() {
     login(&st);
     let (s, _) = call(&st, "GET", "/guess/round?media_type=anime&source=catalog&roll=0.2", None).await;
     assert!(s >= 500, "{s}");
+}
+
+// --------------------------------- sequel radar, airing calendar (PRD 4.43) ----
+
+fn sequel_node(id: i64, al_type: &str, status: &str, start: Value) -> Value {
+    json!({
+        "id": id, "type": al_type, "format": "TV", "status": status, "startDate": start,
+        "title": {"romaji": format!("Title {id}"), "english": null, "native": null},
+        "coverImage": {"large": null}, "nextAiringEpisode": null,
+    })
+}
+
+/// A fake whose titles' relations and air dates can change between checks:
+/// id -> its `Page.media` node, answered for the ids asked about.
+async fn upcoming_state() -> (Fake, Arc<Mutex<std::collections::HashMap<i64, Value>>>, Shared) {
+    let nodes = Arc::new(Mutex::new(std::collections::HashMap::<i64, Value>::new()));
+    let seen = nodes.clone();
+    let fake = fake_anilist(move |_, v| {
+        let nodes = seen.lock().unwrap();
+        let media: Vec<Value> =
+            v["idIn"].as_array().into_iter().flatten().filter_map(|id| nodes.get(&id.as_i64()?).cloned()).collect();
+        (200, json!({"data": {"Page": {"media": media}}}), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    (fake, nodes, st)
+}
+
+fn with_relations(id: i64, al_type: &str, edges: &[(&str, Value)]) -> Value {
+    let edges: Vec<Value> = edges.iter().map(|(r, n)| json!({"relationType": r, "node": n})).collect();
+    json!({"id": id, "type": al_type, "relations": {"edges": edges}})
+}
+
+fn radar_ids(v: &Value) -> Vec<i64> {
+    v["sequels"].as_array().unwrap().iter().map(|s| s["anilist_id"].as_i64().unwrap()).collect()
+}
+
+/// Two days on, so every title is due again.
+fn later() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() + chrono::Duration::days(2)
+}
+
+/// One check of everything that's due at `now`, as the route does it.
+async fn check_sequels_at(st: &Shared, now: chrono::DateTime<chrono::Utc>) -> Value {
+    let due = st.db.sequels_due(now).unwrap();
+    let found = st.anilist.sequels(&due).await.unwrap();
+    st.db.save_sequels(&due, &found, now).unwrap();
+    st.db.upcoming(now).unwrap()
+}
+
+#[tokio::test]
+async fn sequel_radar_lists_coming_sequels_of_rated_titles_only() {
+    let (fake, nodes, st) = upcoming_state().await;
+    add_title(&st, &fields(1, "anime"), "completed", Some(8.0));
+    add_title(&st, &fields(2, "anime"), "completed", None); // not rated: never asked about
+    add_title(&st, &fields(3, "manga"), "completed", Some(7.0));
+    let soon = json!({"year": 2027, "month": 1, "day": 9});
+    let mut music = sequel_node(15, "ANIME", "NOT_YET_RELEASED", soon.clone());
+    music["format"] = json!("MUSIC");
+    nodes.lock().unwrap().extend([
+        (1, with_relations(1, "ANIME", &[
+            ("SEQUEL", sequel_node(11, "ANIME", "NOT_YET_RELEASED", soon.clone())),
+            ("SEQUEL", sequel_node(12, "ANIME", "FINISHED", json!({"year": 2020, "month": 1, "day": 1}))),
+            ("SEQUEL", sequel_node(13, "ANIME", "CANCELLED", Value::Null)),
+            ("SIDE_STORY", sequel_node(14, "ANIME", "NOT_YET_RELEASED", soon.clone())),
+            ("SEQUEL", music),
+            ("SEQUEL", sequel_node(16, "MANGA", "RELEASING", Value::Null)), // the other media type
+        ])),
+        (3, with_relations(3, "MANGA", &[("SEQUEL", sequel_node(31, "MANGA", "RELEASING", Value::Null))])),
+    ]);
+
+    let (s, before) = call(&st, "GET", "/upcoming", None).await;
+    assert_eq!((s, radar_ids(&before), before["sequels_due"].as_bool()), (200, vec![], Some(true)));
+    assert!(fake.calls().is_empty(), "GET never asks AniList");
+
+    let (s, r) = call(&st, "POST", "/upcoming/sequels", None).await;
+    assert_eq!((s, radar_ids(&r)), (200, vec![11, 31]));
+    assert_eq!(fake.calls()[0].1["idIn"], json!([1, 3]));
+    let first = &r["sequels"][0];
+    assert_eq!((first["start_date"].as_str(), first["source"]["score"].as_f64()), (Some("2027-01-09"), Some(8.0)));
+    assert!(r["sequels"].as_array().unwrap().iter().all(|s| s["news"].is_null()), "the first check is a baseline: {r}");
+
+    // Nothing is due for a day: asking again sends nothing.
+    assert_eq!(r["sequels_due"], false);
+    call(&st, "POST", "/upcoming/sequels", None).await;
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn sequel_radar_news_comes_once_and_follows_the_library() {
+    let (_fake, nodes, st) = upcoming_state().await;
+    let s1 = add_title(&st, &fields(1, "anime"), "completed", Some(8.0));
+    add_title(&st, &fields(2, "anime"), "completed", Some(9.0));
+    nodes.lock().unwrap().extend([(1, with_relations(1, "ANIME", &[])), (2, with_relations(2, "ANIME", &[]))]);
+    assert_eq!(radar_ids(&check_sequels_at(&st, chrono::Utc::now()).await), Vec::<i64>::new());
+
+    // Announced since: news, credited to the better-rated of its two sources.
+    let s3 = |status: &str| ("SEQUEL", sequel_node(11, "ANIME", status, Value::Null));
+    nodes.lock().unwrap().extend([(1, with_relations(1, "ANIME", &[s3("NOT_YET_RELEASED")])), (2, with_relations(2, "ANIME", &[s3("NOT_YET_RELEASED")]))]);
+    let r = check_sequels_at(&st, later()).await;
+    assert_eq!((radar_ids(&r), r["sequels"][0]["news"].as_str()), (vec![11], Some("announced")));
+    assert_eq!(r["sequels"][0]["source"]["title"], "Title 2");
+
+    // Shown once, then quiet, until it starts airing.
+    let (s, r) = call(&st, "POST", "/upcoming/seen", Some(json!({"anilist_ids": [11]}))).await;
+    assert_eq!((s, &r["sequels"][0]["news"]), (200, &Value::Null));
+    nodes.lock().unwrap().extend([(1, with_relations(1, "ANIME", &[s3("RELEASING")])), (2, with_relations(2, "ANIME", &[s3("RELEASING")]))]);
+    let day = chrono::Duration::days(2);
+    let r = check_sequels_at(&st, later() + day).await;
+    assert_eq!(r["sequels"][0]["news"], "released");
+
+    // In Planning it stays; started, it's off the radar.
+    let own = add_title(&st, &fields(11, "anime"), "planning", None);
+    let r = st.db.upcoming(chrono::Utc::now()).unwrap();
+    assert_eq!((r["sequels"][0]["in_planning"].as_bool(), r["sequels"][0]["news"].as_str()), (Some(true), Some("released")));
+    st.db.update_status(own, "watching").unwrap();
+    assert_eq!(radar_ids(&st.db.upcoming(chrono::Utc::now()).unwrap()), Vec::<i64>::new());
+    st.db.delete_media(own).unwrap();
+
+    // Hidden stays hidden through later checks, and comes back on request.
+    let (s, r) = call(&st, "PUT", "/upcoming/sequels/11", Some(json!({"hidden": true}))).await;
+    assert_eq!((s, r["sequels"][0]["hidden"].as_bool()), (200, Some(true)));
+    let r = check_sequels_at(&st, later() + day * 2).await;
+    assert_eq!((r["sequels"][0]["hidden"].as_bool(), &r["sequels"][0]["news"]), (Some(true), &Value::Null));
+    let (_, r) = call(&st, "PUT", "/upcoming/sequels/11", Some(json!({"hidden": false}))).await;
+    assert_eq!(r["sequels"][0]["hidden"], false);
+    assert_eq!(call(&st, "PUT", "/upcoming/sequels/999", Some(json!({"hidden": true}))).await.0, 404);
+
+    // With neither source in the library any more there's nothing to follow.
+    st.db.delete_media(s1).unwrap();
+    assert_eq!(radar_ids(&st.db.upcoming(chrono::Utc::now()).unwrap()), vec![11]);
+    let s2 = st.db.get_media_by_anilist_id(2).unwrap().unwrap().id;
+    st.db.delete_media(s2).unwrap();
+    assert_eq!(radar_ids(&st.db.upcoming(chrono::Utc::now()).unwrap()), Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn sequel_radar_checks_fifty_titles_a_request_and_a_failure_loses_nothing() {
+    let up = Arc::new(Mutex::new(false));
+    let up2 = up.clone();
+    let fake = fake_anilist(move |_, _| if *up2.lock().unwrap() { (200, json!({"data": {"Page": {"media": []}}}), None) } else { (500, json!({}), None) }).await;
+    let st = state_with(&fake);
+    login(&st);
+    for id in 1..=60 {
+        add_title(&st, &fields(id, "anime"), "completed", Some(7.0));
+    }
+    assert_eq!(call(&st, "POST", "/upcoming/sequels", None).await.0, 502);
+    assert_eq!(st.db.sequels_due(chrono::Utc::now()).unwrap().len(), 50, "still due after a failure");
+    *up.lock().unwrap() = true;
+    let (_, r) = call(&st, "POST", "/upcoming/sequels", None).await;
+    assert_eq!(r["sequels_due"], true, "ten left");
+    let (_, r) = call(&st, "POST", "/upcoming/sequels", None).await;
+    assert_eq!(r["sequels_due"], false);
+    let asked: Vec<usize> = fake.calls().iter().map(|(_, v)| v["idIn"].as_array().unwrap().len()).collect();
+    assert_eq!(asked[asked.len() - 2..], [50, 10]);
+}
+
+#[tokio::test]
+async fn airing_calendar_lists_what_you_watch_by_when_it_airs() {
+    let (fake, nodes, st) = upcoming_state().await;
+    for (id, status) in [(1, "watching"), (2, "rewatching"), (3, "watching"), (4, "watching"), (5, "planning")] {
+        add_title(&st, &fields(id, "anime"), status, None);
+    }
+    add_title(&st, &fields(6, "manga"), "reading", None);
+    let now = chrono::Utc::now();
+    let show = |id: i64, status: &str, next: Value| (id, json!({"id": id, "status": status, "nextAiringEpisode": next}));
+    let airs = now.timestamp() + 3600;
+    nodes.lock().unwrap().extend([
+        show(1, "RELEASING", json!({"episode": 8, "airingAt": airs + 86400})),
+        show(2, "RELEASING", json!({"episode": 3, "airingAt": airs})),
+        show(3, "RELEASING", Value::Null), // on a break
+        show(4, "FINISHED", Value::Null),  // nothing left to air
+    ]);
+    let (s, r) = call(&st, "POST", "/upcoming/airing", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(fake.calls()[0].1["idIn"], json!([1, 2, 3, 4]));
+    let list: Vec<(i64, Option<i64>)> =
+        r["airing"].as_array().unwrap().iter().map(|a| (a["anilist_id"].as_i64().unwrap(), a["next_episode"].as_i64())).collect();
+    assert_eq!(list, [(2, Some(3)), (1, Some(8)), (3, None)]);
+    assert_eq!(r["airing_due"], false);
+
+    // Due again once an episode has aired, after six hours, and for a show just started.
+    let due = |minutes: i64| !st.db.airing_due(now + chrono::Duration::minutes(minutes)).unwrap().is_empty();
+    assert_eq!([due(30), due(61), due(6 * 60 + 1)], [false, true, true]);
+    add_title(&st, &fields(7, "anime"), "watching", None);
+    assert_eq!(st.db.upcoming(now).unwrap()["airing_due"], true);
+    call(&st, "POST", "/upcoming/airing", None).await;
+    call(&st, "POST", "/upcoming/airing", None).await;
+    assert_eq!(fake.calls().len(), 2, "a show AniList doesn't answer for isn't asked about every time");
+}
+
+#[tokio::test]
+async fn sequel_radar_lists_a_late_link_to_a_running_sequel_without_news() {
+    let (_fake, nodes, st) = upcoming_state().await;
+    add_title(&st, &fields(1, "manga"), "completed", Some(8.0));
+    nodes.lock().unwrap().insert(1, with_relations(1, "MANGA", &[]));
+    check_sequels_at(&st, chrono::Utc::now()).await;
+    let next_year = chrono::Datelike::year(&chrono::Utc::now()) + 1; // after the check on any day
+    nodes.lock().unwrap().insert(1, with_relations(1, "MANGA", &[
+        ("SEQUEL", sequel_node(11, "MANGA", "RELEASING", json!({"year": 2008, "month": 3, "day": 1}))),
+        ("SEQUEL", sequel_node(12, "MANGA", "HIATUS", json!({"year": 2009, "month": 3, "day": 1}))),
+        ("SEQUEL", sequel_node(13, "MANGA", "RELEASING", json!({"year": next_year, "month": 1, "day": 1}))),
+    ]));
+    let r = check_sequels_at(&st, later()).await;
+    let news: Vec<Option<&str>> = r["sequels"].as_array().unwrap().iter().map(|s| s["news"].as_str()).collect();
+    assert_eq!((radar_ids(&r), news), (vec![11, 12, 13], vec![None, None, Some("released")]));
 }
 
 // ------------------------------------------------------- notes (35) ----
