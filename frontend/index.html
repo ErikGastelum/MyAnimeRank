@@ -1415,8 +1415,14 @@ H.openRelation = (el)=>openTitleByAnilistId(+el.dataset.arg);
 H.openImport = (el)=>{const c=_searchResults.media.find(x=>x.anilist_id==el.dataset.arg);if(c){state.importItem=c;state.importStatus='planning';render();}};
 H.closeImport = ()=>{state.importItem=null;render();};
 H.setImportStatus = (el)=>{state.importStatus=el.dataset.arg;render();};
-H.confirmAdd = async ()=>{const it=await addFromCatalog(state.importItem,state.importStatus);if(!it)return;state.importItem=null;state.discoverSearchOpen=false;state.view='library';state.mediaType=it.media_type;render();};
-H.confirmAddRate = async ()=>{const it=await addFromCatalog(state.importItem,state.importStatus);if(!it)return;state.importItem=null;state.discoverSearchOpen=false;openRating([it.id]);};
+// Only from the dialog still open once it's added: elsewhere, it stays there.
+async function addFromDialog(){
+  const c=state.importItem,it=await addFromCatalog(c,state.importStatus);
+  if(it&&state.importItem!==c){render();return null;}
+  return it;
+}
+H.confirmAdd = async ()=>{const it=await addFromDialog();if(!it)return;state.importItem=null;state.discoverSearchOpen=false;state.view='library';state.mediaType=it.media_type;render();};
+H.confirmAddRate = async ()=>{const it=await addFromDialog();if(!it)return;state.importItem=null;state.discoverSearchOpen=false;openRating([it.id]);};
 
 /* ---- pick an anime (FR-84) ---- */
 let _pickOptions=null, _pickOptionsError=null;
@@ -1693,8 +1699,20 @@ H.reviewYear = (el)=>{
 };
 
 /* detail */
+// The open title and where its Back leads, for coming back to it from another
+// title, or from a person, studio or user page that led on to one.
+function titlePlace(){return state.view==='detail'&&state.current?{current:state.current,detailReturn:state.detailReturn,detailReturnTab:state.detailReturnTab,detailTab:state.detailTab,navTab:state.navTab}:null;}
+function backToTitle(p){
+  const {source,item}=p.current,mine=library.find(x=>x.anilist_id===item.anilist_id); // a Pull can have replaced it
+  state.detailReturn=p.detailReturn;state.detailReturnTab=p.detailReturnTab;
+  if(source==='lib'&&!mine){H.backView();return;} // deleted since: on to the page before it
+  state.view='detail';state.navTab=p.navTab;
+  openDetail(mine?{source:'lib',item:mine}:p.current);
+  state.detailTab=p.detailTab;render();
+}
 H.backView = ()=>{
   state.current=null;
+  if(state.detailReturn&&state.detailReturn.current){backToTitle(state.detailReturn);return;}
   // A rating or status change on that title changes the comparison too, so
   // it reloads, behind the one on screen, at the scroll position you left.
   if(state.detailReturn==='compare'&&state.compare){backToCompare();return;}
@@ -1775,7 +1793,8 @@ H.dDecProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress-1
 H.setProgressManual = (el)=>{const it=byId(+el.dataset.title);if(!it)return;const n=parseInt(el.value,10);if(!isNaN(n)&&n!==it.progress){applyProgress(it,n);backgroundSync(()=>api.putProgress(it.id,it.progress));}el.defaultValue=el.value;render();};
 // FR-52: import the currently-viewed (unimported) title with a chosen status,
 // then switch the detail view into its normal in-library state.
-H.addStatus = async (el)=>{const added=await addFromCatalog(state.current.item,el.dataset.arg);if(!added)return;state.current={source:'lib',item:added};render();};
+// Slow to add, it mustn't take the place of a title opened since.
+H.addStatus = async (el)=>{const cur=state.current,added=await addFromCatalog(cur.item,el.dataset.arg);if(!added)return;if(state.current===cur)state.current={source:'lib',item:added};render();};
 
 /* rating */
 H.editCurrent = ()=>{openRating([state.current.item.id]);};
@@ -1849,11 +1868,12 @@ function hasSeriesPeers(it){return (_seriesIds[it.id]||[]).some(aid=>library.som
 // says so instead, and its Retry comes back here.
 H.startRatingChain = async ()=>{
   if(state.chainLoading)return;
-  const it=state.current.item;
+  const it=state.current.item,from=screenKey();
   state.chainLoading=true;state.chainError=null;render();
   let s=null;
   try{ s=await fetchSeries(it); }catch(e){ console.error('series fetch failed:',e); }
   state.chainLoading=false;
+  if(screenKey()!==from){render();return;} // gone elsewhere since, maybe into another rating
   if(!s||s.partial){ state.chainError=it.id;render();return; }
   const chain=s.entries.map(e=>{
     const m=library.find(x=>x.anilist_id===e.anilist_id&&x.media_type===e.media_type);
@@ -2140,7 +2160,7 @@ H.openPerson = async (el)=>{
   if(state.view==='person'&&state.person){
     state.personStack.push(state.person);
   }else{
-    state.personReturn=state.view;state.personReturnTab=navTab();
+    state.personReturn=state.view;state.personReturnTab=navTab();state.personFrom=titlePlace();
     state.personStack=[];
   }
   state.workListSearch='';state.workListOnMyList=false;state.charListSearch='';state.charListOnMyList=false;
@@ -2157,7 +2177,9 @@ H.revealSpoiler = (el,e)=>{
 };
 H.backPerson = ()=>{
   if(state.personStack.length){ state.person=state.personStack.pop(); render(); return; }
-  const r=state.personReturn;state.person=null;state.personReturn=null;backTo(r||(state.current?'detail':'library'),state.personReturnTab);
+  const r=state.personReturn;state.person=null;state.personReturn=null;
+  if(state.personFrom&&state.current!==state.personFrom.current){backToTitle(state.personFrom);return;}
+  backTo(r||(state.current?'detail':'library'),state.personReturnTab);
 };
 // Mirrors H.toggleFav's real toggle exactly (optimistic flip, real API call,
 // _profileFavorites sync, rollback on failure) -- previously this only ever
@@ -2181,7 +2203,7 @@ H.togglePersonFav = async (el,e)=>{
 
 let _studioCache={};
 H.openStudio = async (el)=>{
-  state.studioReturn=state.view;state.studioReturnTab=navTab();
+  state.studioReturn=state.view;state.studioReturnTab=navTab();state.studioFrom=titlePlace();
   state.workListSearch='';state.workListOnMyList=false;
   const anilistId=el&&el.dataset.arg&&/^\d+$/.test(el.dataset.arg)?+el.dataset.arg:null;
   if(!anilistId)return;
@@ -2195,7 +2217,7 @@ H.openStudio = async (el)=>{
     go('studio');
   }catch(e){ console.error('open studio failed:',e); }
 };
-H.backStudio = ()=>{const r=state.studioReturn;state.studio=null;state.studioReturn=null;backTo(r||'search',state.studioReturnTab);};
+H.backStudio = ()=>{const r=state.studioReturn;state.studio=null;state.studioReturn=null;if(state.studioFrom&&state.current!==state.studioFrom.current){backToTitle(state.studioFrom);return;}backTo(r||'search',state.studioReturnTab);};
 H.toggleStudioFav = async (el,e)=>{
   if(e)e.stopPropagation();
   const s=state.studio;if(!s)return;
@@ -2214,7 +2236,7 @@ H.toggleStudioFav = async (el,e)=>{
 
 let _userCache={};
 H.openUser = async (el)=>{
-  state.userReturn=state.view;state.userReturnTab=navTab();
+  state.userReturn=state.view;state.userReturnTab=navTab();state.userFrom=titlePlace();
   if(state.friendError&&state.friendError.id==='user')state.friendError=null;
   const anilistId=el&&el.dataset.arg&&/^\d+$/.test(el.dataset.arg)?+el.dataset.arg:null;
   if(!anilistId)return;
@@ -2233,7 +2255,7 @@ H.openUser = async (el)=>{
     }
   }
 };
-H.backUser = ()=>{const r=state.userReturn;state.user=null;state.userReturn=null;backTo(r||'search',state.userReturnTab);};
+H.backUser = ()=>{const r=state.userReturn;state.user=null;state.userReturn=null;if(state.userFrom&&state.current!==state.userFrom.current){backToTitle(state.userFrom);return;}backTo(r||'search',state.userReturnTab);};
 
 /* friends (PRD 4.12) */
 H.friendInput = (el)=>{state.friendInput=el.value;};
@@ -7783,7 +7805,8 @@ document.addEventListener('keydown',(e)=>{if(e.key==='Escape')dropKeyMove();});
 // nothing and can't be undone with a click, so they stay out of here.
 const PALETTE_TITLES=50;
 // "Re:Zero", "re zero" and "RE ZÉRO" are the same search.
-const plainText=s=>String(s||'').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/['’`]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+const PLAIN={'×':'x','ł':'l','ø':'o','đ':'d','ð':'d','þ':'th','æ':'ae','œ':'oe','ß':'ss','ı':'i'}; // letters that don't come apart into one and its accent
+const plainText=s=>String(s||'').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/[×łøđðþæœßı]/g,c=>PLAIN[c]).replace(/['’`]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 // How well a name answers the search, 0 for not at all.
 function paletteFit(q,name){
   if(!name)return 0;
@@ -7864,8 +7887,9 @@ function paletteSearch(q){
 }
 function paletteOpenTitle(id){
   const it=byId(id);if(!it)return;
-  const r=state.view==='rating'&&state.rating;
+  const r=state.view==='rating'&&state.rating,before=titlePlace();
   openDetail({source:'lib',item:it});
+  if(before&&before.current.item.anilist_id!==it.anilist_id)state.detailReturn=before;
   // Back can't lead into a rating that was left, so it leads to where that began.
   if(r){state.detailReturn=r.queue?(r.season?'season':'library'):r.returnView;state.detailReturnTab=r.returnTab;}
 }
@@ -7940,7 +7964,10 @@ function openPalette(){
   if(_wrap)closeWrap();
   dropKeyMove();
   // First, so that what was being typed is saved or dropped as it is on leaving the field.
-  if(document.activeElement)document.activeElement.blur();
+  // WebKit doesn't report the focus entering a date field, so it's looked up here.
+  const at=document.activeElement;
+  if(at&&screenEl.contains(at)&&at.matches(FOCUSABLE))_focused=placeOf(at);
+  if(at)at.blur();
   state.palette={q:'',sel:null,items:[]};
   screenEl.insertAdjacentHTML('beforeend',paletteModal());
   keepKeys();

@@ -62,6 +62,12 @@ test('finds a title by any of its names, however it is typed', async ({ ui, page
     await box(page).fill(typed);
     await expect(rows(page).first()).toHaveText(new RegExp(`${title}\\s*${sub}`));
   }
+  // Letters that aren't on every keyboard.
+  await page.evaluate("Object.assign(library.find((x) => x.anilist_id === 1005), { title: 'HUNTER×HUNTER Łódź', title_english: null })");
+  for (const typed of ['hunter x hunter', 'hunterxhunter', 'hunter×hunter', 'lodz']) {
+    await box(page).fill(typed);
+    await expect(rows(page).first()).toContainText('HUNTER×HUNTER');
+  }
   // The anime and the manga of the same name are told apart, each with your score.
   await box(page).fill('Harbor of Glass');
   await expect(rows(page).filter({ hasText: 'Completed' })).toHaveCount(3);
@@ -239,6 +245,49 @@ test('changes the open title, and a rewatch still asks first', async ({ ui, page
   }
 });
 
+test('Back goes through the titles jumped between', async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('discover');
+  const shows = (title) => expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+  const jump = async (title) => { await run(page, title); await shows(title); await ui.settle(); };
+  const back = async (act) => { await ui.settle(); await ui.act(act).click(); };
+  await jump('Moth Parade');
+  await page.getByRole('tab', { name: 'Tags & details' }).click();
+  await jump('Two Left Shoes');
+  await jump('Two Left Shoes'); // the one already open isn't a step
+  // Through a rating, a person and a studio on the way.
+  await run(page, 'Edit your rating');
+  await back('cancelRating');
+  await shows('Two Left Shoes');
+  await page.evaluate("void H.openPerson({ dataset: { arg: '3001', kind: 'character' } })");
+  await expect(ui.act('backPerson')).toBeVisible();
+  await jump('Quiet Signal');
+  await page.evaluate("void H.openStudio({ dataset: { arg: '5001' } })");
+  await expect(ui.act('backStudio')).toBeVisible();
+  await jump('Bone China');
+  await back('backView');
+  await back('backStudio');
+  await shows('Quiet Signal');
+  await back('backView');
+  await back('backPerson');
+  await shows('Two Left Shoes');
+  await back('backView');
+  await shows('Moth Parade');
+  await expect(page.getByRole('tab', { name: 'Tags & details' })).toHaveAttribute('aria-selected', 'true');
+  await back('backView');
+  await expect(ui.act('openGuess')).toBeVisible();
+});
+
+test('Back passes over a title deleted since', async ({ ui, page }) => {
+  await ui.open();
+  await ui.openTitle('Moth Parade');
+  await run(page, 'Two Left Shoes');
+  await ui.settle();
+  await page.evaluate('library.splice(library.findIndex((x) => x.anilist_id === 1005), 1)');
+  await ui.act('backView').click();
+  await expect(page.getByRole('heading', { name: 'Your Anime' })).toBeVisible();
+});
+
 test('leaves a rating without a dead end behind Back', async ({ ui, page }) => {
   await ui.open();
   await run(page, 'Rate all anime');
@@ -396,6 +445,58 @@ test('a progress number being typed is saved on its own title too', async ({ ui,
   await expect.poll(() => anilist.entry(1010).progress).toBe(7);
   await ui.settle();
   expect(anilist.entry(1011).progress).toBe(11);
+});
+
+test('a series that is slow to load never replaces a rating started since', async ({ ui, page }) => {
+  await ui.open();
+  await ui.openTitle('Harbor of Glass');
+  const answer = await holdBack(page, '**/media/*/series');
+  await run(page, 'Rate its series');
+  await run(page, 'Two Left Shoes');
+  await expect(page.getByRole('heading', { name: 'Two Left Shoes' })).toBeVisible();
+  await run(page, 'Edit your rating');
+  await page.locator('#rs-track-input').fill('9');
+  await ui.act('nextStep').click();
+  const answered = page.waitForResponse('**/media/*/series');
+  answer();
+  await answered;
+  await ui.settle();
+  expect(await page.evaluate('[state.rating.ids.length, curRatingItem().anilist_id, state.rating.step, state.rating.scores.story]')).toEqual([1, 1007, 1, 9]);
+});
+
+test('a title that is slow to add never pulls you back to it', async ({ ui, page, anilist }) => {
+  await ui.open();
+  const added = (id) => page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/media') && r.request().postDataJSON().anilist_id === id);
+  let release;
+  await page.route('**/media', async (route) => { await new Promise((ok) => { release = ok; }); await route.continue(); });
+  // From its page.
+  await page.evaluate('void openTitleByAnilistId(1021)');
+  await expect(page.getByRole('heading', { name: 'Lantern Keepers' })).toBeVisible();
+  await run(page, 'Add as Planning');
+  await run(page, 'Moth Parade');
+  let answered = added(1021);
+  await expect.poll(() => !!release).toBe(true);
+  release();
+  await answered;
+  await expect.poll(() => anilist.entry(1021)?.status).toBe('PLANNING');
+  await ui.settle();
+  await expect(page.getByRole('heading', { name: 'Moth Parade' })).toBeVisible();
+  // From the dialog on the search page.
+  release = null;
+  await run(page, 'Search AniList');
+  await page.locator('[data-input="searchQuery"]').fill('tin whale');
+  await ui.act('openImport', 1023).click();
+  await ui.act('confirmAddRate').click();
+  await find(page, 'Two Left Shoes');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Two Left Shoes' })).toBeVisible();
+  answered = added(1023);
+  await expect.poll(() => !!release).toBe(true);
+  release();
+  await answered;
+  await expect.poll(() => anilist.entry(1023)?.status).toBe('PLANNING');
+  await ui.settle();
+  await expect(page.getByRole('heading', { name: 'Two Left Shoes' })).toBeVisible();
 });
 
 test('a title that is slow to open never pulls you back from another', async ({ ui, page }) => {
