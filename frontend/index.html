@@ -562,6 +562,8 @@ function scoreHistoryHtml(it){
     return '';
   }
   const busy=state.historyBusy===it.id;
+  const toggle=`<div data-act="toggleScoreHistory" data-hover="filter:brightness(1.2)" aria-expanded="${state.historyOpen}" style="display:inline-block;margin-top:18px;font-size:var(--fs-body);font-weight:600;color:var(--accent);cursor:pointer;">${state.historyOpen?'Hide score history':'Score history'}</div>`;
+  if(!state.historyOpen)return toggle;
   const all=state.historyAll===it.id;
   const rows=all?h:h.slice(0,5);
   // Restores can land on the same day as what they go back to, so this one says the time too.
@@ -580,7 +582,7 @@ function scoreHistoryHtml(it){
       ${i===0?`<div style="flex:0 0 62px;font-size:var(--fs-small);color:var(--t4);text-align:right;">Current</div>`
         :`<div data-act="${busy?'':'restoreHistory'}" data-arg="${e.id}" title="Put these scores back" data-hover="color:var(--t1)" style="flex:0 0 62px;text-align:right;font-size:var(--fs-small);font-weight:600;color:var(--accent);cursor:${busy?'default':'pointer'};opacity:${busy?'.5':'1'};">Restore</div>`}
     </div>`;
-  return `<div style="margin-top:26px;">
+  return `${toggle}<div style="margin-top:14px;">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
       <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);">Score history</div>
       ${h.length>1?actBtn(busy?'Working…':'Undo last change','undoHistory','',false,busy,'Go back to the scores before the latest change'):''}
@@ -843,6 +845,7 @@ const state = {
   loginError:null,           // shown on the login screen when start_login fails
   // detail
   current:null,             // {source:'lib'|'catalog', item}
+  detailTab:'rating', synopsisOpen:false, historyOpen:false, // reset whenever a title opens
   detailMenuOpen:false, editStatus:false, editProgress:false, rewatchConfirm:null, rerateOffer:null,
   // rating
   rating:null,              // {ids:[id], idx, step, scores{}, variant, chainAdd}
@@ -1525,6 +1528,9 @@ function backToCompare(){
   const sc=document.getElementById('main-scroll');if(sc)sc.scrollTop=state.compareScroll||0;
 }
 H.toggleDetailMenu = (el,e)=>{e.stopPropagation();state.detailMenuOpen=!state.detailMenuOpen;setMenuOpen('menu-detail',state.detailMenuOpen);};
+H.setDetailTab = (el)=>{state.detailTab=el.dataset.arg;render();};
+H.toggleSynopsis = ()=>{state.synopsisOpen=!state.synopsisOpen;render();};
+H.toggleScoreHistory = ()=>{state.historyOpen=!state.historyOpen;render();};
 H.retryCommunity = ()=>{
   const it=state.current&&state.current.item;if(!it)return;
   delete _communityCache[it.id];render();
@@ -2111,7 +2117,7 @@ function openCompare(friendId,mediaType){
   // title opened from the comparison replaces both.
   if(!(state.view==='detail'&&state.detailReturn==='compare')){
     state.compareReturn=state.view;state.compareReturnTab=navTab();
-    state.compareReturnDetail=state.view==='detail'?{current:state.current,detailReturn:state.detailReturn,detailReturnTab:state.detailReturnTab}:null;
+    state.compareReturnDetail=state.view==='detail'?{current:state.current,detailReturn:state.detailReturn,detailReturnTab:state.detailReturnTab,detailTab:state.detailTab}:null;
   }
   state.compare={friendId,mediaType:mediaType||state.mediaType};
   state.compareSort={key:'your_score',dir:-1};state.compareShowAll={they:false,you:false};state.compareScroll=0;state.compareOpen=null;
@@ -2133,7 +2139,7 @@ H.compareUser = async ()=>{
 };
 H.backCompare = ()=>{
   const r=state.compareReturn||'friends',d=state.compareReturnDetail;state.compare=null;_compare=undefined;
-  if(r==='detail'&&d){state.current=d.current;state.detailReturn=d.detailReturn;state.detailReturnTab=d.detailReturnTab;state.editStatus=false;state.editProgress=false;state.rewatchConfirm=null;}
+  if(r==='detail'&&d){state.current=d.current;state.detailReturn=d.detailReturn;state.detailReturnTab=d.detailReturnTab;state.detailTab=d.detailTab;state.editStatus=false;state.editProgress=false;state.rewatchConfirm=null;}
   backTo(r,state.compareReturnTab);
 };
 H.setCompareType = (el)=>{state.compare={...state.compare,mediaType:el.dataset.arg};state.compareShowAll={they:false,you:false};state.compareOpen=null;loadCompare();render();};
@@ -2281,6 +2287,7 @@ function openDetail(cur){
   if(state.view==='compare'){const sc=document.getElementById('main-scroll');state.compareScroll=sc?sc.scrollTop:0;}
   if(state.view&&state.view!=='detail'){state.detailReturn=state.view;state.detailReturnTab=navTab();}
   state.current=cur;state.detailMenuOpen=false;state.editStatus=false;state.editProgress=false;state.rewatchConfirm=null;state.chainError=null;
+  state.detailTab='rating';state.synopsisOpen=false;state.historyOpen=false;
   state.historyError=null;state.historyAll=null;if(cur.item&&cur.source==='lib')delete _history[cur.item.id];
   if(cur.item)delete _prediction[cur.item.anilist_id];state.predictionOpen=false;
   // Ratings also change through This or That, drag to reorder and Pulls, so
@@ -2553,6 +2560,13 @@ function myRank(it){
 const root=document.getElementById('app');
 const screenEl=document.getElementById('screen');
 
+// The title page's synopsis shows two lines; "More" is only offered when
+// there is more, which depends on the window's width.
+function fitSynopsis(){
+  const p=document.getElementById('synopsis'),more=document.getElementById('synopsis-more');
+  if(p&&more)more.style.display=state.synopsisOpen||p.scrollHeight>p.clientHeight+1?'':'none';
+}
+window.addEventListener('resize',fitSynopsis);
 function wireHover(container){
   container.querySelectorAll('[data-hover]').forEach(el=>{
     el.addEventListener('mouseenter',()=>{el._o=el.getAttribute('style')||'';el.setAttribute('style',el._o+';'+el.dataset.hover);});
@@ -2601,6 +2615,7 @@ function render(){
   screenEl.querySelectorAll('[data-shelf]').forEach(n=>{if(shelves[n.dataset.shelf])n.scrollLeft=shelves[n.dataset.shelf];});
   Object.keys(kept).forEach(id=>{const n=document.getElementById(id);if(n)n.scrollTop=kept[id];});
   wireHover(screenEl);
+  fitSynopsis();
 }
 
 function view(){
@@ -4080,9 +4095,6 @@ function ratingView(){
 function skeletonShelf(count,w,h){
   return Array(count).fill(0).map(()=>`<div style="flex:0 0 ${w}px;"><div style="height:${h}px;border-radius:11px;background:var(--line);animation:rk-pulse 1.2s ease-in-out infinite;"></div></div>`).join('');
 }
-function skeletonRankingStats(){
-  return Array(3).fill(0).map(()=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:12px 10px;text-align:center;"><div style="height:18px;width:36px;margin:0 auto;border-radius:4px;background:var(--line);animation:rk-pulse 1.2s ease-in-out infinite;"></div><div style="height:8px;width:50px;margin:6px auto 0;border-radius:3px;background:var(--line);animation:rk-pulse 1.2s ease-in-out infinite;"></div></div>`).join('');
-}
 function detailView(){
   if(!state.current)return libraryView();
   const it=state.current.item;const inLib=state.current.source==='lib';
@@ -4101,22 +4113,18 @@ function detailView(){
   // that made an AniList-side outage look like a broken app. Surface it.
   else if(real===null){commError=true;}
   comm=real?{
-    rankingStats:[
-      // AniList's popularity is how many members have the title on their
-      // list, a count, not a rank; only All-time Rank is a position.
-      {label:'Members',value:real.popularity!=null?fmtCount(real.popularity):'—'},
-      {label:'Favourites',value:real.favourites!=null?fmtCount(real.favourites):'—'},
-      {label:'All-time Rank',value:(real.rank_rated??real.rank_popular)!=null?'#'+fmtCount(real.rank_rated??real.rank_popular):'—'},
-    ],
+    // AniList's popularity is how many members have the title on their
+    // list, a count, not a rank; only the all-time rank is a position.
+    members:real.popularity,favourites:real.favourites,rank:real.rank_rated??real.rank_popular,
     relations:real.relations.map(r=>({anilist_id:r.anilist_id,type:r.type||'Related',media_type:r.media_type,title:r.title||'',title_english:r.title_english,initials:initials(r.title_english||r.title||''),cover_url:r.cover_url})),
     characters:real.characters.map(c=>({anilist_id:c.anilist_id,name:c.name||'',role:c.role||'',image_url:c.image_url})),
     recommended:real.recommended.map(rc=>({anilist_id:rc.anilist_id,title:rc.title||'',title_english:rc.title_english,thumbs:rc.thumbs!=null?String(rc.thumbs):'0',cover_url:rc.cover_url})),
-  }:{rankingStats:[],relations:[],characters:[],recommended:[]};
+  }:{members:null,favourites:null,rank:null,relations:[],characters:[],recommended:[]};
   // FR-44: Rate Series only makes sense when a real series exists: a prequel or
   // sequel of this title's own media_type, never a manga one for an anime. It
   // shows in sync with the Relations shelf it reuses data from (both depend on
   // the same async community fetch, same loading-then-populating pattern
-  // already used for Relations/Characters/Recommended above).
+  // already used for the other tabs).
   const hasSeries=(comm.relations||[]).some(r=>(r.type==='PREQUEL'||r.type==='SEQUEL')&&r.media_type===it.media_type);
   // PRD 4.24/4.25: the franchise page needs something beside this title: a
   // chain or side entry of its own media type, or an adaptation of the other.
@@ -4124,127 +4132,138 @@ function detailView(){
   const rated=!!it.rating;
   const rank=rated?myRank(it):0;
   const cs=crits(it.media_type);
-  // Rows whose value AniList doesn't have (manga have no year, ongoing titles
-  // no total) are left out rather than shown blank or as "?". Status only
-  // exists once the title is in the library.
-  const seriesInfo=[
-    ['Type',it.media_type==='anime'?'Anime':'Manga'],['Format',enumLabel(it.format)],['Year',it.year],['Season',enumLabel(it.season)],
-    it.media_type==='anime'?['Episodes',it.episodes]:['Chapters',it.chapters],
-    it.media_type==='anime'?['Runtime',it.runtime_minutes!=null?it.runtime_minutes+' min':null]:['Volumes',it.volumes],
-    ['Community',it.avg_score!=null?fmtScore(it.avg_score):null],['Status',inLib?STATUS_LABEL[it.status]:null],
-  ].filter(m=>m[1]!=null&&m[1]!=='');
   // No community score (e.g. too new for AniList to average) means nothing to
-  // compare against: the divergence card is left out rather than showing
-  // your whole score as the delta.
-  const hasDivergence=rated&&it.avg_score!=null;
-  const divergence=hasDivergence?(it.rating.overall-it.avg_score):0;
+  // compare against: the row says nothing about you rather than showing your
+  // whole score as the gap.
+  const gap=rated&&it.avg_score!=null?it.rating.overall-it.avg_score:null;
+  const tab=state.detailTab;
+  const wait='<span style="color:var(--t4);">Loading…</span>';
+  // Rows AniList has nothing for (manga have no year, ongoing titles no
+  // total) are left out rather than shown blank or as "?". Values are HTML.
+  const facts=(rows)=>rows.filter(m=>m[1]!=null&&m[1]!=='').map(m=>`<div style="display:flex;justify-content:space-between;align-items:baseline;gap:16px;padding:9px 0;"><span style="font-size:var(--fs-body);color:var(--t4);white-space:nowrap;">${m[0]}</span><span style="font-size:var(--fs-body);color:var(--t1);font-weight:600;text-align:right;min-width:0;">${m[1]}</span></div>`).join('');
+  const anime=it.media_type==='anime';
+  const plural=(n,one,many)=>n==null?null:`${n} ${n===1?one:many}`;
+  // One date, as a way in to the dates and rewatch log on the last tab.
+  const dateLink=(v)=>`<span data-act="setDetailTab" data-arg="details" title="Change dates" data-hover="color:var(--accent)" style="cursor:pointer;">${v}</span>`;
+  const mainFacts=facts([
+    ['Format',esc([enumLabel(it.format)||(anime?'Anime':'Manga'),
+      anime?(it.format==='MOVIE'&&it.episodes===1?null:plural(it.episodes,'episode','episodes')):plural(it.chapters,'chapter','chapters'),
+      anime&&it.format==='MOVIE'&&it.runtime_minutes!=null?it.runtime_minutes+' min':null].filter(Boolean).join(', '))],
+    ['Released',esc([enumLabel(it.season),it.year].filter(Boolean).join(' '))],
+    [(it.producers||[]).length>1?'Studios':'Studio',esc((it.producers||[]).join(', '))],
+    ['Community',it.avg_score!=null?fmtScore(it.avg_score)+(gap!=null?` <span title="Your score against AniList's average" style="font-weight:500;color:${gap>=0?'#6bd08a':'#e57373'};">(you: ${gap>=0?'+':'−'}${Math.abs(gap).toFixed(1)})</span>`:''):null],
+    ['AniList rank',commLoading?wait:comm.rank!=null?`#${fmtCount(comm.rank)} all time`:null],
+    ...(!inLib?[]:it.completed_at?[['Finished',dateLink(esc(fmtListDate(it.completed_at)))]]:it.started_at?[['Started',dateLink(esc(fmtListDate(it.started_at)))]]:[['Dates',dateLink('Add')]]),
+  ]);
+  const heart=`<div data-act="toggleFav" title="${it._fav?'Remove from your AniList favorites':'Add to your AniList favorites'}" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:${it._fav?'color-mix(in srgb,#e5566f 18%,transparent)':'var(--s2)'};border:1px solid ${it._fav?'color-mix(in srgb,#e5566f 45%,transparent)':'var(--line)'};cursor:pointer;color:${it._fav?'#e5566f':'var(--t2)'};font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="${it._fav?'currentColor':'none'}" stroke="currentColor" stroke-width="2"><path d="M12 21s-7.5-4.6-10-9.3C.5 8 2 4.5 5.4 4A5 5 0 0112 6.2 5 5 0 0118.6 4C22 4.5 23.5 8 22 11.7 19.5 16.4 12 21 12 21z"/></svg>${it._fav?'Favorited':'Favorite'}</div>`;
+  const caret='<svg width="11" height="11" viewBox="0 0 24 24" style="flex:0 0 auto;"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const pillBox='display:flex;align-items:center;gap:8px;height:40px;padding:0 15px;border-radius:10px;font-size:var(--fs-body);font-weight:600;white-space:nowrap;cursor:pointer;';
+  const quiet=pillBox+'background:var(--s1);border:1px solid var(--line);color:var(--t1);';
+  // One solid button per page (FR-212): while a re-rate is due, that is the banner's.
+  const solidScore=!rerateDue(it);
+  const dot='<span style="margin:0 6px;">&middot;</span>';
+  const subline=[it.title_native&&it.title_native!==displayTitle(it)?it.title_native:null,it.genres.join(', ')].filter(Boolean).map(esc).join(dot);
+  const empty=(what)=>`<div style="font-size:var(--fs-body);color:var(--t4);padding:6px 0;">${commError?`Couldn't load ${what} from AniList.`:`AniList lists no ${what} for this title.`}</div>`;
+  const covers=(w,h,list,what)=>commLoading?`<div style="display:flex;flex-wrap:wrap;gap:20px 16px;">${skeletonShelf(6,w,h)}</div>`:list.length?`<div style="display:flex;flex-wrap:wrap;gap:20px 16px;">${list.join('')}</div>`:empty(what);
+
+  const ratingTab=()=>`<div style="display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:44px;">
+      <div>
+        ${rated?`<div style="display:flex;flex-direction:column;gap:18px;padding-top:9px;">${cs.map(c=>{const v=it.rating[c.key];return `<div title="${esc(c.desc)}" style="display:flex;align-items:center;gap:16px;"><span style="flex:0 0 96px;width:96px;font-size:var(--fs-body);font-weight:600;">${c.label}</span><div style="flex:1;min-width:0;height:6px;border-radius:3px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${pct(v||0,10)};background:var(--accent);border-radius:3px;"></div></div><span style="flex:0 0 38px;width:38px;text-align:right;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;">${v==null?'—':fmtScore(v)}</span></div>`;}).join('')}</div>`
+          :`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.6;padding-top:9px;">${inLib?'Not rated yet. Your score for each category will show here.':`Add this ${it.media_type} to your library to rate and track it.`}</div>`}
+        ${friendScoresRow(it)}
+        ${predictionCard(it,inLib)}
+        ${inLib?scoreHistoryHtml(it):''}
+      </div>
+      <div>${mainFacts}</div>
+    </div>`;
+  const relationsTab=()=>covers(130,180,comm.relations.map(rel=>`<div data-act="openRelation" data-arg="${rel.anilist_id||''}" data-mt="${it.media_type}" style="flex:0 0 130px;width:130px;cursor:pointer;"><div style="height:180px;border-radius:11px;position:relative;overflow:hidden;background:${cover(rel.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(rel.initials)}</span>${povr(rel.cover_url,displayTitle(rel))}</div><div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);letter-spacing:.3px;color:var(--accent);margin-top:8px;">${esc(enumLabel(rel.type))}</div><div style="font-weight:600;font-size:var(--fs-small);line-height:1.25;margin-top:2px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(displayTitle(rel))}</div></div>`),'related titles');
+  const charactersTab=()=>covers(110,165,comm.characters.map(c=>`<div data-act="openPerson" data-arg="${c.anilist_id||''}" data-kind="character" style="flex:0 0 110px;width:110px;min-width:0;cursor:pointer;"><div style="aspect-ratio:2/3;border-radius:11px;position:relative;overflow:hidden;background:${cover(c.name)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(initials(c.name))}</span>${povr(c.image_url,c.name)}</div><div style="font-weight:600;font-size:var(--fs-small);margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.name)}</div><div style="font-size:var(--fs-small);color:var(--t4);margin-top:2px;">${esc(enumLabel(c.role))}</div></div>`),'characters');
+  const similarTab=()=>covers(130,180,comm.recommended.map(rc=>`<div ${rc.anilist_id?`data-act="openRelation" data-arg="${rc.anilist_id}" `:''}style="flex:0 0 130px;width:130px;${rc.anilist_id?'cursor:pointer;':''}"><div style="height:180px;border-radius:11px;background:${cover(rc.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);position:relative;overflow:hidden;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(initials(displayTitle(rc)))}</span>${povr(rc.cover_url,displayTitle(rc))}<div style="position:absolute;bottom:8px;right:8px;background:rgba(6,7,9,.72);border-radius:6px;padding:3px 7px;display:flex;align-items:center;gap:4px;"><svg width="10" height="10" viewBox="0 0 24 24" fill="var(--accent)"><path d="M2 21h4V9H2v12zM22 10c0-1.1-.9-2-2-2h-6.3l1-4.6.03-.32c0-.4-.16-.77-.44-1.06L13.17 1 7.59 6.59C7.22 6.95 7 7.45 7 8v11c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.1-.23.15-.48.15-.73v-1.91z"/></svg><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t2);">${esc(rc.thumbs)}</span></div></div><div style="font-weight:600;font-size:var(--fs-small);margin-top:8px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(displayTitle(rc))}</div></div>`),'similar titles');
+  const detailsTab=()=>`<div style="display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:44px;">
+      <div>
+        ${inLib?`<div style="margin-bottom:24px;">${watchDatesHtml(it)}</div>`:''}
+        <h2 style="font-size:var(--fs-head);font-weight:700;margin-bottom:12px;">Tags</h2>
+        ${it.tags&&it.tags.length?`<div style="display:flex;flex-wrap:wrap;gap:7px;">${it.tags.map(t=>`<span style="font-size:var(--fs-small);color:var(--t3);background:var(--s2);border:1px solid var(--line2);border-radius:6px;padding:5px 10px;">${esc(t)}</span>`).join('')}</div>`:`<div style="font-size:var(--fs-body);color:var(--t4);">AniList lists no tags for this title.</div>`}
+      </div>
+      <div>
+        <h2 style="font-size:var(--fs-head);font-weight:700;margin-bottom:5px;">Series info</h2>
+        ${facts([
+          ['Type',anime?'Anime':'Manga'],['Format',esc(enumLabel(it.format))],['Year',it.year],['Season',esc(enumLabel(it.season))],
+          anime?['Episodes',it.episodes]:['Chapters',it.chapters],
+          anime?['Runtime',it.runtime_minutes!=null?it.runtime_minutes+' min':null]:['Volumes',it.volumes],
+          ['AniList members',commLoading?wait:comm.members!=null?fmtCount(comm.members):null],
+          ['AniList favourites',commLoading?wait:comm.favourites!=null?fmtCount(comm.favourites):null],
+        ])}
+      </div>
+    </div>`;
+  const TABS=[['rating',inLib?'Your rating':'Overview',ratingTab],['relations','Relations',relationsTab],['characters','Characters',charactersTab],['similar','Similar titles',similarTab],['details','Tags & details',detailsTab]];
 
   // No overflow:hidden on the hero: the Status/Progress menus hang below it
   // and were clipped. Its backgrounds stay inside it on their own.
   return `<div style="animation:rk-fade .25s ease;">
-    <div style="position:relative;padding:30px 24px 26px;background:linear-gradient(180deg,${cover(it.title)},transparent);">
+    <div style="position:relative;z-index:1;padding:24px 24px 0;background:linear-gradient(180deg,${cover(it.title)},transparent);">
       <div style="position:absolute;inset:0;background:linear-gradient(180deg,rgba(12,13,16,.55),var(--bg1));"></div>
-      <div style="position:relative;max-width:1180px;margin:0 auto;">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:22px;">
-          <div data-act="backView" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>
-          ${inLib?`<div style="display:flex;align-items:center;gap:8px;position:relative;">
-            ${hasFranchise?`<div data-act="openFranchise" title="Rank every entry of this franchise, and see it beside its adaptation" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h10M4 12h16M4 18h7"/></svg>Franchise</div>`:''}
-            ${hasSeries?`<div data-act="startRatingChain" title="Rate every entry in this series, in order" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:${state.chainLoading?'default':'pointer'};color:var(--t2);font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4v16l13-8z"/><path d="M18 4v16" stroke-linecap="round"/></svg>${state.chainLoading?'Loading series…':'Rate Series'}</div>`:''}
-            <div data-act="editCurrent" title="Edit rating" data-hover="border-color:var(--accent);color:var(--t1)" style="width:36px;height:36px;border-radius:9px;background:var(--s2);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t2);"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"/></svg></div>
-            <div data-act="toggleFav" title="Favorite" style="width:36px;height:36px;border-radius:9px;background:${it._fav?'color-mix(in srgb,#e5566f 18%,transparent)':'var(--s2)'};border:1px solid ${it._fav?'color-mix(in srgb,#e5566f 45%,transparent)':'var(--line)'};display:flex;align-items:center;justify-content:center;cursor:pointer;color:${it._fav?'#e5566f':'var(--t2)'};"><svg width="15" height="15" viewBox="0 0 24 24" fill="${it._fav?'currentColor':'none'}" stroke="currentColor" stroke-width="2"><path d="M12 21s-7.5-4.6-10-9.3C.5 8 2 4.5 5.4 4A5 5 0 0112 6.2 5 5 0 0118.6 4C22 4.5 23.5 8 22 11.7 19.5 16.4 12 21 12 21z"/></svg></div>
-            <div data-act="toggleDetailMenu" title="More" data-hover="border-color:var(--accent);color:var(--t1)" style="width:36px;height:36px;border-radius:9px;background:var(--s2);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t2);"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg></div>
-            <div id="menu-detail" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);min-width:190px;opacity:${state.detailMenuOpen?'1':'0'};pointer-events:${state.detailMenuOpen?'auto':'none'};"><div data-act="deleteCurrent" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:#e57373;">Remove from library</div></div>
-          </div>`:`<div data-act="toggleFav" title="Favorite" style="width:36px;height:36px;border-radius:9px;background:${it._fav?'color-mix(in srgb,#e5566f 18%,transparent)':'var(--s2)'};border:1px solid ${it._fav?'color-mix(in srgb,#e5566f 45%,transparent)':'var(--line)'};display:flex;align-items:center;justify-content:center;cursor:pointer;color:${it._fav?'#e5566f':'var(--t2)'};"><svg width="15" height="15" viewBox="0 0 24 24" fill="${it._fav?'currentColor':'none'}" stroke="currentColor" stroke-width="2"><path d="M12 21s-7.5-4.6-10-9.3C.5 8 2 4.5 5.4 4A5 5 0 0112 6.2 5 5 0 0118.6 4C22 4.5 23.5 8 22 11.7 19.5 16.4 12 21 12 21z"/></svg></div>`}
-        </div>
-
-        <div style="display:flex;gap:24px;align-items:flex-end;">
-          <div style="flex:0 0 120px;height:168px;border-radius:12px;position:relative;overflow:hidden;background:${cover(it.title)};display:flex;align-items:center;justify-content:center;box-shadow:0 12px 40px rgba(0,0,0,.55),inset 0 0 0 1px rgba(255,255,255,.08);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-hero);color:rgba(255,255,255,.85);">${esc(initials(displayTitle(it)))}</span>${povr(it.cover_url,displayTitle(it))}</div>
-          <div style="flex:1;min-width:0;padding-bottom:4px;">
-            <div style="display:flex;align-items:center;gap:11px;margin-bottom:8px;">${pill(it.media_type)}${rated?`<span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);">#${rank} in your rankings</span>`:''}${it.repeat_count>0?`<span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t2);background:var(--s2);border:1px solid var(--line);border-radius:6px;padding:3px 8px;">${it.media_type==='anime'?'Rewatched':'Reread'} ${it.repeat_count}×</span>`:''}</div>
-            <h1 style="font-size:var(--fs-hero);font-weight:700;letter-spacing:-.5px;line-height:1.1;">${esc(displayTitle(it))}</h1>
-            <div style="font-size:var(--fs-body);color:var(--t3);margin-top:5px;">${esc(it.title_native)}</div>
-            <div style="display:flex;flex-wrap:wrap;gap:7px;margin-top:14px;">${it.genres.map(g=>`<span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);background:var(--s2);border:1px solid var(--line);border-radius:6px;padding:4px 9px;">${esc(g)}</span>`).join('')}</div>
+      <div style="position:relative;max-width:952px;margin:0 auto;"><!-- 1000 less the side margins, to line up with the tabs below -->
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;">
+          <div data-act="backView" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:var(--fs-body);color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>
+          <div style="display:flex;align-items:center;gap:8px;position:relative;">
+            ${inLib?`${hasFranchise?`<div data-act="openFranchise" title="Rank every entry of this franchise, and see it beside its adaptation" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h10M4 12h16M4 18h7"/></svg>Franchise</div>`:''}
+            ${hasSeries?`<div data-act="startRatingChain" title="Rate every entry in this series, in order" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:${state.chainLoading?'default':'pointer'};color:var(--t2);font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4v16l13-8z"/><path d="M18 4v16" stroke-linecap="round"/></svg>${state.chainLoading?'Loading series…':'Rate Series'}</div>`:''}`:''}
+            ${heart}
+            ${inLib?`<div data-act="toggleDetailMenu" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;">More${caret}</div>
+            <div id="menu-detail" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);min-width:190px;opacity:${state.detailMenuOpen?'1':'0'};pointer-events:${state.detailMenuOpen?'auto':'none'};"><div data-act="deleteCurrent" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:#e57373;">Remove from library</div></div>`:''}
           </div>
         </div>
 
-        ${inLib?`<div style="display:flex;gap:10px;margin-top:20px;position:relative;">
-          <div data-act="toggleStatusEditor" data-hover="border-color:var(--accent)" style="cursor:pointer;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:9px 15px;"><div style="font-size:var(--fs-small);color:var(--t4);">Status</div><div style="font-size:var(--fs-body);font-weight:600;margin-top:2px;">${STATUS_LABEL[it.status]}</div></div>
-          <div id="menu-status" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);min-width:150px;opacity:${state.editStatus?'1':'0'};pointer-events:${state.editStatus?'auto':'none'};">${STATUS[it.media_type].map(s=>`<div data-act="setStatus" data-arg="${s}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:${it.status===s?'var(--accent)':'var(--t2)'};">${STATUS_LABEL[s]}</div>`).join('')}</div>
-          <div style="position:relative;"><!-- anchors #menu-progress under the Progress button, whatever the Status pill's width -->
-          <div data-act="toggleProgressEditor" data-hover="border-color:var(--accent)" style="cursor:pointer;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:9px 15px;"><div style="font-size:var(--fs-small);color:var(--t4);">Progress</div><div style="font-size:var(--fs-body);font-weight:600;margin-top:2px;">${esc(progressLabel(it))}</div></div>
-          <div id="menu-progress" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;white-space:nowrap;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:12px;box-shadow:0 16px 40px rgba(0,0,0,.5);display:flex;align-items:center;gap:10px;opacity:${state.editProgress?'1':'0'};pointer-events:${state.editProgress?'auto':'none'};"><div data-act="dDecProgress" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">−</div><input id="in-dprogress" data-change="setProgressManual" type="number" min="0" ${totalCount(it)!=null?`max="${totalCount(it)}" `:''}value="${it.progress}" style="width:52px;height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;text-align:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--t1);outline:none;" style-focus="border-color:var(--accent)" /><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);min-width:46px;">${totalCount(it)!=null?`/ ${totalCount(it)} `:''}${it.media_type==='anime'?'eps':'ch'}</span><div data-act="dIncProgress" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">+</div><div data-act="closeEditors" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:var(--accent);color:#04121d;font-weight:700;font-size:var(--fs-small);cursor:pointer;">Done</div></div>
+        <div style="display:flex;gap:26px;align-items:flex-start;">
+          <div style="flex:0 0 150px;width:150px;height:212px;border-radius:12px;position:relative;overflow:hidden;background:${cover(it.title)};display:flex;align-items:center;justify-content:center;box-shadow:0 12px 40px rgba(0,0,0,.55),inset 0 0 0 1px rgba(255,255,255,.08);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-hero);color:rgba(255,255,255,.85);">${esc(initials(displayTitle(it)))}</span>${povr(it.cover_url,displayTitle(it))}</div>
+          <div style="flex:1;min-width:0;">
+            <h1 style="font-size:var(--fs-hero);font-weight:700;letter-spacing:-.5px;line-height:1.15;">${esc(displayTitle(it))}</h1>
+            ${subline?`<div style="font-size:var(--fs-body);color:var(--t3);margin-top:6px;line-height:1.5;">${subline}</div>`:''}
+            ${it.synopsis?`<p id="synopsis" style="font-size:var(--fs-body);color:var(--t2);line-height:1.6;margin-top:10px;${state.synopsisOpen?'':'overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;'}">${state.synopsisOpen?fmtSynopsis(it.synopsis):fmtSynopsis(it.synopsis).replace(/(<br>)+/g,' ')}</p>
+            <div id="synopsis-more" data-act="toggleSynopsis" data-hover="filter:brightness(1.2)" style="width:fit-content;margin-top:2px;font-size:var(--fs-body);font-weight:600;color:var(--accent);cursor:pointer;">${state.synopsisOpen?'Less':'More'}</div>`:''}
+            ${inLib?`<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px;">
+              <div style="position:relative;"><div data-act="toggleStatusEditor" title="Change status" data-hover="border-color:var(--accent)" style="${quiet}">${STATUS_LABEL[it.status]}${caret}</div>
+              <div id="menu-status" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);min-width:150px;opacity:${state.editStatus?'1':'0'};pointer-events:${state.editStatus?'auto':'none'};">${STATUS[it.media_type].map(s=>`<div data-act="setStatus" data-arg="${s}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:${it.status===s?'var(--accent)':'var(--t2)'};">${STATUS_LABEL[s]}</div>`).join('')}</div></div>
+              <div style="position:relative;"><div data-act="toggleProgressEditor" title="Change progress" data-hover="border-color:var(--accent)" style="${quiet}">${esc(progressLabel(it))}${caret}</div>
+              <div id="menu-progress" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;white-space:nowrap;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:12px;box-shadow:0 16px 40px rgba(0,0,0,.5);display:flex;align-items:center;gap:10px;opacity:${state.editProgress?'1':'0'};pointer-events:${state.editProgress?'auto':'none'};"><div data-act="dDecProgress" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">−</div><input id="in-dprogress" data-change="setProgressManual" type="number" min="0" ${totalCount(it)!=null?`max="${totalCount(it)}" `:''}value="${it.progress}" style="width:52px;height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;text-align:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--t1);outline:none;" style-focus="border-color:var(--accent)" /><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);min-width:46px;">${totalCount(it)!=null?`/ ${totalCount(it)} `:''}${it.media_type==='anime'?'eps':'ch'}</span><div data-act="dIncProgress" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">+</div><div data-act="closeEditors" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:var(--accent);color:#04121d;font-weight:700;font-size:var(--fs-small);cursor:pointer;">Done</div></div></div>
+              <div data-act="editCurrent" title="${rated?'Edit your rating':'Rate this '+it.media_type}" data-hover="${solidScore?'filter:brightness(1.1)':'border-color:var(--accent)'}" style="${solidScore?pillBox+'background:var(--accent);color:#04121d;font-weight:700;':quiet}">${rated?`Your score ${fmtScore(it.rating.overall)}`:`Rate this ${it.media_type}`}</div>
+              ${rated||it.repeat_count>0?`<span style="font-size:var(--fs-body);color:var(--t3);margin-left:6px;">${[rated?`#${rank} in your rankings`:null,it.repeat_count>0?`${anime?'Rewatched':'Reread'} ${it.repeat_count}×`:null].filter(Boolean).join(dot)}</span>`:''}
+            </div>`:`<div style="font-size:var(--fs-small);color:var(--t3);margin:16px 0 8px;">Add to your library as</div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;">${STATUS[it.media_type].map(s=>`<div data-act="addStatus" data-arg="${s}" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:10px 14px;border-radius:10px;cursor:pointer;font-weight:600;font-size:var(--fs-body);background:var(--s1);color:var(--t2);border:1px solid var(--line);">${STATUS_LABEL[s]}</div>`).join('')}</div>`}
           </div>
-          <div data-act="editCurrent" data-hover="border-color:var(--accent)" style="cursor:pointer;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:9px 15px;"><div style="font-size:var(--fs-small);color:var(--t4);">Score</div><div style="font-size:var(--fs-body);font-weight:600;color:var(--accent);margin-top:2px;">${rated?fmtScore(it.rating.overall):'Rate'}</div></div>
-        </div>`:`<div style="margin-top:20px;max-width:520px;">
-          <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2.4"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg>
-            <span style="font-size:var(--fs-small);color:var(--t3);">Add to Library &middot; set status</span>
-          </div>
-          <div style="display:flex;flex-wrap:wrap;gap:8px;">${STATUS[it.media_type].map(s=>`<div data-act="addStatus" data-arg="${s}" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:11px 16px;border-radius:10px;cursor:pointer;font-weight:600;font-size:var(--fs-body);background:var(--s1);color:var(--t2);border:1px solid var(--line);">${STATUS_LABEL[s]}</div>`).join('')}</div>
-        </div>`}
-        ${friendScoresRow(it)}
-        ${predictionCard(it,inLib)}
-
-        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px;max-width:520px;">
-          ${commLoading?skeletonRankingStats():comm.rankingStats.map(rs=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:12px 10px;text-align:center;"><div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-head);font-weight:700;">${esc(rs.value)}</div><div style="font-size:var(--fs-small);color:var(--t4);margin-top:5px;">${esc(rs.label)}</div></div>`).join('')}
         </div>
       </div>
     </div>
 
-    ${commError?`<div style="max-width:1180px;margin:0 auto;padding:0 24px;"><div style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,#e0a24a 10%,var(--s1));border:1px solid color-mix(in srgb,#e0a24a 35%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
+    ${commError?`<div style="max-width:1000px;margin:0 auto;padding:0 24px;"><div style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,#e0a24a 10%,var(--s1));border:1px solid color-mix(in srgb,#e0a24a 35%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#e0a24a" stroke-width="2" style="flex:0 0 auto;"><path d="M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" stroke-linejoin="round"/></svg>
-      <span style="font-size:var(--fs-small);color:var(--t2);flex:1;">Couldn't load Relations/Characters/Recommended -- AniList may be temporarily unavailable.</span>
+      <span style="font-size:var(--fs-small);color:var(--t2);flex:1;">Couldn't load this title's relations, characters and similar titles. AniList may be temporarily unavailable.</span>
       <div data-act="retryCommunity" data-hover="border-color:#e0a24a;color:var(--t1)" style="padding:7px 14px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:var(--fs-small);font-weight:700;color:var(--t2);">Retry</div>
     </div></div>`:''}
 
-    ${inLib&&it.push_rejected?`<div style="max-width:1180px;margin:0 auto;padding:0 24px;"><div id="push-refused-banner" style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,#e0a24a 10%,var(--s1));border:1px solid color-mix(in srgb,#e0a24a 35%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
+    ${inLib&&it.push_rejected?`<div style="max-width:1000px;margin:0 auto;padding:0 24px;"><div id="push-refused-banner" style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,#e0a24a 10%,var(--s1));border:1px solid color-mix(in srgb,#e0a24a 35%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#e0a24a" stroke-width="2" style="flex:0 0 auto;"><path d="M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" stroke-linejoin="round"/></svg>
       <span style="font-size:var(--fs-small);color:var(--t2);flex:1;">AniList refused your last change to this title, so AniList doesn't have it and it won't be retried on its own. Your change is still saved here. AniList said: <span style="color:var(--t1);">${esc(it.push_rejected)}</span></span>
       <div data-act="retryRefusedPush" data-arg="${it.id}" data-hover="border-color:#e0a24a;color:var(--t1)" style="padding:7px 14px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:var(--fs-small);font-weight:700;color:var(--t2);white-space:nowrap;">${state.pushRetrying===it.id?'Sending…':'Try again'}</div>
     </div></div>`:''}
 
-    ${inLib&&rerateDue(it)?`<div style="max-width:1180px;margin:0 auto;padding:0 24px;"><div id="rerate-banner" style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,var(--accent) 8%,var(--s1));border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
+    ${inLib&&rerateDue(it)?`<div style="max-width:1000px;margin:0 auto;padding:0 24px;"><div id="rerate-banner" style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,var(--accent) 8%,var(--s1));border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" style="flex:0 0 auto;"><path d="M3 12a9 9 0 0115.5-6.2L21 8M21 3v5h-5M21 12a9 9 0 01-15.5 6.2L3 16M3 21v-5h5" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span style="font-size:var(--fs-small);color:var(--t2);flex:1;">You've ${rewatchWord(it)==='reread'?'reread':'rewatched'} this since you last rated it (${rewatchWord(it)} #${it.repeat_count}). Re-rate it with your old scores in view?</span>
       <div data-act="rerateKeep" data-arg="${it.id}" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:7px 14px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:var(--fs-small);font-weight:700;color:var(--t2);">Keep my scores</div>
       <div data-act="rerateNow" data-arg="${it.id}" style="padding:7px 14px;border-radius:8px;background:var(--accent);color:#04121d;cursor:pointer;font-size:var(--fs-small);font-weight:700;">Re-rate</div>
     </div></div>`:''}
 
-    ${state.chainError===it.id?`<div style="max-width:1180px;margin:0 auto;padding:0 24px;"><div style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,#e0a24a 10%,var(--s1));border:1px solid color-mix(in srgb,#e0a24a 35%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
+    ${state.chainError===it.id?`<div style="max-width:1000px;margin:0 auto;padding:0 24px;"><div style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,#e0a24a 10%,var(--s1));border:1px solid color-mix(in srgb,#e0a24a 35%,var(--line));border-radius:12px;padding:12px 16px;margin-top:10px;">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#e0a24a" stroke-width="2" style="flex:0 0 auto;"><path d="M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" stroke-linejoin="round"/></svg>
       <span style="font-size:var(--fs-small);color:var(--t2);flex:1;">Couldn't load the whole series.</span>
       <div data-act="startRatingChain" data-hover="border-color:#e0a24a;color:var(--t1)" style="padding:7px 14px;border-radius:8px;background:var(--s2);border:1px solid var(--line);cursor:pointer;font-size:var(--fs-small);font-weight:700;color:var(--t2);">Retry</div>
     </div></div>`:''}
 
-    <div style="max-width:1180px;margin:0 auto;padding:22px 24px 0;">
-      <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Relations</div>
-      <div data-shelf="relations" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:6px;">${commLoading?skeletonShelf(4,130,180):comm.relations.map(rel=>`<div data-act="openRelation" data-arg="${rel.anilist_id||''}" data-mt="${it.media_type}" style="flex:0 0 130px;cursor:pointer;"><div style="height:180px;border-radius:11px;position:relative;overflow:hidden;background:${cover(rel.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(rel.initials)}</span>${povr(rel.cover_url,displayTitle(rel))}</div><div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);letter-spacing:.3px;color:var(--accent);margin-top:8px;">${esc(enumLabel(rel.type))}</div><div style="font-weight:600;font-size:var(--fs-small);line-height:1.25;margin-top:2px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(displayTitle(rel))}</div></div>`).join('')}</div>
-    </div>
-
-    <div style="max-width:1180px;margin:0 auto;padding:22px 24px 20px;display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:24px;">
-      <div>
-        ${rated?`<div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:14px;">Criteria breakdown</div>
-        <div style="display:flex;flex-direction:column;gap:14px;">${cs.map(c=>{const v=it.rating[c.key]||0;return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:16px 18px;"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:9px;"><div><div style="font-weight:600;font-size:var(--fs-body);">${c.label}</div><div style="font-size:var(--fs-small);color:var(--t4);margin-top:2px;">${c.desc}</div></div><div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-big);font-weight:700;">${fmtScore(v)}<span style="font-size:var(--fs-body);color:var(--t4);">/10</span></div></div><div style="height:7px;border-radius:4px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${pct(v,10)};background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 50%,#000),var(--accent));border-radius:4px;"></div></div></div>`;}).join('')}</div>`:inLib?`<div style="background:var(--s1);border:1px dashed var(--line);border-radius:14px;padding:28px;text-align:center;color:var(--t3);"><div style="font-size:var(--fs-body);margin-bottom:12px;">Not rated yet.</div><div data-act="editCurrent" style="display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:10px;background:var(--accent);color:#04121d;font-weight:700;font-size:var(--fs-body);cursor:pointer;">Rate this ${it.media_type}</div></div>`:`<div style="background:var(--s1);border:1px dashed var(--line);border-radius:14px;padding:28px;text-align:center;color:var(--t3);font-size:var(--fs-body);line-height:1.6;">Add this ${it.media_type} to your library to rate and track it.</div>`}
-        ${inLib?scoreHistoryHtml(it):''}
-        ${it.tags&&it.tags.length?`<div style="margin-top:22px;"><div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Tags</div><div style="display:flex;flex-wrap:wrap;gap:7px;">${it.tags.map(t=>`<span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);background:var(--s2);border:1px solid var(--line2);border-radius:6px;padding:5px 10px;">${esc(t)}</span>`).join('')}</div></div>`:''}
-      </div>
-      <div style="display:flex;flex-direction:column;gap:16px;">
-        ${inLib?watchDatesHtml(it):''}
-        <div style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;"><div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:14px;">Series info</div>${seriesInfo.map(m=>`<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--line2);"><span style="font-size:var(--fs-small);color:var(--t4);">${esc(m[0])}</span><span style="font-size:var(--fs-body);color:var(--t2);font-weight:500;text-align:right;">${esc(m[1])}</span></div>`).join('')}</div>
-        ${it.producers&&it.producers.length?`<div style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;"><div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Producers</div><div style="display:flex;flex-wrap:wrap;gap:7px;">${it.producers.map(p=>`<span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);background:var(--s3);border-radius:6px;padding:5px 10px;">${esc(p)}</span>`).join('')}</div></div>`:''}
-        ${hasDivergence?`<div style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;"><div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:16px;">Community divergence</div><div style="display:flex;align-items:center;justify-content:space-between;"><div style="text-align:center;"><div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-page);font-weight:700;color:var(--t2);">${fmtScore(it.avg_score)}</div><div style="font-size:var(--fs-small);color:var(--t4);margin-top:3px;">community</div></div><div style="flex:1;text-align:center;color:${divergence>=0?'#6bd08a':'#e57373'};"><div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-head);font-weight:700;">${divergence>=0?'+':''}${divergence.toFixed(1)}</div><div style="font-size:var(--fs-small);color:var(--t4);margin-top:3px;">your delta</div></div><div style="text-align:center;"><div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-page);font-weight:700;color:var(--accent);">${fmtScore(it.rating.overall)}</div><div style="font-size:var(--fs-small);color:var(--t4);margin-top:3px;">you</div></div></div></div>`:''}
-        ${it.synopsis?`<div style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;"><div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:10px;">Synopsis</div><p style="font-size:var(--fs-body);color:var(--t2);line-height:1.6;">${fmtSynopsis(it.synopsis)}</p></div>`:''}
-      </div>
-    </div>
-
-    <div style="max-width:1180px;margin:0 auto;padding:0 24px 30px;">
-      <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Characters</div>
-      <div data-shelf="characters" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:6px;">${commLoading?skeletonShelf(4,110,165):comm.characters.map(c=>`<div data-act="openPerson" data-arg="${c.anilist_id||''}" data-kind="character" style="flex:0 0 110px;width:110px;min-width:0;cursor:pointer;"><div style="aspect-ratio:2/3;border-radius:11px;position:relative;overflow:hidden;background:${cover(c.name)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(initials(c.name))}</span>${povr(c.image_url,c.name)}</div><div style="font-weight:600;font-size:var(--fs-small);margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.name)}</div><div style="font-size:var(--fs-small);color:var(--t4);margin-top:2px;">${esc(enumLabel(c.role))}</div></div>`).join('')}</div>
-    </div>
-
-    <div style="max-width:1180px;margin:0 auto;padding:0 24px 60px;">
-      <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Recommended</div>
-      <div data-shelf="recommended" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:6px;">${commLoading?skeletonShelf(4,130,180):comm.recommended.map(rc=>`<div ${rc.anilist_id?`data-act="openRelation" data-arg="${rc.anilist_id}" `:''}style="flex:0 0 130px;${rc.anilist_id?'cursor:pointer;':''}"><div style="height:180px;border-radius:11px;background:${cover(rc.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);position:relative;overflow:hidden;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(initials(displayTitle(rc)))}</span>${povr(rc.cover_url,displayTitle(rc))}<div style="position:absolute;bottom:8px;right:8px;background:rgba(6,7,9,.72);border-radius:6px;padding:3px 7px;display:flex;align-items:center;gap:4px;"><svg width="10" height="10" viewBox="0 0 24 24" fill="var(--accent)"><path d="M2 21h4V9H2v12zM22 10c0-1.1-.9-2-2-2h-6.3l1-4.6.03-.32c0-.4-.16-.77-.44-1.06L13.17 1 7.59 6.59C7.22 6.95 7 7.45 7 8v11c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.1-.23.15-.48.15-.73v-1.91z"/></svg><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t2);">${esc(rc.thumbs)}</span></div></div><div style="font-weight:600;font-size:var(--fs-small);margin-top:8px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(displayTitle(rc))}</div></div>`).join('')}</div>
+    <div style="max-width:1000px;margin:0 auto;padding:18px 24px 36px;">
+      <div role="tablist" style="display:flex;gap:26px;border-bottom:1px solid var(--line);margin-bottom:18px;">${TABS.map(([k,lbl])=>{const on=k===tab;return `<div data-act="setDetailTab" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${esc(lbl)}</div>`;}).join('')}</div>
+      ${TABS.find(t=>t[0]===tab)[2]()}
     </div>
   </div>`;
 }
@@ -6638,7 +6657,7 @@ function predictionCard(it,inLib){
   }
   const conf={high:'High confidence',medium:'Medium confidence',low:'Low confidence'}[p.confidence]||'';
   const open=state.predictionOpen;
-  const parts=p.signals.map(g=>`<span style="white-space:nowrap;margin-right:12px;">${esc(PREDICTION_SIGNAL[g.kind]||g.kind)} <b style="color:var(--t2);font-family:'Overpass Mono',monospace;">${fmtScore(g.estimate)}</b> <span style="color:var(--t4);">${Math.round(g.share*100)}%</span></span>`).join('');
+  const parts=p.signals.map(g=>`<span style="white-space:nowrap;margin-right:12px;">${esc(PREDICTION_SIGNAL[g.kind]||g.kind)} <b style="color:var(--t2);font-family:'Overpass Mono',monospace;">${fmtScore(g.estimate)}</b> <span style="color:var(--t4);">${Math.round(g.share*100)}%</span></span>`).join(' ');
   const detail=(g)=>{
     if(g.kind==='similar')return `<div style="margin-top:8px;"><div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:4px;">Most like, of the ${g.count} similar titles you rated</div>${g.titles.map(t=>`<div data-act="openPredictedFrom" data-arg="${t.media_id}" data-hover="color:var(--t1)" style="display:flex;justify-content:space-between;gap:10px;padding:3px 0;font-size:var(--fs-small);color:var(--t2);cursor:pointer;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(t))}</span><span style="font-family:'Overpass Mono',monospace;color:var(--t3);">${fmtScore(t.overall)}</span></div>`).join('')}</div>`;
     if(g.kind==='friends')return `<div style="margin-top:8px;"><div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:4px;">Friends whose taste matches yours</div>${g.friends.map(f=>`<div style="display:flex;justify-content:space-between;gap:10px;padding:3px 0;font-size:var(--fs-small);color:var(--t2);"><span>${esc(f.name)} <span style="color:var(--t4);font-size:var(--fs-small);">${f.taste_match}% match</span></span><span style="font-family:'Overpass Mono',monospace;color:var(--t3);">${fmtScore(f.score)}${Math.abs(f.adjusted-f.score)>=0.05?` <span style="color:var(--t4);">→ ${fmtScore(f.adjusted)}</span>`:''}</span></div>`).join('')}</div>`;
