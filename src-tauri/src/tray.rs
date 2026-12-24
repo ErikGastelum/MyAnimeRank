@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::window::Color;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 pub const MAIN: &str = "main";
@@ -42,9 +43,19 @@ const STALE_AFTER: Duration = Duration::from_secs(15 * 60);
 struct Settings {
     /// Closing the main window hides it instead of quitting.
     close_to_tray: bool,
+    /// The theme's page color, seen behind a page that's still loading.
+    background: Option<[u8; 3]>,
 }
 
+/// Midnight's page color, for before a theme has been picked.
+const DEFAULT_BACKGROUND: [u8; 3] = [12, 13, 16];
+
 impl Settings {
+    fn background(&self) -> Color {
+        let [r, g, b] = self.background.unwrap_or(DEFAULT_BACKGROUND);
+        Color(r, g, b, 255)
+    }
+
     /// A missing or unreadable file is the defaults.
     fn load(path: &Path) -> Settings {
         let Ok(text) = std::fs::read_to_string(path) else { return Settings::default() };
@@ -105,7 +116,11 @@ pub fn setup(app: &tauri::App) {
     let tray = app.state::<Tray>();
     if let Ok(dir) = app.path().app_config_dir() {
         let path = dir.join("settings.json");
-        *locked(&tray.settings) = Settings::load(&path);
+        let settings = Settings::load(&path);
+        *locked(&tray.settings) = settings;
+        if let Some(window) = app.get_webview_window(MAIN) {
+            paint(&window, settings.background());
+        }
         *locked(&tray.settings_path) = Some(path);
     }
     if !tray_library_present() {
@@ -234,7 +249,7 @@ fn show_mini(app: &AppHandle, icon: Option<Area>) -> tauri::Result<()> {
                 .skip_taskbar(true)
                 .always_on_top(true)
                 .visible(false)
-                .background_color(tauri::window::Color(12, 13, 16, 255))
+                .background_color(locked(&tray.settings).background())
                 .build()?,
         }
     };
@@ -263,6 +278,12 @@ fn show_mini(app: &AppHandle, icon: Option<Area>) -> tauri::Result<()> {
     window.show()?;
     window.set_focus()?;
     app.emit_to(MINI, "mini-shown", ())
+}
+
+fn paint(window: &WebviewWindow, color: Color) {
+    if let Err(e) = window.set_background_color(Some(color)) {
+        log::warn!("could not color the {} window: {e}", window.label());
+    }
 }
 
 fn hide_mini(app: &AppHandle) {
@@ -365,9 +386,35 @@ pub fn tray_info(tray: tauri::State<'_, Tray>) -> TrayInfo {
 
 #[tauri::command]
 pub fn set_close_to_tray(tray: tauri::State<'_, Tray>, keep: bool) -> Result<(), String> {
+    change_settings(&tray, |s| s.close_to_tray = keep)
+}
+
+/// Colors the windows behind the pages like the theme, and has an open
+/// mini-player change with the main window. The page calls this at every
+/// launch and when a theme is picked.
+#[tauri::command]
+pub fn set_theme(app: AppHandle, tray: tauri::State<'_, Tray>, theme: String, background: [u8; 3]) -> Result<(), String> {
+    let changed = locked(&tray.settings).background != Some(background);
+    for label in [MAIN, MINI] {
+        if let Some(window) = app.get_webview_window(label) {
+            paint(&window, Color(background[0], background[1], background[2], 255));
+        }
+    }
+    if app.get_webview_window(MINI).is_some() {
+        if let Err(e) = app.emit_to(MINI, "theme-changed", theme) {
+            log::warn!("could not tell the mini-player about the theme: {e}");
+        }
+    }
+    if changed {
+        change_settings(&tray, |s| s.background = Some(background))?;
+    }
+    Ok(())
+}
+
+fn change_settings(tray: &Tray, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
     let settings = {
         let mut s = locked(&tray.settings);
-        s.close_to_tray = keep;
+        change(&mut s);
         *s
     };
     let path = locked(&tray.settings_path).clone().ok_or("no config folder")?;
@@ -449,12 +496,17 @@ mod tests {
         let path = dir.path().join("config").join("settings.json");
         assert!(!Settings::load(&path).close_to_tray);
         for keep in [true, false] {
-            Settings { close_to_tray: keep }.save(&path).unwrap();
-            assert_eq!(Settings::load(&path).close_to_tray, keep);
+            let saved = Settings { close_to_tray: keep, background: Some([244, 240, 230]) };
+            saved.save(&path).unwrap();
+            assert_eq!(Settings::load(&path), saved);
         }
         std::fs::write(&path, "{ nope").unwrap();
         assert!(!Settings::load(&path).close_to_tray);
         std::fs::write(&path, "{}").unwrap();
         assert!(!Settings::load(&path).close_to_tray);
+        // Written by a version without themes.
+        std::fs::write(&path, r#"{"close_to_tray":true}"#).unwrap();
+        assert_eq!(Settings::load(&path), Settings { close_to_tray: true, background: None });
+        assert_eq!(Settings::load(&path).background(), Color(12, 13, 16, 255));
     }
 }

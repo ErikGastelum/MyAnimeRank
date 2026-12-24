@@ -77,6 +77,7 @@ src-tauri/src/oauth.rs    one-shot callback listener on 8931 (implicit grant)
 src-tauri/src/cache.rs    TTL cache: Discover 10 min, Feed 60 s, pick lists 24 h
 src-tauri/src/config.rs   built-in AniList client ID + optional overrides
 src-tauri/tests/backend.rs  integration tests: in-memory DB, fake AniList server
+frontend/themes.css       every color, one block per theme (idea 40, PRD 4.45)
 frontend/index.html       entire UI; talks to the API via Tauri, or fetch under --serve
 ```
 

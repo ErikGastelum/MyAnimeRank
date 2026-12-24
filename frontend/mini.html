@@ -6,20 +6,24 @@
 <!--
   The tray mini-player (PRD 4.35): what you're watching or reading, with +1
   and -1. src-tauri/src/tray.rs opens it; it talks to the same API as
-  index.html, and shares its colors and fonts.
+  index.html, and shares its themes (themes.css) and fonts.
 -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;700&family=Overpass+Mono:wght@400;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="themes.css">
+<script>
+// Before anything is drawn, so the app never opens in the wrong colors.
+try{document.documentElement.dataset.theme=localStorage.getItem('mar_theme')||'midnight';}catch(e){}
+</script>
 <style>
-  :root{--bg1:#0c0d10;--s1:#131419;--s2:#181a21;--s3:#1e212a;--line:#262a35;--line2:#1b1e27;--accent:#34a8f0;--t1:#eef1f6;--t2:#c2c8d2;--t3:#a3abb8}
   *{box-sizing:border-box;margin:0;padding:0}
   html,body{height:100%;overflow:hidden}
   body{font-family:'Overpass',system-ui,sans-serif;font-size:14px;color:var(--t1);background:var(--bg1);border:1px solid var(--line);display:flex;flex-direction:column;user-select:none;-webkit-user-select:none;cursor:default}
   button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
   ::-webkit-scrollbar{width:9px}
-  ::-webkit-scrollbar-thumb{background:#232733;border-radius:6px;border:2px solid var(--bg1)}
+  ::-webkit-scrollbar-thumb{background:var(--thumb);border-radius:6px;border:2px solid var(--bg1)}
   header{display:flex;gap:4px;padding:10px 12px;border-bottom:1px solid var(--line2)}
   header button{flex:1;padding:7px;border-radius:8px;font-weight:600;color:var(--t3)}
   header button:hover{color:var(--t1)}
@@ -35,12 +39,12 @@
   .count{font-family:'Overpass Mono',monospace;font-size:12px;color:var(--t3);margin-top:3px}
   .bar{height:3px;border-radius:2px;background:var(--s3);margin-top:5px;overflow:hidden}
   .bar i{display:block;height:100%;background:var(--accent)}
-  .note{font-size:12px;margin-top:3px;color:#e0a24a}
+  .note{font-size:12px;margin-top:3px;color:var(--warn)}
   .step{flex:0 0 auto;width:30px;height:30px;border-radius:8px;border:1px solid var(--line);background:var(--s1);color:var(--t3);font-size:16px;line-height:1}
   .step:hover{border-color:var(--accent);color:var(--t1)}
   .step:disabled{opacity:.35;pointer-events:none}
-  .plus{width:36px;background:var(--accent);border-color:var(--accent);color:#04121d;font-weight:700;font-size:14px}
-  .plus:hover{color:#04121d;filter:brightness(1.1)}
+  .plus{width:36px;background:var(--accent);border-color:var(--accent);color:var(--on);font-weight:700;font-size:14px}
+  .plus:hover{color:var(--on);filter:brightness(1.1)}
   .link{flex:0 0 auto;padding:7px 10px;border-radius:8px;background:var(--s3);color:var(--accent);font-weight:600;font-size:12px}
   .empty{padding:56px 28px;text-align:center;color:var(--t3);line-height:1.6}
   .empty .link{margin-top:14px}
@@ -198,6 +202,7 @@ if(TAURI){
   // Opened again: start clean, with the last touched title on top.
   on('mini-shown',()=>{if(!saving.size){finished.clear();failed.clear();justOpened=true;listEl.scrollTop=0;}load();});
   on('library-changed',load);
+  on('theme-changed',e=>{document.documentElement.dataset.theme=e.payload;});
 }
 render();load();
 </script>

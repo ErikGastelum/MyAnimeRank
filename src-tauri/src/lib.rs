@@ -274,7 +274,7 @@ pub fn run() {
             tray::setup(app);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, save_share_image, updater::check_update, updater::install_update, tray::tray_info, tray::set_close_to_tray, tray::hide_mini_player, tray::open_main, tray::take_open_title])
+        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, save_share_image, updater::check_update, updater::install_update, tray::tray_info, tray::set_close_to_tray, tray::set_theme, tray::hide_mini_player, tray::open_main, tray::take_open_title])
         .build(tauri::generate_context!())
         .expect("error while running MyAnimeRank")
         .run(|_app, _event| {
