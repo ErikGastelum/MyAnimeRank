@@ -60,6 +60,16 @@ fn auth(st: &Shared) -> SyncResult<crate::db::Auth> {
     st.db.get_auth()?.ok_or(SyncError::NotConnected)
 }
 
+/// An answer asked for as one account is never recorded once another has
+/// signed in: it would pass for the new account's. Logged out is fine, since
+/// the sync state is still that account's.
+fn same_account(st: &Shared, auth: &crate::db::Auth) -> SyncResult<()> {
+    match st.db.sync_account()? {
+        Some(user) if user != auth.anilist_user_id => Err(SyncError::NotConnected),
+        _ => Ok(()),
+    }
+}
+
 fn local(st: &Shared, media_id: i64) -> SyncResult<Media> {
     st.db.get_media_by_id(media_id)?.ok_or_else(|| SyncError::NotFound("media not found".into()))
 }
@@ -75,6 +85,8 @@ fn conflict_entry(local: &Media, remote: Option<&ListEntry>) -> Value {
             "updated_at": local.updated_at,
             "started_at": local.dates.started_at,
             "completed_at": local.dates.completed_at,
+            "notes": local.notes,
+            "score": local.rating.as_ref().map(|r| r.overall),
         },
         "remote": {
             "status": remote.map(|r| &r.status),
@@ -82,6 +94,9 @@ fn conflict_entry(local: &Media, remote: Option<&ListEntry>) -> Value {
             "updatedAt": remote.and_then(|r| r.updated_at.as_deref()),
             "started_at": remote.and_then(|r| r.dates.started_at.as_deref()),
             "completed_at": remote.and_then(|r| r.dates.completed_at.as_deref()),
+            "notes": remote.map(|r| &r.notes),
+            // AniList's 0 is "no score".
+            "score": remote.and_then(|r| r.score).filter(|s| *s != 0.0),
         },
     })
 }
@@ -118,6 +133,7 @@ pub async fn pull(st: &Shared) -> SyncResult<Value> {
         let entries = anilist
             .get_media_list_collection(&auth.access_token, auth.anilist_user_id, media_type)
             .await?;
+        same_account(st, &auth)?;
         for entry in entries {
             // One entry failing (say, a write that fails for a moment) must
             // not stop the rest. It's left untouched locally, so the next
@@ -188,6 +204,62 @@ fn criteria_step(local: &Media, remote: Option<&Scores>, synced: Option<&Scores>
     }
 }
 
+/// What a sync does with the note AniList has for a title (backlog idea 35).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NotesStep {
+    /// Only AniList's changed: it becomes the note here.
+    Take,
+    /// Both sides already have the same note.
+    Agree,
+    /// Only the note here changed; the next push sends it.
+    Leave,
+    /// Both changed: neither side's is touched until the user picks.
+    Ask,
+}
+
+/// Decides by the note both sides last agreed on, never by updatedAt, which
+/// moves for any change. Before the first comparison (`synced` None) a note
+/// on one side only wins over none, and two different ones are asked about.
+fn notes_step(local: &str, remote: &str, synced: Option<&str>) -> NotesStep {
+    let base = synced.unwrap_or_default();
+    if local == remote {
+        NotesStep::Agree
+    } else if remote == base {
+        NotesStep::Leave
+    } else if local == base {
+        NotesStep::Take
+    } else {
+        NotesStep::Ask
+    }
+}
+
+/// Compares the title's note with the one just read from AniList, before
+/// anything is pushed or shown as a conflict, and records what follows. A
+/// note taken here is never a local edit, so nothing is pushed for it. An
+/// answer AniList gave before the last recorded sync (`remote_updated_at`
+/// older than it) says nothing new and is ignored: taking its note would
+/// undo one that was pushed while that answer was on its way.
+fn settle_notes(st: &Shared, media_id: i64, remote: &str, remote_updated_at: Option<&str>) -> SyncResult<NotesStep> {
+    loop {
+        let local = local(st, media_id)?;
+        if let (Some(theirs), Some(synced)) = (remote_updated_at, local.remote_synced_at.as_deref()) {
+            if crate::db::ts_after(synced, theirs) {
+                let changed = local.notes != local.notes_synced.unwrap_or_default();
+                return Ok(if changed { NotesStep::Leave } else { NotesStep::Agree });
+            }
+        }
+        let step = notes_step(&local.notes, remote, local.notes_synced.as_deref());
+        match step {
+            // Edited in the moment since it was read: decide again.
+            NotesStep::Take if !st.db.take_notes(media_id, remote, Some(&local.notes))? => continue,
+            NotesStep::Take => {}
+            NotesStep::Agree | NotesStep::Leave => st.db.set_notes_synced(media_id, remote)?,
+            NotesStep::Ask => st.db.save_notes_conflict(media_id, remote)?,
+        }
+        return Ok(step);
+    }
+}
+
 /// FR-23 with FR-25's conversion: when AniList's score is just what pushing
 /// the local overall in `format` left there (7.9 pushed as POINT_10 reads
 /// back 8.0), the local decimal stays.
@@ -217,9 +289,12 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
             entry.criteria.as_ref(),
             now,
         )?;
+        st.db.take_notes(media_id, &entry.notes, None)?;
         st.db.set_synced(media_id, now, entry.updated_at.as_deref())?;
         return Ok(Pulled::Imported);
     };
+    let notes = settle_notes(st, local.id, &entry.notes, entry.updated_at.as_deref())?;
+    let local = if notes == NotesStep::Take { self::local(st, local.id)? } else { local };
     // Backlog idea 36: the first time the dates are compared, AniList's win
     // over any date here, whichever side changed since (see backfill_dates).
     let local = if local.dates_synced {
@@ -263,7 +338,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
     // top is a conflict, never applied over it. Unless the two already match:
     // then there's nothing to ask. A queued one that matches is our own save,
     // with the app closed before it could record the sync (see
-    // push_guarded_locked).
+    // push_guarded_locked). Likewise one never synced with this account.
     let queued = st.db.push_queued_at(local.id)?.is_some();
     let criteria_agree = match (&entry.criteria, &step) {
         (Some(_), step) => matches!(step, CriteriaStep::Agree(_)),
@@ -271,15 +346,24 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         // without one, criteria AniList used to have are a difference.
         (None, _) => queued || synced.is_none(),
     };
+    // The first time a title is compared, the same criteria are the same
+    // rating: the overall here is worked out from them, and AniList's own
+    // score can be off from that by a bit, as after any import.
+    let score = match (&step, &local.rating) {
+        (CriteriaStep::Agree(_), Some(r)) if local.last_synced_at.is_none() => Some(r.overall),
+        _ => entry.score,
+    };
     let matches = criteria_agree
-        && same_entry(&local, &entry.status, (entry.progress, entry.repeat_count), &entry.dates, entry.score, format);
+        && same_entry(&local, &entry.status, (entry.progress, entry.repeat_count), &entry.dates, &entry.notes, score, format);
     if local.pending_conflict && matches {
         st.db.set_pending_conflict(local.id, false)?;
     }
     let outcome = match outcome {
-        SyncOutcome::Remote | SyncOutcome::Conflict if queued || local.pending_conflict => {
+        SyncOutcome::Remote | SyncOutcome::Conflict if queued || local.pending_conflict || local.last_synced_at.is_none() => {
             if matches { SyncOutcome::Local } else { SyncOutcome::Conflict }
         }
+        // Both sides changed the note, whatever the sync times say.
+        _ if notes == NotesStep::Ask => SyncOutcome::Conflict,
         other => other,
     };
     Ok(match outcome {
@@ -304,7 +388,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
                     st.db.set_criteria_from_anilist(local.id, c)?;
                     true
                 }
-                _ => false,
+                _ => notes == NotesStep::Take,
             };
             match other {
                 SyncOutcome::Conflict => {
@@ -366,6 +450,7 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
         let remote = find_remote(st, &auth, &local)
             .await?
             .ok_or_else(|| SyncError::NotFound("remote entry not found".into()))?;
+        same_account(st, &auth)?;
         let score = remote_score(&local, remote.score, auth.score_format.as_deref());
         // The user chose AniList's side, its criteria included.
         st.db.apply_remote_entry_as(
@@ -379,6 +464,7 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
             &now,
             HistoryCause::Conflict,
         )?;
+        st.db.take_notes(media_id, &remote.notes, None)?;
         st.db.set_synced(media_id, &now, remote.updated_at.as_deref())?;
         st.db.set_pending_conflict(media_id, false)?;
         return Ok(json!({"status": remote.status, "progress": remote.progress}));
@@ -386,6 +472,7 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
     // Queued before the flag goes: at every moment one of the two keeps a
     // Pull from taking AniList's side.
     enqueue(st, media_id);
+    st.db.keep_local_notes(media_id)?;
     st.db.set_last_synced(media_id, &now)?;
     st.db.set_pending_conflict(media_id, false)?;
     // Explicit user choice already made: push directly, deliberately
@@ -439,6 +526,9 @@ pub struct PushLookup {
     /// Backlog idea 36: the entry's dates on AniList now; None when it isn't
     /// on the list.
     pub remote_dates: Option<ListDates>,
+    /// Backlog idea 35: the entry's note on AniList now; None when it isn't
+    /// on the list.
+    pub remote_notes: Option<String>,
     /// FR-58: the entry's updatedAt on AniList now (AniList's clock); None
     /// when it isn't on the list.
     pub remote_updated_at: Option<String>,
@@ -471,6 +561,7 @@ async fn lookup(anilist: &AniList, auth: &crate::db::Auth, local: &Media) -> Syn
     Ok(PushLookup {
         options,
         remote_dates: remote.as_ref().map(|r| r.dates.clone()),
+        remote_notes: remote.as_ref().map(|r| r.notes.clone()),
         remote_updated_at: remote.as_ref().and_then(|r| r.updated_at.clone()),
         remote_advanced: remote.and_then(|r| r.advanced_scores),
     })
@@ -533,6 +624,7 @@ async fn push_inner(
         Some(l) => l,
         None => self::lookup(anilist, auth, local).await?,
     };
+    same_account(st, auth)?;
     // Backlog idea 36: the first time the dates are compared, AniList's
     // win, so a date stamped here before then never overwrites a real one.
     let backfilled;
@@ -544,6 +636,19 @@ async fn push_inner(
         &backfilled
     };
     let dates = date_changes(&local.dates, lookup.remote_dates.as_ref());
+    // Backlog idea 35: AniList's note is compared before any push, and only
+    // a note changed here and nowhere else is sent. Off the list, there's
+    // none there to lose. Sent as read for this push: a later edit has its
+    // own push.
+    let notes_step = match &lookup.remote_notes {
+        Some(remote) => settle_notes(st, local.id, remote, lookup.remote_updated_at.as_deref())?,
+        None => NotesStep::Leave,
+    };
+    let sent_notes = match (notes_step, &lookup.remote_notes) {
+        (NotesStep::Leave, Some(_)) => Some(self::local(st, local.id)?.notes),
+        (NotesStep::Leave, None) => Some(local.notes.clone()).filter(|n| !n.is_empty()),
+        _ => None,
+    };
     let score_format = lookup.options.score_format.as_deref();
     if auth.score_format.as_deref() != score_format {
         st.db.update_score_format(score_format)?;
@@ -571,8 +676,10 @@ async fn push_inner(
             &dates,
             score,
             advanced.as_deref(),
+            sent_notes.as_deref(),
         )
         .await?;
+    same_account(st, auth)?;
     // FR-58: the sync is recorded on both clocks: ours, and the updatedAt
     // AniList stamped on this save with its own. The next check compares
     // each side with its own clock, so our own save never reads as a
@@ -583,6 +690,16 @@ async fn push_inner(
     let now = now_iso();
     let remote_now = latest(saved.updated_at, lookup.remote_updated_at);
     st.db.set_synced(local.id, &now, remote_now.as_deref())?;
+    // What AniList says it stored is what the next comparison goes by, so a
+    // note it altered never replaces the one written here.
+    if let Some(sent) = &sent_notes {
+        st.db.set_notes_synced(local.id, saved.notes.as_ref().unwrap_or(sent))?;
+    }
+    // A forced push (resolve, retry) leaves a note changed on both sides
+    // alone, so the title is still the user's to settle.
+    if notes_step == NotesStep::Ask {
+        st.db.set_pending_conflict(local.id, true)?;
+    }
     let entry_id = saved.id;
     // AniList now has exactly these criteria.
     if let (Some(_), Some(r)) = (&advanced, rating) {
@@ -673,10 +790,13 @@ async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> 
             }
             SyncError::from(e)
         })?;
-        let lookup = PushLookup { options: options.options, remote_advanced: None, remote_dates: None, remote_updated_at: None };
+        let lookup = PushLookup { options: options.options, remote_advanced: None, remote_dates: None, remote_notes: None, remote_updated_at: None };
         return push_now_locked(st, media_id, Some(lookup), priority).await;
     };
+    same_account(st, &auth)?;
     let options = options.unwrap_or_default();
+    let notes = settle_notes(st, media_id, &remote.notes, remote.updated_at.as_deref())?;
+    let local = self::local(st, media_id)?;
     // An entry that already has everything this push would send is no
     // conflict: most likely our own save, with the app closed before it
     // could record the sync. Pushing it again changes nothing and records it.
@@ -690,8 +810,9 @@ async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> 
         local.last_synced_at.as_deref(),
         local.remote_synced_at.as_deref(),
     );
-    // A flagged title waits for the user even when only AniList looks changed.
-    let conflict = outcome == SyncOutcome::Conflict || (outcome == SyncOutcome::Remote && local.pending_conflict);
+    // A flagged title waits for the user even when only AniList looks changed,
+    // and so does a note changed on both sides, whatever the sync times say.
+    let conflict = notes == NotesStep::Ask || outcome == SyncOutcome::Conflict || (outcome == SyncOutcome::Remote && local.pending_conflict);
     if conflict && !matches {
         st.db.set_pending_conflict(media_id, true)?;
         // Only an explicit POST /sync/resolve can settle a conflict.
@@ -702,6 +823,7 @@ async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> 
     let lookup = PushLookup {
         options,
         remote_dates: Some(remote.dates),
+        remote_notes: Some(remote.notes),
         remote_updated_at: remote.updated_at,
         remote_advanced: remote.advanced_scores,
     };
@@ -710,11 +832,12 @@ async fn push_guarded_locked(st: &Shared, media_id: i64, priority: Priority) -> 
 
 /// Whether an AniList entry matches `local` in everything but the criteria.
 /// `counts` are its progress and repeats, `score` its overall as a decimal.
-fn same_entry(local: &Media, status: &str, counts: (i64, i64), dates: &ListDates, score: Option<f64>, format: Option<&str>) -> bool {
+fn same_entry(local: &Media, status: &str, counts: (i64, i64), dates: &ListDates, notes: &str, score: Option<f64>, format: Option<&str>) -> bool {
     let score = score.unwrap_or(0.0); // AniList's 0 is "no score"
     local.status == status
         && (local.progress, local.repeat_count) == counts
         && local.dates == *dates
+        && local.notes == notes
         && local.rating.as_ref().map_or(score == 0.0, |r| scoring::same_on_anilist(r.overall, score, format))
 }
 
@@ -728,7 +851,7 @@ fn already_on_anilist(local: &Media, remote: &EntryState, options: &ListOptions)
         categories.iter().zip(mine).all(|(c, v)| (theirs.and_then(|t| t.get(c)).copied().unwrap_or(0.0) - v).abs() < 1e-6)
     });
     let format = options.score_format.as_deref();
-    same_criteria && same_entry(local, &remote.status, (remote.progress, remote.repeat_count), &remote.dates, remote.score, format)
+    same_criteria && same_entry(local, &remote.status, (remote.progress, remote.repeat_count), &remote.dates, &remote.notes, remote.score, format)
 }
 
 /// Background push for a local edit: never awaited by the request, so a slow
@@ -831,6 +954,14 @@ pub async fn get_pending_conflicts(st: &Shared) -> SyncResult<Vec<Value>> {
             by_type.insert(mt.clone(), entries);
         }
         let remote = by_type[&mt].iter().find(|e| e.media.anilist_id == local.fields.anilist_id);
+        // The user picks between the notes as they are now.
+        let local = match remote {
+            Some(remote) => {
+                settle_notes(st, local.id, &remote.notes, remote.updated_at.as_deref())?;
+                self::local(st, local.id)?
+            }
+            None => local,
+        };
         conflicts.push(conflict_entry(&local, remote));
     }
     Ok(conflicts)

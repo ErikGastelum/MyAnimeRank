@@ -231,6 +231,8 @@ mod tests {
             dates: Default::default(),
             dates_synced: false,
             push_rejected: None,
+            notes: String::new(),
+            notes_synced: None,
             rating: score.map(|s| Rating {
                 story: s,
                 characters: s,

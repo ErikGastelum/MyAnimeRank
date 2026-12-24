@@ -877,6 +877,7 @@ async fn get_list_entry_returns_the_entry_and_score_format_in_one_request() {
         progress: 4,
         repeat_count: 1,
         dates: Default::default(),
+        notes: String::new(),
         score: Some(8.5),
         updated_at: Some("2026-01-01T00:00:00+00:00".into()),
         advanced_scores: Some([("Art".to_string(), 7.5), ("Story".to_string(), 9.0)].into()),
@@ -5996,6 +5997,8 @@ fn duel_media(id: i64, genres: &[&str], story: f64, rest: f64, rated_at: &str, s
         dates: Default::default(),
         dates_synced: false,
         push_rejected: None,
+        notes: String::new(),
+        notes_synced: None,
         rating: Some(Rating {
             story,
             characters: rest,
@@ -9953,4 +9956,396 @@ async fn sequel_radar_lists_a_late_link_to_a_running_sequel_without_news() {
     let r = check_sequels_at(&st, later()).await;
     let news: Vec<Option<&str>> = r["sequels"].as_array().unwrap().iter().map(|s| s["news"].as_str()).collect();
     assert_eq!((radar_ids(&r), news), (vec![11, 12, 13], vec![None, None, Some("released")]));
+}
+
+// ------------------------------------------------------- notes (35) ----
+// PRD 4.44: a title's note, synced with AniList's list-entry notes.
+
+/// The one title (AniList id 9) of a fake account, as AniList has it.
+#[derive(Clone)]
+struct NoteEntry {
+    notes: Value,
+    progress: i64,
+    updated_at: i64,
+    listed: bool,
+}
+
+/// A fake AniList that keeps that entry, saves included. Each save stamps a
+/// newer updatedAt, like AniList.
+async fn note_anilist(notes: Value) -> (Fake, Arc<Mutex<NoteEntry>>) {
+    let entry = Arc::new(Mutex::new(NoteEntry { notes, progress: 3, updated_at: 1_700_000_000, listed: true }));
+    let e = entry.clone();
+    let fake = fake_anilist(move |q, v| {
+        let mut e = e.lock().unwrap();
+        if q.contains("SaveMediaListEntry") {
+            e.listed = true;
+            e.updated_at += 10;
+            e.progress = v["progress"].as_i64().unwrap();
+            if let Some(n) = v.get("notes") {
+                e.notes = if n == "" { Value::Null } else { n.clone() };
+            }
+            return (200, json!({"data": {"SaveMediaListEntry": {"id": 1009, "notes": e.notes, "updatedAt": e.updated_at}}}), None);
+        }
+        if q.contains("MediaListCollection") {
+            assert!(q.contains(" notes "), "{q}");
+            if v["type"] != "ANIME" || !e.listed {
+                return (200, collection(vec![]), None);
+            }
+            let mut node = list_node(9, "ANIME", e.updated_at, 0.0);
+            node["id"] = json!(1009);
+            node["progress"] = json!(e.progress);
+            node["notes"] = e.notes.clone();
+            return (200, collection(vec![node]), None);
+        }
+        let viewer = json!({"id": 1, "name": "t", "mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}});
+        if q.contains("MediaList(userId") {
+            if !e.listed {
+                return (404, json!({"data": null, "errors": [{"message": "Not Found.", "status": 404}]}), None);
+            }
+            return (200, json!({"data": {"Viewer": viewer, "MediaList": {"id": 1009, "status": "CURRENT", "progress": e.progress,
+                "repeat": 0, "score": 0, "notes": e.notes, "updatedAt": e.updated_at}}}), None);
+        }
+        (200, json!({"data": {"Viewer": viewer}}), None)
+    })
+    .await;
+    (fake, entry)
+}
+
+/// The note changed on AniList's site.
+fn note_on_anilist(entry: &Mutex<NoteEntry>, notes: Value) {
+    let mut e = entry.lock().unwrap();
+    e.notes = notes;
+    e.updated_at += 1000;
+}
+
+/// (note here, waiting on a conflict)
+fn note_here(st: &Shared, id: i64) -> (String, bool) {
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    (m.notes, m.pending_conflict)
+}
+
+fn write_note(st: &Shared, id: i64, notes: &str) {
+    let expected = note_here(st, id).0;
+    assert_eq!(st.db.set_notes(id, notes, &expected).unwrap(), db::NotesEdit::Saved);
+}
+
+/// Title 9 in sync with a fake AniList that has `notes` for it.
+async fn note_synced(notes: Value) -> (Fake, Arc<Mutex<NoteEntry>>, Shared, i64) {
+    let (fake, entry) = note_anilist(notes).await;
+    let st = state_with(&fake);
+    login(&st);
+    sync::pull(&st).await.unwrap();
+    let id = st.db.get_media_by_anilist_id(9).unwrap().unwrap().id;
+    (fake, entry, st, id)
+}
+
+/// Title 9 as a library from before notes has it: synced, no note known.
+fn title_from_before_notes(st: &Shared) -> i64 {
+    let id = st.db.insert_or_update_media(&fields(9, "anime"), Some("watching")).unwrap();
+    st.db.set_anilist_list_entry_id(id, 1009).unwrap();
+    st.db.update_progress(id, 3).unwrap();
+    st.db.set_synced(id, &db::now_iso(), Some("2023-11-14T22:13:20+00:00")).unwrap();
+    id
+}
+
+fn notes_sent(fake: &Fake) -> Vec<Value> {
+    fake.calls_containing("SaveMediaListEntry").iter().map(|v| v.get("notes").cloned().unwrap_or(json!("(not sent)"))).collect()
+}
+
+#[tokio::test]
+async fn notes_come_in_with_a_pull_and_later_changes_follow_even_a_cleared_one() {
+    let (fake, entry, st, id) = note_synced(json!("Best OP &#x1f525;\r\nIt&#039;s a rewatch")).await;
+    assert_eq!(note_here(&st, id), ("Best OP \u{1f525}\nIt's a rewatch".into(), false));
+    note_on_anilist(&entry, json!("changed on the site"));
+    assert_eq!(sync::pull(&st).await.unwrap()["updated"], 1);
+    assert_eq!(note_here(&st, id).0, "changed on the site");
+    note_on_anilist(&entry, Value::Null);
+    sync::pull(&st).await.unwrap();
+    assert_eq!(note_here(&st, id), ("".into(), false));
+    assert!(notes_sent(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn a_library_from_before_notes_takes_anilists_on_the_first_pull_or_push() {
+    for pull in [true, false] {
+        let (fake, entry) = note_anilist(json!("already on AniList")).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = title_from_before_notes(&st);
+        if pull {
+            // Nothing else changed on AniList, so only the note comes in.
+            assert_eq!(sync::pull(&st).await.unwrap()["updated"], 1);
+        } else {
+            st.db.update_progress(id, 4).unwrap();
+            sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+            assert_eq!(notes_sent(&fake), vec![json!("(not sent)")]);
+        }
+        assert_eq!(note_here(&st, id), ("already on AniList".into(), false), "pull {pull}");
+        assert_eq!(entry.lock().unwrap().notes, "already on AniList");
+    }
+}
+
+#[tokio::test]
+async fn a_note_written_before_anilists_was_ever_read_is_a_conflict_not_an_overwrite() {
+    for pull in [true, false] {
+        let (fake, entry) = note_anilist(json!("already on AniList")).await;
+        let st = state_with(&fake);
+        login(&st);
+        let id = title_from_before_notes(&st);
+        write_note(&st, id, "written here");
+        if pull {
+            let conflicts = sync::pull(&st).await.unwrap()["conflicts"].clone();
+            assert_eq!((&conflicts[0]["local"]["notes"], &conflicts[0]["remote"]["notes"]), (&json!("written here"), &json!("already on AniList")));
+        } else {
+            assert_eq!(sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap()["conflict"], true);
+            // Nor by a push that skips the conflict check.
+            sync::push_now(&st, id, None, Priority::Interactive).await.unwrap();
+            assert_eq!(notes_sent(&fake), vec![json!("(not sent)")]);
+        }
+        assert_eq!(note_here(&st, id), ("written here".into(), true), "pull {pull}");
+        assert_eq!(entry.lock().unwrap().notes, "already on AniList");
+    }
+}
+
+#[tokio::test]
+async fn a_note_written_here_reaches_anilist_and_comes_back_unchanged() {
+    let (fake, entry, st, id) = note_synced(Value::Null).await;
+    let text = "Peak \u{1f525} \u{2764}\u{fe0f}\n5 < 6 & \"quotes\"";
+    write_note(&st, id, text);
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    // Emoji go as character references: AniList stores them raw as "??".
+    assert_eq!(notes_sent(&fake), vec![json!("Peak &#x1f525; \u{2764}\u{fe0f}\n5 < 6 & \"quotes\"")]);
+    sync::pull(&st).await.unwrap();
+    assert_eq!(note_here(&st, id), (text.into(), false));
+    // An unchanged note isn't sent again; a cleared one is.
+    st.db.update_progress(id, 5).unwrap();
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    write_note(&st, id, "");
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    assert_eq!(notes_sent(&fake)[1..], [json!("(not sent)"), json!("")]);
+    assert_eq!(entry.lock().unwrap().notes, Value::Null);
+}
+
+#[tokio::test]
+async fn a_note_changed_on_both_sides_waits_for_the_user() {
+    for (winner, kept) in [("local", "mine"), ("remote", "theirs")] {
+        for pull in [true, false] {
+            let (_fake, entry, st, id) = note_synced(json!("first")).await;
+            write_note(&st, id, "mine");
+            note_on_anilist(&entry, json!("theirs"));
+            if pull {
+                sync::pull(&st).await.unwrap();
+            } else {
+                sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+            }
+            assert_eq!(note_here(&st, id), ("mine".into(), true));
+            assert_eq!(entry.lock().unwrap().notes, "theirs");
+            let (_, listed) = call(&st, "GET", "/sync/pending-conflicts", None).await;
+            assert_eq!(listed["conflicts"][0]["remote"]["notes"], "theirs");
+
+            let (s, _) = call(&st, "POST", &format!("/sync/resolve/{id}"), Some(json!({"winner": winner}))).await;
+            assert_eq!(s, 200);
+            assert_eq!(note_here(&st, id), (kept.into(), false), "{winner}, pull {pull}");
+            assert_eq!(entry.lock().unwrap().notes, kept);
+            assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn keeping_mine_never_replaces_a_note_anilist_got_after_the_user_was_asked() {
+    let (_fake, entry, st, id) = note_synced(json!("first")).await;
+    write_note(&st, id, "mine");
+    note_on_anilist(&entry, json!("theirs"));
+    sync::pull(&st).await.unwrap();
+    note_on_anilist(&entry, json!("theirs, longer"));
+    sync::resolve(&st, id, "local").await.unwrap();
+    assert_eq!(note_here(&st, id), ("mine".into(), true));
+    assert_eq!(entry.lock().unwrap().notes, "theirs, longer");
+}
+
+#[tokio::test]
+async fn a_conflict_over_something_else_still_brings_anilists_new_note() {
+    let (_fake, entry, st, id) = note_synced(json!("first")).await;
+    st.db.update_progress(id, 7).unwrap();
+    entry.lock().unwrap().progress = 5;
+    note_on_anilist(&entry, json!("theirs"));
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    assert_eq!(note_here(&st, id), ("theirs".into(), true));
+    // Keeping this app's progress doesn't cost the new note.
+    sync::resolve(&st, id, "local").await.unwrap();
+    let e = entry.lock().unwrap();
+    assert_eq!((&e.notes, e.progress), (&json!("theirs"), 7));
+}
+
+#[tokio::test]
+async fn a_pull_answered_before_a_push_does_not_undo_the_pushed_note() {
+    let (_fake, entry, st, id) = note_synced(json!("first")).await;
+    let before = entry.lock().unwrap().clone();
+    write_note(&st, id, "mine");
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    *entry.lock().unwrap() = before;
+    sync::pull(&st).await.unwrap();
+    assert_eq!(note_here(&st, id), ("mine".into(), false));
+}
+
+#[tokio::test]
+async fn a_title_not_on_the_list_is_added_with_its_note() {
+    let (fake, entry) = note_anilist(Value::Null).await;
+    entry.lock().unwrap().listed = false;
+    let st = state_with(&fake);
+    login(&st);
+    let id = st.db.insert_or_update_media(&fields(9, "anime"), Some("watching")).unwrap();
+    write_note(&st, id, "mine");
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    assert_eq!(notes_sent(&fake), vec![json!("mine")]);
+}
+
+#[tokio::test]
+async fn notes_route_checks_what_it_saves() {
+    let (_fake, entry, st, id) = note_synced(json!("first")).await;
+    let path = format!("/media/{id}/notes");
+    let (s, b) = call(&st, "PUT", &path, Some(json!({"notes": "  two\r\nlines \n", "expected": "first"}))).await;
+    assert_eq!((s, b), (200, json!({"notes": "two\nlines", "changed": true})));
+    wait_for(|| entry.lock().unwrap().notes == "two\nlines").await;
+    let (_, row) = call(&st, "GET", &format!("/media/{id}"), None).await;
+    assert_eq!(row["notes"], "two\nlines");
+    // Written over a note that has since changed: refused, nothing lost.
+    let (s, _) = call(&st, "PUT", &path, Some(json!({"notes": "stale", "expected": "first"}))).await;
+    assert_eq!((s, note_here(&st, id).0), (409, "two\nlines".into()));
+    // An emoji takes 9 of AniList's 6000 characters.
+    for (notes, status) in [("a".repeat(6000), 200), ("a".repeat(6001), 422), ("\u{1f525}".repeat(667), 422)] {
+        let expected = note_here(&st, id).0;
+        assert_eq!(call(&st, "PUT", &path, Some(json!({"notes": notes, "expected": expected}))).await.0, status);
+    }
+    assert_eq!(call(&st, "PUT", "/media/999/notes", Some(json!({"notes": "x", "expected": ""}))).await.0, 404);
+}
+
+#[test]
+fn a_library_from_before_notes_gains_them_empty_and_never_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let id = Db::open(&path).unwrap().insert_or_update_media(&fields(9, "anime"), Some("watching")).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE media DROP COLUMN notes; ALTER TABLE media DROP COLUMN notes_synced; ALTER TABLE media DROP COLUMN notes_conflict; PRAGMA user_version = 9;")
+        .unwrap();
+    let db = Db::open(&path).unwrap();
+    let m = db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!((m.notes.as_str(), m.notes_synced), ("", None));
+    assert_eq!(user_version(&path), db::SCHEMA_VERSION);
+}
+
+// Signing in to another account (PRD FR-234).
+
+fn sign_in(st: &Shared, user: i64) {
+    st.db.save_auth("test-token", None, user, "someone", Some("POINT_10_DECIMAL")).unwrap();
+}
+
+#[tokio::test]
+async fn another_accounts_list_is_never_overwritten_unseen() {
+    for edit_first in [false, true] {
+        for my_note in ["", "account A's note"] {
+            let (fake, entry, st, id) = note_synced(json!(my_note)).await;
+            // An edit still waiting to go to account A when it's signed out.
+            st.db.update_progress(id, 5).unwrap();
+            st.db.queue_push(id).unwrap();
+            st.db.set_push_rejected(id, Some("x")).unwrap();
+            st.db.clear_auth().unwrap();
+            // Account B: same title, changed long before A's last sync.
+            *entry.lock().unwrap() = NoteEntry { notes: json!("B's note"), progress: 9, updated_at: 1_600_000_000, listed: true };
+            sign_in(&st, 2);
+            assert!(st.db.queued_pushes().unwrap().is_empty());
+            let m = st.db.get_media_by_id(id).unwrap().unwrap();
+            assert_eq!((m.progress, m.notes.as_str(), m.push_rejected, m.anilist_list_entry_id), (5, my_note, None, None));
+
+            if edit_first {
+                st.db.update_progress(id, 6).unwrap();
+                assert_eq!(sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap()["conflict"], true);
+            } else {
+                assert_eq!(sync::pull(&st).await.unwrap()["conflicts"][0]["remote"]["progress"], 9);
+            }
+            // With no note here, B's comes in; with one, the user picks.
+            let shown = if my_note.is_empty() { "B's note" } else { my_note };
+            assert_eq!(note_here(&st, id), (shown.into(), true), "edit first {edit_first}");
+            assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+            sync::resolve(&st, id, "remote").await.unwrap();
+            let m = st.db.get_media_by_id(id).unwrap().unwrap();
+            assert_eq!((m.progress, m.notes.as_str(), m.pending_conflict), (9, "B's note", false));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_title_that_is_the_same_on_another_account_asks_nothing() {
+    let (_fake, _entry, st, id) = note_synced(json!("same")).await;
+    st.db.clear_auth().unwrap();
+    sign_in(&st, 2);
+    assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+    // In sync with the new account from here on.
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!((m.pending_conflict, m.last_synced_at.is_some(), m.anilist_list_entry_id), (false, true, Some(1009)));
+    st.db.update_progress(id, 6).unwrap();
+    assert!(sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap()["synced_at"].is_string());
+}
+
+#[tokio::test]
+async fn signing_back_in_to_the_same_account_keeps_its_sync_state_and_sends_waiting_edits() {
+    let (fake, entry, st, id) = note_synced(json!("first")).await;
+    write_note(&st, id, "mine");
+    st.db.queue_push(id).unwrap();
+    let before = st.db.get_media_by_id(id).unwrap().unwrap();
+    st.db.clear_auth().unwrap();
+    sign_in(&st, 1);
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap(), before);
+    assert_eq!(st.db.queued_pushes().unwrap(), vec![id]);
+    assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+    assert_eq!(sync::retry_pushes(&st, std::time::Duration::ZERO).await, 1);
+    assert_eq!(notes_sent(&fake), vec![json!("mine")]);
+    assert_eq!(entry.lock().unwrap().notes, "mine");
+}
+
+#[tokio::test]
+async fn a_push_that_outlives_its_account_records_nothing_for_the_next_one() {
+    let slot: Arc<Mutex<Option<Shared>>> = Default::default();
+    let s = slot.clone();
+    let fake = fake_anilist(move |q, _| {
+        if q.contains("MediaList(userId") {
+            return on_list("POINT_10_DECIMAL", 1_700_000_000);
+        }
+        // Account B signs in while A's save is on its way.
+        sign_in(s.lock().unwrap().as_ref().unwrap(), 2);
+        save_ok()
+    })
+    .await;
+    let st = state_with(&fake);
+    *slot.lock().unwrap() = Some(st.clone());
+    login(&st);
+    let id = synced_then_edited(&st, 9);
+    assert!(sync::push_now_guarded(&st, id, Priority::Interactive).await.is_err());
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!((m.last_synced_at, m.anilist_list_entry_id), (None, None));
+    slot.lock().unwrap().take();
+}
+
+#[test]
+fn an_older_library_remembers_the_account_it_is_signed_in_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let db = Db::open(&path).unwrap();
+    db.save_auth("t", None, 1, "a", None).unwrap();
+    let id = db.insert_or_update_media(&fields(9, "anime"), Some("watching")).unwrap();
+    db.set_synced(id, &db::now_iso(), None).unwrap();
+    drop(db);
+    let side = |sql: &str| rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+    side("DROP TABLE sync_account; PRAGMA user_version = 9;");
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.sync_account().unwrap(), Some(1));
+    assert!(db.get_media_by_id(id).unwrap().unwrap().last_synced_at.is_some());
+    drop(db);
+    // Switched meanwhile by a version that doesn't keep track.
+    side("UPDATE anilist_auth SET anilist_user_id = 2;");
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.sync_account().unwrap(), Some(2));
+    assert!(db.get_media_by_id(id).unwrap().unwrap().last_synced_at.is_none());
 }
