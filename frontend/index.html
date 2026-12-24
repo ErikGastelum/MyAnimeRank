@@ -811,7 +811,8 @@ const state = {
   mediaType:'anime',
   navTab:'anime',            // the bottom-nav tab lit now; each Back target keeps its own (PRD §8)
   libSearch:'', libSort:'score', libSortMenuOpen:false,
-  libGenre:null, libYear:null, libGenreMenuOpen:false, libYearMenuOpen:false,
+  libGenre:null, libYear:null, libFilterMenuOpen:false, libRankMenuOpen:false,
+  dailyOpen:{},              // media type -> the day whose daily duel is open on its tab
   chainLoading:false,
   chainError:null,          // media id whose Rate Series came back incomplete
   expanded: JSON.parse(localStorage.getItem('mar_expanded')||'{}'),
@@ -898,7 +899,7 @@ H.winMinimize = ()=>{ if(TAURI)appWindow().minimize(); };
 H.winMaximize = ()=>{ if(TAURI)appWindow().toggleMaximize(); };
 H.winClose = ()=>{ if(TAURI)appWindow().close(); };
 function go(view){
-  state.view=view;state.libSortMenuOpen=false;state.detailMenuOpen=false;
+  state.view=view;closeLibMenus();state.detailMenuOpen=false;
   if((view==='friends'||view==='taste')&&!state.taste)state.taste={mediaType:state.mediaType==='manga'?'manga':'anime'};
   render();enterView(view);
 }
@@ -1156,13 +1157,30 @@ H.stop = (el,e)=>{e.stopPropagation();};
 H.libSearch = (el)=>{state.libSearch=el.value;render();};
 // Three independent dropdowns now share this header row -- closing the other two
 // whenever one opens keeps them from stacking on top of each other.
-function closeLibMenus(){state.libSortMenuOpen=false;state.libGenreMenuOpen=false;state.libYearMenuOpen=false;}
-H.toggleLibSortMenu = ()=>{const next=!state.libSortMenuOpen;closeLibMenus();state.libSortMenuOpen=next;render();};
+// The Anime and Manga tabs' three menus. Only one is open at a time.
+const LIB_MENUS=['Rank','Filter','Sort'];
+function closeLibMenus(){LIB_MENUS.forEach(k=>{state[`lib${k}MenuOpen`]=false;setMenuOpen('menu-lib'+k,false);});}
+H.toggleLibMenu = (el)=>{
+  const k=el.dataset.arg,next=!state[`lib${k}MenuOpen`];
+  closeLibMenus();state[`lib${k}MenuOpen`]=next;setMenuOpen('menu-lib'+k,next);
+};
+// A click anywhere else, a choice in the Rank menu, or Escape closes them.
+document.addEventListener('click',(e)=>{
+  if(!e.target.closest('[data-libmenu]')||e.target.closest('#menu-libRank [data-act]'))closeLibMenus();
+},true);
+document.addEventListener('keydown',(e)=>{if(e.key==='Escape')closeLibMenus();});
 H.setLibSort = (el)=>{state.libSort=el.dataset.arg;state.libSortMenuOpen=false;render();};
-H.toggleLibGenreMenu = ()=>{const next=!state.libGenreMenuOpen;closeLibMenus();state.libGenreMenuOpen=next;render();};
-H.setLibGenre = (el)=>{state.libGenre=el.dataset.arg||null;state.libGenreMenuOpen=false;render();};
-H.toggleLibYearMenu = ()=>{const next=!state.libYearMenuOpen;closeLibMenus();state.libYearMenuOpen=next;render();};
-H.setLibYear = (el)=>{state.libYear=el.dataset.arg?+el.dataset.arg:null;state.libYearMenuOpen=false;render();};
+// Filter stays open so a genre and a year can be picked together, each list
+// where you had scrolled it.
+function setLibFilter(change){
+  const at=[...document.querySelectorAll('#menu-libFilter [data-list]')].map(n=>n.scrollTop);
+  Object.assign(state,change);render();
+  document.querySelectorAll('#menu-libFilter [data-list]').forEach((n,i)=>{n.scrollTop=at[i]||0;});
+}
+H.setLibGenre = (el)=>setLibFilter({libGenre:el.dataset.arg||null});
+H.setLibYear = (el)=>setLibFilter({libYear:el.dataset.arg?+el.dataset.arg:null});
+H.clearLibFilter = ()=>setLibFilter({libGenre:null,libYear:null});
+H.clearLibSearch = ()=>setLibFilter({libGenre:null,libYear:null,libSearch:''});
 H.toggleSec = (el)=>{const [mt,status]=el.dataset.arg.split(':');const cur=secExpanded(mt,status);state.expanded[mt+':'+status]=!cur;persistExpanded();render();};
 H.incProgress = (el,e)=>{e.stopPropagation();const it=byId(+el.dataset.arg);if(it){applyProgress(it,it.progress+1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();}};
 H.openDetail = (el)=>{const it=byId(+el.dataset.arg);openDetail({source:'lib',item:it});};
@@ -2794,8 +2812,8 @@ function bottomNav(){
 function libraryView(){
   const mt=state.mediaType;
   const label=mt==='anime'?'anime':'manga';
-  const critSortOpts=crits(mt).map(c=>[c.key,`By ${c.label}`]);
-  const sortOpts=[['score','By Score'],['title','By Title'],['progress','By Progress'],['updated','Last Updated'],...critSortOpts];
+  const critSortOpts=crits(mt).map(c=>[c.key,c.label]);
+  const sortOpts=[['score','Score'],['title','Title'],['progress','Progress'],['updated','Last updated'],...critSortOpts];
   const tabItems=library.filter(x=>x.media_type===mt);
   const unratedCount=unratedQueue(mt).length;
   const rateAll=rateAllPass(mt);
@@ -2816,55 +2834,60 @@ function libraryView(){
   }[state.libSort];
   items=items.slice().sort(sorter);
 
-  const filterMenu=(id,opts,current,allLabel,actName,fmt)=>{
-    const open=state[id==='menu-libGenre'?'libGenreMenuOpen':'libYearMenuOpen'];
-    return `<div id="${id}" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:10;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);min-width:170px;max-height:280px;overflow-y:auto;opacity:${open?'1':'0'};pointer-events:${open?'auto':'none'};">
-    <div data-act="${actName}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;color:${current===null?'var(--accent)':'var(--t2)'};">${allLabel}</div>
-    ${opts.map(o=>`<div data-act="${actName}" data-arg="${esc(String(o))}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;color:${current===o?'var(--accent)':'var(--t2)'};">${esc(fmt?fmt(o):String(o))}</div>`).join('')}
-  </div>`;
-  };
+  const chev='<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
+  const btn=(attrs,inner,on)=>`<div ${attrs} data-hover="border-color:var(--accent);color:var(--t1)" style="height:40px;padding:0 14px;border-radius:10px;background:var(--s1);border:1px solid ${on?'color-mix(in srgb,var(--accent) 55%,var(--line))':'var(--line)'};display:flex;align-items:center;gap:7px;cursor:pointer;color:${on?'var(--accent)':'var(--t2)'};font-weight:600;font-size:13px;white-space:nowrap;">${inner}</div>`;
+  const menu=(k,trigger,width,inner)=>`<div data-libmenu style="position:relative;flex:0 0 auto;">${trigger}
+      <div id="menu-lib${k}" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:10;width:${width}px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);opacity:${state[`lib${k}MenuOpen`]?'1':'0'};pointer-events:${state[`lib${k}MenuOpen`]?'auto':'none'};">${inner}</div>
+    </div>`;
+  const opt=(act,arg,text,on)=>`<div data-act="${act}" data-arg="${esc(String(arg))}" data-hover="background:var(--s3)" style="padding:6px 10px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;color:${on?'var(--accent)':'var(--t2)'};">${esc(text)}</div>`;
+
+  // Every way to rate or rank, each with a line saying what it does. The
+  // number is what's still unrated; the dot is new ratings worth a round of
+  // This or That? (FR-94).
+  const planningCount=tabItems.filter(x=>x.status==='planning').length;
+  const canDuel=tabItems.filter(x=>x.rating).length>=2,duelFresh=canDuel&&duelNewRatings(mt)>=DUEL_PROMPT_AFTER;
+  const done=rateAll.done.length,rankItem=(act,title,sub,dot)=>`<div data-act="${act}" data-arg="${mt}" data-hover="background:var(--s3)" style="padding:10px 12px;border-radius:8px;cursor:pointer;">
+        <div style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:700;color:var(--t1);">${title}${dot?'<span style="width:8px;height:8px;border-radius:50%;background:var(--accent);"></span>':''}</div>
+        <div style="font-size:12px;color:var(--t3);margin-top:3px;line-height:1.4;">${sub}</div></div>`;
+  const rankItems=[
+    unratedCount?rankItem('startUnratedQueue',`Rate ${unratedCount} unrated`,'Titles you started but never scored'):'',
+    canDuel?rankItem('openDuel','This or That?',duelFresh?'You have new ratings to check head to head':'Re-check your scores head to head',duelFresh):'',
+    planningCount>=2?rankItem('openBacklog','Rank your backlog',`Which would you rather ${backlogVerb(mt)} next?`):'',
+    rateAll.left.length?rankItem('startRateAll',`Rate all ${label}`,done?`Carry on: ${done} of ${done+rateAll.left.length} done`:'Go through every title, scored ones too'):'',
+  ].join('');
+  const rankMenu=rankItems?menu('Rank',btn('data-act="toggleLibMenu" data-arg="Rank" title="Ways to rate and rank"',`Rank${unratedCount?`<span style="min-width:20px;padding:2px 6px;border-radius:999px;background:var(--accent);color:#04121d;font-size:11.5px;font-weight:700;text-align:center;">${unratedCount}</span>`:duelFresh?'<span style="width:8px;height:8px;border-radius:50%;background:var(--accent);"></span>':''}${chev}`),310,rankItems):'';
+
+  const filters=[state.libGenre,state.libYear].filter(Boolean);
+  const list=(title,act,all,opts,current)=>`<div style="flex:1;min-width:0;"><div style="padding:6px 10px;font-size:12px;font-weight:600;color:var(--t3);">${title}</div>
+        <div data-list style="max-height:260px;overflow-y:auto;">${opt(act,'',all,current===null)}${opts.map(o=>opt(act,o,String(o),current===o)).join('')}</div></div>`;
+  const filterMenu=menu('Filter',btn('data-act="toggleLibMenu" data-arg="Filter" title="Filter by genre and year"',`<span style="max-width:170px;overflow:hidden;text-overflow:ellipsis;">${filters.length?`Filter: ${esc(filters.join(', '))}`:'Filter'}</span>${chev}`,filters.length>0),320,
+    `<div style="display:flex;gap:6px;">${list('Genre','setLibGenre','All genres',genreOpts,state.libGenre)}${list('Year','setLibYear','All years',yearOpts,state.libYear)}</div>
+        ${filters.length?`<div style="border-top:1px solid var(--line);margin-top:6px;padding-top:6px;">${opt('clearLibFilter','','Clear filters',false)}</div>`:''}`);
+
+  // FR-121: dragging only means something in a ranked order.
+  const dragBy=reorderKey()&&tabItems.some(reorderable)?reorderKey():null;
+  const sortMenu=menu('Sort',btn('data-act="toggleLibMenu" data-arg="Sort" title="Sort"',`Sort: ${esc(sortOpts.find(o=>o[0]===state.libSort)?.[1]||'Score')}${chev}`),210,
+    sortOpts.map(o=>opt('setLibSort',o[0],o[1],state.libSort===o[0])).join('')
+      +(dragBy?`<div style="border-top:1px solid var(--line);margin-top:6px;padding:9px 10px 6px;font-size:12px;color:var(--t3);line-height:1.45;">Drag a title by its dots to move it ${dragBy==='overall'?'in your ranking':`by ${esc(duelCritLabel(mt,dragBy))}`}. You'll see the score changes before anything is saved.</div>`:''));
 
   const header=`<div style="max-width:900px;margin:0 auto;padding:24px 24px 10px;animation:rk-fade .25s ease;">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;">
-      <h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;">Your ${mt==='anime'?'Anime':'Manga'}</h1>
-      ${mt==='anime'?seasonLink('This season'):''}
-    </div>
-    <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;">
-      <div style="position:relative;flex:1;">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" style="position:absolute;left:13px;top:50%;transform:translateY(-50%);color:var(--t4);"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        <input id="in-libSearch" data-input="libSearch" value="${esc(state.libSearch)}" placeholder="Search your ${label}&hellip;" style="width:100%;height:42px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:0 14px 0 38px;font-size:13px;color:var(--t1);outline:none;" />
-      </div>
-      ${mt==='anime'||mt==='manga'?`<div data-act="openPick" data-arg="${mt}" title="Pick a random ${mt} to ${mt==='manga'?'read':'watch'} next" style="flex:0 0 auto;height:42px;padding:0 15px;border-radius:10px;background:var(--accent);color:#04121d;display:flex;align-items:center;gap:7px;cursor:pointer;font-weight:700;font-size:13px;white-space:nowrap;box-shadow:0 6px 22px color-mix(in srgb,var(--accent) 25%,transparent);"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><circle cx="8.5" cy="8.5" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15.5" cy="15.5" r="1.4" fill="currentColor" stroke="none"/></svg>${mt==='manga'?'Pick a manga':'Pick an anime'}</div>`:''}
-      ${unratedCount?`<div data-act="startUnratedQueue" title="Rate the ${label} you've started but not rated" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 auto;height:42px;padding:0 14px;border-radius:10px;background:color-mix(in srgb,var(--accent) 12%,var(--s1));border:1px solid color-mix(in srgb,var(--accent) 35%,var(--line));display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--accent);font-weight:700;font-size:13px;white-space:nowrap;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg>Rate ${unratedCount} unrated</div>`:''}
-      ${rateAll.left.length?`<div data-act="startRateAll" title="${rateAll.done.length?`Carry on rating all your ${label}: ${rateAll.done.length} of ${rateAll.done.length+rateAll.left.length} done`:`Go through all your ${label} one by one, scored ones too`}" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 auto;height:42px;padding:0 14px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;cursor:pointer;color:var(--t2);font-weight:700;font-size:13px;white-space:nowrap;">Rate all ${label}</div>`:''}
-      <div style="position:relative;flex:0 0 auto;">
-        <div data-act="openSearch" title="Search AniList to import" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-        </div>
-      </div>
-      <div style="position:relative;flex:0 0 auto;">
-        <div data-act="toggleLibGenreMenu" title="Genre" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:${state.libGenre?'var(--accent)':'var(--t3)'};">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41 11 3.83A2 2 0 0 0 9.59 3.24L4 3a1 1 0 0 0-1 1l.24 5.59a2 2 0 0 0 .59 1.41l9.58 9.58a2 2 0 0 0 2.83 0l4.35-4.35a2 2 0 0 0 0-2.82z"/><circle cx="7.5" cy="7.5" r="1.2" fill="currentColor" stroke="none"/></svg>
-        </div>
-        ${filterMenu('menu-libGenre',genreOpts,state.libGenre,'All genres','setLibGenre')}
-      </div>
-      <div style="position:relative;flex:0 0 auto;">
-        <div data-act="toggleLibYearMenu" title="Year" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:${state.libYear?'var(--accent)':'var(--t3)'};">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
-        </div>
-        ${filterMenu('menu-libYear',yearOpts,state.libYear,'All years','setLibYear')}
-      </div>
-      ${duelButton(mt)}
-      <div style="position:relative;flex:0 0 auto;">
-        <div data-act="toggleLibSortMenu" title="Sort" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s1);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M7 12h10M10 17h4"/></svg>
-        </div>
-        <div id="menu-libSort" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:10;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.5);min-width:170px;opacity:${state.libSortMenuOpen?'1':'0'};pointer-events:${state.libSortMenuOpen?'auto':'none'};">
-          ${sortOpts.map(o=>`<div data-act="setLibSort" data-arg="${o[0]}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;color:${state.libSort===o[0]?'var(--accent)':'var(--t2)'};">${o[1]}</div>`).join('')}
-        </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;">
+      <h1 style="font-size:24px;font-weight:700;letter-spacing:-.4px;white-space:nowrap;">Your ${mt==='anime'?'Anime':'Manga'}</h1>
+      <div style="display:flex;align-items:center;gap:8px;">
+        ${mt==='anime'?btn('data-act="openSeason" title="Rank this season\'s shows week by week"','This season'):''}
+        ${rankMenu}
+        <div data-act="openPick" data-arg="${mt}" title="Pick a random ${mt} to ${mt==='manga'?'read':'watch'} next" data-hover="filter:brightness(1.1)" style="height:40px;padding:0 15px;border-radius:10px;background:var(--accent);color:#04121d;display:flex;align-items:center;cursor:pointer;font-weight:700;font-size:13px;white-space:nowrap;">${mt==='manga'?'Pick a manga':'Pick an anime'}</div>
       </div>
     </div>
-    ${reorderKey()&&tabItems.some(reorderable)?`<div style="font-size:11.5px;color:var(--t4);margin:2px 0 0 2px;">Drag a title to move it ${reorderKey()==='overall'?'in your ranking':`by ${esc(duelCritLabel(mt,reorderKey()))}`}. You'll see the score changes before anything is saved.</div>`:''}
+    <div style="display:flex;gap:8px;align-items:center;">
+      <div style="position:relative;flex:1;min-width:0;">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" style="position:absolute;left:13px;top:50%;transform:translateY(-50%);color:var(--t3);"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <input id="in-libSearch" data-input="libSearch" value="${esc(state.libSearch)}" placeholder="Search your ${label}&hellip;" style="width:100%;height:40px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:0 14px 0 38px;font-size:13px;color:var(--t1);outline:none;" />
+      </div>
+      ${filterMenu}
+      ${sortMenu}
+      ${btn(`data-act="openSearch" title="Search AniList for ${mt==='anime'?'an anime':'a manga'} to add"`,'+ Add')}
+    </div>
     ${dailyCard(mt)}
   </div>`;
 
@@ -2873,7 +2896,6 @@ function libraryView(){
   // and By Score (meaningless for unrated titles) shows them in that order.
   if(backlogOrder[mt]===null)loadBacklogOrder(mt);
   const ranks=backlogRanks(mt);
-  const planningCount=tabItems.filter(x=>x.status==='planning').length;
   const sections=order.map(status=>{
     let rows=items.filter(x=>x.status===status);
     if(status==='planning'&&state.libSort==='score'){
@@ -2881,11 +2903,16 @@ function libraryView(){
       rows=rows.map((x,i)=>[x,i]).sort((p,q)=>(at(p[0])-at(q[0]))||(p[1]-q[1])).map(p=>p[0]);
     }
     return {status,rows};
-  }).filter(s=>s.rows.length||true); // keep all headers (design shows counts)
+  }).filter(s=>s.rows.length); // an empty status has nothing to show
 
   // Right after login the Pull is still filling an empty library: say so rather
   // than "nothing here yet" under every status.
   if(state.pulling&&!library.length)return header+`<div style="padding:70px 24px;">${syncingBlock('Syncing with AniList…')}</div>`;
+  if(!sections.length){
+    const none=(msg,act,text)=>`<div style="max-width:900px;margin:0 auto;padding:56px 24px;text-align:center;"><div style="font-size:14px;color:var(--t3);margin-bottom:16px;">${msg}</div><div style="display:inline-flex;">${btn(`data-act="${act}"`,text)}</div></div>`;
+    return header+(tabItems.length?none(`None of your ${label} match${q?` “${esc(state.libSearch.trim())}”`:''}${filters.length?`${q?' with':''} ${esc(filters.join(', '))}`:''}.`,'clearLibSearch',q&&filters.length?'Clear search and filters':q?'Clear search':'Clear filters')
+      :none(`No ${label} in your library yet.`,'openSearch',`Add ${mt==='anime'?'an anime':'a manga'}`));
+  }
   const body=`<div style="max-width:900px;margin:0 auto;padding:0 24px 60px;">
     ${sections.map(sec=>{
       const exp=secExpanded(mt,sec.status);
@@ -2907,14 +2934,13 @@ function libraryView(){
               <div data-dropgroup style="display:flex;flex-direction:column;gap:8px;">${fg.items.map(r=>libRow(r)).join('')}</div>
             </div>`).join('')}</div></div>`;
         } else {
-          inner=`<div style="padding:0 0 16px;"><div data-dropgroup style="display:flex;flex-direction:column;gap:8px;">${sec.rows.map(r=>libRow(r,sec.status==='planning'?ranks[r.id]:null)).join('')||emptyRow()}</div></div>`;
+          inner=`<div style="padding:0 0 16px;"><div data-dropgroup style="display:flex;flex-direction:column;gap:8px;">${sec.rows.map(r=>libRow(r,sec.status==='planning'?ranks[r.id]:null)).join('')}</div></div>`;
         }
       }
       return `<div style="border-bottom:1px solid var(--line2);">
         <div data-act="toggleSec" data-arg="${mt}:${sec.status}" style="display:flex;align-items:center;gap:10px;padding:14px 4px;cursor:pointer;">
           <svg width="12" height="12" viewBox="0 0 24 24" style="transform:rotate(${exp?90:0}deg);transition:transform .15s;color:var(--t3);flex:0 0 auto;"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span style="font-weight:700;font-size:15px;flex:1;">${STATUS_LABEL[sec.status]}</span>
-          ${sec.status==='planning'&&planningCount>=2?`<span data-act="openBacklog" data-arg="${mt}" title="Put your Planning list in order: which would you rather ${backlogVerb(mt)} next?" data-hover="border-color:var(--accent);color:var(--accent)" style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:8px;border:1px solid var(--line);background:var(--s1);font-size:11.5px;font-weight:700;color:var(--t2);"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4 3 8l4 4"/><path d="M3 8h13"/><path d="m17 12 4 4-4 4"/><path d="M21 16H8"/></svg>Rank backlog</span>`:''}
           <span style="font-family:'Overpass Mono',monospace;font-size:12px;font-weight:700;color:var(--t4);">${sec.rows.length}</span>
         </div>
         ${inner}
@@ -2923,7 +2949,7 @@ function libraryView(){
   </div>`;
   return header+body;
 }
-function emptyRow(){return `<div style="padding:12px 26px;color:var(--t4);font-family:'Overpass Mono',monospace;font-size:11px;">nothing here yet</div>`;}
+
 // rank: the title's place in your ranked backlog (PRD 4.22), Planning only.
 // rank: the title's place in your ranked backlog (PRD 4.22). Any Planning row
 // looks it up itself, so grouped sub-lists show it as well as the flat list.
@@ -5507,28 +5533,17 @@ function reorderView(){
 // A round of blind head-to-heads between titles you've already rated. The
 // page only collects picks; the backend picks the pairs, stores the answers,
 // suggests 0.5-step fixes, and applies only the ones you accept (FR-92).
-const DUEL_PROMPT_AFTER=10; // FR-94: new ratings since the last round before the button lights up
+const DUEL_PROMPT_AFTER=10; // FR-94: new ratings since the last round before the Rank menu shows a dot
 function duelLastKey(mt){return 'mar_duel_last_'+mt;}
 function duelNewRatings(mt){
   let last='';try{last=localStorage.getItem(duelLastKey(mt))||'';}catch(e){}
   return library.filter(x=>x.media_type===mt&&x.rating&&String(x.rating.updated_at||'')>last).length;
 }
-function duelButton(mt){
-  const rated=library.filter(x=>x.media_type===mt&&x.rating).length;
-  if(rated<2)return '';
-  const fresh=duelNewRatings(mt)>=DUEL_PROMPT_AFTER;
-  return `<div style="position:relative;flex:0 0 auto;">
-    <div data-act="openDuel" title="This or that? Re-check your scores head to head${fresh?' (you have new ratings to check)':''}" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s1);border:1px solid ${fresh?'color-mix(in srgb,var(--accent) 55%,var(--line))':'var(--line)'};display:flex;align-items:center;justify-content:center;cursor:pointer;color:${fresh?'var(--accent)':'var(--t3)'};">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4 3 8l4 4"/><path d="M3 8h13"/><path d="m17 12 4 4-4 4"/><path d="M21 16H8"/></svg>
-    </div>
-    ${fresh?`<span style="position:absolute;top:-3px;right:-3px;width:9px;height:9px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--bg,#0c0d10);pointer-events:none;"></span>`:''}
-  </div>`;
-}
 function duelCritLabel(mt,key){const c=crits(mt).find(x=>x.key===key);return c?c.label:key;}
 function duelCritDesc(mt,key){const c=crits(mt).find(x=>x.key===key);return c?c.desc:'';}
 async function startDuel(mt,scope){
   const d=state.duel={mt,scope,phase:'loading',pairs:[],idx:0,answers:[],flips:[],result:null,accept:{},to:{},applied:null,error:null};
-  state.libSortMenuOpen=false;
+  closeLibMenus();
   go('duel');
   try{
     const r=await api.duelRound(mt,scope);
@@ -5681,17 +5696,22 @@ function dailyCard(mt){
   if(d===undefined||(d&&d.day!==localDay())){loadDaily(mt);return '';}
   if(!d)return '';
   if(!d.pair||dailyHidden(mt,d.day))return '';
-  const shell=(inner)=>`<div class="daily-duel" data-media-type="${mt}" style="margin-top:10px;background:var(--s1);border:1px solid color-mix(in srgb,var(--accent) 28%,var(--line));border-radius:12px;padding:12px 14px;">${inner}</div>`;
+  const shell=(inner)=>`<div class="daily-duel" data-media-type="${mt}" style="margin-top:10px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:11px 14px;">${inner}</div>`;
   const streak=d.outcome?d.outcome.streak:d.streak;
   const st=streakText(streak);
-  const head=(right)=>`<div style="display:flex;align-items:center;gap:10px;">
-      <span style="font-family:'Overpass Mono',monospace;font-size:10px;letter-spacing:1.5px;color:var(--accent);text-transform:uppercase;font-weight:700;">Daily duel</span>
+  // One line until it's opened (FR-209). Answering keeps it open for the result.
+  const open=state.dailyOpen[mt]===d.day;
+  const toggle=(text)=>`<span data-act="dailyToggle" data-arg="${mt}" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:13px;font-weight:600;color:var(--accent);">${text}</span>`;
+  const head=(right,line)=>`<div style="display:flex;align-items:center;gap:10px;">
+      <span style="font-size:13px;color:var(--t1);font-weight:700;white-space:nowrap;">Daily duel</span>${line?`<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:var(--t3);">${line}</span>`:''}
       ${st?`<span class="daily-streak" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:${streak.today_done?'#f0a35b':'var(--t3)'};">${FLAME}${esc(st)}</span>`:''}
       <span style="flex:1;"></span>${right||''}
-      <span data-act="dailyHide" data-arg="${mt}" title="Hide until tomorrow" data-hover="color:var(--t1)" style="cursor:pointer;color:var(--t4);font-size:16px;line-height:1;padding:0 2px;">&times;</span>
+      <span data-act="dailyHide" data-arg="${mt}" title="Hide until tomorrow" data-hover="color:var(--t1)" style="cursor:pointer;color:var(--t3);font-size:16px;line-height:1;padding:0 2px;">&times;</span>
     </div>`;
   const p=d.pair;
-  if(d.answered&&!d.outcome)return shell(head(`<span style="font-size:11.5px;color:var(--t4);">Done for today. A new pair tomorrow.</span>`));
+  if(d.answered&&!d.outcome)return shell(head('','Done for today. A new pair tomorrow.'));
+  const ask=`Which has the better ${esc(duelCritLabel(mt,p.criterion))}?`;
+  if(!open)return `<div data-act="dailyToggle" data-arg="${mt}" style="cursor:pointer;">${shell(head(d.outcome?toggle('Show result'):toggle('Answer'),d.outcome?'Answered. A new pair tomorrow.':ask))}</div>`;
   if(d.outcome){
     const o=d.outcome,sug=o.suggestions||[];
     const unlocked=(o.unlocked||[]).map(b=>`<div style="margin-top:8px;font-size:12.5px;color:#f0a35b;font-weight:600;">Achievement unlocked: ${esc(b.name)} <span style="color:var(--t4);font-weight:400;">${esc(b.description)}</span></div>`).join('');
@@ -5702,7 +5722,7 @@ function dailyCard(mt){
         +`<div style="display:flex;gap:8px;margin-top:10px;"><span data-act="dailyApply" data-arg="${mt}" data-hover="filter:brightness(1.1)" style="padding:6px 12px;border-radius:8px;background:var(--accent);color:#04121d;font-size:12px;font-weight:700;cursor:pointer;">${d.applying?'Applying…':'Apply'}</span><span data-act="dailyKeep" data-arg="${mt}" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:6px 12px;border-radius:8px;border:1px solid var(--line);font-size:12px;font-weight:700;color:var(--t3);cursor:pointer;">Keep my scores</span></div>`
         +(d.error?`<div style="margin-top:6px;font-size:12px;color:#e57373;">${esc(d.error)}</div>`:'');
     } else body=`<div style="margin-top:8px;font-size:12.5px;color:var(--t3);">${o.total?(o.agreed?'Your pick matches your scores.':'Noted. No score change fits both this pick and your earlier ones, so nothing is suggested.'):'Skipped. Come back tomorrow.'}</div>`;
-    return shell(head()+body+unlocked);
+    return shell(head(toggle('Close'))+body+unlocked);
   }
   const tile=(t,side)=>`<div data-act="dailyPick" data-arg="${mt}:${side}" data-hover="border-color:var(--accent)" style="flex:1;min-width:0;display:flex;align-items:center;gap:10px;padding:8px;border-radius:10px;border:1px solid var(--line);background:var(--s2,var(--s1));cursor:pointer;">
       <div style="position:relative;flex:0 0 auto;width:34px;height:48px;border-radius:6px;overflow:hidden;background:${cover(t.title)};">${povr(t.cover_url,displayTitle(t))}</div>
@@ -5710,10 +5730,11 @@ function dailyCard(mt){
         <div style="display:flex;gap:5px;margin-top:5px;">${[['clearly','Clearly'],['way','Way']].map(([m,l])=>`<span data-act="dailyPick" data-arg="${mt}:${side}:${m}" title="${l} better" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:2px 7px;border-radius:6px;border:1px solid var(--line);font-size:10.5px;font-weight:700;color:var(--t3);">${l}</span>`).join('')}</div></div>
     </div>`;
   const small=(arg,label)=>`<span data-act="dailyPick" data-arg="${mt}:${arg}" data-hover="border-color:var(--accent);color:var(--t1)" style="padding:5px 10px;border-radius:8px;border:1px solid var(--line);font-size:11.5px;font-weight:700;color:var(--t3);cursor:pointer;white-space:nowrap;">${label}</span>`;
-  return shell(head()+`<div style="margin:8px 0 8px;font-size:13px;color:var(--t2);">Which has the better <span style="color:var(--accent);font-weight:700;">${esc(duelCritLabel(mt,p.criterion))}</span>?</div>
+  return shell(head(toggle('Close'),ask)+`<div style="height:10px;"></div>
     <div style="display:flex;gap:10px;align-items:stretch;">${tile(p.a,'a')}${tile(p.b,'b')}</div>
     <div style="display:flex;gap:8px;margin-top:8px;">${small('tie','About equal')}${small('skip',"Don't remember")}${d.sending?'<span style="font-size:11.5px;color:var(--t4);align-self:center;">Saving…</span>':''}${d.error?`<span style="font-size:11.5px;color:#e57373;align-self:center;">${esc(d.error)}</span>`:''}</div>`);
 }
+H.dailyToggle=(el)=>{const mt=el.dataset.arg,d=_daily[mt];if(!d)return;state.dailyOpen[mt]=state.dailyOpen[mt]===d.day?null:d.day;render();};
 H.dailyPick=async(el)=>{
   const [mt,result,margin]=el.dataset.arg.split(':');
   const d=_daily[mt];if(!d||d.answered||d.sending)return;
