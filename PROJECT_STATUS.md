@@ -17,7 +17,7 @@ relative scoring**: you score each title on several criteria by comparing it
 against titles you've already scored in the same genre and media type. It's
 also an AniList client: login is required (FR-47), status, progress and
 overall score sync both ways, and Discover, Feed, Characters/Staff/Studios/
-Users, Favorites, Profile, Insights and Pick an anime are backed by AniList's
+Users, Favorites, Profile, Stats and Pick an anime are backed by AniList's
 GraphQL API. The spec is `docs/PRD.md` (v2, through M11: M10 is Friend
 Comparison, M11 Pick an anime).
 
