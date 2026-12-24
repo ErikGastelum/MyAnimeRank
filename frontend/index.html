@@ -845,6 +845,7 @@ const state = {
   loginError:null,           // shown on the login screen when start_login fails
   // detail
   current:null,             // {source:'lib'|'catalog', item}
+  statsTab:'taste', statsType:null, statsAllGenres:false,
   detailTab:'rating', synopsisOpen:false, historyOpen:false, // reset whenever a title opens
   detailMenuOpen:false, editStatus:false, editProgress:false, rewatchConfirm:null, rerateOffer:null,
   // rating
@@ -1497,9 +1498,13 @@ H.resolveConflict = async (el)=>{
 };
 H.openInsights = ()=>{
   state.profileSettingsOpen=false;
+  state.statsTab='taste';state.statsType=mostRatedType();state.statsAllGenres=false;
   if(!_insights)loadInsights();
   go('insights');
 };
+H.setStatsTab = (el)=>{state.statsTab=el.dataset.arg;render();};
+H.setStatsType = (el)=>{state.statsType=el.dataset.arg;state.statsAllGenres=false;render();};
+H.toggleStatsGenres = ()=>{state.statsAllGenres=!state.statsAllGenres;render();};
 H.backInsights = ()=>go('profile');
 H.openReview = ()=>{
   state.profileSettingsOpen=false;
@@ -3552,12 +3557,16 @@ function profileCardText(line,sub){
   return `<div style="min-width:0;"><div style="font-size:var(--fs-head);font-weight:700;line-height:1.3;">${line}</div>${sub?`<div style="font-size:var(--fs-body);color:var(--t3);margin-top:5px;line-height:1.45;">${sub}</div>`:''}</div>`;
 }
 const cardNote=(msg)=>`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;">${msg}</div>`;
-// The media type you've rated more of speaks for you in the preview.
+// The media type you've rated more of speaks for you in the preview, and is
+// the one Stats opens on.
+function mostRatedType(){
+  const n=(mt)=>library.filter(x=>x.media_type===mt&&x.rating).length;
+  return n('manga')>n('anime')?'manga':'anime';
+}
 function statsPreview(){
   const I=_insights;
   if(!I)return cardNote(I===false?"Couldn't load your stats. Open Stats to try again.":'Loading your stats…');
-  const rated=(mt)=>library.filter(x=>x.media_type===mt&&x.rating);
-  const mt=rated('manga').length>rated('anime').length?'manga':'anime',mine=rated(mt);
+  const mt=mostRatedType(),mine=library.filter(x=>x.media_type===mt&&x.rating);
   if(!mine.length)return cardNote('Rate a few titles and your taste shows up here.');
   const top=((I.taste_profile||{})[mt]||{}).top;
   const avg=mine.reduce((n,x)=>n+x.rating.overall,0)/mine.length;
@@ -4269,56 +4278,19 @@ function detailView(){
 }
 
 /* ---- stats (the Insights page until it was renamed; code and API keep that name) ---- */
+const STATS_TABS=[['taste','Taste'],['scoring','Scoring'],['habits','Habits']];
+// Stats for one media type at a time, in three tabs. A section without enough
+// data isn't drawn: it is named, with what it needs, in one note at the end.
 function insightsView(){
   // _insights: null = loading, false = last fetch failed (H.openInsights retries).
-  const I=_insights;
-  const back=`<div style="display:flex;align-items:center;margin-bottom:24px;"><div data-act="backInsights" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>`;
-  if(!I){
-    const msg=I===false?"Couldn't load your stats -- open this page again to retry.":'Loading stats…';
-    return `<div style="padding:24px 24px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${back}<h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;margin-bottom:16px;">Stats</h1><div style="font-size:var(--fs-body);color:var(--t4);">${msg}</div></div>`;
-  }
-  const genreSection=(mt)=>{
-    const rows=I.by_genre.filter(g=>g.media_type===mt).sort((a,b)=>b.avg_overall-a.avg_overall);
-    if(!rows.length)return `<div style="font-size:var(--fs-small);color:var(--t4);">Not enough rated titles yet.</div>`;
-    return rows.map(g=>`<div><div style="display:flex;justify-content:space-between;margin-bottom:6px;"><span style="font-size:var(--fs-body);color:var(--t2);font-weight:500;">${esc(g.genre)}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);">${g.count} &middot; ${fmtScore(g.avg_overall)}</span></div><div style="height:8px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${(g.avg_overall/10*100).toFixed(0)}%;background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 45%,#000),var(--accent));border-radius:5px;"></div></div></div>`).join('');
-  };
-  const criterionCard=(mt,label)=>{
-    const c=I.top_criterion[mt];
-    return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;flex:1;"><div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:10px;">${label}</div>${c?`<div style="font-size:var(--fs-big);font-weight:700;text-transform:capitalize;">${esc(c.criterion)}</div><div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--accent);margin-top:4px;">${fmtScore(c.avg_score)} avg</div>`:`<div style="font-size:var(--fs-small);color:var(--t4);">Not enough rated titles yet.</div>`}</div>`;
-  };
-  // FR-94: how often your head-to-head picks agreed with your scores.
-  const consistencyCard=(mt,label)=>{
-    const c=(I.duel_consistency||{})[mt]||{agreed:0,total:0};
-    const pctv=c.total?Math.round(c.agreed/c.total*100):null;
-    return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;flex:1;"><div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:10px;">${label}</div>${pctv==null?`<div style="font-size:var(--fs-small);color:var(--t4);">No rounds yet.</div>`:`<div style="font-size:var(--fs-big);font-weight:700;">${pctv}%</div><div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);margin-top:4px;">${c.agreed} of ${c.total} picks matched your scores</div>`}</div>`;
-  };
-  // FR-137/FR-138: one number for how consistent the list is.
-  const healthCard=(mt,label)=>{
-    const h=(I.calibration_health||{})[mt];
-    const head=`<div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:10px;">${label}</div>`;
-    const box=(inner)=>`<div class="calibration-health" data-media-type="${mt}" style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;flex:1;min-width:0;">${head}${inner}</div>`;
-    if(!h)return box(`<div style="font-size:var(--fs-small);color:var(--t4);">Not enough data yet.</div>`);
-    const ag=h.agreement,dr=h.drift;
-    const agLine=ag.share!=null?`This or That? picks: ${Math.round(ag.share*100)}% of ${ag.total} matched your scores`
-      :`This or That? picks: ${ag.total} of ${ag.min_picks} needed`;
-    const drLine=dr.stability!=null?`Score drift: re-scored titles moved ${dr.avg_change.toFixed(2)} on average (${dr.rescored} re-scored, ${dr.moved} by 1.0 or more)`
-      :`Score drift: ${dr.rescored} of ${dr.min_rescored} re-scored titles needed`;
-    const lines=`<div style="display:flex;flex-direction:column;gap:4px;margin-top:12px;font-size:var(--fs-small);color:var(--t3);line-height:1.45;"><div>${agLine}</div><div>${drLine}</div></div>`;
-    const moves=dr.biggest&&dr.biggest.length?`<div style="margin-top:12px;"><div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin-bottom:4px;">Biggest moves</div>${dr.biggest.map(b=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--line2);"><span style="font-size:var(--fs-small);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(b))}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);flex:0 0 auto;">${fmtScore(b.first)} &rarr; ${fmtScore(b.current)}</span></div>`).join('')}</div>`:'';
-    if(h.score==null)return box(`<div style="font-size:var(--fs-small);color:var(--t4);line-height:1.5;">Not enough data yet. Answer ${ag.min_picks} This or That? picks, or re-score ${dr.min_rescored} titles.</div>${lines}`);
-    const color=h.score>=75?'#6bd08a':h.score>=60?'var(--accent)':'#e57373';
-    return box(`<div style="display:flex;align-items:baseline;gap:8px;"><span class="calibration-score" style="font-family:'Overpass Mono',monospace;font-size:var(--fs-hero);font-weight:700;color:${color};">${h.score}</span><span style="font-size:var(--fs-small);color:var(--t4);">/ 100</span></div><div style="font-size:var(--fs-body);font-weight:600;margin-top:2px;">${esc(h.label)}</div>${lines}${moves}`);
-  };
-  const divergenceRow=(e)=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line2);"><span style="font-size:var(--fs-body);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(e))}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);flex:0 0 auto;">${fmtScore(e.your_score)} vs ${fmtScore(e.avg_score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:${e.delta>=0?'#6bd08a':'#e57373'};flex:0 0 48px;text-align:right;">${e.delta>=0?'+':''}${e.delta.toFixed(1)}</span></div>`;
-  const distChart=(mt)=>{
-    const buckets=I.distribution[mt];
-    const max=Math.max(1,...buckets.map(b=>b.count));
-    return `<div style="display:flex;align-items:flex-end;gap:3px;height:130px;padding-top:10px;">${buckets.map(b=>`<div style="flex:1;height:100%;display:flex;align-items:flex-end;" title="${b.bucket.toFixed(1)}: ${b.count}"><div style="width:100%;border-radius:3px 3px 0 0;background:${b.count?'linear-gradient(180deg,var(--accent),color-mix(in srgb,var(--accent) 40%,#000))':'var(--s3)'};height:${Math.max(3,b.count/max*100)}%;"></div></div>`).join('')}</div><div style="display:flex;justify-content:space-between;margin-top:6px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);"><span>1.0</span><span>5.5</span><span>10.0</span></div>`;
-  };
-  // ---- Insights batch (backlog ideas 19-23) ----
-  const card=(inner,extra)=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;min-width:0;${extra||''}">${inner}</div>`;
-  const cardLabel=(t)=>`<div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:14px;">${t}</div>`;
-  const sectionTitle=(t,sub)=>`<div style="display:flex;align-items:baseline;gap:10px;margin-bottom:12px;"><span style="font-size:var(--fs-head);font-weight:700;color:var(--t1);">${t}</span>${sub?`<span style="font-size:var(--fs-small);color:var(--t4);">${sub}</span>`:''}</div>`;
+  const I=_insights,mt=state.statsType||mostRatedType(),tab=state.statsTab,anime=mt==='anime';
+  const page=(body)=>`<div style="padding:24px 24px 60px;max-width:1000px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div data-act="backInsights" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:var(--fs-body);color:var(--t2);margin-bottom:16px;"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>
+    <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Stats</h1>
+    ${body}
+  </div>`;
+  if(!I)return page(`<div style="font-size:var(--fs-body);color:var(--t4);margin-top:16px;">${I===false?"Couldn't load your stats. Open this page again to retry.":'Loading stats…'}</div>`);
+
   const empty=(t)=>`<div style="font-size:var(--fs-small);color:var(--t4);">${t}</div>`;
   const signed=(x,dp)=>`${x>=0?'+':''}${x.toFixed(dp==null?1:dp)}`;
   const deltaColor=(x)=>x>=0?'#6bd08a':'#e57373';
@@ -4335,66 +4307,88 @@ function insightsView(){
     const lo=rows.filter(r=>r.delta<=-0.05).slice(-bottom).filter(r=>!hi.includes(r));
     return {hi,lo};
   };
-  const ins=I.taste_profile?I:null; // a backend without the batch hides the new sections
+  // A card: a heading, an optional line under it, and its content.
+  const card=(title,sub,inner)=>`<div data-stat="${esc(title)}" style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:20px 22px;min-width:0;">
+      <h2 style="font-size:var(--fs-head);font-weight:700;">${title}</h2>${sub?`<div style="font-size:var(--fs-small);color:var(--t4);margin-top:4px;line-height:1.5;">${sub}</div>`:''}
+      <div style="margin-top:14px;">${inner}</div>
+    </div>`;
+  const pair=(...cards)=>{const c=cards.filter(Boolean);return c.length<2?c.join(''):`<div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start;">${c.join('')}</div>`;};
+  const halves=(a,b)=>`<div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px;">${a}${b}</div>`;
+  const listHead=(t)=>`<div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin-bottom:8px;">${t}</div>`;
+  const missing=[];
+  const need=(name,what)=>{missing.push([name,what]);return '';};
 
-  // 19: taste profile.
-  const tasteCard=(mt,label)=>{
-    const t=(I.taste_profile||{})[mt];
-    if(!t||!t.top)return card(cardLabel(label)+empty(`Rate at least 5 ${mt==='anime'?'anime':'manga'} with the stepper to see this${t&&t.count?` (${t.count} so far)`:''}.`));
+  /* Taste */
+  const genres=()=>{
+    const rows=I.by_genre.filter(g=>g.media_type===mt).sort((a,b)=>b.avg_overall-a.avg_overall);
+    if(!rows.length)return need('Genres',`rate a few ${mt}`);
+    const shown=state.statsAllGenres?rows:rows.slice(0,8);
+    return card('Genres','How many you rated, and your average',`<div style="display:flex;flex-direction:column;gap:13px;">${shown.map(g=>`<div style="display:grid;grid-template-columns:104px minmax(0,1fr) 70px;align-items:center;gap:12px;"><span style="font-size:var(--fs-body);color:var(--t2);">${esc(g.genre)}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${(g.avg_overall/10*100).toFixed(0)}%;background:var(--accent);border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);text-align:right;white-space:nowrap;">${g.count} &middot; ${fmtScore(g.avg_overall)}</span></div>`).join('')}</div>
+      ${rows.length>8?`<div data-act="toggleStatsGenres" data-hover="color:var(--t1)" style="display:inline-block;margin-top:14px;font-size:var(--fs-small);font-weight:600;color:var(--accent);cursor:pointer;">${state.statsAllGenres?'Show fewer':`Show all ${rows.length}`}</div>`:''}`);
+  };
+  // FR-116, and the category you score highest on average.
+  const tasteProfile=()=>{
+    const t=(I.taste_profile||{})[mt],best=I.top_criterion[mt];
+    const highest=best?`<div style="display:flex;justify-content:space-between;gap:12px;font-size:var(--fs-body);color:var(--t2);"><span>Highest-scored category</span><span style="font-weight:600;color:var(--t1);">${esc(duelCritLabel(mt,best.criterion))}, ${fmtScore(best.avg_score)} average</span></div>`:'';
+    if(!t||!t.top){
+      need('Taste profile',`rate at least 5 ${mt} with the stepper${t&&t.count?`, ${t.count} so far`:''}`);
+      return highest?card('Your categories','',highest):'';
+    }
     const top=duelCritLabel(mt,t.top);
     const bars=t.criteria.map(c=>{
       const r=c.correlation;
       const w=r==null?0:Math.max(0,r)*100;
       return `<div style="display:grid;grid-template-columns:90px minmax(0,1fr) 44px;align-items:center;gap:10px;"><span style="font-size:var(--fs-small);color:${c.criterion===t.top?'var(--t1)':'var(--t3)'};">${esc(duelCritLabel(mt,c.criterion))}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${w.toFixed(0)}%;background:${c.criterion===t.top?'var(--accent)':'color-mix(in srgb,var(--accent) 45%,var(--s3))'};border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);text-align:right;">${r==null?'—':r.toFixed(2)}</span></div>`;
     }).join('');
-    return card(`${cardLabel(label)}<div style="font-size:var(--fs-big);font-weight:700;margin-bottom:4px;">You're ${/^[aeiou]/i.test(top)?'an':'a'} ${esc(top)} person</div><div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:16px;">How closely each criterion moves with the rest of your scores, across ${t.count} titles you rated here.</div><div style="display:flex;flex-direction:column;gap:9px;">${bars}</div>`);
+    return card(`You're ${/^[aeiou]/i.test(top)?'an':'a'} ${esc(top)} person`,`How closely each category moves with the rest of your scores, across ${t.count} titles you rated here.`,`<div style="display:flex;flex-direction:column;gap:9px;">${bars}</div>${highest?`<div style="border-top:1px solid var(--line2);margin-top:16px;padding-top:14px;">${highest}</div>`:''}`);
   };
-
-  // 20: studio affinity (anime only; staff comes later).
-  const studioCard=()=>{
+  // FR-117, FR-118: what you rate above and below your own average.
+  const highLow=(title,sub,rows,key,top,bottom)=>{
+    const {hi,lo}=splitRows(rows,top,bottom);
+    const list=(rs)=>rs.map(r=>deltaRow(r[key],r.count,r.avg_overall,r.delta)).join('');
+    return card(title,sub,halves(`<div>${listHead('You rate higher')}${hi.length?list(hi):empty('None above your average.')}</div>`,`<div>${listHead('You rate lower')}${lo.length?list(lo):empty('None below your average.')}</div>`));
+  };
+  const studios=()=>{
+    if(!anime)return ''; // AniList lists studios for anime only
     const sa=I.studio_affinity||{rows:[]};
-    if(!sa.rows.length)return card(empty('Rate at least two anime from the same studio to see this.'));
-    const {hi,lo}=splitRows(sa.rows,6,4);
-    const list=(rows)=>rows.map(r=>deltaRow(r.studio,r.count,r.avg_overall,r.delta)).join('');
-    return card(`<div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:14px;">Your anime average is <span style="font-family:'Overpass Mono',monospace;color:var(--t2);">${fmtScore(sa.baseline)}</span>. Studios with at least two rated titles.</div>
-      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;">
-        <div><div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin-bottom:8px;">You rate higher</div>${hi.length?list(hi):empty('None above your average.')}</div>
-        <div><div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin-bottom:8px;">You rate lower</div>${lo.length?list(lo):empty('None below your average.')}</div>
-      </div>`);
+    return sa.rows.length?highLow('Studios',`Your anime average is ${fmtScore(sa.baseline)}. Studios with at least two rated titles.`,sa.rows,'studio',6,4)
+      :need('Studios','rate at least two anime from the same studio');
   };
-
-  // 21: tag-level insights.
-  const tagCard=(mt,label)=>{
+  const tags=()=>{
     const t=(I.tag_insights||{})[mt]||{rows:[]};
-    if(!t.rows.length)return card(cardLabel(label)+empty('A tag needs at least three rated titles to show up here.'));
-    const {hi,lo}=splitRows(t.rows,8,5);
-    const list=(rows)=>rows.map(r=>deltaRow(r.tag,r.count,r.avg_overall,r.delta)).join('');
-    return card(`${cardLabel(label)}<div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin-bottom:6px;">Tags you rate higher</div>${hi.length?list(hi):empty('None above your average.')}<div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin:14px 0 6px;">Tags you rate lower</div>${lo.length?list(lo):empty('None below your average.')}`);
+    return t.rows.length?highLow('Tags','Your average by AniList tag, against your overall average. Tags with at least three rated titles.',t.rows,'tag',8,5)
+      :need('Tags','rate at least three titles with the same tag');
   };
 
-  // 22: drop analysis.
-  const dropCard=(mt,label)=>{
-    const d=(I.drop_analysis||{})[mt];
-    const unit=mt==='anime'?'episode':'chapter';
-    if(!d||!d.dropped)return card(cardLabel(label)+empty(`You haven't dropped any ${mt} yet.`));
-    const max=Math.max(1,...d.buckets.map(b=>b.count));
-    const bars=`<div style="display:flex;align-items:flex-end;gap:6px;height:90px;margin-top:6px;">${d.buckets.map(b=>`<div style="flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;" title="${b.count} dropped at ${unit} ${b.label}"><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">${b.count||''}</span><div style="width:100%;border-radius:3px 3px 0 0;background:${b.count?'linear-gradient(180deg,#e57373,color-mix(in srgb,#e57373 40%,#000))':'var(--s3)'};height:${Math.max(3,b.count/max*70)}%;"></div></div>`).join('')}</div><div style="display:flex;gap:6px;margin-top:6px;">${d.buckets.map(b=>`<span style="flex:1;text-align:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">${esc(b.label)}</span>`).join('')}</div><div style="text-align:center;font-size:var(--fs-small);color:var(--t4);margin-top:2px;">${unit}s in when you dropped</div>`;
-    const med=d.median_progress==null?'':`You usually drop at ${unit} <b style="color:var(--t1);">${Math.round(d.median_progress)}</b>${d.median_percent!=null?`, about ${pct(d.median_percent)} of the way through`:''}.`;
-    const genres=d.genres.slice(0,5).map(g=>`<div style="display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--line2);"><span style="font-size:var(--fs-body);color:var(--t2);">${esc(g.genre)}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);">${g.dropped} of ${g.dropped+g.finished} &middot; <span style="color:#e57373;">${pct(g.drop_rate)}</span></span></div>`).join('');
-    return card(`${cardLabel(label)}<div style="display:flex;align-items:baseline;gap:8px;margin-bottom:4px;"><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-page);font-weight:700;">${d.drop_rate==null?'—':pct(d.drop_rate)}</span><span style="font-size:var(--fs-small);color:var(--t4);">drop rate (${d.dropped} dropped, ${d.finished} finished)</span></div><div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:8px;">${med}</div>${bars}<div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin:18px 0 6px;">Genres you drop most</div>${genres||empty('A genre needs at least three dropped or finished titles to show up here.')}`);
+  /* Scoring */
+  const distChart=(mt)=>{
+    const buckets=I.distribution[mt];
+    const max=Math.max(1,...buckets.map(b=>b.count));
+    return `<div style="display:flex;align-items:flex-end;gap:3px;height:130px;padding-top:10px;">${buckets.map(b=>`<div style="flex:1;height:100%;display:flex;align-items:flex-end;" title="${b.bucket.toFixed(1)}: ${b.count}"><div style="width:100%;border-radius:3px 3px 0 0;background:${b.count?'linear-gradient(180deg,var(--accent),color-mix(in srgb,var(--accent) 40%,#000))':'var(--s3)'};height:${Math.max(3,b.count/max*100)}%;"></div></div>`).join('')}</div><div style="display:flex;justify-content:space-between;margin-top:6px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);"><span>1.0</span><span>5.5</span><span>10.0</span></div>`;
   };
-
-  // 23: bias trends.
+  const distribution=()=>(I.distribution[mt]||[]).some(b=>b.count)?card('Score distribution','How many titles got each score',distChart(mt)):need('Score distribution',`rate a few ${mt}`);
+  const divergenceRow=(e)=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line2);"><span style="font-size:var(--fs-body);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(e))}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);flex:0 0 auto;">${fmtScore(e.your_score)} vs ${fmtScore(e.avg_score)}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:${e.delta>=0?'#6bd08a':'#e57373'};flex:0 0 48px;text-align:right;">${e.delta>=0?'+':''}${e.delta.toFixed(1)}</span></div>`;
+  const community=()=>{
+    const d=I.community_divergence.by_type[mt];
+    if(!d.most_above.length)return need('You and the community',`rate ${mt} that have an AniList score`);
+    // A short list would show the same titles on both sides, so each side
+    // only holds its own direction.
+    const up=d.most_above.filter(e=>e.delta>=0.05),down=d.most_below.filter(e=>e.delta<=-0.05);
+    return card('You and the community',`On average you score <span style="font-family:'Overpass Mono',monospace;font-weight:700;color:${deltaColor(d.avg_divergence)};">${signed(d.avg_divergence,2)}</span> against AniList's average.`,
+      halves(`<div>${listHead('Most above')}${up.length?up.map(divergenceRow).join(''):empty('None yet.')}</div>`,`<div>${listHead('Most below')}${down.length?down.map(divergenceRow).join(''):empty('None yet.')}</div>`));
+  };
+  // FR-120: two short questions, each with its bars.
   const trendBars=(rows,keyLabel)=>{
-    if(!rows.length)return '';
+    if(rows.length<2)return ''; // one bar compares nothing
     // Bars start a point below the lowest average, so small differences show.
     const avgs=rows.map(r=>r.avg_overall),floor=Math.max(0,Math.min(...avgs)-1),ceil=Math.max(...avgs);
     const h=(v)=>ceil>floor?(v-floor)/(ceil-floor)*75:75;
     return `<div style="display:flex;align-items:flex-end;gap:5px;height:80px;margin-top:8px;">${rows.map(r=>`<div style="flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:3px;min-width:0;" title="${esc(keyLabel(r))}: ${fmtScore(r.avg_overall)} over ${r.count}"><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">${fmtScore(r.avg_overall)}</span><div style="width:100%;border-radius:3px 3px 0 0;background:linear-gradient(180deg,var(--accent),color-mix(in srgb,var(--accent) 40%,#000));height:${Math.max(3,h(r.avg_overall))}%;"></div></div>`).join('')}</div><div style="display:flex;gap:5px;margin-top:5px;">${rows.map(r=>`<span style="flex:1;min-width:0;text-align:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);overflow:hidden;white-space:nowrap;text-overflow:clip;">${esc(keyLabel(r))}</span>`).join('')}</div>`;
   };
-  const biasCard=(mt,label)=>{
+  const bias=()=>{
     const b=(I.bias_trends||{})[mt];
-    if(!b||!b.by_decade.length)return card(cardLabel(label)+empty('Not enough rated titles yet.'));
+    // AniList has no release year for manga, so theirs is only the second question.
+    if(!b||!b.by_decade.length&&b.by_quarter.length<2)return need('Bias trends',anime?'rate a few anime':'rate at least 5 manga here, over at least two months');
     const rs=b.release_slope_per_decade;
     const release=rs==null?'Rate at least 5 titles with a release year to see a trend.'
       :Math.abs(rs)<0.25?'Release year barely moves your scores.'
@@ -4406,74 +4400,65 @@ function insightsView(){
       :ts<0?`You're getting harsher: about <b style="color:var(--t1);">${Math.abs(ts).toFixed(1)}</b> lower a year.`
       :`You're getting more generous: about <b style="color:var(--t1);">${ts.toFixed(1)}</b> higher a year.`;
     const quarters=b.by_quarter.slice(-8);
-    return card(`${cardLabel(label)}<div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin-bottom:4px;">Do you rate older shows higher?</div><div style="font-size:var(--fs-body);color:var(--t2);">${release}</div>${trendBars(b.by_decade,r=>`${r.decade}s`)}<div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin:20px 0 4px;">Are you getting harsher?</div><div style="font-size:var(--fs-body);color:var(--t2);">${time}</div>${trendBars(quarters,r=>r.period.replace(/^20/,"'"))}`);
+    const older=`<div>${listHead(`Do you rate older ${anime?'shows':'manga'} higher?`)}<div style="font-size:var(--fs-body);color:var(--t2);">${release}</div>${trendBars(b.by_decade,r=>`${r.decade}s`)}</div>`;
+    const harsher=`<div>${listHead('Are you getting harsher?')}<div style="font-size:var(--fs-body);color:var(--t2);">${time}</div>${trendBars(quarters,r=>r.period.replace(/^20/,"'"))}</div>`;
+    return card('Bias trends','',b.by_decade.length?halves(older,harsher):harsher);
   };
   // Idea 24: kept predictions against the first score you gave.
-  const predictionAccuracyCard=()=>{
-    const a=I.prediction_accuracy;
-    if(!a||!a.count)return card(empty('No predictions to check yet. Start a title you haven\'t scored: its predicted score is kept, and once you score it, it shows up here.'));
+  const predictions=()=>{
+    const a=((I.prediction_accuracy||{}).by_type||{})[mt];
+    if(!a||!a.count)return need('Predicted score',`start ${anime?'an anime':'a manga'} you haven't scored, then score it`);
     const stat=(v,l)=>`<div><div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-big);font-weight:700;">${v}</div><div style="font-size:var(--fs-small);color:var(--t4);margin-top:3px;">${l}</div></div>`;
     const lean=Math.abs(a.bias)<0.25?'The guesses are about right on average.':a.bias>0?`You score about <b style="color:var(--t1);">${a.bias.toFixed(1)}</b> higher than predicted.`:`You score about <b style="color:var(--t1);">${Math.abs(a.bias).toFixed(1)}</b> lower than predicted.`;
     const row=(t)=>`<div data-act="openPredictedFrom" data-arg="${t.media_id}" data-hover="background:var(--s2)" style="display:grid;grid-template-columns:minmax(0,1fr) 110px 56px;gap:12px;align-items:center;padding:7px 6px;border-bottom:1px solid var(--line2);cursor:pointer;border-radius:6px;"><span style="font-size:var(--fs-body);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(t))}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);text-align:right;">${fmtScore(t.predicted)} → ${fmtScore(t.actual)}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;text-align:right;color:${Math.abs(t.diff)<=0.75?'#6bd08a':Math.abs(t.diff)<=1.5?'#e0a24a':'#e57373'};">${signed(t.diff)}</span></div>`;
-    return card(`<div style="display:flex;gap:34px;flex-wrap:wrap;margin-bottom:14px;">${stat(a.count,'titles checked')}${stat('±'+a.mean_error.toFixed(1),'average miss')}${stat(a.within_half+'%','within 0.5')}${stat(a.within_one+'%','within 1.0')}</div>
-      <div style="font-size:var(--fs-body);color:var(--t2);margin-bottom:12px;">${lean}</div>
-      <div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin-bottom:4px;">Biggest surprises</div>${a.titles.map(row).join('')}`);
+    const half=Math.ceil(a.titles.length/2);
+    return card('Predicted score','How close the guess got to the score you first gave',`<div style="display:flex;gap:34px;flex-wrap:wrap;margin-bottom:14px;">${stat(a.count,a.count===1?'title checked':'titles checked')}${stat('±'+a.mean_error.toFixed(1),'average miss')}${stat(a.within_half+'%','within 0.5')}${stat(a.within_one+'%','within 1.0')}</div>
+      <div style="font-size:var(--fs-body);color:var(--t2);margin-bottom:14px;">${lean}</div>
+      ${listHead('Biggest surprises')}${a.titles.length>5?halves(`<div>${a.titles.slice(0,half).map(row).join('')}</div>`,`<div>${a.titles.slice(half).map(row).join('')}</div>`):a.titles.map(row).join('')}`);
   };
-  const batchSections=ins?`
-    ${sectionTitle('Taste Profile','Which criterion tracks your overall score most closely')}
-    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${tasteCard('anime','Anime')}${tasteCard('manga','Manga')}</div>
 
-    ${sectionTitle('Studios','Your anime average by studio')}
-    <div style="margin-bottom:28px;">${studioCard()}</div>
+  /* Habits */
+  // FR-137/FR-138: one number for how consistent the list is.
+  const health=()=>{
+    const h=(I.calibration_health||{})[mt];
+    if(!h)return need('Calibration health',`rate a few ${mt}`);
+    const ag=h.agreement,dr=h.drift;
+    if(h.score==null)return need('Calibration health',`answer ${ag.min_picks} This or That? picks, ${ag.total} so far, or re-score ${dr.min_rescored} titles, ${dr.rescored} so far`);
+    const agLine=ag.share!=null?`This or That? picks: ${Math.round(ag.share*100)}% of ${ag.total} matched your scores`
+      :`This or That? picks: ${ag.total} of ${ag.min_picks} needed`;
+    const drLine=dr.stability!=null?`Score drift: re-scored titles moved ${dr.avg_change.toFixed(2)} on average (${dr.rescored} re-scored, ${dr.moved} by 1.0 or more)`
+      :`Score drift: ${dr.rescored} of ${dr.min_rescored} re-scored titles needed`;
+    const moves=dr.biggest&&dr.biggest.length?`<div style="margin-top:12px;"><div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin-bottom:4px;">Biggest moves</div>${dr.biggest.map(b=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--line2);"><span style="font-size:var(--fs-small);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(displayTitle(b))}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);flex:0 0 auto;">${fmtScore(b.first)} &rarr; ${fmtScore(b.current)}</span></div>`).join('')}</div>`:'';
+    const color=h.score>=75?'#6bd08a':h.score>=60?'var(--accent)':'#e57373';
+    return card('Calibration health','How well your scores hold up when you compare or re-score titles',`<div class="calibration-health" data-media-type="${mt}"><div style="display:flex;align-items:baseline;gap:8px;"><span class="calibration-score" style="font-family:'Overpass Mono',monospace;font-size:var(--fs-hero);font-weight:700;color:${color};">${h.score}</span><span style="font-size:var(--fs-small);color:var(--t4);">/ 100</span><span style="font-size:var(--fs-body);font-weight:600;margin-left:6px;">${esc(h.label)}</span></div>
+      <div style="display:flex;flex-direction:column;gap:4px;margin-top:12px;font-size:var(--fs-small);color:var(--t3);line-height:1.45;"><div>${agLine}</div><div>${drLine}</div></div>${moves}</div>`);
+  };
+  // FR-94: how often your head-to-head picks agreed with your scores.
+  const consistency=()=>{
+    const c=(I.duel_consistency||{})[mt]||{agreed:0,total:0};
+    if(!c.total)return need('This or That? consistency','finish a round of This or That?');
+    return card('This or That? consistency','How often your picks agreed with your scores',`<div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-hero);font-weight:700;">${Math.round(c.agreed/c.total*100)}%</div><div style="font-size:var(--fs-small);color:var(--t3);margin-top:12px;">${c.agreed} of ${c.total} picks matched your scores</div>`);
+  };
+  // FR-119
+  const drops=()=>{
+    const d=(I.drop_analysis||{})[mt],unit=anime?'episode':'chapter';
+    if(!d||!d.dropped)return need('Drops',`you haven't dropped any ${mt}`);
+    const max=Math.max(1,...d.buckets.map(b=>b.count));
+    const bars=`<div style="display:flex;align-items:flex-end;gap:6px;height:90px;margin-top:6px;">${d.buckets.map(b=>`<div style="flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;" title="${b.count} dropped at ${unit} ${b.label}"><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">${b.count||''}</span><div style="width:100%;border-radius:3px 3px 0 0;background:${b.count?'linear-gradient(180deg,#e57373,color-mix(in srgb,#e57373 40%,#000))':'var(--s3)'};height:${Math.max(3,b.count/max*70)}%;"></div></div>`).join('')}</div><div style="display:flex;gap:6px;margin-top:6px;">${d.buckets.map(b=>`<span style="flex:1;text-align:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">${esc(b.label)}</span>`).join('')}</div><div style="text-align:center;font-size:var(--fs-small);color:var(--t4);margin-top:2px;">${unit}s in when you dropped</div>`;
+    const med=d.median_progress==null?'':`You usually drop at ${unit} <b style="color:var(--t1);">${Math.round(d.median_progress)}</b>${d.median_percent!=null?`, about ${pct(d.median_percent)} of the way through`:''}.`;
+    const genres=d.genres.slice(0,5).map(g=>`<div style="display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--line2);"><span style="font-size:var(--fs-body);color:var(--t2);">${esc(g.genre)}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);">${g.dropped} of ${g.dropped+g.finished} &middot; <span style="color:#e57373;">${pct(g.drop_rate)}</span></span></div>`).join('');
+    return card('Drops','Where you drop titles, and which genres you drop most',halves(`<div><div style="display:flex;align-items:baseline;gap:8px;margin-bottom:4px;"><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-page);font-weight:700;">${d.drop_rate==null?'—':pct(d.drop_rate)}</span><span style="font-size:var(--fs-small);color:var(--t4);">drop rate (${d.dropped} dropped, ${d.finished} finished)</span></div><div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:8px;">${med}</div>${bars}</div>`,`<div>${listHead('Genres you drop most')}${genres||empty('A genre needs at least three dropped or finished titles to show up here.')}</div>`));
+  };
 
-    ${sectionTitle('Tags','Your average by AniList tag, against your overall average')}
-    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${tagCard('anime','Anime')}${tagCard('manga','Manga')}</div>
-
-    ${sectionTitle('Drops','Where you drop titles, and which genres you drop most')}
-    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${dropCard('anime','Anime')}${dropCard('manga','Manga')}</div>
-
-    ${sectionTitle('Predicted Score','How close the guess got, against the score you first gave')}
-    <div style="margin-bottom:28px;">${predictionAccuracyCard()}</div>
-
-    ${sectionTitle('Bias Trends')}
-    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">${biasCard('anime','Anime')}${biasCard('manga','Manga')}</div>
-`:'';
-  const d=I.community_divergence;
-  return `<div style="padding:24px 24px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">
-    ${back}
-    <div style="margin-bottom:26px;"><h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Stats</h1></div>
-
-    <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Genre Breakdown</div>
-    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin-bottom:28px;">
-      <div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;"><div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:16px;">Anime</div><div style="display:flex;flex-direction:column;gap:13px;">${genreSection('anime')}</div></div>
-      <div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;"><div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:16px;">Manga</div><div style="display:flex;flex-direction:column;gap:13px;">${genreSection('manga')}</div></div>
+  const sections=(tab==='scoring'?[distribution(),community(),bias(),predictions()]
+    :tab==='habits'?[pair(health(),consistency()),drops()]
+    :[pair(genres(),tasteProfile()),studios(),tags()]).filter(Boolean);
+  const note=missing.length?`<div id="stats-missing" style="font-size:var(--fs-small);color:var(--t4);line-height:1.6;">Not enough data yet: ${missing.map(([n,w])=>`<span style="color:var(--t3);font-weight:600;">${n}</span> (${w})`).join(', ')}.</div>`:'';
+  return page(`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:12px 0 20px;">
+      <div role="tablist" style="display:flex;gap:26px;">${STATS_TABS.map(([k,lbl])=>{const on=k===tab;return `<div data-act="setStatsTab" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${lbl}</div>`;}).join('')}</div>
+      <div style="padding-bottom:8px;">${segSwitch('setStatsType',MEDIA_SEG,mt)}</div>
     </div>
-
-    <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Top Criterion</div>
-    <div style="display:flex;gap:18px;margin-bottom:28px;">${criterionCard('anime','Anime')}${criterionCard('manga','Manga')}</div>
-
-    <div style="display:flex;align-items:baseline;gap:10px;margin-bottom:12px;"><span style="font-size:var(--fs-head);font-weight:700;color:var(--t1);">Calibration Health</span><span style="font-size:var(--fs-small);color:var(--t4);">How consistent your list is: This or That? agreement and how far re-scored titles drift</span></div>
-    <div style="display:flex;gap:18px;margin-bottom:28px;">${healthCard('anime','Anime')}${healthCard('manga','Manga')}</div>
-
-    <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">This or That? Consistency</div>
-    <div style="display:flex;gap:18px;margin-bottom:28px;">${consistencyCard('anime','Anime')}${consistencyCard('manga','Manga')}</div>
-
-    <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Community Divergence</div>
-    <div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;margin-bottom:28px;">
-      <div style="display:flex;align-items:baseline;gap:8px;margin-bottom:18px;"><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-page);font-weight:700;color:${d.avg_divergence>=0?'#6bd08a':'#e57373'};">${d.avg_divergence>=0?'+':''}${d.avg_divergence.toFixed(2)}</span><span style="font-size:var(--fs-small);color:var(--t4);">avg vs community</span></div>
-      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;">
-        <div><div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin-bottom:8px;">Most Above</div>${d.most_above.length?d.most_above.map(divergenceRow).join(''):'<div style="font-size:var(--fs-small);color:var(--t4);">None yet.</div>'}</div>
-        <div><div style="font-size:var(--fs-body);font-weight:600;color:var(--t2);margin-bottom:8px;">Most Below</div>${d.most_below.length?d.most_below.map(divergenceRow).join(''):'<div style="font-size:var(--fs-small);color:var(--t4);">None yet.</div>'}</div>
-      </div>
-    </div>
-
-    <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Score Distribution</div>
-    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;">
-      <div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;"><div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:6px;">Anime</div>${distChart('anime')}</div>
-      <div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:22px;"><div style="font-size:var(--fs-small);color:var(--t4);margin-bottom:6px;">Manga</div>${distChart('manga')}</div>
-    </div>
-    ${batchSections?`<div style="height:28px;"></div>${batchSections}`:''}
-  </div>`;
+    <div style="display:flex;flex-direction:column;gap:18px;">${sections.join('')}${note}</div>`);
 }
 
 /* ---- year in review (backlog idea 13) ---- */
