@@ -62,6 +62,12 @@ test('finds a title by any of its names, however it is typed', async ({ ui, page
     await box(page).fill(typed);
     await expect(rows(page).first()).toHaveText(new RegExp(`${title}\\s*${sub}`));
   }
+  // Letters that aren't on every keyboard.
+  await page.evaluate("Object.assign(library.find((x) => x.anilist_id === 1005), { title: 'HUNTER×HUNTER Łódź', title_english: null })");
+  for (const typed of ['hunter x hunter', 'hunterxhunter', 'hunter×hunter', 'hunterhunter', 'lodz']) {
+    await box(page).fill(typed);
+    await expect(rows(page).first()).toContainText('HUNTER×HUNTER');
+  }
   // The anime and the manga of the same name are told apart, each with your score.
   await box(page).fill('Harbor of Glass');
   await expect(rows(page).filter({ hasText: 'Completed' })).toHaveCount(3);
@@ -239,6 +245,192 @@ test('changes the open title, and a rewatch still asks first', async ({ ui, page
   }
 });
 
+test('Back goes through the titles jumped between', async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('discover');
+  const shows = (title) => expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+  const jump = async (title) => { await run(page, title); await shows(title); await ui.settle(); };
+  const back = async (act) => { await ui.settle(); await ui.act(act).click(); };
+  await jump('Moth Parade');
+  await page.getByRole('tab', { name: 'Tags & details' }).click();
+  await jump('Two Left Shoes');
+  await jump('Two Left Shoes'); // the one already open isn't a step
+  // Through a rating, a person and a studio on the way.
+  await run(page, 'Edit your rating');
+  await back('cancelRating');
+  await shows('Two Left Shoes');
+  await page.evaluate("void H.openPerson({ dataset: { arg: '3001', kind: 'character' } })");
+  await expect(ui.act('backPerson')).toBeVisible();
+  await jump('Quiet Signal');
+  await page.evaluate("void H.openStudio({ dataset: { arg: '5001' } })");
+  await expect(ui.act('backStudio')).toBeVisible();
+  await jump('Bone China');
+  await back('backView');
+  await back('backStudio');
+  await shows('Quiet Signal');
+  await back('backView');
+  await back('backPerson');
+  await shows('Two Left Shoes');
+  await back('backView');
+  await shows('Moth Parade');
+  await expect(page.getByRole('tab', { name: 'Tags & details' })).toHaveAttribute('aria-selected', 'true');
+  await back('backView');
+  await expect(ui.act('openGuess')).toBeVisible();
+});
+
+test.describe('Back, after a jump from a title opened on another page,', () => {
+  const heading = (page, name) => expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
+  const back = async (ui, act) => { await ui.settle(); await ui.act(act).click(); };
+
+  test('goes through both franchise pages', async ({ ui, page }) => {
+    const onFranchise = (title) => expect(page.locator('#main-scroll')).toContainText(new RegExp(`Franchise\\s*${title} ·`));
+    await ui.open();
+    await ui.nav('discover');
+    await run(page, 'Harbor of Glass');
+    await ui.act('openFranchise').click();
+    await ui.settle();
+    await ui.act('openRelation').filter({ hasText: 'Harbor of Glass II' }).first().click();
+    await heading(page, 'Harbor of Glass II');
+    await ui.settle();
+    await run(page, 'Harbor of Glass');
+    await heading(page, 'Harbor of Glass');
+    await ui.act('openFranchise').click();
+    await onFranchise('Harbor of Glass');
+    await back(ui, 'backFranchise');
+    await heading(page, 'Harbor of Glass');
+    await back(ui, 'backView');
+    await heading(page, 'Harbor of Glass II');
+    await back(ui, 'backView');
+    await onFranchise('Harbor of Glass');
+    await back(ui, 'backFranchise');
+    await heading(page, 'Harbor of Glass');
+    await back(ui, 'backView');
+    await expect(ui.act('openGuess')).toBeVisible();
+  });
+
+  test('goes through both comparisons, each with its own friend', async ({ ui, page }) => {
+    const withFriend = (name) => expect(page.locator('#main-scroll')).toContainText(name);
+    const compare = async (id) => { await page.evaluate(`H.openCompare({ dataset: { arg: '${id}', mt: 'anime' } })`); await expect(ui.act('backCompare')).toBeVisible(); await ui.settle(); };
+    await ui.open();
+    await ui.nav('social');
+    await ui.settle();
+    await ui.openTitle('Harbor of Glass');
+    await compare(9002);
+    await withFriend('Aiko');
+    await page.evaluate("openDetail({ source: 'lib', item: library.find((x) => x.anilist_id === 1005) })");
+    await heading(page, 'Moth Parade');
+    await ui.settle();
+    await run(page, 'Two Left Shoes');
+    await heading(page, 'Two Left Shoes');
+    await ui.settle();
+    await compare(9003);
+    await withFriend('Ben');
+    await back(ui, 'backCompare');
+    await heading(page, 'Two Left Shoes');
+    await back(ui, 'backView');
+    await heading(page, 'Moth Parade');
+    await back(ui, 'backView');
+    await withFriend('Aiko');
+    await back(ui, 'backCompare');
+    await heading(page, 'Harbor of Glass');
+    await back(ui, 'backView');
+    await heading(page, 'Your Anime');
+  });
+
+  test('goes through two people, studios and users', async ({ ui, page }) => {
+    await ui.open();
+    await ui.nav('discover');
+    for (const [open, act, first, second] of [
+      ['openPerson', 'backPerson', ['3001', 'character', 'Nagi Asakura'], ['4001', 'staff', 'Rin Okabe']],
+      ['openStudio', 'backStudio', ['5001', '', 'Studio Kite'], ['5002', '', 'Studio Heron']],
+      ['openUser', 'backUser', ['9002', '', 'Aiko'], ['9003', '', 'Ben']],
+    ]) {
+      const show = async ([arg, kind, name]) => {
+        await page.evaluate(`void H.${open}({ dataset: { arg: '${arg}', kind: '${kind}' } })`);
+        await expect(ui.act(act)).toBeVisible();
+        await expect(page.locator('#main-scroll')).toContainText(name);
+        await ui.settle();
+      };
+      await show(first);
+      await run(page, 'Moth Parade');
+      await heading(page, 'Moth Parade');
+      await ui.settle();
+      await show(second);
+      await run(page, 'Two Left Shoes');
+      await heading(page, 'Two Left Shoes');
+      await back(ui, 'backView');
+      await expect(page.locator('#main-scroll')).toContainText(second[2]);
+      await back(ui, act);
+      await heading(page, 'Moth Parade');
+      await back(ui, 'backView');
+      await expect(page.locator('#main-scroll')).toContainText(first[2]);
+      await back(ui, act);
+      await expect(ui.act('openGuess')).toBeVisible();
+    }
+  });
+});
+
+// The title's page is left through another page, a Pull changes the title, and
+// Back returns to it. Adding an episode must count on from AniList's.
+test.describe('after a Pull, Back to a title shows and edits what it brought in,', () => {
+  const call = (page, fn, arg, more = {}) => page.evaluate(`void H.${fn}({ dataset: ${JSON.stringify({ arg, ...more })} })`);
+  const compare = (page) => call(page, 'openCompare', '9002', { mt: 'anime' });
+  const titleOn = (page, id) => page.evaluate(`openTitleByAnilistId(${id})`);
+  for (const [name, leave, backs] of [
+    ['from a comparison', compare, ['backCompare']],
+    ['from a title in a comparison', async (page, ui) => { await compare(page); await ui.settle(); await titleOn(page, 1005); }, ['backView', 'backCompare']],
+    ['from a franchise page', (page) => page.evaluate('H.openFranchise()'), ['backFranchise']],
+    ['from a person', (page) => call(page, 'openPerson', '4001', { kind: 'staff' }), ['backPerson']],
+    ['from a studio', (page) => call(page, 'openStudio', '5001'), ['backStudio']],
+    ['from a user', (page) => call(page, 'openUser', '9002'), ['backUser']],
+    ['from a title jumped to', (page) => run(page, 'Moth Parade'), ['backView']],
+    ['from a rating', (page) => page.evaluate('H.editCurrent()'), ['cancelRating']],
+  ]) {
+    test(name, async ({ ui, page, anilist }) => {
+      await ui.open();
+      await ui.openTitle('Paper Comets');
+      await leave(page, ui);
+      await expect(ui.act(backs[0])).toBeVisible();
+      await ui.settle();
+      anilist.edit(1010, { status: 'PAUSED', progress: 7 });
+      await page.evaluate('H.pull()');
+      await ui.settle();
+      for (const act of backs) { await ui.act(act).click(); await ui.settle(); }
+      await expect(page.getByRole('heading', { name: 'Paper Comets', exact: true })).toBeVisible();
+      await expect(ui.act('toggleProgressEditor')).toContainText('7 / 12');
+      await expect(ui.act('toggleStatusEditor')).toContainText('Paused');
+      await ui.act('toggleProgressEditor').click();
+      await ui.act('dIncProgress').click();
+      await expect.poll(() => anilist.entry(1010).progress).toBe(8);
+      expect(anilist.entry(1010).status).toBe('PAUSED');
+    });
+  }
+
+  test('or passes over it when it was deleted there', async ({ ui, page }) => {
+    await ui.open();
+    await ui.nav('discover');
+    await run(page, 'Paper Comets');
+    await ui.settle();
+    await compare(page);
+    await expect(ui.act('backCompare')).toBeVisible();
+    await ui.settle();
+    await page.evaluate('api.deleteMedia(library.find((x) => x.anilist_id === 1010).id).then(loadRealLibrary)');
+    await ui.settle();
+    await ui.act('backCompare').click();
+    await expect(ui.act('openGuess')).toBeVisible();
+  });
+});
+
+test('Back passes over a title deleted since', async ({ ui, page }) => {
+  await ui.open();
+  await ui.openTitle('Moth Parade');
+  await run(page, 'Two Left Shoes');
+  await ui.settle();
+  await page.evaluate('library.splice(library.findIndex((x) => x.anilist_id === 1005), 1)');
+  await ui.act('backView').click();
+  await expect(page.getByRole('heading', { name: 'Your Anime' })).toBeVisible();
+});
+
 test('leaves a rating without a dead end behind Back', async ({ ui, page }) => {
   await ui.open();
   await run(page, 'Rate all anime');
@@ -396,6 +588,60 @@ test('a progress number being typed is saved on its own title too', async ({ ui,
   await expect.poll(() => anilist.entry(1010).progress).toBe(7);
   await ui.settle();
   expect(anilist.entry(1011).progress).toBe(11);
+});
+
+test('a series that is slow to load never replaces a rating started since', async ({ ui, page }) => {
+  await ui.open();
+  await ui.openTitle('Harbor of Glass');
+  // The palette offers it once the title's relations are in, as the page does.
+  await expect(ui.act('startRatingChain')).toBeVisible();
+  const answer = await holdBack(page, '**/media/*/series');
+  await run(page, 'Rate its series');
+  await run(page, 'Two Left Shoes');
+  await expect(page.getByRole('heading', { name: 'Two Left Shoes' })).toBeVisible();
+  await run(page, 'Edit your rating');
+  await page.locator('#rs-track-input').fill('9');
+  await ui.act('nextStep').click();
+  const answered = page.waitForResponse('**/media/*/series');
+  answer();
+  await answered;
+  await ui.settle();
+  expect(await page.evaluate('[state.rating.ids.length, curRatingItem().anilist_id, state.rating.step, state.rating.scores.story]')).toEqual([1, 1007, 1, 9]);
+});
+
+test('a title that is slow to add never pulls you back to it', async ({ ui, page, anilist }) => {
+  await ui.open();
+  const added = (id) => page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/media') && r.request().postDataJSON().anilist_id === id);
+  let release;
+  await page.route('**/media', async (route) => { await new Promise((ok) => { release = ok; }); await route.continue(); });
+  // From its page.
+  await page.evaluate('void openTitleByAnilistId(1021)');
+  await expect(page.getByRole('heading', { name: 'Lantern Keepers' })).toBeVisible();
+  await run(page, 'Add as Planning');
+  await run(page, 'Moth Parade');
+  let answered = added(1021);
+  await expect.poll(() => !!release).toBe(true);
+  release();
+  await answered;
+  await expect.poll(() => anilist.entry(1021)?.status).toBe('PLANNING');
+  await ui.settle();
+  await expect(page.getByRole('heading', { name: 'Moth Parade' })).toBeVisible();
+  // From the dialog on the search page.
+  release = null;
+  await run(page, 'Search AniList');
+  await page.locator('[data-input="searchQuery"]').fill('tin whale');
+  await ui.act('openImport', 1023).click();
+  await ui.act('confirmAddRate').click();
+  await find(page, 'Two Left Shoes');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Two Left Shoes' })).toBeVisible();
+  answered = added(1023);
+  await expect.poll(() => !!release).toBe(true);
+  release();
+  await answered;
+  await expect.poll(() => anilist.entry(1023)?.status).toBe('PLANNING');
+  await ui.settle();
+  await expect(page.getByRole('heading', { name: 'Two Left Shoes' })).toBeVisible();
 });
 
 test('a title that is slow to open never pulls you back from another', async ({ ui, page }) => {
