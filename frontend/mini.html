@@ -71,7 +71,7 @@ let lists=null,phase='loading';
 const finished=new Map();
 let justOpened=true;
 // What each title's unsaved clicks add up to, and the save under way.
-const wanted=new Map(),saving=new Map(),failed=new Set();
+const wanted=new Map(),saving=new Set(),failed=new Set();
 
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 const titleOf=it=>it.title_english||it.title||'';
@@ -159,18 +159,21 @@ function step(id,by){
   const to=Math.max(0,n!=null?Math.min(n,from+by):from+by);
   if(to===from)return;
   failed.delete(id);wanted.set(id,to);render();
-  if(!saving.has(id))saving.set(id,save(it).finally(()=>saving.delete(id)));
+  if(!saving.has(id))save(id);
 }
 // One save at a time per title, each sending the newest count, so fast clicks
 // can't arrive out of order.
-async function save(it){
-  const id=it.id;
+async function save(id){
+  saving.add(id);
   while(wanted.has(id)){
     const to=wanted.get(id);
     try{
       await call(`/media/${id}/progress`,'PUT',{progress:to});
       const now=await call(`/media/${id}`);
-      Object.assign(it,now);
+      // Looked up now: a reload that ended meanwhile replaced the rows, with
+      // the count from before this save.
+      const it=lists&&lists[now.media_type].find(x=>x.id===id);
+      if(it)Object.assign(it,now);
       if(now.status==='completed')finished.set(id,now);
     }catch(e){
       console.error('saving progress failed:',e);
@@ -178,6 +181,9 @@ async function save(it){
     }
     if(wanted.get(id)===to)wanted.delete(id);
   }
+  // Over before the reload, so a click made during it starts its own save.
+  // The reload also discards any older one still on its way.
+  saving.delete(id);
   await load();
   recheck();
 }
