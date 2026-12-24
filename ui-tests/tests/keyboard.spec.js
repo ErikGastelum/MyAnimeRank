@@ -355,3 +355,134 @@ test.describe('the mini-player', () => {
     await expect(page.getByRole('tab', { name: 'Reading' })).toBeFocused();
   });
 });
+
+test("the search page's category menu is skipped while shut, and closes on Escape", async ({ ui, page }) => {
+  await ui.open();
+  await ui.act('openSearch').click();
+  const button = ui.act('toggleSearchCategoryMenu');
+  const menu = page.locator('#menu-searchCategory');
+  await tabTo(page, button);
+  await page.keyboard.press('Tab');
+  await expect(page.locator('#in-query')).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  for (const close of ['Escape', 'Shift+Tab']) {
+    await tabTo(page, button);
+    await page.keyboard.press('Enter');
+    await expect(menu).toHaveCSS('opacity', '1');
+    await expect(button).toHaveAttribute('aria-expanded', 'true');
+    await page.keyboard.press(close);
+    await expect(menu).toHaveCSS('opacity', '0');
+  }
+  await tabTo(page, button);
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(button).toContainText('Manga');
+  await expect(button).toBeFocused();
+  await expect(menu).toHaveCSS('opacity', '0');
+  // And with the mouse, by clicking elsewhere.
+  await button.click();
+  await expect(menu).toHaveCSS('opacity', '1');
+  await page.getByRole('heading', { name: 'Find something to rate' }).click();
+  await expect(menu).toHaveCSS('opacity', '0');
+});
+
+test.describe('typing a date', () => {
+  const start = (page) => page.locator('[data-change="setStartedAt"]');
+  const finish = (page) => page.locator('[data-change="setCompletedAt"]');
+  const date = (year, month, day) => ({ year, month, day });
+  let sent;
+
+  test.beforeEach(async ({ ui, page, anilist }) => {
+    Object.assign(anilist.entry(1003), { startedAt: date(2024, 6, 1), completedAt: date(2024, 7, 1) });
+    sent = [];
+    page.on('request', (r) => { if (r.url().endsWith('/dates')) sent.push(r.postDataJSON()); });
+    await ui.open();
+    await ui.openTitle('Clockwork Orchard');
+    await page.getByRole('tab', { name: 'Tags & details' }).click();
+    await ui.settle();
+    await tabTo(page, start(page));
+  });
+
+  test('saves both dates once each, when you leave the field or press Enter', async ({ ui, page, anilist }) => {
+    await page.keyboard.type('03152024', { delay: 30 });
+    await expect(start(page)).toHaveValue('2024-03-15');
+    expect(sent).toEqual([]);
+    await tabTo(page, finish(page));
+    await page.keyboard.type('04202024', { delay: 30 });
+    await page.keyboard.press('Enter');
+    await expect.poll(() => anilist.entry(1003)).toMatchObject({ startedAt: date(2024, 3, 15), completedAt: date(2024, 4, 20) });
+    await ui.settle();
+    await expect(finish(page)).toBeFocused();
+    expect(sent).toEqual([{ started_at: '2024-03-15', completed_at: '2024-07-01' }, { started_at: '2024-03-15', completed_at: '2024-04-20' }]);
+  });
+
+  test('never saves half a date', async ({ ui, page, anilist }) => {
+    // Half a year; a day wiped out; and Escape on a whole one.
+    for (const keys of [['0', '3', '1', '5', '2', '0'], ['ArrowRight', 'Backspace'], ['0', '3', '1', '5', '2', '0', '2', '4', 'Escape']]) {
+      await tabTo(page, start(page));
+      for (const key of keys) await page.keyboard.press(key);
+      await ui.act('setDetailTab').first().focus();
+      await expect(start(page)).toHaveValue('2024-06-01');
+      await ui.settle();
+    }
+    expect(sent).toEqual([]);
+    expect(anilist.entry(1003).startedAt).toEqual(date(2024, 6, 1));
+  });
+
+  test('the arrows step a part, and erasing every part clears the date', async ({ ui, page, anilist }) => {
+    await page.keyboard.press('ArrowRight');
+    for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowUp');
+    await expect(start(page)).toHaveValue('2024-06-04');
+    await page.keyboard.press('Enter');
+    await expect.poll(() => anilist.entry(1003).startedAt).toEqual(date(2024, 6, 4));
+    await ui.settle();
+    for (let i = 0; i < 3; i++) {
+      await page.keyboard.press('Backspace');
+      await page.keyboard.press('ArrowRight');
+    }
+    await page.keyboard.press('Enter');
+    await expect.poll(() => anilist.entry(1003).startedAt?.year ?? null).toBe(null);
+  });
+
+  test('a redraw waits until the date is typed', async ({ page }) => {
+    await page.keyboard.type('0315');
+    await page.evaluate('render()');
+    await page.keyboard.type('2024');
+    await expect(start(page)).toHaveValue('2024-03-15');
+    await page.keyboard.press('Tab');
+  });
+
+  test("the outline stays on the field at its calendar button", async ({ page }) => {
+    for (let i = 0; i < 3; i++) await page.keyboard.press('Tab');
+    await expect(start(page)).toHaveCSS('outline-style', 'solid');
+    await expect(finish(page)).toHaveCSS('outline-style', 'none');
+  });
+});
+
+test('holding Escape closes one dialog, not the one under it', async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('discover');
+  await ui.act('openDiscoverSearch').click();
+  await page.locator('#in-dquery').fill('lantern');
+  await page.locator('#modal-search [data-act="openImport"]').first().click();
+  await expect(page.getByRole('dialog', { name: 'Add to list' })).toBeVisible();
+  await page.keyboard.down('Escape');
+  await page.keyboard.down('Escape');
+  await page.keyboard.up('Escape');
+  await expect(page.locator('#modal-import')).toHaveCount(0);
+  await expect(page.locator('#modal-search')).toBeVisible();
+});
+
+test('a redraw waits until a title is dropped with the keyboard', async ({ ui, page }) => {
+  await ui.open();
+  await ui.unfold('anime:completed');
+  const row = page.locator('[data-rank-id][draggable]').nth(1);
+  const moved = page.locator(`[data-rank-id="${await row.getAttribute('data-rank-id')}"]`);
+  await tabTo(page, moved);
+  await page.keyboard.press('Alt+ArrowUp');
+  await page.evaluate('render()');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Move it here?' })).toBeVisible();
+});

@@ -612,6 +612,7 @@ Every button, card, menu, dialog and the tray mini-player can be reached and use
 | FR-243 | **Menus and dialogs.** Escape, or tabbing out, closes a menu; Escape closes a dialog, the same as clicking beside it. An open dialog takes the focus and keeps it (the window's own buttons aside), and closing it gives the focus back to what opened it. |
 | FR-244 | **Reordering.** Where a title can be dragged (4.18), Alt+Up and Alt+Down move it, Enter drops it and shows the suggested changes, and Escape puts it back. |
 | FR-245 | **Next stays put.** The rating page's calibration list always takes the room its longest version needs, so changing a score never moves Previous and Next. |
+| FR-246 | **Typing a date.** A typed start or finish date (4.31) is saved when you leave the field or press Enter, never key by key, and Escape puts the old one back. A half-typed date is dropped, not saved. A date goes away only when every part of it is erased. One picked from the calendar is saved at once. |
 
 # 5. Data Model
 
@@ -1745,7 +1746,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M40 | Sequel radar and airing calendar (4.43, FR-224 to FR-228, backlog ideas 28 and 29): the season page's Airing next and Sequels tabs and the sequel news line; the additive `airing`, `sequel`, `sequel_link` and `sequel_check` tables (schema version 10). |
 | M41 | Notes (4.44, FR-230 to FR-234, backlog idea 35): a note per title, synced with AniList's list-entry notes, and a clean start when another account signs in; PUT /media/{id}/notes, schema version 11. |
 | M42 | Themes (4.45, FR-235 to FR-239, backlog idea 40): six themes over every screen, the wrap and its share image, and the mini-player, from one list of colors; no endpoint or schema change. |
-| M43 | Keyboard access (4.46, FR-240 to FR-245): every control and the mini-player from the keyboard, a focus outline in every theme, and a rating page whose Next button stays put; no endpoint or schema change. |
+| M43 | Keyboard access (4.46, FR-240 to FR-246): every control and the mini-player from the keyboard, a focus outline in every theme, and a rating page whose Next button stays put; no endpoint or schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
