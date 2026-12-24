@@ -7,7 +7,7 @@
 //! uses what's spare, and only while nothing else is waiting or running.
 //! `AniList::graphql_within()` is its only caller.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -100,6 +100,8 @@ struct State {
     /// Requests waiting for their turn, in arrival order.
     waiting: Vec<(u64, Lane)>,
     in_flight: [usize; 3],
+    /// Turns held for requests that follow another one at once (`Hold`).
+    held: usize,
     /// A 429 stops everything until then, and background work until the later
     /// `background_until`.
     paused_until: Option<Instant>,
@@ -122,8 +124,15 @@ impl State {
         self.counted.retain(|until| *until > now);
     }
 
-    /// When no more than `n` will be counted, if nothing else is sent.
+    /// What the window's budget has left out: requests sent, and turns held.
+    fn used(&self) -> usize {
+        self.counted.len() + self.held
+    }
+
+    /// When no more than `n` will be used, if nothing else is sent. None when
+    /// that's now, or when it takes a held turn being given back.
     fn when_at_most(&self, n: usize) -> Option<Instant> {
+        let n = n.checked_sub(self.held)?;
         if self.counted.len() <= n {
             return None;
         }
@@ -142,7 +151,8 @@ impl State {
             || self.waiting.iter().any(|(_, lane)| lane.get() > Priority::Background)
     }
 
-    fn verdict(&self, seq: u64, priority: Priority, now: Instant) -> Verdict {
+    /// Whether the waiting request `seq` may go, with room for `turns`.
+    fn verdict(&self, seq: u64, priority: Priority, turns: usize, now: Instant) -> Verdict {
         if let Some(until) = self.paused_until.filter(|t| *t > now) {
             if until - now > MAX_PAUSE_WAIT {
                 return Verdict::GiveUp(until - now);
@@ -161,8 +171,8 @@ impl State {
             }
         }
         let share = priority.share();
-        if self.counted.len() >= share {
-            return Verdict::Wait(self.when_at_most(share - 1));
+        if self.used() + turns > share {
+            return Verdict::Wait(self.when_at_most(share - turns));
         }
         Verdict::Go
     }
@@ -187,6 +197,37 @@ impl Drop for Permit<'_> {
             *slot = Instant::now() + self.limiter.window;
         }
         drop(s);
+        self.limiter.changed.notify_waiters();
+    }
+}
+
+/// Turns taken for requests that must follow each other at once: a push looks
+/// a title up and then saves it, and a save that waited a minute for budget
+/// would overwrite what was changed on AniList meanwhile (FR-58). They count
+/// against the budget until they're sent, or given back on drop.
+pub struct Hold {
+    limiter: Arc<Limiter>,
+    left: AtomicUsize,
+}
+
+impl Hold {
+    /// The next request's turn, without waiting. None when all of them are
+    /// used, or when a 429 has paused everything since.
+    pub fn take(&self, priority: Priority) -> Option<Permit<'_>> {
+        let now = Instant::now();
+        let mut s = self.limiter.lock();
+        if s.paused_until.is_some_and(|t| t > now) {
+            return None;
+        }
+        self.left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).ok()?;
+        s.held -= 1;
+        Some(self.limiter.send(&mut s, priority, now))
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.limiter.lock().held -= self.left.load(Ordering::SeqCst);
         self.limiter.changed.notify_waiters();
     }
 }
@@ -223,6 +264,31 @@ impl Limiter {
     /// Waits for this request's turn and counts it as sent. Err is how long
     /// a 429 pause still has to run when that's more than MAX_PAUSE_WAIT.
     pub async fn acquire(&self, lane: &Lane) -> Result<Permit<'_>, Duration> {
+        self.turn(lane, 1, |s, priority, now| self.send(s, priority, now)).await
+    }
+
+    /// Waits until `turns` requests can go one right after the other, and
+    /// holds their turns. Err as for `acquire`.
+    pub async fn hold(self: &Arc<Self>, lane: &Lane, turns: usize) -> Result<Hold, Duration> {
+        self.turn(lane, turns, |s, _, _| {
+            s.held += turns;
+            Hold { limiter: self.clone(), left: AtomicUsize::new(turns) }
+        })
+        .await
+    }
+
+    /// Counts one request as sent now.
+    fn send(&self, s: &mut State, priority: Priority, now: Instant) -> Permit<'_> {
+        let counted_until = now + self.window;
+        s.counted.push(counted_until);
+        s.sent += 1;
+        s.in_flight[priority as usize] += 1;
+        log::debug!("AniList request #{} ({}, {}/{BUDGET} in the window)", s.sent, priority.name(), s.counted.len());
+        Permit { limiter: self, priority, counted_until }
+    }
+
+    /// Waits in line until there's room for `turns`, then does `go`.
+    async fn turn<T>(&self, lane: &Lane, turns: usize, go: impl FnOnce(&mut State, Priority, Instant) -> T) -> Result<T, Duration> {
         let seq = {
             let mut s = self.lock();
             let seq = s.next_seq;
@@ -240,15 +306,8 @@ impl Limiter {
                 let now = Instant::now();
                 s.prune(now);
                 let priority = lane.get();
-                match s.verdict(seq, priority, now) {
-                    Verdict::Go => {
-                        let counted_until = now + self.window;
-                        s.counted.push(counted_until);
-                        s.sent += 1;
-                        s.in_flight[priority as usize] += 1;
-                        log::debug!("AniList request #{} ({}, {}/{BUDGET} in the window)", s.sent, priority.name(), s.counted.len());
-                        return Ok(Permit { limiter: self, priority, counted_until });
-                    }
+                match s.verdict(seq, priority, turns, now) {
+                    Verdict::Go => return Ok(go(&mut s, priority, now)),
                     Verdict::GiveUp(left) => return Err(left),
                     Verdict::Wait(until) => until,
                 }
@@ -312,7 +371,7 @@ impl Limiter {
         let mut s = self.lock();
         s.prune(now);
         let paused = [s.paused_until, s.background_until].iter().flatten().any(|t| *t > now);
-        !paused && s.waiting.is_empty() && !s.higher_than_background() && s.counted.len() + n <= Priority::Background.share()
+        !paused && s.waiting.is_empty() && !s.higher_than_background() && s.used() + n <= Priority::Background.share()
     }
 
     /// How long until `n` interactive requests could all go at once (zero
@@ -343,7 +402,7 @@ impl Limiter {
             "budget": BUDGET,
             "window_seconds": self.window.as_secs_f64(),
             "used": s.counted.len(),
-            "remaining": BUDGET.saturating_sub(s.counted.len()),
+            "remaining": BUDGET.saturating_sub(s.used()),
             "queued": by_priority(&|p| s.waiting.iter().filter(|(_, lane)| lane.get() == p).count()),
             "in_flight": by_priority(&|p| s.in_flight[p as usize]),
             "paused_ms": left(s.paused_until),

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::db::{normalize_score, round1, FollowedUser, FriendEntry, FriendList, ListDates, MediaFields, Scores};
-use crate::limiter::{Lane, Limiter, Priority, MAX_PAUSE_WAIT};
+use crate::limiter::{Hold, Lane, Limiter, Priority, MAX_PAUSE_WAIT};
 use crate::scoring::{self, ListOptions, LIST_OPTIONS_FIELDS};
 
 pub const ANILIST_URL: &str = "https://graphql.anilist.co";
@@ -23,7 +23,7 @@ pub const AUTHORIZE_URL: &str = "https://anilist.co/api/v2/oauth/authorize";
 /// most this many times (background calls never), and never waits longer
 /// than MAX_PAUSE_WAIT (asking for more means give up now and let the caller
 /// / push retry queue try again later).
-const MAX_429_RETRIES: usize = 2;
+pub const MAX_429_RETRIES: usize = 2;
 const DEFAULT_RETRY_AFTER_SECONDS: f64 = 2.0;
 /// FR-79: 50 follows a page; more pages than this is a runaway answer.
 const MAX_FOLLOW_PAGES: i64 = 200;
@@ -33,6 +33,10 @@ pub enum AlError {
     /// Transient: unreachable, timeout, 429 or 5xx. Pushes that fail this way
     /// are queued for retry (FR-26).
     Network(String),
+    /// A request on held turns (`AniList::holding`) that would have had to
+    /// wait, so it wasn't sent, or got a 429. As transient as Network; what it
+    /// follows has to be asked again first.
+    TurnLost,
     /// AniList answered with a GraphQL `errors` payload. Resending won't help.
     Api { message: String, status: u16 },
     /// HTTP 404: the requested Media/MediaList/etc doesn't exist.
@@ -47,13 +51,14 @@ impl std::fmt::Display for AlError {
         match self {
             AlError::Network(m) | AlError::NotFound(m) | AlError::Unexpected(m) => f.write_str(m),
             AlError::Api { message, .. } => f.write_str(message),
+            AlError::TurnLost => f.write_str("AniList is rate-limiting; try again shortly"),
         }
     }
 }
 
 impl AlError {
     pub fn is_network(&self) -> bool {
-        matches!(self, AlError::Network(_))
+        matches!(self, AlError::Network(_) | AlError::TurnLost)
     }
 
     /// FR-26: AniList flatly refused the request itself (HTTP 400, a GraphQL
@@ -68,7 +73,7 @@ impl AlError {
                 let m = message.to_ascii_lowercase();
                 !matches!(status, 401 | 403) && !m.contains("token") && !m.contains("unauthori")
             }
-            AlError::Network(_) | AlError::Unexpected(_) => false,
+            AlError::Network(_) | AlError::TurnLost | AlError::Unexpected(_) => false,
         }
     }
 }
@@ -81,6 +86,11 @@ impl From<reqwest::Error> for AlError {
 
 pub type AlResult<T> = Result<T, AlError>;
 
+/// A 429 pause with `left` to go, longer than a request waits.
+fn paused(left: Duration) -> AlError {
+    AlError::Network(format!("AniList is rate-limiting; try again in {} s", left.as_secs().max(1)))
+}
+
 /// Every clone shares one limiter (FR-86). A clone made with `at()` sends
 /// at that priority; otherwise requests are interactive.
 #[derive(Clone)]
@@ -89,6 +99,8 @@ pub struct AniList {
     graphql_url: String,
     limiter: Arc<Limiter>,
     lane: Lane,
+    /// Set by `holding()`: requests go on these turns and never wait.
+    hold: Option<Arc<Hold>>,
 }
 
 /// One AniList MediaList entry joined with its media (Pull / conflict data).
@@ -162,7 +174,7 @@ impl AniList {
             .timeout(Duration::from_secs(20))
             .build()
             .expect("HTTP client builds with static settings");
-        AniList { http, graphql_url: graphql_url.into(), limiter: Arc::new(Limiter::new(window)), lane: Lane::new(Priority::Interactive) }
+        AniList { http, graphql_url: graphql_url.into(), limiter: Arc::new(Limiter::new(window)), lane: Lane::new(Priority::Interactive), hold: None }
     }
 
     /// FR-190: one cover image's bytes and content type, for the wrap's share
@@ -201,7 +213,16 @@ impl AniList {
     /// The same client, sending at `priority` (FR-86). Each call starts a
     /// lane of its own, so raising it touches only this piece of work.
     pub fn at(&self, priority: Priority) -> AniList {
-        AniList { lane: Lane::new(priority), ..self.clone() }
+        AniList { lane: Lane::new(priority), hold: None, ..self.clone() }
+    }
+
+    /// `at(priority)`, once `turns` requests can go one right after the other
+    /// (FR-58). They then never wait for budget: one that would have to, for a
+    /// 429 or because the turns are used up, fails with TurnLost instead.
+    pub async fn holding(&self, priority: Priority, turns: usize) -> AlResult<AniList> {
+        let al = self.at(priority);
+        let hold = self.limiter.hold(&al.lane, turns).await.map_err(paused)?;
+        Ok(AniList { hold: Some(Arc::new(hold)), ..al })
     }
 
     pub fn lane(&self) -> &Lane {
@@ -237,9 +258,10 @@ impl AniList {
         }
         let mut attempt = 0;
         loop {
-            let _sending = self.limiter.acquire(&self.lane).await.map_err(|left| {
-                AlError::Network(format!("AniList is rate-limiting; try again in {} s", left.as_secs().max(1)))
-            })?;
+            let _sending = match &self.hold {
+                Some(hold) => hold.take(self.lane.get()).ok_or(AlError::TurnLost)?,
+                None => self.limiter.acquire(&self.lane).await.map_err(paused)?,
+            };
             let mut req = self
                 .http
                 .post(&self.graphql_url)
@@ -258,6 +280,9 @@ impl AniList {
             }
             let wait = retry_after_seconds(&response);
             self.limiter.pause(Duration::try_from_secs_f64(wait.min(3600.0)).unwrap_or(MAX_PAUSE_WAIT));
+            if self.hold.is_some() {
+                return Err(AlError::TurnLost);
+            }
             let retries = if self.lane.get() == Priority::Background { 0 } else { MAX_429_RETRIES };
             if attempt >= retries || wait > MAX_PAUSE_WAIT.as_secs_f64() || *budget == 0 {
                 return unwrap_response(response).await; // a shorter wait would only earn another 429

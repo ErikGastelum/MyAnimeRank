@@ -311,9 +311,9 @@ test('This or That still answers to the arrows', async ({ ui, page }) => {
   await expect(main).toContainText(/3 \/ \d/);
 });
 
-test('the Next button stays put whatever the score', async ({ ui, page }) => {
-  await ui.open();
-  for (const [title, tab] of [['Quiet Signal', 'anime'], ['The Long Corridor', 'manga']]) {
+for (const [title, tab] of [['Quiet Signal', 'anime'], ['The Long Corridor', 'manga']]) {
+  test(`the Next button stays put whatever the score (${tab})`, async ({ ui, page }) => {
+    await ui.open();
     await ui.openTitle(title, tab);
     await ui.act('editCurrent').click();
     for (const size of [{ width: 1180, height: 760 }, { width: 900, height: 600 }]) {
@@ -332,8 +332,8 @@ test('the Next button stays put whatever the score', async ({ ui, page }) => {
     }
     await page.setViewportSize({ width: 1180, height: 760 });
     await ui.act('cancelRating').click();
-  }
-});
+  });
+}
 
 test.describe('the mini-player', () => {
   test('counts, moves and switches lists', async ({ ui, page, anilist }) => {
@@ -629,13 +629,14 @@ test.describe('a save finishing', () => {
     expect(sent).toHaveLength(3);
   });
 
-  test('keeps the focus wherever it is on a title', async ({ ui, page }) => {
-    await ui.open();
-    await ui.openTitle('Moth Parade');
-    await ui.act('editCurrent').click();
-    for (let i = 0; i < 5; i++) await ui.score(9);
-    await ui.act('toggleScoreHistory').click();
-    for (const tab of ['rating', 'details']) {
+  // One tab each: going through every control of both takes too long on a busy computer.
+  for (const tab of ['rating', 'details']) {
+    test(`keeps the focus wherever it is on a title's ${tab} tab`, async ({ ui, page }) => {
+      await ui.open();
+      await ui.openTitle('Moth Parade');
+      await ui.act('editCurrent').click();
+      for (let i = 0; i < 5; i++) await ui.score(9);
+      await ui.act('toggleScoreHistory').click();
       await page.locator(`[role="tab"][data-arg="${tab}"]`).click();
       await ui.settle();
       const controls = page.locator('#main-scroll').locator(CONTROLS);
@@ -648,8 +649,8 @@ test.describe('a save finishing', () => {
         await ui.settle();
         await expect(control).toBeFocused();
       }
-    }
-  });
+    });
+  }
 
   test('keeps a half-typed progress number', async ({ ui, page, anilist }) => {
     await ui.open();

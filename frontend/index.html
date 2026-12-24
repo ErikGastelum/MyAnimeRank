@@ -56,6 +56,11 @@ try{document.documentElement.dataset.theme=localStorage.getItem('mar_theme')||'m
      click (see "keyboard" in the script). Accent on a page-colored gap shows up
      on any fill, in every theme. Where the control's surroundings would cut the
      outline off, data-ring="in" draws it just inside instead, over any cover. */
+  /* Bulk edit's tick box, in the margin that has the grip otherwise. */
+  .tick{position:absolute;left:3px;top:50%;width:18px;height:18px;margin-top:-9px;border-radius:5px;border:2px solid var(--t3);color:transparent;display:flex;align-items:center;justify-content:center}
+  [aria-checked="true"]>.tick{background:var(--accent);border-color:var(--accent);color:var(--on)}
+  /* Clear of what stays at the top of the list meanwhile (keepBulkTop). */
+  html[data-keys] #app #bulk-top~* :focus{scroll-margin:calc(var(--bulk-top,0px) + 12px) 12px 12px}
   .pal-row{display:flex;align-items:center;gap:12px;min-height:44px;padding:6px 12px;border-radius:9px;cursor:pointer}
   .pal-row:hover{background:var(--s2)}
   .pal-row[aria-selected="true"]{background:var(--s3)}
@@ -206,6 +211,8 @@ const api={
   putProgress:(id,progress)=>pushes(id,apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})}).then(r=>takeDates(id,r))),
   putRepeat:(id,repeat_count)=>pushes(id,apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})}).then(r=>takeDates(id,r))),
   putDates:(id,dates)=>pushes(id,apiFetch(`/media/${id}/dates`,{method:'PUT',body:JSON.stringify(dates)})),
+  putStatuses:(ids,status)=>apiFetch('/library/status',{method:'PUT',body:JSON.stringify({ids,status})}),
+  getUnsent:()=>apiFetch('/sync/unsent'),
   putNotes:(id,notes,expected)=>pushes(id,apiFetch(`/media/${id}/notes`,{method:'PUT',body:JSON.stringify({notes,expected})})),
   getRewatches:(id)=>apiFetch(`/media/${id}/rewatches`),
   putRewatch:(id,body)=>apiFetch(`/media/${id}/rewatches`,{method:'PUT',body:JSON.stringify(body)}),
@@ -932,6 +939,8 @@ const state = {
   pickOpen:false, pickJustOpened:false, pickBusy:false, pickError:null, pickResult:null, pickTagQuery:'',
   pickType:'anime',           // PRD 4.28: which media type the picker is for
   pick:loadPickPrefs('anime'),
+  bulk:null,                 // bulk edit (PRD 4.48): {mt, ids: a Set, ask: the status being confirmed, busy, error}
+  bulkJob:null,              // the last bulk edit on its way to AniList, see followBulk
   palette:null,              // Ctrl+K (PRD 4.47): {q, sel, items}, sel the picked item's id
   profileSettingsOpen:false, pulling:false, backendUnreachable:false,
   // Backups (backlog 38), opened from Settings. backups: the /backups
@@ -1094,7 +1103,7 @@ H.retryRefusedPush = async (el)=>{
     console.error('push retry failed:',e);
     try{const row=await api.getMedia(id);it.push_rejected=row.push_rejected;}catch(_){}
   }
-  state.pushRetrying=null;render();
+  state.pushRetrying=null;render();checkBulk();
 };
 H.hideSyncWarning = ()=>{state.syncWarningHidden=true;refreshModal('sync-warning',syncWarning);};
 
@@ -1311,6 +1320,9 @@ H.connect = async ()=>{
 H.retryBackend = ()=>{location.reload();};
 H.nav = (el)=>{
   const t=el.dataset.arg;
+  // Leaving the tab ends a selection, so none is forgotten there, and takes
+  // away the line that said all went well.
+  if(state.view!=='library'||state.mediaType!==t){state.bulk=null;if(state.bulkJob&&state.bulkJob.done&&!bulkMissed(state.bulkJob))dropBulkJob();}
   if(t==='achievements'){
     if(state.view!==t)_achievementsNew.clear();
     if(!_achievements)_achievements=null;
@@ -1624,6 +1636,7 @@ H.disconnect = async ()=>{
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.friendError=null;state.friendInput='';
+  state.bulk=null;dropBulkJob();
   state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_review={};
   render();
 };
@@ -2938,6 +2951,7 @@ function render(){
   Object.keys(kept).forEach(id=>{const n=document.getElementById(id);if(n)n.scrollTop=kept[id];});
   wireHover(screenEl);
   fitSynopsis();
+  keepBulkTop();
 }
 
 function view(){
@@ -2945,7 +2959,7 @@ function view(){
   if(state.booting)return bootView();
   // The warnings come first so the CSS that makes room for them can see the
   // page after them.
-  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
+  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + bulkDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -3239,13 +3253,14 @@ function libraryView(){
     sortOpts.map(o=>opt('setLibSort',o[0],o[1],state.libSort===o[0])).join('')
       +(dragBy?`<div style="border-top:1px solid var(--line);margin-top:6px;padding:9px 10px 6px;font-size:var(--fs-small);color:var(--t3);line-height:1.45;">Drag a title by its dots to move it ${dragBy==='overall'?'in your ranking':`by ${esc(duelCritLabel(mt,dragBy))}`}, or press Alt+&uarr; or Alt+&darr; on it and then Enter. You'll see the score changes before anything is saved.</div>`:''));
 
+  const bulk=state.bulk&&state.bulk.mt===mt?state.bulk:null;
   // Both rows sit on one grid, so each button lines up with the one below it.
   // The top row fills from the right: Manga has no This season.
   const top=[mt==='anime'?btn('data-act="openSeason" title="Your season ranking, what airs next and the sequels coming up"','This season'):'',rankMenu,
     `<div data-act="openPick" data-arg="${mt}" title="Pick a random ${mt} to ${mt==='manga'?'read':'watch'} next" data-hover="filter:brightness(1.1)" style="height:40px;padding:0 15px;border-radius:10px;background:var(--accent);color:var(--on);display:flex;align-items:center;justify-content:center;cursor:pointer;font-weight:700;font-size:var(--fs-body);white-space:nowrap;">${mt==='manga'?'Pick a manga':'Pick an anime'}</div>`].filter(Boolean);
   const header=`<div style="max-width:1000px;margin:0 auto;padding:24px 24px 10px;animation:rk-fade .25s ease;">
-    <div data-libhead style="display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:12px 8px;align-items:center;">
-      <h1 style="grid-column:1 / span ${4-top.length};font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;white-space:nowrap;">Your ${mt==='anime'?'Anime':'Manga'}</h1>
+    <div data-libhead style="display:grid;grid-template-columns:minmax(0,1fr) auto auto auto auto;gap:12px 8px;align-items:center;">
+      <h1 style="grid-column:1 / span ${5-top.length};font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;white-space:nowrap;">Your ${mt==='anime'?'Anime':'Manga'}</h1>
       ${top.join('')}
       <div style="position:relative;min-width:0;">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" style="position:absolute;left:13px;top:50%;transform:translateY(-50%);color:var(--t3);"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -3253,10 +3268,11 @@ function libraryView(){
       </div>
       ${filterMenu}
       ${sortMenu}
+      ${btn(`data-act="toggleBulk" data-arg="${mt}" aria-pressed="${!!bulk}" title="Select titles to change their status together"`,'Select',!!bulk)}
       ${btn(`data-act="openSearch" title="Search AniList for ${mt==='anime'?'an anime':'a manga'} to add"`,'+ Add')}
     </div>
     ${sequelNews(mt)}${dailyCard(mt)}
-  </div>`;
+  </div><div id="bulk-top" style="position:sticky;top:0;z-index:5;max-width:1000px;margin:0 auto;">${bulkLine()}${bulk?bulkBar(mt,items):''}</div>`;
 
   const order=STATUS[mt];
   // Rank your backlog (PRD 4.22): Planning titles carry their backlog rank,
@@ -3304,11 +3320,15 @@ function libraryView(){
           inner=`<div style="padding:0 0 16px;"><div data-dropgroup style="display:flex;flex-direction:column;gap:8px;">${sec.rows.map(r=>libRow(r,sec.status==='planning'?ranks[r.id]:null)).join('')}</div></div>`;
         }
       }
+      const ticked=bulk?sec.rows.filter(x=>bulk.ids.has(x.id)).length:0,all=ticked===sec.rows.length,label=STATUS_LABEL[sec.status];
       return `<div style="border-bottom:1px solid var(--line2);">
-        <div data-act="toggleSec" data-arg="${mt}:${sec.status}" style="display:flex;align-items:center;gap:10px;padding:14px 4px;cursor:pointer;">
+        <div style="display:flex;align-items:center;gap:14px;">
+        <div data-act="toggleSec" data-arg="${mt}:${sec.status}" style="flex:1;min-width:0;display:flex;align-items:center;gap:10px;padding:14px 4px;cursor:pointer;">
           <svg width="12" height="12" viewBox="0 0 24 24" style="transform:rotate(${exp?90:0}deg);transition:transform .15s;color:var(--t3);flex:0 0 auto;"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span style="font-weight:700;font-size:var(--fs-body);flex:1;">${STATUS_LABEL[sec.status]}</span>
-          <span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t4);">${sec.rows.length}</span>
+          <span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t4);">${ticked?`<span style="color:var(--accent);">${ticked} of </span>`:''}${sec.rows.length}</span>
+        </div>
+        ${bulk?`<div data-act="bulkPickAll" data-arg="${sec.status}" data-ids="${sec.rows.map(x=>x.id).join()}" aria-label="${all?`Clear all ${label}`:`Select all ${label}`}" data-hover="filter:brightness(1.15)" style="flex:0 0 74px;padding:8px 0;text-align:right;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--accent);white-space:nowrap;">${all?'Clear':'Select all'}</div>`:''}
         </div>
         ${inner}
       </div>`;
@@ -3329,8 +3349,11 @@ function libRow(it,rank){
   const repLabel=(it.media_type==='anime'?'↺ ':'↺ ')+it.repeat_count+'×';
   // Drag to reorder (PRD 4.18): rated rows carry their id for the drop
   // order; only app-rated rows can be picked up, by the grip in the margin.
-  const drag=reorderKey()&&reorderable(it);
-  return `<div data-act="openDetail" data-arg="${it.id}"${it.rating?` data-rank-id="${it.id}"`:''}${drag?' draggable="true"':''} data-hover="background:var(--s2)" style="position:relative;display:flex;align-items:center;gap:12px;padding:8px 4px 8px 26px;border-radius:10px;cursor:pointer;">
+  // Bulk edit (PRD 4.48): the whole row ticks the title instead of opening it.
+  const bulk=!!state.bulk&&state.bulk.mt===it.media_type,on=bulk&&state.bulk.ids.has(it.id);
+  const drag=!bulk&&reorderKey()&&reorderable(it);
+  return `<div data-act="${bulk?'bulkPick':'openDetail'}" data-arg="${it.id}"${bulk?` role="checkbox" aria-checked="${on}" aria-label="${esc(displayTitle(it))}"`:''}${it.rating?` data-rank-id="${it.id}"`:''}${drag?' draggable="true"':''} data-hover="background:var(--s2)" style="position:relative;display:flex;align-items:center;gap:12px;padding:8px 4px 8px 26px;border-radius:10px;cursor:pointer;${on?'background:color-mix(in srgb,var(--accent) 10%,transparent);':''}">
+    ${bulk?'<div class="tick"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>':''}
     ${drag?`<div data-grip title="Drag to move it in your ranking (or Alt+Up and Alt+Down, then Enter)" style="position:absolute;left:4px;top:50%;transform:translateY(-50%);width:18px;height:30px;display:flex;align-items:center;justify-content:center;color:var(--t4);cursor:grab;"><svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor"><circle cx="2.5" cy="3" r="1.4"/><circle cx="7.5" cy="3" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13" r="1.4"/><circle cx="7.5" cy="13" r="1.4"/></svg></div>`:''}
     <div style="flex:0 0 40px;height:56px;border-radius:6px;position:relative;overflow:hidden;background:${cover(it.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);">
       <span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-small);color:rgba(255,255,255,.82);">${esc(initials(displayTitle(it)))}</span>${povr(it.cover_url,displayTitle(it))}
@@ -3345,8 +3368,191 @@ function libRow(it,rank){
       </div>
     </div>
     ${it.rating?`<span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:7px;padding:4px 9px;flex:0 0 auto;">${fmtScore(it.rating.overall)}</span>`:''}
-    ${done?'<div style="flex:0 0 30px;"></div>':`<div data-act="incProgress" data-arg="${it.id}" title="+1 progress" data-hover="border-color:var(--accent);color:var(--t1)" style="width:30px;height:30px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t2);flex:0 0 auto;">+1</div>`}
+    ${done||bulk?'<div style="flex:0 0 30px;"></div>':`<div data-act="incProgress" data-arg="${it.id}" title="+1 progress" data-hover="border-color:var(--accent);color:var(--t1)" style="width:30px;height:30px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t2);flex:0 0 auto;">+1</div>`}
   </div>`;
+}
+
+/* ---- bulk edit (PRD 4.48) ----
+   Select on the Anime or Manga tab ticks titles off its list, and one status
+   goes on all of them. Nothing changes before a dialog has said how many
+   titles will and which. The change is in the library at once; the backend
+   sends it to AniList title by title, and a line on the tab follows it and
+   names every title AniList didn't take. */
+const isRewatch=s=>s==='rewatching'||s==='rereading';
+const nTitles=n=>`${n} title${n===1?'':'s'}`;
+// The ticked titles, as the library has them now.
+function bulkItems(){const b=state.bulk;return b?library.filter(x=>x.media_type===b.mt&&b.ids.has(x.id)):[];}
+function startBulk(mt){
+  if(state.view!=='library'||state.mediaType!==mt)H.nav({dataset:{arg:mt}});
+  state.bulk={mt,ids:new Set(),ask:null,busy:false,error:null};render();
+}
+H.toggleBulk = (el)=>{if(state.bulk&&state.bulk.mt===el.dataset.arg){state.bulk=null;render();}else startBulk(el.dataset.arg);};
+H.bulkPick = (el)=>{const {ids}=state.bulk,id=+el.dataset.arg;if(!ids.delete(id))ids.add(id);render();};
+// Every title a status lists, or none of them once they're all ticked. The
+// search and the filter count, so only what is listed is ticked.
+H.bulkPickAll = (el)=>{
+  const {ids}=state.bulk,rows=el.dataset.ids.split(',').map(Number),all=rows.every(id=>ids.has(id));
+  rows.forEach(id=>all?ids.delete(id):ids.add(id));render();
+};
+function bulkBar(mt,shown){
+  const items=bulkItems(),listed=new Set(shown.map(x=>x.id)),hidden=items.filter(x=>!listed.has(x.id)).length;
+  const chip=(s)=>{
+    const n=items.filter(x=>x.status!==s).length;
+    return `<div data-act="${n?'bulkAsk':''}" data-arg="${s}" ${n?`title="Set ${nTitles(n)} to ${STATUS_LABEL[s]}" data-hover="border-color:var(--accent);color:var(--t1)"`:'aria-disabled="true"'} style="height:34px;padding:0 12px;border-radius:9px;background:var(--s2);border:1px solid var(--line);display:flex;align-items:center;cursor:${n?'pointer':'default'};color:var(--t2);font-weight:600;font-size:var(--fs-body);${n?'':'opacity:.5;'}">${STATUS_LABEL[s]}</div>`;
+  };
+  return `<div id="bulk-bar" style="padding:8px 24px;">
+    <div role="group" aria-label="Change the selected titles" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:var(--s1);border:1px solid color-mix(in srgb,var(--accent) 55%,var(--line));border-radius:12px;padding:9px 12px;box-shadow:0 12px 30px var(--shadow);">
+      <span role="status" style="flex:1 1 auto;font-size:var(--fs-body);font-weight:700;color:var(--t1);">${items.length?`${items.length} selected${hidden?` <span style="font-weight:600;color:var(--warn);">(${hidden} not listed now)</span>`:''}`:'Pick titles to change'}</span>
+      <span style="font-size:var(--fs-body);color:var(--t3);">Set to</span>
+      ${STATUS[mt].map(chip).join('')}
+      <div data-act="toggleBulk" data-arg="${mt}" data-hover="color:var(--t1)" style="height:34px;padding:0 8px;display:flex;align-items:center;cursor:pointer;color:var(--accent);font-weight:700;font-size:var(--fs-body);">Cancel</div>
+    </div>
+  </div>`;
+}
+H.bulkAsk = (el)=>{const b=state.bulk;b.ask=el.dataset.arg;b.askedAt=Date.now();b.error=null;refreshModal('modal-bulk',bulkDialog);};
+// The second click of a double click on a status lands beside the dialog.
+H.bulkCancel = (el,e)=>{const b=state.bulk;if(!b||b.busy||(el&&el.id==='modal-bulk'&&e&&e.detail&&Date.now()-b.askedAt<500))return;b.ask=null;setMenuOpen('modal-bulk',false);};
+// AniList takes 30 requests a minute and a title needs two, with room left for
+// what you do meanwhile (FR-86).
+const BULK_PER_MINUTE=9;
+function bulkDialog(){
+  const b=state.bulk,s=b&&b.ask,open=!!s;
+  const items=open?bulkItems().filter(x=>x.status!==s):[],n=items.length,same=open?bulkItems().length-n:0;
+  const order=open?STATUS[b.mt]:[],unit=b&&b.mt==='manga'?'chapter':'episode';
+  items.sort((x,y)=>order.indexOf(x.status)-order.indexOf(y.status)||displayTitle(x).localeCompare(displayTitle(y)));
+  const reset=isRewatch(s)?items.filter(x=>x.progress>0).length:0;
+  const undated=(key)=>items.filter(x=>!x[key]).length;
+  const dates=s==='completed'?[undated('completed_at'),'finish']:s==='watching'||s==='reading'?[undated('started_at'),'start']:[0];
+  const notes=[
+    reset?`<b style="color:var(--warn);">Progress goes back to ${unit} 0 for ${nTitles(reset)}.</b>`:open&&!isRewatch(s)?'Progress stays as it is.':'',
+    dates[0]?`${nTitles(dates[0])} without a ${dates[1]} date ${dates[0]===1?'gets':'get'} today's.`:'',
+    same?`${same===1?'1 selected title is':`${same} selected titles are`} ${STATUS_LABEL[s]} already and won't change.`:'',
+    `Your AniList list changes too${n>BULK_PER_MINUTE?`, which takes about ${Math.ceil(n/BULK_PER_MINUTE)} minutes. You can keep using the app meanwhile`:''}.`,
+  ].filter(Boolean);
+  return `<div id="modal-bulk" data-act="bulkCancel" style="position:fixed;inset:0;z-index:90;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--scrim);backdrop-filter:blur(4px);opacity:${open?'1':'0'};pointer-events:${open?'auto':'none'};">
+    <div data-act="stop" style="width:480px;max-width:100%;max-height:100%;display:flex;flex-direction:column;background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:24px;box-shadow:0 30px 80px var(--shadow);">
+      <h2 style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:14px;">${open?`Set ${nTitles(n)} to ${STATUS_LABEL[s]}?`:''}</h2>
+      <div id="bulk-titles" data-keep-scroll style="flex:0 1 auto;min-height:60px;max-height:260px;overflow-y:auto;background:var(--s2);border:1px solid var(--line2);border-radius:11px;margin-bottom:14px;">${items.map((x,i)=>`<div style="display:flex;gap:12px;padding:8px 12px;font-size:var(--fs-body);${i?'border-top:1px solid var(--line2);':''}">
+          <span style="flex:1;min-width:0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(x))}</span><span style="flex:0 0 auto;color:var(--t3);">${STATUS_LABEL[x.status]}</span></div>`).join('')}</div>
+      <div style="font-size:var(--fs-body);color:var(--t2);line-height:1.55;margin-bottom:18px;">${notes.map(t=>`<div>${t}</div>`).join('')}</div>
+      ${open&&b.error?`<div role="alert" style="font-size:var(--fs-body);color:var(--bad);margin-bottom:14px;">${esc(b.error)}</div>`:''}
+      <div style="display:flex;gap:10px;">
+        <div data-act="bulkCancel" style="flex:0 0 auto;padding:12px 18px;border-radius:11px;background:var(--s3);border:1px solid var(--line);color:var(--t2);font-weight:600;font-size:var(--fs-body);cursor:pointer;text-align:center;">Cancel</div>
+        <div data-act="${open&&!b.busy?'bulkApply':''}" style="flex:1;padding:12px;border-radius:11px;background:var(--accent);color:var(--on);font-weight:700;font-size:var(--fs-body);cursor:pointer;text-align:center;${open&&b.busy?'opacity:.6;':''}">${open?b.busy?'Changing…':`Change ${nTitles(n)}`:''}</div>
+      </div>
+    </div>
+  </div>`;
+}
+H.bulkApply = async ()=>{
+  const b=state.bulk,ids=bulkItems().filter(x=>x.status!==b.ask).map(x=>x.id);
+  b.busy=true;b.error=null;refreshModal('modal-bulk',bulkDialog);
+  let changed;
+  try{changed=(await api.putStatuses(ids,b.ask)).changed;}
+  catch(e){
+    console.error('bulk status change failed:',e);
+    b.busy=false;b.error="Couldn't save this, so nothing was changed. Try again.";if(state.bulk===b)refreshModal('modal-bulk',bulkDialog);return;
+  }
+  changed.forEach(r=>{const it=byId(r.id);if(it)Object.assign(it,r);outdate(_rewatches,r.id);});
+  invalidateInsights();
+  if(state.bulk===b)state.bulk=null; // not a selection started since
+  followBulk(changed.map(r=>r.id));render();
+  // The status it was opened from is gone, so the keyboard goes on from the line.
+  const next=document.querySelector('#bulk-line [data-act]');
+  if(next&&usesKeys())_dialogOpener=placeOf(next);
+};
+
+// How far AniList is with it: {ids, waiting, refused, conflicts, open, done}.
+// One line for all of them, so a second change adds to what's still on its way.
+let _bulkTimer=null;
+const BULK_POLL_MS=2000;
+const bulkMissed=(job)=>job.refused.length+job.conflicts.length;
+function followBulk(ids){
+  const old=state.bulkJob,left=old?[...old.waiting,...old.refused.map(r=>r.id),...old.conflicts]:[];
+  ids=[...new Set([...left,...ids])];if(!ids.length)return;
+  state.bulkJob={ids,waiting:ids,refused:[],conflicts:[],open:false,done:false};
+  clearTimeout(_bulkTimer);_bulkTimer=setTimeout(checkBulk,500);
+}
+function dropBulkJob(){clearTimeout(_bulkTimer);state.bulkJob=null;}
+async function checkBulk(){
+  const job=state.bulkJob;if(!job)return;
+  clearTimeout(_bulkTimer);
+  let r=null;
+  try{r=await api.getUnsent();}catch(e){console.error('bulk edit check failed:',e);}
+  if(state.bulkJob!==job)return;
+  if(r){
+    const mine=(id)=>job.ids.includes(id)&&byId(id),had=job.done&&bulkMissed(job);
+    job.signedOut=r.sign_in_refused;job.waiting=r.waiting.filter(mine);job.refused=r.refused.filter(x=>mine(x.id));job.conflicts=r.conflicts.filter(mine);
+    if(!job.waiting.length){
+      if(!job.done){job.done=true;job.open=!!bulkMissed(job);await bulkSent(job);if(state.bulkJob!==job)return;}
+      else if(had&&!bulkMissed(job))state.bulkJob=null; // all settled since
+    }
+    refreshBulkLine();
+  }
+  if(!r||job.waiting.length){clearTimeout(_bulkTimer);_bulkTimer=setTimeout(checkBulk,BULK_POLL_MS);}
+}
+// The pushes can have brought in a note or a date AniList had, as after a
+// single change (watchPush).
+async function bulkSent(job){
+  let rows=[];
+  try{rows=(await api.getLibrary()).results.filter(x=>job.ids.includes(x.id));}catch(e){console.error('bulk edit refresh failed:',e);}
+  for(const row of rows){
+    takeNote(row.id,row.notes||'');
+    const it=byId(row.id);if(it)Object.assign(it,{started_at:row.started_at,completed_at:row.completed_at,push_rejected:row.push_rejected});
+  }
+  renderSoon();
+  const listed=new Set((state.pendingConflicts||[]).map(c=>c.media_id)),row=rows.find(x=>job.conflicts.includes(x.id)&&!listed.has(x.id));
+  if(row)await showSkippedPush(row);
+}
+// Alone, so following a long change never redraws the page under a click.
+function refreshBulkLine(){
+  if(_pressed)return; // the next check does it
+  const n=document.getElementById('bulk-line');if(!n)return;
+  const list=document.getElementById('bulk-missed'),top=list?list.scrollTop:0;
+  n.outerHTML=bulkLine();wireHover(document.getElementById('bulk-line'));
+  const now=document.getElementById('bulk-missed');if(now)now.scrollTop=top;
+  keepBulkTop();
+}
+// The line and the bar stay in view over the list, however far down it is. This
+// is how much of it they cover, so the keyboard scrolls what it reaches clear.
+function keepBulkTop(){
+  const n=document.getElementById('bulk-top');
+  if(n)document.documentElement.style.setProperty('--bulk-top',n.offsetHeight+'px');
+}
+window.addEventListener('resize',keepBulkTop);
+H.toggleBulkLine = ()=>{state.bulkJob.open=!state.bulkJob.open;refreshBulkLine();};
+H.hideBulkLine = ()=>{dropBulkJob();render();};
+function bulkLine(){
+  const job=state.bulkJob;if(!job)return '<div id="bulk-line" style="display:none;"></div>';
+  const total=job.ids.length,missed=bulkMissed(job),wait=job.waiting.length,sent=total-missed-wait;
+  const row=(id,why,extra)=>{const it=byId(id);return it?`<div style="display:flex;align-items:center;gap:12px;padding:8px 0;border-top:1px solid var(--line2);font-size:var(--fs-body);">
+      <span data-act="openDetail" data-arg="${id}" data-hover="color:var(--accent)" style="flex:0 1 auto;min-width:0;font-weight:600;color:var(--t1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;">${esc(displayTitle(it))}</span>
+      <span style="flex:1 1 0;min-width:0;color:var(--t3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(why)}">${esc(why)}</span>${extra||''}</div>`:'';};
+  const review='<span data-act="openConflicts" style="flex:0 0 auto;color:var(--warn);font-weight:700;cursor:pointer;">Review</span>';
+  const rows=job.open?[
+    ...job.refused.map(r=>row(r.id,`AniList refused it: ${r.reason}`)),
+    ...job.conflicts.map(id=>row(id,'Also changed on AniList. Pick which to keep.',(state.pendingConflicts||[]).some(c=>c.media_id===id)?review:'')),
+    ...job.waiting.map(id=>row(id,'Not sent yet')),
+  ].join(''):'';
+  const text=wait?`${sent} of ${total} done. ${missed?`${nTitles(missed)} not taken. `:''}${job.signedOut?"AniList didn't accept your sign-in. The rest go out once you log in again.":'The rest go out on their own, also after a restart.'}`
+    :missed?`${sent} of ${total} done. ${nTitles(missed)} didn't change there.`:`All ${total===1?'done':`${total} done`}.`;
+  return `<div id="bulk-line" role="status" style="padding:8px 24px 0;"><div style="box-shadow:0 12px 30px var(--shadow);background:var(--s1);border:1px solid color-mix(in srgb,var(${missed?'--warn':'--accent'}) 45%,var(--line));border-radius:10px;padding:11px 14px;">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <span style="font-size:var(--fs-body);font-weight:700;white-space:nowrap;color:var(${missed||(wait&&job.signedOut)?'--warn':'--t1'});">${wait?job.signedOut?'Waiting for AniList':'Sending to AniList':'Sent to AniList'}</span>
+      <span style="flex:1;min-width:0;font-size:var(--fs-body);color:var(--t2);">${text}</span>
+      ${wait&&job.signedOut?'<span data-act="connect" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:var(--fs-body);font-weight:700;color:var(--warn);white-space:nowrap;">Log in again</span>':''}
+      ${wait||missed?`<span data-act="toggleBulkLine" aria-expanded="${job.open}" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--accent);white-space:nowrap;">${job.open?'Hide titles':'Show titles'}</span>`:''}
+      <span data-act="hideBulkLine" title="Dismiss" data-hover="color:var(--t1)" style="cursor:pointer;color:var(--t3);font-size:var(--fs-head);line-height:1;padding:0 2px;">&times;</span>
+    </div>
+    ${rows?`<div id="bulk-missed" data-keep-scroll style="max-height:min(220px,30vh);overflow-y:auto;margin-top:10px;">${rows}</div>`:''}
+  </div></div>`;
+}
+// The command palette's way to a status, so that ticking a title far down the
+// list doesn't mean going back up to the bar.
+function paletteBulkActions(){
+  const b=state.bulk;if(!b||state.view!=='library'||state.mediaType!==b.mt)return [];
+  const items=bulkItems();
+  return STATUS[b.mt].map(s=>[s,items.filter(x=>x.status!==s).length]).filter(([,n])=>n)
+    .map(([s,n])=>({id:'bulk-'+s,group:'Selected titles',label:`Set ${n} selected to ${STATUS_LABEL[s]}`,words:'bulk edit status change mark',run:()=>H.bulkAsk({dataset:{arg:s}})}));
 }
 
 /* ---- discover ---- */
@@ -4091,6 +4297,7 @@ H.confirmRestore = async ()=>{
     state.backupConfirm=null;
     state.backupNotice='Library restored. Your previous library was saved as "Before restore".';
     invalidateInsights();
+    state.bulk=null;dropBulkJob(); // a restore sends nothing
     await loadRealLibrary();
   }catch(e){ console.error('restore failed:',e); state.backupError=`Restore failed${e.detail?': '+e.detail:'.'} Your library wasn't changed.`; }
   state.backupBusy=null;render();
@@ -7869,6 +8076,7 @@ function paletteCommands(){
   const conflicts=(state.pendingConflicts||[]).length,differ=(state.criteriaConflicts||[]).length,year=new Date().getFullYear(),expiry=loginExpiry();
   return [
     ...paletteTitleActions(),
+    ...paletteBulkActions(),
     page('anime','Anime','library list tab',nav('anime')),
     page('manga','Manga','library list tab',nav('manga')),
     page('discover','Discover','trending popular browse',nav('discover')),
@@ -7884,6 +8092,7 @@ function paletteCommands(){
     page('settings','Settings','preferences options tray theme disconnect log out',settings()),
     ...['anime','manga'].flatMap(mt=>[
       ...rankActions(mt).map(a=>action(`${a.act}-${mt}`,a.title.includes(mt)?a.title:`${a.title} (${mt})`,`${mt} rate rank duel`,()=>{from('library',mt);H[a.act]({dataset:{arg:mt}});},a.sub)),
+      library.some(x=>x.media_type===mt)?action('bulk-'+mt,`Select ${mt} to change their status`,'bulk edit many multiple several',()=>startBulk(mt)):null,
       action('pick-'+mt,`Pick ${mt==='anime'?'an anime':'a manga'}`,'random choose watch read next',()=>H.openPick({dataset:{arg:mt}})),
     ]),
     action('guess','Guess the score','game community average',()=>{from('discover');H.openGuess();}),
@@ -8100,6 +8309,7 @@ async function loadRealLibrary(){
   }catch(e){console.error('failed to load real library:',e);}
   await loadRerateDue();
   invalidateInsights();
+  checkBulk(); // an answered conflict, for one
 }
 
 // Pull first, then load, so the library the user first sees is already

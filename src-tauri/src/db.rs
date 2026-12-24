@@ -1073,6 +1073,36 @@ impl Db {
         Ok(Some(status.to_string()))
     }
 
+    /// Bulk edit (PRD 4.48): sets one status on many titles, each with what
+    /// a change on its own page does, in one transaction: all of them change
+    /// or none does. Starting a rewatch sets the progress back to 0 (FR-56).
+    /// Every changed title is on the push queue when this returns, so closing
+    /// the app before they've all gone out loses none. A title that's gone,
+    /// or has the status already, is left out. Returns the changed ones.
+    pub fn update_statuses(&self, ids: &[i64], status: &str) -> DbResult<Vec<i64>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        let rewatch = matches!(status, "rewatching" | "rereading");
+        let mut changed = Vec::new();
+        for &id in ids {
+            let n = tx.execute(
+                "UPDATE media SET status = ?1, progress = CASE WHEN ?2 THEN 0 ELSE progress END, updated_at = ?3
+                 WHERE id = ?4 AND status <> ?1",
+                params![status, rewatch, now, id],
+            )?;
+            if n == 0 {
+                continue;
+            }
+            stamp_status_dates(&tx, id, status)?;
+            prune_rewatches(&tx, id)?;
+            tx.execute("INSERT OR REPLACE INTO push_queue (media_id, queued_at) VALUES (?, ?)", params![id, now])?;
+            changed.push(id);
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// FR-53 auto-complete + FR-57 null-total exception: clamp only when a
     /// total exists; auto-complete only when there IS a total, it's actually
     /// reached, and it wasn't already there.
@@ -1495,6 +1525,28 @@ impl Db {
         let mut stmt = conn.prepare("SELECT media_id FROM push_queue ORDER BY media_id")?;
         let ids = stmt.query_map([], |r| r.get(0))?.collect();
         ids
+    }
+
+    /// Where every title AniList doesn't have yet stands: waiting for its
+    /// push, refused by AniList (with its reason), or changed there too and
+    /// waiting for the user. A title is in the first of those that fits, and
+    /// all three are read at once, so none is missed on its way between them.
+    pub fn unsent(&self) -> DbResult<Value> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, q.media_id IS NOT NULL, m.push_rejected FROM media m LEFT JOIN push_queue q ON q.media_id = m.id
+             WHERE q.media_id IS NOT NULL OR m.push_rejected IS NOT NULL OR m.pending_conflict = 1 ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<String>>(2)?)))?;
+        let (mut waiting, mut refused, mut conflicts) = (Vec::new(), Vec::new(), Vec::new());
+        for row in rows {
+            match row? {
+                (id, true, _) => waiting.push(id),
+                (id, false, Some(reason)) => refused.push(json!({"id": id, "reason": reason})),
+                (id, false, None) => conflicts.push(id),
+            }
+        }
+        Ok(json!({"waiting": waiting, "refused": refused, "conflicts": conflicts}))
     }
 
     /// FR-26: records (Some) or clears (None) AniList's hard rejection of
