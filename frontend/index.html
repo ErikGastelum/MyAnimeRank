@@ -4388,7 +4388,7 @@ function insightsView(){
   const bias=()=>{
     const b=(I.bias_trends||{})[mt];
     // AniList has no release year for manga, so theirs is only the second question.
-    if(!b||!b.by_decade.length&&b.by_quarter.length<2)return need('Bias trends',anime?'rate a few anime':'rate at least 5 manga here, over at least two months');
+    if(!b||!b.by_decade.length&&b.by_quarter.length<2&&b.time_slope_per_year==null)return need('Bias trends',anime?'rate a few anime':'rate at least 5 manga here, over at least two months');
     const rs=b.release_slope_per_decade;
     const release=rs==null?'Rate at least 5 titles with a release year to see a trend.'
       :Math.abs(rs)<0.25?'Release year barely moves your scores.'
