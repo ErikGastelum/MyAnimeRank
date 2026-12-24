@@ -6700,7 +6700,7 @@ function compareView(){
     // Criteria vs. friends: their AniList advanced scores, each with how far
     // yours sits from it. A category they left blank shows "—".
     const tc=s.their_criteria;
-    const theirs=tc?cs.map(k=>{const v=tc[k.key],d=(v!=null&&c&&c[k.key]!=null)?Math.round((c[k.key]-v)*10)/10:null;return `<div style="display:grid;grid-template-columns:112px minmax(0,1fr) 38px 38px;align-items:center;gap:10px;">
+    const theirs=tc?cs.map(k=>{const v=tc[k.key],d=(v!=null&&c&&c[k.key]!=null)?Math.round((c[k.key]-v)*10)/10:null;return `<div style="display:grid;grid-template-columns:96px minmax(0,1fr) 38px 38px;align-items:center;gap:10px;">
         <span style="font-size:var(--fs-small);color:var(--t3);white-space:nowrap;">${k.label}</span>
         <div style="height:5px;border-radius:3px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${v==null?'0%':pct(v,10)};background:linear-gradient(90deg,var(--friend-dim),var(--friend));border-radius:3px;"></div></div>
         <span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;text-align:right;color:${v==null?'var(--t4)':'var(--friend)'};">${fmtScore(v)}</span>
