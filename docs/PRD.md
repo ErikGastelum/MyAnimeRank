@@ -515,6 +515,16 @@ The first title started 417 pixels down a 760-pixel window, below ten controls, 
 | FR-208 | **Header and Filter.** The first row has the tab's name, This season (Anime only, FR-198), Rank and Pick an anime or manga (FR-84, FR-171), the only solid button. The second has the search field, Filter, Sort and Add. Filter lists genres and years side by side and stays open while you choose; the button then names what's set, and Clear filters resets both. Only one menu is open at a time; a click elsewhere or Escape closes it. When a search or filter matches nothing, the page says so with a button to clear it; an empty library offers Add. |
 | FR-209 | **Daily duel line.** The daily duel is one line with its question, the streak, Answer, and × to hide it until tomorrow. A click opens the pair in place (FR-177), and Close folds it again. Answering leaves it open for the result; folded, it then offers Show result until the app closes. |
 
+## 4.38 Shared Style
+
+Each page had been styled on its own: 36 text sizes, seven page widths, headings in several styles, and a faint grey with a contrast of about 2.2 to 1. Every page now draws from one small set. UI only: no feature, endpoint or schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-210 | **Text sizes.** Six sizes, 12, 14, 16, 20, 24 and 32 pixels, plus 48 for large score readouts, set once as `--fs-*` variables. Nothing but the initials inside small avatars is under 12. The Year in Review wrap (4.32) keeps its own poster sizes. |
+| FR-211 | **Readable grey.** `--t4`, the faintest text, is #868e9c and `--t3` is #a3abb8, so grey text has a contrast of at least 4.5 to 1 on every surface. The tray mini-player uses the same grey. |
+| FR-212 | **Pages, headings and buttons.** Two page widths, 1000 and 1180 pixels, with the same margins; the short cards inside the rating flow stay narrower. Page headings are 24 pixels and section headings 16, both bold, and labels are plain small text instead of spaced capitals. Solid blue is kept for a page's main button: switches such as Anime/Manga, Track/Dial and the calibration scope mark the current choice with a lighter grey. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1522,7 +1532,7 @@ Response: {
 The existing app has an established dark visual identity — keep it, don't redesign from scratch. Carry these tokens forward:
 
 - Typeface: Overpass (display/body) + Overpass Mono (data/labels).
-- Palette: near-black background (#0c0d10 / #060709), surfaces in #131419–#1e212a, single blue accent (#34a8f0 family), muted text scale (#eef1f6 → #474d5a). Friend Comparison adds one more: `--friend`, a soft amber (#f2a65a, with `--friend-dim` for gradients), used only for the friend's side (FR-83).
+- Palette: near-black background (#0c0d10 / #060709), surfaces in #131419–#1e212a, single blue accent (#34a8f0 family), muted text scale (#eef1f6 → #868e9c, FR-211), text sizes from the `--fs-*` set (FR-210). Friend Comparison adds one more: `--friend`, a soft amber (#f2a65a, with `--friend-dim` for gradients), used only for the friend's side (FR-83).
 - Frameless custom titlebar (minimize/maximize/close), since this runs inside a Tauri window, not a browser chrome.
 
 **Bottom nav is six tabs: Anime, Manga, Discover, Social, Achievements, Profile. Search (AniList catalog, for import) and Rankings (anchored-score sort) are NOT separate tabs — they live inside the Anime/Manga tabs as described below. None of these six tabs is reachable until login (FR-47) — the Login/Connect screen is what a fresh launch actually shows first. On a page reached from a tab (a title's detail view, a user, character, staff or studio page, Stats, the rating stepper) the tab you came from stays highlighted; a friend comparison, and any page opened from it, highlights Social, where Friends lives. Back restores the tab that was highlighted on the page you return to.**
@@ -1585,6 +1595,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M31 | Tray mini-player (4.35, FR-200 to FR-203, backlog idea 33): the tray icon, the +1 window and closing to the tray; no schema change. |
 | M32 | Social tab and simpler Profile (4.36, FR-204 to FR-206): Feed, friends, recommendations and Group Consensus on one tab, and a one-screen Profile; UI only. |
 | M33 | Anime and Manga tab header (4.37, FR-207 to FR-209): the Rank menu, one Filter button, the one-line daily duel, and no empty sections; UI only. |
+| M34 | Shared style (4.38, FR-210 to FR-212): six text sizes, readable grey, two page widths, one heading style and one solid button per page; UI only. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
