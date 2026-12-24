@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyAnimeRank mini-player</title>
+<!--
+  The tray mini-player (PRD 4.35): what you're watching or reading, with +1
+  and -1. src-tauri/src/tray.rs opens it; it talks to the same API as
+  index.html, and shares its colors and fonts.
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;700&family=Overpass+Mono:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+  :root{--bg1:#0c0d10;--s1:#131419;--s2:#181a21;--s3:#1e212a;--line:#262a35;--line2:#1b1e27;--accent:#34a8f0;--t1:#eef1f6;--t2:#c2c8d2;--t3:#7d8593}
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;overflow:hidden}
+  body{font-family:'Overpass',system-ui,sans-serif;font-size:13px;color:var(--t1);background:var(--bg1);border:1px solid var(--line);display:flex;flex-direction:column;user-select:none;-webkit-user-select:none;cursor:default}
+  button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+  button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  ::-webkit-scrollbar{width:9px}
+  ::-webkit-scrollbar-thumb{background:#232733;border-radius:6px;border:2px solid var(--bg1)}
+  header{display:flex;gap:4px;padding:10px 12px;border-bottom:1px solid var(--line2)}
+  header button{flex:1;padding:7px;border-radius:8px;font-weight:600;color:var(--t3)}
+  header button:hover{color:var(--t1)}
+  header button[aria-selected=true]{background:var(--s3);color:var(--t1)}
+  header span{font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t3);margin-left:5px}
+  main{flex:1;min-height:0;overflow-y:auto}
+  .row{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--line2)}
+  .cover{position:relative;flex:0 0 34px;height:48px;border-radius:5px;overflow:hidden;background:var(--s3);display:flex;align-items:center;justify-content:center;font-family:'Overpass Mono',monospace;font-size:11px;font-weight:700;color:var(--t2)}
+  .cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  .info{flex:1;min-width:0}
+  .title{display:block;width:100%;text-align:left;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .title:hover{color:var(--accent)}
+  .count{font-family:'Overpass Mono',monospace;font-size:11px;color:var(--t3);margin-top:3px}
+  .bar{height:3px;border-radius:2px;background:var(--s3);margin-top:5px;overflow:hidden}
+  .bar i{display:block;height:100%;background:var(--accent)}
+  .note{font-size:11px;margin-top:3px;color:#e0a24a}
+  .step{flex:0 0 auto;width:30px;height:30px;border-radius:8px;border:1px solid var(--line);background:var(--s1);color:var(--t3);font-size:17px;line-height:1}
+  .step:hover{border-color:var(--accent);color:var(--t1)}
+  .step:disabled{opacity:.35;pointer-events:none}
+  .plus{width:36px;background:var(--accent);border-color:var(--accent);color:#04121d;font-weight:700;font-size:13px}
+  .plus:hover{color:#04121d;filter:brightness(1.1)}
+  .link{flex:0 0 auto;padding:7px 10px;border-radius:8px;background:var(--s3);color:var(--accent);font-weight:600;font-size:12px}
+  .empty{padding:56px 28px;text-align:center;color:var(--t3);line-height:1.6}
+  .empty .link{margin-top:14px}
+  footer{padding:9px 12px;border-top:1px solid var(--line2);text-align:center}
+  footer button{color:var(--t2);font-weight:600;font-size:12px;padding:4px 10px}
+  footer button:hover{color:var(--t1)}
+</style>
+</head>
+<body>
+<header role="tablist"></header>
+<main></main>
+<footer><button data-act="open">Open MyAnimeRank</button></footer>
+<script>
+"use strict";
+const TAURI=window.__TAURI__||null;
+const TABS={anime:{label:'Watching',statuses:['watching','rewatching'],unit:'eps'},
+  manga:{label:'Reading',statuses:['reading','rereading'],unit:'ch'}};
+const listEl=document.querySelector('main'),tabsEl=document.querySelector('header');
+let tab='anime';try{if(localStorage.getItem('mar_mini_tab')==='manga')tab='manga';}catch(e){}
+// null = not loaded yet; phase says what to show instead of the lists.
+let lists=null,phase='loading';
+// Titles finished here stay in their place, with a way to rate them, until
+// the mini-player is next opened.
+const finished=new Map();
+let justOpened=true;
+// What each title's unsaved clicks add up to, and the save under way.
+const wanted=new Map(),saving=new Map(),failed=new Set();
+
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+const titleOf=it=>it.title_english||it.title||'';
+const initials=t=>t.trim().split(/\s+/).slice(0,2).map(w=>w[0]||'').join('').toUpperCase();
+const total=it=>it.media_type==='anime'?it.episodes:it.chapters;
+
+async function call(path,method='GET',body){
+  let status,text;
+  if(TAURI){const r=await TAURI.core.invoke('api',{method,path,body:body?JSON.stringify(body):null});status=r.status;text=r.body;}
+  else{const r=await fetch(path,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});status=r.status;text=await r.text();}
+  if(status<200||status>=300)throw new Error(`${method} ${path} failed: ${status} ${text}`);
+  return JSON.parse(text);
+}
+function command(name,args){return TAURI?TAURI.core.invoke(name,args).catch(e=>console.error(name,'failed:',e)):Promise.resolve();}
+
+// Only the newest of overlapping loads counts.
+let loadSeq=0;
+async function load(){
+  const seq=++loadSeq;
+  try{
+    const auth=await call('/auth/status');
+    if(!auth.connected){ // the library is closed until you log in
+      if(seq===loadSeq){lists=null;phase='signed-out';render();}
+      return;
+    }
+    const next={};
+    for(const mt in TABS){
+      const got=await Promise.all(TABS[mt].statuses.map(s=>call(`/library?media_type=${mt}&status=${s}`)));
+      // Last touched first: the one you're in the middle of is on top.
+      next[mt]=got.flatMap(r=>r.results).sort((a,b)=>String(b.updated_at||'').localeCompare(String(a.updated_at||'')));
+    }
+    if(seq!==loadSeq)return;
+    // Rows keep their places while it's open, so +1 twice hits the same title.
+    if(lists&&!justOpened)for(const mt in next){
+      for(const it of next[mt])finished.delete(it.id);
+      next[mt].push(...[...finished.values()].filter(x=>x.media_type===mt));
+      const at=new Map(lists[mt].map((x,i)=>[x.id,i]));
+      next[mt].sort((a,b)=>(at.has(a.id)?at.get(a.id):-1)-(at.has(b.id)?at.get(b.id):-1));
+    }
+    justOpened=false;lists=next;phase='ready';
+  }catch(e){
+    if(seq!==loadSeq)return;
+    console.error('mini-player load failed:',e);
+    if(!lists)phase='failed';
+  }
+  render();
+}
+
+function row(it){
+  const unit=TABS[it.media_type].unit,n=total(it),name=titleOf(it),done=finished.has(it.id);
+  const p=wanted.has(it.id)?wanted.get(it.id):it.progress;
+  const note=failed.has(it.id)?"Couldn't save. Try again."
+    :it.pending_conflict?'Also changed on AniList. Open the app to pick.'
+    :it.push_rejected?'AniList refused the update. Open the app.':'';
+  const buttons=done?`<button class="link" data-act="open" data-id="${it.id}">${it.rating?'Open':'Rate it'}</button>`
+    :`<button class="step" data-act="step" data-by="-1" data-id="${it.id}" aria-label="One less on ${esc(name)}"${p<=0?' disabled':''}>&minus;</button>
+      <button class="step plus" data-act="step" data-by="1" data-id="${it.id}" aria-label="One more on ${esc(name)}"${n!=null&&p>=n?' disabled':''}>+1</button>`;
+  return `<div class="row">
+    <div class="cover">${esc(initials(name))}${it.cover_url?`<img src="${esc(it.cover_url)}" alt="" onerror="this.remove()">`:''}</div>
+    <div class="info">
+      <button class="title" data-act="open" data-id="${it.id}" title="${esc(name)}">${esc(name)}</button>
+      <div class="count">${done?'Finished &middot; ':it.status==='rewatching'?'Rewatch &middot; ':it.status==='rereading'?'Reread &middot; ':''}${p}${n!=null?` / ${n}`:''} ${unit}</div>
+      ${note?`<div class="note" role="status">${note}</div>`:n?`<div class="bar"><i style="width:${Math.min(100,p/n*100)}%"></i></div>`:''}
+    </div>${buttons}</div>`;
+}
+function render(){
+  tabsEl.innerHTML=Object.entries(TABS).map(([mt,t])=>`<button role="tab" data-act="tab" data-mt="${mt}" aria-selected="${mt===tab}">${t.label}${phase==='ready'?`<span>${lists[mt].filter(x=>!finished.has(x.id)).length}</span>`:''}</button>`).join('');
+  const say=(text,act,label)=>`<div class="empty">${text}${act?`<br><button class="link" data-act="${act}">${label}</button>`:''}</div>`;
+  let html;
+  if(phase==='loading')html=say('Loading…');
+  else if(phase==='failed')html=say("Couldn't load your library.",'retry','Try again');
+  else if(phase==='signed-out')html=say('Log in to AniList in the app to see your lists here.','open','Open MyAnimeRank');
+  else html=lists[tab].map(row).join('')||say(tab==='anime'?"You're not watching anything right now.":"You're not reading anything right now.");
+  // Redrawing drops the focused button and could move the list.
+  const f=document.activeElement&&document.activeElement.closest('[data-act]'),top=listEl.scrollTop;
+  const key=f&&{...f.dataset};
+  listEl.innerHTML=html;listEl.scrollTop=top;
+  if(key){const same=[...document.querySelectorAll('[data-act]')].find(b=>Object.keys(key).every(k=>b.dataset[k]===key[k]));if(same)same.focus();}
+}
+
+const find=id=>lists[tab].find(x=>x.id===id);
+function step(id,by){
+  const it=find(id);if(!it)return;
+  const n=total(it),from=wanted.has(id)?wanted.get(id):it.progress;
+  const to=Math.max(0,n!=null?Math.min(n,from+by):from+by);
+  if(to===from)return;
+  failed.delete(id);wanted.set(id,to);render();
+  if(!saving.has(id))saving.set(id,save(it).finally(()=>saving.delete(id)));
+}
+// One save at a time per title, each sending the newest count, so fast clicks
+// can't arrive out of order.
+async function save(it){
+  const id=it.id;
+  while(wanted.has(id)){
+    const to=wanted.get(id);
+    try{
+      await call(`/media/${id}/progress`,'PUT',{progress:to});
+      const now=await call(`/media/${id}`);
+      Object.assign(it,now);
+      if(now.status==='completed')finished.set(id,now);
+    }catch(e){
+      console.error('saving progress failed:',e);
+      failed.add(id);wanted.delete(id);break;
+    }
+    if(wanted.get(id)===to)wanted.delete(id);
+  }
+  await load();
+  recheck();
+}
+// The push to AniList runs after the save and may be refused or find a
+// conflict, which only shows on the title a little later.
+let rechecks=[];
+function recheck(){rechecks.forEach(clearTimeout);rechecks=[2000,10000].map(ms=>setTimeout(load,ms));}
+
+document.addEventListener('click',e=>{
+  const el=e.target.closest('[data-act]');if(!el)return;
+  const id=el.dataset.id?+el.dataset.id:null;
+  if(el.dataset.act==='step')step(id,+el.dataset.by);
+  else if(el.dataset.act==='tab'){tab=el.dataset.mt;try{localStorage.setItem('mar_mini_tab',tab);}catch(_){}listEl.scrollTop=0;render();}
+  else if(el.dataset.act==='open')command('open_main',{id});
+  else if(el.dataset.act==='retry'){phase='loading';render();load();}
+});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')command('hide_mini_player');});
+document.addEventListener('contextmenu',e=>e.preventDefault());
+
+if(TAURI){
+  const on=(name,fn)=>TAURI.event.listen(name,fn,{target:'mini'}).catch(e=>console.error('listen failed:',e));
+  // Opened again: start clean, with the last touched title on top.
+  on('mini-shown',()=>{if(!saving.size){finished.clear();failed.clear();justOpened=true;listEl.scrollTop=0;}load();});
+  on('library-changed',load);
+}
+render();load();
+</script>
+</body>
+</html>

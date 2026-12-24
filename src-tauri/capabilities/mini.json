@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "mini",
+  "description": "Tray mini-player: hears about library changes; everything else goes through the app's own commands",
+  "windows": ["mini"],
+  "permissions": ["core:event:default"]
+}

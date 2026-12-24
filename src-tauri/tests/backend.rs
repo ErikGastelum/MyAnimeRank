@@ -431,8 +431,9 @@ fn opening_a_database_in_a_missing_folder_creates_the_folder() {
 
 /// Reachable before login by design (FR-47): the page itself, the login flow,
 /// the status check the page polls, and logout (which only clears the token).
-const PUBLIC: [(&str, &str); 6] = [
+const PUBLIC: [(&str, &str); 7] = [
     ("GET", "/"),
+    ("GET", "/mini.html"),
     ("GET", "/auth/anilist/login"),
     ("GET", "/auth/status"),
     ("POST", "/auth/logout"),

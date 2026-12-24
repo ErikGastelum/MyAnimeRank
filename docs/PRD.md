@@ -473,6 +473,17 @@ Backlog idea 15. Ranks the current anime season's shows week by week and charts 
 | FR-198 | **Page.** "This season" on the Anime tab, and "Your ranking" on Discover's Current Season shelf, open it. A line per show, one row per place, ends level with that show's row in the ranking beside it: place, places gained or lost since the week before (or NEW), title, status, episodes, score and its change. Picking a week shows the ranking and the chart as of then; pointing at a show fades the others, and a dot tells its week, place and score. The current top 8 have colors, the rest are gray. A season picker goes back to earlier seasons with shows you rated or started. Shows not scored yet are listed below with a Rate button. With one column of scores there is no chart, and the page says why. |
 | FR-199 | **Weekly check-in.** "Score this week" walks the current season's shows you're watching, plus any started but unscored, through the rating stepper, best first. As in Rate all (FR-191), a scored title opens on its scores, finishing it unchanged writes and pushes nothing, and Skip never saves. The end returns to the season page. |
 
+## 4.35 Tray Mini-player
+
+Backlog idea 33. A system tray icon with a small window that lists what you're watching and reading, to add an episode or chapter without opening the app. Desktop only; the logic is `src-tauri/src/tray.rs`, the window's page `frontend/mini.html` (also served at `/mini.html` under `--serve`). No schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-200 | **Icon.** The tray icon is there as long as the app runs. A left click opens the mini-player next to it, inside the screen's work area, or closes it when it's open; a right click has Mini-player, Open MyAnimeRank and Quit. Linux sends no clicks, so there any click opens that menu. A Linux system without the tray library runs without an icon. |
+| FR-201 | **Mini-player.** A 340 x 460 window that stays on top and goes away on a click elsewhere or Escape. Watching (with Rewatching) and Reading (with Rereading) tabs, last touched first; each row has the cover, count, progress bar, -1 and +1. Edits use `PUT /media/{id}/progress`, so FR-53's completion, the dates (FR-181) and the saved push queue (FR-26) apply as in the app; fast clicks on a title are saved one at a time, newest count last. The last episode or chapter leaves the row in place as Finished, with Rate it (Open when it's rated), which opens the title in the app. A failed save, a conflict (FR-58) and a push AniList refused show on the row. Signed out, it asks you to log in. |
+| FR-202 | **Closing to the tray.** The first time the window is closed, the app asks: Keep in tray, Quit, or Cancel. The answer is kept in `settings.json` in the app's config folder and can be changed under Account & Sync ("Keep running in the tray when closed"). Without a tray icon, closing quits. Launching the app again brings up the running one; a copy started with `MYANIMERANK_DB` may run beside it. |
+| FR-203 | **Staying current.** Each window hears about the other's edits and refreshes. A main window that has been in the tray for 15 minutes or more starts over, as a launch does (Pull, update check, daily backup when due), when it or the mini-player is next opened. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -692,7 +703,7 @@ FR-183. The rewatch log: one row per rewatch that has a date. Created on open if
 | Database | SQLite (rusqlite, `src-tauri/src/db.rs`) | Single local file (`library.db`) in the OS app-data folder, or `MYANIMERANK_DB`; zero-config |
 | Metadata source | AniList GraphQL only | `graphql.anilist.co` — search + by-id lookups |
 | Frontend | Single-file vanilla HTML/JS (`frontend/index.html`) | Same page in the desktop window and in a browser under `--serve` |
-| Desktop shell | Tauri 2 | Frameless native window with a custom titlebar (WebView2 / WebKit / WebKitGTK) |
+| Desktop shell | Tauri 2 | Frameless native window with a custom titlebar (WebView2 / WebKit / WebKitGTK), plus a tray icon and mini-player (4.35) |
 | Hosting | In-process, no server | The page reaches the router through one Tauri command, so no port is open; `cargo run -- --serve <port>` binds it to localhost for browser development |
 | Auth | AniList OAuth, Implicit Grant | Fixed dedicated local port for the callback only (`src-tauri/src/oauth.rs`); built-in public client_id, no client_secret — per FR-22 |
 
@@ -1530,6 +1541,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M27 | Dates and rewatch log (4.31, FR-181 to FR-185, backlog idea 36): start and finish dates synced with AniList, a dated rewatch log, and the Detail Dates card (schema version 8).
 | M28 | Anime wrap (4.32, FR-186 to FR-190): the full-screen, tap-through recap launched from Year in Review, the friend group card from the Group Consensus group and the 1080 x 1920 share image; GET /wrap, GET /wrap/cover and the save_share_image command; no schema change. |
 | M30 | Seasonal tracker (4.34, FR-196 to FR-199, backlog idea 15): the season page with its weekly ranking and movement chart, and the weekly check-in through the stepper; GET /season, no schema change. |
+| M31 | Tray mini-player (4.35, FR-200 to FR-203, backlog idea 33): the tray icon, the +1 window and closing to the tray; no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
