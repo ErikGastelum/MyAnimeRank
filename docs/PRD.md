@@ -100,18 +100,18 @@ The app runs entirely on your machine: a Rust backend running in-process inside 
 
 ## 4.4 Stats (nice-to-have)
 
-Opened from the Stats card on Profile, which previews it (FR-206). The page was called Personal Insights until 2026-12; the code and `GET /insights` keep the old name.
+Opened from the Stats card on Profile, which previews it (FR-206). The page was called Personal Insights until 2026-12; the code and `GET /insights` keep the old name. The page is laid out in three tabs, one media type at a time (4.40).
 
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-60 | By-genre breakdown: average overall score per genre, computed separately for anime and manga (a genre like Action can have different average scores across the two media types, and criteria differ, so they are never blended). |
 | FR-61 | Top criterion: the single highest-averaging criterion across all rated titles, computed separately for anime (from Story/Characters/Animation/Audio/Enjoyment) and manga (from Story/Characters/Art/Enjoyment) — never combined into one cross-media number, since manga has no Audio. |
-| FR-62 | Community divergence: for every rated title, compare your overall (FR-9) against avg_score captured at import (FR-2). Show an aggregate average divergence, plus the top 5 titles you rated highest ABOVE the community and the top 5 you rated LOWEST below it — not just a single number, since the interesting cases are the outliers, not the mean. |
+| FR-62 | Community divergence, per media type: for every rated title, compare your overall (FR-9) against avg_score captured at import (FR-2). Show an aggregate average divergence, plus the top 5 titles you rated highest ABOVE the community and the top 5 you rated LOWEST below it — not just a single number, since the interesting cases are the outliers, not the mean. |
 | FR-63 | Score distribution: count of your overall ratings falling into each 0.5-point bucket from 1.0 to 10.0, split by media type (an anime-heavy vs. manga-heavy distribution shading differently is meaningful, per the same reasoning as FR-60). |
 
 ### Insights batch (backlog ideas 19 to 23)
 
-Five more cards on the Stats page, below Score Distribution. Each one reads data the library already stores, so none needs a schema change or an AniList call. The math is in `src-tauri/src/insights.rs`.
+Five more cards on the Stats page. Each one reads data the library already stores, so none needs a schema change or an AniList call. The math is in `src-tauri/src/insights.rs`.
 
 | **ID** | **Requirement** |
 | --- | --- |
@@ -334,7 +334,7 @@ Backlog ideas 11 and 12. Calibration health puts one number on how consistent yo
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-137 | Calibration health, per media type, as a whole number from 0 to 100. It blends two parts. **Agreement** is FR-94's share of answered This or That? picks (skips excluded) that matched your scores at the time; it counts once there are at least 5 answered picks. **Stability** is 1 − (average drift ÷ 2.0), floored at 0, where a title's drift is how far its overall now sits from its first score (its oldest score history snapshot). Only titles that were re-scored (2 or more snapshots) count, since a title rated once says nothing about drift, and stability counts once there are at least 3 of them. With both parts the health is 60% agreement and 40% stability; with one, it is that part alone; with neither, there is no number and the card says what's missing ("Answer 5 This or That? picks, or re-score 3 titles"). |
-| FR-138 | Stats shows a "Calibration Health" card per media type, above This or That? Consistency: the number out of 100, a label (90 and up "Very consistent", 75 to 89 "Mostly consistent", 60 to 74 "Some drift", under 60 "Needs a recalibration"), one line for each part ("86% of 7 picks matched your scores"; "re-scored titles moved 0.64 on average (7 re-scored, 3 by 1.0 or more)", or how many more are needed), and the 3 biggest moves (title, first score → now; moves under 0.05 aren't listed; ties go to the lower id). |
+| FR-138 | Stats shows a "Calibration health" card per media type, on the Habits tab beside This or That? consistency: the number out of 100, a label (90 and up "Very consistent", 75 to 89 "Mostly consistent", 60 to 74 "Some drift", under 60 "Needs a recalibration"), one line for each part ("86% of 7 picks matched your scores"; "re-scored titles moved 0.64 on average (7 re-scored, 3 by 1.0 or more)", or how many more are needed), and the 3 biggest moves (title, first score → now; moves under 0.05 aren't listed; ties go to the lower id). |
 | FR-139 | Cross-genre anchor fallback (decided 2026-12-16). In the stepper's Same Genre scope (FR-8), when fewer than 3 same-genre titles sit within 1.5 of the score being placed, the closest titles of the same media type from other genres inside that window are added, just enough to make 3 near titles (ties: higher score first, then lower id). They're listed and ticked on the slider with the rest, each marked "other genre" (a dotted tick), and the thin-genre note says how many were mixed in, still offering "Try All Anime/Manga". The list follows the slider, so the fallback appears and disappears as the score moves. All Anime/Manga and Same Series never fall back. Anime and manga still never anchor against each other. |
 | FR-140 | `GET /media/{id}/anchors` takes an optional `value` (1.0 to 10.0; anything else is 400). With `scope=genre` and a `value`, it applies FR-139: added anchors carry `cross_genre: true` and the response adds `fallback` (how many were added). Without `value`, or with `scope=all`, it is unchanged. |
 ## 4.22 Rank Your Backlog
@@ -535,6 +535,16 @@ The title page ran 3.5 screens: your own category scores started about a screen 
 | FR-214 | **Tabs.** Your rating ("Overview" for a title not in the library), Relations, Characters, Similar titles, and Tags & details. Opening a title starts on the first tab; coming Back from a person or a friend comparison returns to the tab you left. Covers wrap onto rows instead of scrolling sideways. A tab with nothing in it says so. |
 | FR-215 | **Your rating tab.** On the left, one slim bar per category (its description is the tooltip), friends' scores (FR-78), the predicted score (FR-129, FR-131) and the Score history link (FR-98). On the right, a short list: format and length, release, studio, the community score with your gap to it, AniList rank, and the date you finished or started it. |
 | FR-216 | **Tags & details tab.** The Dates card (FR-184), tags, and the series info, now including AniList members and favourites. |
+
+## 4.40 Stats Tabs
+
+Stats was one page of twelve sections, most of them drawn twice, for anime and for manga, and several of them only saying there wasn't enough data. It now shows one media type at a time in three short tabs. No schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-217 | **One media type at a time.** An Anime/Manga switch at the end of the tab row sets the whole page. It opens on Taste and on the type you've rated more of. Community divergence (FR-62) and predicted score accuracy (FR-131), which mixed both types, are now split: `GET /insights` adds `by_type` to each. |
+| FR-218 | **Taste:** genres (FR-60, the 8 you rate highest, then "Show all"), taste profile (FR-116) with your highest-scored category (FR-61), studios (FR-117, anime only) and tags (FR-118). **Scoring:** score distribution (FR-63), you and the community (FR-62), bias trends (FR-120) and predicted score (FR-131). **Habits:** calibration health (FR-138), This or That? consistency (FR-94) and drops (FR-119). |
+| FR-219 | **Nothing half-empty.** A section without enough data isn't drawn. One note at the bottom of the tab names it and says what it needs, such as "Tags (rate at least three titles with the same tag)". Most above and Most below list only titles that really are above or below the community. AniList has no release year for manga, so their bias trends show only "Are you getting harsher?". |
 
 # 5. Data Model
 
@@ -975,7 +985,7 @@ Response: {
 Response: {
   by_genre: [ { genre, media_type, avg_overall, count } ],
   top_criterion: { anime: { criterion, avg_score } | null, manga: { criterion, avg_score } | null },
-  community_divergence: { avg_divergence, most_above: [ { media_id, title, your_score, avg_score, delta } ], most_below: [ ... ] },
+  community_divergence: { avg_divergence, most_above: [ { media_id, title, your_score, avg_score, delta } ], most_below: [ ... ], by_type: { anime: { avg_divergence, most_above, most_below }, manga: { ... } } },
   distribution: { anime: [ { bucket, count } ], manga: [ { bucket, count } ] },
   duel_consistency: { anime: { agreed, total }, manga: { agreed, total } },
   calibration_health: { anime: { score: number | null, label: string | null, reason: "not_enough_data" | null,
@@ -987,7 +997,7 @@ Response: {
   tag_insights: { anime: { baseline, count, rows: [ { tag, avg_overall, count, delta } ] }, manga: { ... } },
   drop_analysis: { anime: { dropped, finished, drop_rate: number | null, median_progress: number | null, median_percent: number | null,
                             buckets: [ { label, count } ], genres: [ { genre, dropped, finished, drop_rate } ] }, manga: { ... } },
-  prediction_accuracy: { count, mean_error, within_half, within_one, bias, titles: [ { media_id, anilist_id, media_type, title, title_english, cover_url, predicted, actual, diff } ] },
+  prediction_accuracy: { count, mean_error, within_half, within_one, bias, titles: [ { media_id, anilist_id, media_type, title, title_english, cover_url, predicted, actual, diff } ], by_type: { anime: { the same fields }, manga: { ... } } },
   bias_trends: { anime: { by_decade: [ { decade, avg_overall, count } ], release_slope_per_decade: number | null, release_count,
                           by_quarter: [ { period: "2026 Q3", avg_overall, count } ], time_slope_per_year: number | null, time_count }, manga: { ... } }
 }
@@ -1565,7 +1575,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 - **User profile (FR-66)** — avatar, banner, about, stats block, favorite shelves. Read-only (FR-67), plus a "Compare lists" button (FR-70).
 - **Friends (FR-70, FR-79, FR-205)** — a page of the Social tab: one clickable row per friend, closest taste first, with avatar, name, shared count, skew, match bar and percent; Add friend opens the username field; Manage shows "Sync from AniList" with last-synced time, the everyone / mutual-only setting with a tooltip, the collapsed "Hidden (N)" list with Unhide, and per row the source, list status, View profile, Refresh and Remove (a friend you added) or Hide (a friend from AniList).
 - **Friend comparison (FR-74–FR-83)** — Anime/Manga toggle; overlap, taste match (with a tooltip explaining it) and skew; biggest disagreements and strongest agreements side by side; a sortable shared-titles table; rows in both cards and the table expand in place to your criteria and the friend's status (FR-82); "They've completed, you haven't" and "You've completed, they haven't" as top-10 grids with Show all; side-by-side genre averages. You in `--accent`, the friend in `--friend` (FR-83). The detail view shows friends' scores for that title.
-- **Stats (optional)** — genre breakdown, score distribution, community-score divergence.
+- **Stats** — an Anime/Manga switch and three tabs: Taste, Scoring and Habits (4.40).
 - **Pick an anime (FR-84)** — a modal opened from the Anime tab's header: On Planning / Not on Planning toggle, filters, and one result card with Reroll, Add to Planning, Start Watching and Open details.
 
 *Design deliverable: a single-file HTML/React mockup (or component set) using the API contract in Section 7 as the data shape, so wiring it to the real backend afterward is a drop-in, not a rewrite.*
@@ -1610,6 +1620,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M34 | Shared style (4.38, FR-210 to FR-212): six text sizes, readable grey, two page widths, one heading style and one solid button per page; UI only. |
 | M35 | Fixes from Erik's first try of the new pages: favorites together under All (FR-40), a stricter and more varied Recommended page (FR-162, FR-163), and lined-up header buttons (FR-208); no schema change. |
 | M36 | Title page (4.39, FR-213 to FR-216): synopsis and your scores first, and everything else in five tabs; UI only. |
+| M37 | Stats tabs (4.40, FR-217 to FR-219): Taste, Scoring and Habits, one media type at a time; `by_type` on GET /insights, no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

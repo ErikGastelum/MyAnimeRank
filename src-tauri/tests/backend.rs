@@ -7815,6 +7815,33 @@ async fn starting_a_title_keeps_its_prediction_and_scoring_it_shows_how_close_it
     assert_eq!(a["bias"], json!(-2.0));
     assert_eq!(a["within_one"], json!(0));
     assert_eq!(a["titles"][0]["media_id"], json!(target));
+    // Stats shows one media type at a time.
+    assert_eq!(a["by_type"]["anime"]["count"], json!(1));
+    assert_eq!(a["by_type"]["manga"]["count"], json!(0));
+}
+
+#[tokio::test]
+async fn insights_divergence_is_also_split_by_media_type() {
+    let st = offline_state().await;
+    login(&st);
+    let add = |i: i64, mt: &str, avg: Option<f64>, score: f64| {
+        let mut f = titled(i, mt, &["Action"], &[], None);
+        f.avg_score = avg;
+        add_title(&st, &f, "completed", Some(score))
+    };
+    let (up, down) = (add(1, "anime", Some(7.0), 9.0), add(2, "anime", Some(8.0), 7.0));
+    let manga = add(3, "manga", Some(8.0), 5.0);
+    add(4, "manga", None, 9.0); // no AniList score, so not compared
+    let (_, ins) = call(&st, "GET", "/insights", None).await;
+    let d = &ins["community_divergence"];
+    assert!((d["avg_divergence"].as_f64().unwrap() + 2.0 / 3.0).abs() < 1e-9);
+    let a = &d["by_type"]["anime"];
+    assert_eq!(a["avg_divergence"], json!(0.5));
+    assert_eq!((&a["most_above"][0]["media_id"], &a["most_below"][0]["media_id"]), (&json!(up), &json!(down)));
+    let m = &d["by_type"]["manga"];
+    assert_eq!(m["avg_divergence"], json!(-3.0));
+    assert_eq!(m["most_above"].as_array().unwrap().len(), 1);
+    assert_eq!(m["most_above"][0]["media_id"], json!(manga));
 }
 
 #[tokio::test]

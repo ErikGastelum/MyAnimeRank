@@ -2338,7 +2338,12 @@ impl Db {
             let Some(media) = self.get_media_by_id(media_id)? else { continue };
             rows.push((media, predicted, actual));
         }
-        Ok(crate::predict::accuracy(&rows))
+        let mut out = crate::predict::accuracy(&rows);
+        for mt in ["anime", "manga"] {
+            let of_type: Vec<_> = rows.iter().filter(|r| r.0.fields.media_type == mt).cloned().collect();
+            out["by_type"][mt] = crate::predict::accuracy(&of_type);
+        }
+        Ok(out)
     }
 
     // ---------------------------------------------------------- insights ----
@@ -3013,9 +3018,17 @@ fn insights_top_criterion(rated: &[Media], media_type: &str) -> Value {
     json!({"criterion": criterion, "avg_score": avg_score})
 }
 
+/// Over everything, and per media type for the Stats page (FR-217).
 fn insights_divergence(rated: &[Media]) -> Value {
+    let mut out = divergence_of(rated.iter());
+    for mt in ["anime", "manga"] {
+        out["by_type"][mt] = divergence_of(rated.iter().filter(|r| r.fields.media_type == mt));
+    }
+    out
+}
+
+fn divergence_of<'a>(rated: impl Iterator<Item = &'a Media>) -> Value {
     let entries: Vec<(f64, Value)> = rated
-        .iter()
         .filter_map(|r| {
             let avg = r.fields.avg_score?;
             let yours = overall_of(r);
