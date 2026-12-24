@@ -56,6 +56,9 @@ try{document.documentElement.dataset.theme=localStorage.getItem('mar_theme')||'m
      click (see "keyboard" in the script). Accent on a page-colored gap shows up
      on any fill, in every theme. Where the control's surroundings would cut the
      outline off, data-ring="in" draws it just inside instead, over any cover. */
+  .pal-row{display:flex;align-items:center;gap:12px;min-height:44px;padding:6px 12px;border-radius:9px;cursor:pointer}
+  .pal-row:hover{background:var(--s2)}
+  .pal-row[aria-selected="true"]{background:var(--s3)}
   /* Set once here: a theme tile in Settings has an --accent of its own. */
   html{--focus:var(--accent)}
   #main-scroll,[role="dialog"]{outline:none!important}
@@ -469,11 +472,12 @@ function fmtListDate(d){
 }
 const isFullDate=d=>!!d&&/^\d{4}-\d{2}-\d{2}$/.test(d);
 // A date field: the picker holds a full date; a partial date from AniList
-// shows beside an empty picker until a full one is picked.
-function dateField(label,value,act,arg,off){
+// shows beside an empty picker until a full one is picked. The field names its
+// title, so a date is never saved on another one that opened meanwhile.
+function dateField(id,label,value,act,arg,off){
   return `<label style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
     <span style="font-size:var(--fs-small);color:var(--t4);">${label}${value&&!isFullDate(value)?` &middot; <span title="AniList only has part of this date" style="color:var(--t3);">${esc(fmtListDate(value))}</span>`:''}</span>
-    <input type="date" data-change="${act}" data-arg="${arg}" value="${isFullDate(value)?value:''}" max="${new Date().toISOString().slice(0,10)}" ${off?'disabled':''} style="height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 8px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t1);outline:none;min-width:0;" />
+    <input type="date" data-title="${id}" data-change="${act}" data-arg="${arg}" value="${isFullDate(value)?value:''}" max="${new Date().toISOString().slice(0,10)}" ${off?'disabled':''} style="height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 8px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t1);outline:none;min-width:0;" />
   </label>`;
 }
 // What the overall did around one rewatch (ties into backlog idea 5).
@@ -499,11 +503,11 @@ function watchDatesHtml(it){
         ${e.in_progress?`<span style="font-size:var(--fs-small);color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);border-radius:5px;padding:2px 7px;">Now</span>`:''}
         ${rewatchRerateNote(it,e)}
       </div>
-      <div style="display:flex;gap:10px;">${dateField('Started',shown(e.number,e,'started_at'),'setRewatchStart',e.number)}${dateField('Finished',shown(e.number,e,'finished_at'),'setRewatchEnd',e.number,e.in_progress)}</div>${unsavedDatesHtml(it,e.number)}
+      <div style="display:flex;gap:10px;">${dateField(it.id,'Started',shown(e.number,e,'started_at'),'setRewatchStart',e.number)}${dateField(it.id,'Finished',shown(e.number,e,'finished_at'),'setRewatchEnd',e.number,e.in_progress)}</div>${unsavedDatesHtml(it,e.number)}
     </div>`).join(''):'';
   return `<div id="watch-dates" style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;">
     <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Dates</div>
-    <div style="display:flex;gap:10px;">${dateField('Started',shown('',it,'started_at'),'setStartedAt','')}${dateField('Finished',shown('',it,'completed_at'),'setCompletedAt','')}</div>
+    <div style="display:flex;gap:10px;">${dateField(it.id,'Started',shown('',it,'started_at'),'setStartedAt','')}${dateField(it.id,'Finished',shown('',it,'completed_at'),'setCompletedAt','')}</div>
     ${unsavedDatesHtml(it,'')}${[..._unsavedDates.keys()].map(k=>k.split(':')).filter(([id,n])=>+id===it.id&&n&&!(log||[]).some(e=>e.number===+n)).map(([,n])=>unsavedDatesHtml(it,n)).join('')}
     ${Array.isArray(log)&&log.length?`<div style="font-size:var(--fs-small);color:var(--t4);margin:16px 0 2px;">${W} log</div>${rows}`
       :log===false?`<div style="font-size:var(--fs-small);color:var(--t4);margin-top:12px;">Couldn't load the ${w} log.</div>`:''}
@@ -550,8 +554,7 @@ function saveDates(id,n,change){
   });
 }
 function setDate(el){
-  const it=state.current&&state.current.item;
-  if(it)saveDates(it.id,el.dataset.arg,{[DATE_FIELDS[el.dataset.change]]:el.value||null});
+  saveDates(+el.dataset.title,el.dataset.arg,{[DATE_FIELDS[el.dataset.change]]:el.value||null});
 }
 function unsavedDatesHtml(it,n){
   const key=it.id+':'+n,u=_unsavedDates.get(key);if(!u||u.dropped)return '';
@@ -929,6 +932,7 @@ const state = {
   pickOpen:false, pickJustOpened:false, pickBusy:false, pickError:null, pickResult:null, pickTagQuery:'',
   pickType:'anime',           // PRD 4.28: which media type the picker is for
   pick:loadPickPrefs('anime'),
+  palette:null,              // Ctrl+K (PRD 4.47): {q, sel, items}, sel the picked item's id
   profileSettingsOpen:false, pulling:false, backendUnreachable:false,
   // Backups (backlog 38), opened from Settings. backups: the /backups
   // payload once loaded; backupBusy: 'create' | a backup name being restored.
@@ -1393,8 +1397,10 @@ H.setDiscoverType = (el)=>{state.discoverType=el.dataset.arg;loadDiscoverType();
 async function openTitleByAnilistId(anilistId){
   const existing=library.find(x=>x.anilist_id===anilistId);
   if(existing){openDetail({source:'lib',item:existing});return;}
+  const from=screenKey();
   try{
     const resp=await api.getMediaByAnilist(anilistId);
+    if(screenKey()!==from)return; // gone elsewhere since: don't pull you back
     const {in_library,...item}=resp;
     openDetail({source:'catalog',item:mk(Object.assign({},item,{rating:null}))});
   }catch(e){ console.error('open title by anilist id failed:',e); }
@@ -1765,7 +1771,8 @@ H.rewatchConfirm = ()=>{const it=state.current.item;it.status=state.rewatchConfi
 H.rewatchCancel = ()=>{state.rewatchConfirm=null;setMenuOpen('modal-rewatch',false);};
 H.dIncProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress+1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
 H.dDecProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress-1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
-H.setProgressManual = (el)=>{const it=state.current.item;const n=parseInt(el.value,10);if(!isNaN(n)&&n!==it.progress){applyProgress(it,n);backgroundSync(()=>api.putProgress(it.id,it.progress));}el.defaultValue=el.value;render();};
+// The field names its title, as a date field does.
+H.setProgressManual = (el)=>{const it=byId(+el.dataset.title);if(!it)return;const n=parseInt(el.value,10);if(!isNaN(n)&&n!==it.progress){applyProgress(it,n);backgroundSync(()=>api.putProgress(it.id,it.progress));}el.defaultValue=el.value;render();};
 // FR-52: import the currently-viewed (unimported) title with a chosen status,
 // then switch the detail view into its normal in-library state.
 H.addStatus = async (el)=>{const added=await addFromCatalog(state.current.item,el.dataset.arg);if(!added)return;state.current={source:'lib',item:added};render();};
@@ -2098,6 +2105,7 @@ H.openPerson = async (el)=>{
   if(!anilistId)return;
   const cacheKey=kind+':'+anilistId;
   let person=_personCache[cacheKey];
+  const from=screenKey();
   if(!person){
     try{
       // Fetched in parallel with the favorites list (needed to know this
@@ -2107,6 +2115,7 @@ H.openPerson = async (el)=>{
         kind==='staff'?api.getStaff(anilistId):api.getCharacter(anilistId),
         ensureFavoritesLoaded(),
       ]);
+      if(screenKey()!==from)return; // gone elsewhere since
       if(kind==='staff'){
         person={anilist_id:r.anilist_id,favType:'staff',name:r.name,image_url:r.image_url,memberFavorites:String(r.favorites_count||0),bio:r.bio||'',
           gender:r.gender,birthYear:r.birth_year,birthMonth:r.birth_month,birthDay:r.birth_day,age:r.age,yearsActive:r.years_active||[],homeTown:r.home_town,bloodType:r.blood_type,
@@ -2177,8 +2186,10 @@ H.openStudio = async (el)=>{
   const anilistId=el&&el.dataset.arg&&/^\d+$/.test(el.dataset.arg)?+el.dataset.arg:null;
   if(!anilistId)return;
   if(_studioCache[anilistId]){ state.studio=_studioCache[anilistId]; go('studio'); return; }
+  const from=screenKey();
   try{
     const [r]=await Promise.all([api.getStudio(anilistId), ensureFavoritesLoaded()]);
+    if(screenKey()!==from)return; // gone elsewhere since
     r._fav=!!(_profileFavorites&&_profileFavorites.studios.some(f=>f.anilist_id===anilistId));
     _studioCache[anilistId]=r;state.studio=r;
     go('studio');
@@ -2208,8 +2219,10 @@ H.openUser = async (el)=>{
   const anilistId=el&&el.dataset.arg&&/^\d+$/.test(el.dataset.arg)?+el.dataset.arg:null;
   if(!anilistId)return;
   if(_userCache[anilistId]){ state.user=_userCache[anilistId]; go('user'); return; }
+  const from=screenKey();
   try{
     const r=await api.getUser(anilistId);
+    if(screenKey()!==from)return; // gone elsewhere since
     _userCache[anilistId]=r;state.user=r;
     go('user');
   }catch(e){
@@ -2844,6 +2857,10 @@ function renderSoon(){setTimeout(()=>{if(_pressed)document.addEventListener('poi
 function render(){
   if(isMidMove()){_heldRender=true;return;}
   _heldRender=false;
+  // Another page, such as a title that was slow to open, takes the field being
+  // typed in away. That counts as leaving it, so what was typed is saved first.
+  const left=document.activeElement;
+  if(left&&screenKey()!==_screenKey&&screenEl.contains(left)&&left.matches('input[type="date"],input[type="number"]'))left.blur();
   // preserve focus + caret for inputs across re-render
   const act=document.activeElement;
   const focusId=act&&act.id&&/^in-/.test(act.id)?act.id:null;
@@ -2859,7 +2876,11 @@ function render(){
   if(samePage)screenEl.querySelectorAll('[data-keep-scroll]').forEach(n=>{kept[n.id]=n.scrollTop;});
 
   const html=view(),around=samePage&&act&&screenEl.contains(act)&&act.matches('input[type="date"],input[type="number"]')&&redrawAround(act,html);
-  if(!around)screenEl.innerHTML=html;
+  if(!around){
+    // The same when only the field goes, such as a rewatch's.
+    if(_typedDate&&screenEl.contains(_typedDate.el))finishDate(true);
+    screenEl.innerHTML=html;
+  }
 
   if(focusId&&!around){const n=document.getElementById(focusId);if(n){n.focus();try{n.setSelectionRange(selStart,selEnd);}catch(e){}}}
   if(top){const n=document.getElementById('main-scroll');if(n)n.scrollTop=top;}
@@ -2874,7 +2895,7 @@ function view(){
   if(state.booting)return bootView();
   // The warnings come first so the CSS that makes room for them can see the
   // page after them.
-  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + updateBanner();
+  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -3104,6 +3125,19 @@ function bottomNav(){
 }
 
 /* ---- library (Anime/Manga tab) ---- */
+// Every way to rate or rank a tab, each with a line saying what it does, for
+// its Rank menu and the command palette. The dot is new ratings worth a round
+// of This or That? (FR-94).
+function rankActions(mt){
+  const items=library.filter(x=>x.media_type===mt),unrated=unratedQueue(mt).length,{done,left}=rateAllPass(mt);
+  const fresh=duelNewRatings(mt)>=DUEL_PROMPT_AFTER;
+  return [
+    unrated?{act:'startUnratedQueue',title:`Rate ${unrated} unrated`,sub:'Titles you started but never scored'}:null,
+    items.filter(x=>x.rating).length>=2?{act:'openDuel',title:'This or That?',sub:fresh?'You have new ratings to check head to head':'Re-check your scores head to head',dot:fresh}:null,
+    items.filter(x=>x.status==='planning').length>=2?{act:'openBacklog',title:'Rank your backlog',sub:`Which would you rather ${backlogVerb(mt)} next?`}:null,
+    left.length?{act:'startRateAll',title:`Rate all ${mt}`,sub:done.length?`Carry on: ${done.length} of ${done.length+left.length} done`:'Go through every title, scored ones too'}:null,
+  ].filter(Boolean);
+}
 function libraryView(){
   const mt=state.mediaType;
   const label=mt==='anime'?'anime':'manga';
@@ -3111,7 +3145,6 @@ function libraryView(){
   const sortOpts=[['score','Score'],['title','Title'],['progress','Progress'],['updated','Last updated'],...critSortOpts];
   const tabItems=library.filter(x=>x.media_type===mt);
   const unratedCount=unratedQueue(mt).length;
-  const rateAll=rateAllPass(mt);
   const genreOpts=[...new Set(tabItems.flatMap(x=>x.genres||[]))].sort();
   const yearOpts=[...new Set(tabItems.map(x=>x.year).filter(Boolean))].sort((a,b)=>b-a);
   const q=state.libSearch.trim().toLowerCase();
@@ -3136,20 +3169,11 @@ function libraryView(){
     </div>`;
   const opt=(act,arg,text,on)=>`<div data-act="${act}" data-arg="${esc(String(arg))}" data-hover="background:var(--s3)" style="padding:6px 10px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:${on?800:600};color:${on?'var(--accent)':'var(--t2)'};">${esc(text)}</div>`;
 
-  // Every way to rate or rank, each with a line saying what it does. The
-  // number is what's still unrated; the dot is new ratings worth a round of
-  // This or That? (FR-94).
-  const planningCount=tabItems.filter(x=>x.status==='planning').length;
-  const canDuel=tabItems.filter(x=>x.rating).length>=2,duelFresh=canDuel&&duelNewRatings(mt)>=DUEL_PROMPT_AFTER;
-  const done=rateAll.done.length,rankItem=(act,title,sub,dot)=>`<div data-act="${act}" data-arg="${mt}" data-hover="background:var(--s3)" style="padding:10px 12px;border-radius:8px;cursor:pointer;">
+  const rank=rankActions(mt),duelFresh=rank.some(a=>a.dot);
+  const rankItem=({act,title,sub,dot})=>`<div data-act="${act}" data-arg="${mt}" data-hover="background:var(--s3)" style="padding:10px 12px;border-radius:8px;cursor:pointer;">
         <div style="display:flex;align-items:center;gap:8px;font-size:var(--fs-body);font-weight:700;color:var(--t1);">${title}${dot?'<span style="width:8px;height:8px;border-radius:50%;background:var(--accent);"></span>':''}</div>
         <div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;line-height:1.4;">${sub}</div></div>`;
-  const rankItems=[
-    unratedCount?rankItem('startUnratedQueue',`Rate ${unratedCount} unrated`,'Titles you started but never scored'):'',
-    canDuel?rankItem('openDuel','This or That?',duelFresh?'You have new ratings to check head to head':'Re-check your scores head to head',duelFresh):'',
-    planningCount>=2?rankItem('openBacklog','Rank your backlog',`Which would you rather ${backlogVerb(mt)} next?`):'',
-    rateAll.left.length?rankItem('startRateAll',`Rate all ${label}`,done?`Carry on: ${done} of ${done+rateAll.left.length} done`:'Go through every title, scored ones too'):'',
-  ].join('');
+  const rankItems=rank.map(rankItem).join('');
   const rankMenu=rankItems?menu('Rank',btn('data-act="toggleLibMenu" data-arg="Rank" title="Ways to rate and rank"',`Rank${unratedCount?`<span style="min-width:20px;padding:2px 6px;border-radius:999px;background:var(--accent);color:var(--on);font-size:var(--fs-small);font-weight:700;text-align:center;">${unratedCount}</span>`:duelFresh?'<span style="width:8px;height:8px;border-radius:50%;background:var(--accent);"></span>':''}${chev}`),310,rankItems):'';
 
   const filters=[state.libGenre,state.libYear].filter(Boolean);
@@ -4420,6 +4444,16 @@ function ratingView(){
 function skeletonShelf(count,w,h){
   return Array(count).fill(0).map(()=>`<div style="flex:0 0 ${w}px;"><div style="height:${h}px;border-radius:11px;background:var(--line);animation:rk-pulse 1.2s ease-in-out infinite;"></div></div>`).join('');
 }
+// FR-44: Rate Series only makes sense when a real series exists: a prequel or
+// sequel of this title's own media_type, never a manga one for an anime. PRD
+// 4.24/4.25: the franchise page needs something beside this title: a chain or
+// side entry of its own media type, or an adaptation of the other. Both show in
+// sync with the Relations tab, whose data (loadCommunity) they come from.
+function seriesLinks(it){
+  const rel=(_communityCache[it.id]||{}).relations||[];
+  return {series:rel.some(r=>(r.type==='PREQUEL'||r.type==='SEQUEL')&&r.media_type===it.media_type),
+    franchise:rel.some(r=>(r.media_type===it.media_type?FRANCHISE_RELATIONS:ADAPTATION_RELATIONS).includes(r.type))};
+}
 function detailView(){
   if(!state.current)return libraryView();
   const it=state.current.item;const inLib=state.current.source==='lib';
@@ -4445,15 +4479,7 @@ function detailView(){
     characters:real.characters.map(c=>({anilist_id:c.anilist_id,name:c.name||'',role:c.role||'',image_url:c.image_url})),
     recommended:real.recommended.map(rc=>({anilist_id:rc.anilist_id,title:rc.title||'',title_english:rc.title_english,thumbs:rc.thumbs!=null?String(rc.thumbs):'0',cover_url:rc.cover_url})),
   }:{members:null,favourites:null,rank:null,relations:[],characters:[],recommended:[]};
-  // FR-44: Rate Series only makes sense when a real series exists: a prequel or
-  // sequel of this title's own media_type, never a manga one for an anime. It
-  // shows in sync with the Relations shelf it reuses data from (both depend on
-  // the same async community fetch, same loading-then-populating pattern
-  // already used for the other tabs).
-  const hasSeries=(comm.relations||[]).some(r=>(r.type==='PREQUEL'||r.type==='SEQUEL')&&r.media_type===it.media_type);
-  // PRD 4.24/4.25: the franchise page needs something beside this title: a
-  // chain or side entry of its own media type, or an adaptation of the other.
-  const hasFranchise=(comm.relations||[]).some(r=>r.media_type===it.media_type?FRANCHISE_RELATIONS.includes(r.type):ADAPTATION_RELATIONS.includes(r.type));
+  const {series:hasSeries,franchise:hasFranchise}=seriesLinks(it);
   const rated=!!it.rating;
   const rank=rated?myRank(it):0;
   const cs=crits(it.media_type);
@@ -4553,7 +4579,7 @@ function detailView(){
               <div data-detailmenu="status" style="position:relative;"><div data-act="toggleStatusEditor" title="Change status" data-hover="border-color:var(--accent)" style="${quiet}">${STATUS_LABEL[it.status]}${caret}</div>
               <div id="menu-status" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px var(--shadow);min-width:150px;opacity:${state.editStatus?'1':'0'};pointer-events:${state.editStatus?'auto':'none'};">${STATUS[it.media_type].map(s=>`<div data-act="setStatus" data-arg="${s}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:${it.status===s?800:600};color:${it.status===s?'var(--accent)':'var(--t2)'};">${STATUS_LABEL[s]}</div>`).join('')}</div></div>
               <div data-detailmenu="progress" style="position:relative;"><div data-act="toggleProgressEditor" title="Change progress" data-hover="border-color:var(--accent)" style="${quiet}">${esc(progressLabel(it))}${caret}</div>
-              <div id="menu-progress" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;white-space:nowrap;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:12px;box-shadow:0 16px 40px var(--shadow);display:flex;align-items:center;gap:10px;opacity:${state.editProgress?'1':'0'};pointer-events:${state.editProgress?'auto':'none'};"><div data-act="dDecProgress" aria-label="One less" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">−</div><input id="in-dprogress" aria-label="Progress" data-change="setProgressManual" type="number" min="0" ${totalCount(it)!=null?`max="${totalCount(it)}" `:''}value="${it.progress}" style="width:52px;height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;text-align:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--t1);outline:none;" style-focus="border-color:var(--accent)" /><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);min-width:46px;">${totalCount(it)!=null?`/ ${totalCount(it)} `:''}${it.media_type==='anime'?'eps':'ch'}</span><div data-act="dIncProgress" aria-label="One more" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">+</div><div data-act="closeEditors" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:var(--accent);color:var(--on);font-weight:700;font-size:var(--fs-small);cursor:pointer;">Done</div></div></div>
+              <div id="menu-progress" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;white-space:nowrap;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:12px;box-shadow:0 16px 40px var(--shadow);display:flex;align-items:center;gap:10px;opacity:${state.editProgress?'1':'0'};pointer-events:${state.editProgress?'auto':'none'};"><div data-act="dDecProgress" aria-label="One less" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">−</div><input id="in-dprogress" aria-label="Progress" data-title="${it.id}" data-change="setProgressManual" type="number" min="0" ${totalCount(it)!=null?`max="${totalCount(it)}" `:''}value="${it.progress}" style="width:52px;height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;text-align:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--t1);outline:none;" style-focus="border-color:var(--accent)" /><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);min-width:46px;">${totalCount(it)!=null?`/ ${totalCount(it)} `:''}${it.media_type==='anime'?'eps':'ch'}</span><div data-act="dIncProgress" aria-label="One more" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">+</div><div data-act="closeEditors" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:var(--accent);color:var(--on);font-weight:700;font-size:var(--fs-small);cursor:pointer;">Done</div></div></div>
               <div data-act="editCurrent" title="${rated?'Edit your rating':'Rate this '+it.media_type}" data-hover="${solidScore?'filter:brightness(1.1)':'border-color:var(--accent)'}" style="${solidScore?pillBox+'background:var(--accent);color:var(--on);font-weight:700;':quiet}">${rated?`Your score ${fmtScore(it.rating.overall)}`:`Rate this ${it.media_type}`}</div>
               ${rated||it.repeat_count>0?`<span style="font-size:var(--fs-body);color:var(--t3);margin-left:6px;">${[rated?`#${rank} in your rankings`:null,it.repeat_count>0?`${anime?'Rewatched':'Reread'} ${it.repeat_count}×`:null].filter(Boolean).join(dot)}</span>`:''}
             </div>`:`<div style="font-size:var(--fs-small);color:var(--t3);margin:16px 0 8px;">Add to your library as</div>
@@ -7597,6 +7623,7 @@ let _focused=null;
 // The last place on each page, for coming back to it with the keyboard.
 const _focusedOn=new Map();
 let _focusPage=null,_openDialog=null,_dialogOpener=null;
+const _leftIn=new Map(); // a dialog with another one over it -> the place it was left at
 const sameAs=el=>[...root.querySelectorAll(el.id&&!/^(modal|menu)-/.test(el.id)?'#'+CSS.escape(el.id):
   ['act','arg','kind','input','change','key'].filter(k=>el.dataset[k]!=null).map(k=>`[data-${k}="${CSS.escape(el.dataset[k])}"]`).join('')||el.tagName)].filter(n=>!n.matches('[id^="modal-"]'));
 function placeOf(el){
@@ -7617,12 +7644,13 @@ function findPlace(was){
 const menuButton=menu=>menu.parentElement.querySelector(CONTROLS);
 const usesKeys=()=>document.documentElement.hasAttribute('data-keys');
 
+const topDialog=()=>[...screenEl.children].filter(n=>/^modal-/.test(n.id)&&!isShut(n)).sort((a,b)=>a.style.zIndex-b.style.zIndex).pop()||null;
+
 let _keysSoon=false;
 function keysSoon(){if(!_keysSoon){_keysSoon=true;queueMicrotask(()=>{_keysSoon=false;keepKeys();});}}
 function keepKeys(){
   root.querySelectorAll(`${CONTROLS}:not([data-keyed])`).forEach(makeFocusable);
-  const dialogs=[...screenEl.children].filter(n=>/^modal-/.test(n.id)&&!isShut(n));
-  const dialog=dialogs.sort((a,b)=>a.style.zIndex-b.style.zIndex).pop()||null;
+  const dialog=topDialog();
   // The focus as it was, before anything below turns inert and drops it.
   const at=document.activeElement,was=_focused;
   for(const n of screenEl.children)n.inert=dialog?n!==dialog:/^modal-/.test(n.id);
@@ -7637,12 +7665,17 @@ function keepKeys(){
   if(dialog){
     const panel=dialog.firstElementChild;
     panel.tabIndex=-1;panel.setAttribute('role','dialog');panel.setAttribute('aria-modal','true');
-    const title=panel.querySelector('h2,span');if(title)panel.setAttribute('aria-label',title.textContent);
+    const title=panel.querySelector('h2,span');if(title&&!panel.hasAttribute('aria-label'))panel.setAttribute('aria-label',title.textContent);
     if(!wasOpen)_dialogOpener=was;
-    if(id!==wasOpen){(panel.querySelector('#in-dquery')||panel).focus({preventScroll:true});return;}
+    if(id!==wasOpen){
+      const back=findPlace(_leftIn.get(id)),under=document.getElementById(wasOpen);
+      if(under&&!isShut(under))_leftIn.set(wasOpen,was);
+      (back||panel.querySelector('#in-dquery,#in-palette')||panel).focus({preventScroll:true});return;
+    }
     if(!dialog.contains(document.activeElement)&&was)(findPlace(was)||panel).focus({preventScroll:true});
     return;
   }
+  _leftIn.clear();
   if(wasOpen){
     const back=findPlace(_dialogOpener);_dialogOpener=null;
     // Unless closing it already put the focus somewhere, or a click elsewhere did.
@@ -7741,6 +7774,224 @@ function moveByKey(row,e){
 function dropKeyMove(){if(_keyMove){_keyMove=null;renderSoon();}}
 root.addEventListener('focusout',(e)=>{if(e.target===_keyMove)setTimeout(dropKeyMove);});
 document.addEventListener('keydown',(e)=>{if(e.key==='Escape')dropKeyMove();});
+
+/* ============================================================= command palette (PRD 4.47) */
+// Ctrl+K (Cmd+K on a Mac) opens a search box over any page. It finds your
+// titles and the app's pages and actions, and Enter runs the one picked. An
+// action runs the same H.* a click on its button does, so whatever asks before
+// going ahead still asks. Deleting a title and disconnecting AniList ask
+// nothing and can't be undone with a click, so they stay out of here.
+const PALETTE_TITLES=50;
+// "Re:Zero", "re zero" and "RE ZÉRO" are the same search.
+const plainText=s=>String(s||'').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/['’`]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+// How well a name answers the search, 0 for not at all.
+function paletteFit(q,name){
+  if(!name)return 0;
+  const want=plainText(q),has=plainText(name);
+  if(!want)return name.toLowerCase().includes(q.toLowerCase())?2:0; // only symbols
+  if(has===want)return 6;
+  if(has.startsWith(want))return 5;
+  const words=want.split(' ');
+  if(words.every(w=>(' '+has).includes(' '+w)))return 4;
+  if(words.every(w=>has.includes(w)))return 3;
+  const joined=want.replace(/ /g,'');
+  return joined.length>2&&has.replace(/ /g,'').includes(joined)?2:0; // "kon" for "K-On!"
+}
+// What the open title's page can do.
+function paletteTitleActions(){
+  const cur=state.current;if(state.view!=='detail'||!cur||!cur.item)return [];
+  const it=cur.item,sub=displayTitle(it),event={stopPropagation(){}};
+  const act=(id,label,words,run)=>({id:`${id}:${it.anilist_id}`,group:'This title',label,sub,words,run});
+  const fav=act('fav',it._fav?'Remove from favorites':'Add to favorites','favourite heart',()=>H.toggleFav(null,event));
+  if(cur.source!=='lib')return [...STATUS[it.media_type].map(s=>act('add-'+s,`Add as ${STATUS_LABEL[s]}`,'library status',()=>H.addStatus({dataset:{arg:s}}))),fav];
+  const total=totalCount(it),links=seriesLinks(it);
+  return [
+    act('rate',it.rating?'Edit your rating':`Rate this ${it.media_type}`,'score rate',H.editCurrent),
+    total==null||it.progress<total?act('plus',it.media_type==='manga'?'+1 chapter':'+1 episode','progress next one plus',H.dIncProgress):null,
+    ...STATUS[it.media_type].filter(s=>s!==it.status).map(s=>act('mark-'+s,`Mark as ${STATUS_LABEL[s]}`,'set change status',()=>H.setStatus({dataset:{arg:s}}))),
+    fav,
+    links.franchise?act('franchise','Open its franchise','series sequel adaptation',H.openFranchise):null,
+    links.series?act('series','Rate its series','rate series chain',H.startRatingChain):null,
+  ].filter(Boolean);
+}
+// Every page, then everything the menus and Settings can do. A page opened from
+// here has Back lead where it does from its own button, so each starts there.
+function paletteCommands(){
+  const from=(view,mt)=>{state.view=view;if(mt)state.mediaType=mt;navTab();};
+  const nav=(arg)=>()=>H.nav({dataset:{arg}});
+  const page=(id,label,words,run,sub)=>({id,group:'Go to',label,words,run,sub});
+  const action=(id,label,words,run,sub)=>({id,group:'Do',label,words,run,sub});
+  const season=(tab)=>()=>{from('library','anime');H.openSeason({dataset:{arg:tab}});};
+  const settings=(then)=>()=>{H.openProfileSettings();if(then)then();};
+  const conflicts=(state.pendingConflicts||[]).length,differ=(state.criteriaConflicts||[]).length,year=new Date().getFullYear(),expiry=loginExpiry();
+  return [
+    ...paletteTitleActions(),
+    page('anime','Anime','library list tab',nav('anime')),
+    page('manga','Manga','library list tab',nav('manga')),
+    page('discover','Discover','trending popular browse',nav('discover')),
+    ...SOCIAL_TABS.map(([k,label])=>page('social-'+k,label,'social '+({feed:'feed',friends:'compare taste match',taste:'recommendations',group:'consensus'}[k]||''),()=>H.openSocial({dataset:{arg:k}}),'Social')),
+    page('achievements','Achievements','badges streak',nav('achievements')),
+    page('profile','Profile','favorites favourites',nav('profile')),
+    page('stats','Stats','insights taste scoring habits calibration',()=>{from('profile');H.openInsights();}),
+    page('review','Year in Review','recap',()=>{from('profile');H.openReview();}),
+    page('wrap',`Your ${year} wrap`,'recap share',()=>H.openWrap({dataset:{arg:year}})),
+    page('season','This season','seasonal ranking weekly',season('ranking')),
+    page('airing','Airing calendar','next episode schedule upcoming',season('airing')),
+    page('sequels','Sequels coming up','upcoming announced radar',season('sequels')),
+    page('settings','Settings','preferences options tray theme disconnect log out',settings()),
+    ...['anime','manga'].flatMap(mt=>[
+      ...rankActions(mt).map(a=>action(`${a.act}-${mt}`,a.title.includes(mt)?a.title:`${a.title} (${mt})`,`${mt} rate rank duel`,()=>{from('library',mt);H[a.act]({dataset:{arg:mt}});},a.sub)),
+      action('pick-'+mt,`Pick ${mt==='anime'?'an anime':'a manga'}`,'random choose watch read next',()=>H.openPick({dataset:{arg:mt}})),
+    ]),
+    action('guess','Guess the score','game community average',()=>{from('discover');H.openGuess();}),
+    action('search','Search AniList','add new title find character staff studio user',()=>paletteSearch('')),
+    action('pull','Pull from AniList','sync refresh update',settings(H.pull),'Bring in changes made on AniList'),
+    conflicts?action('conflicts','Review sync conflicts','anilist resolve',H.openConflicts,`${conflicts} to review`):null,
+    differ?action('criteria','Review ratings that differ from AniList','conflicts resolve',H.openCriteriaConflicts,`${differ} to review`):null,
+    expiry?action('login','Log in to AniList again','connect',H.connect,expiry.text):null,
+    action('backups','Backups & restore','restore copy library',H.openBackups),
+    action('export','Export rankings','csv json save file',H.openExport),
+    action('logs','App logs','bug report',H.openLogs),
+    TAURI?action('update','Check for updates','version upgrade',settings(H.checkUpdate)):null,
+    ...THEMES.map(([id,name])=>({id:'theme-'+id,group:'Theme',label:`${name} theme`,words:'color dark light look',sub:id===currentTheme()?'In use':'',run:()=>H.setTheme({dataset:{arg:id}})})),
+  ].filter(Boolean);
+}
+// The search page, already searching when something was typed here.
+function paletteSearch(q){
+  state.navTab=state.mediaType;
+  H.openSearch();
+  if(q){state.query=q;triggerCategorySearch();render();}
+}
+function paletteOpenTitle(id){
+  const it=byId(id);if(!it)return;
+  const r=state.view==='rating'&&state.rating;
+  openDetail({source:'lib',item:it});
+  // Back can't lead into a rating that was left, so it leads to where that began.
+  if(r){state.detailReturn=r.queue?(r.season?'season':'library'):r.returnView;state.detailReturnTab=r.returnTab;}
+}
+function paletteItems(typed){
+  const q=typed.trim(),commands=paletteCommands();
+  if(!q)return {items:commands,more:0};
+  const found=commands.map((c,i)=>({c,i,fit:paletteFit(q,c.label)||(paletteFit(q,`${c.label} ${c.sub||''} ${c.words}`)?1:0)})).filter(x=>x.fit);
+  const titles=[];
+  for(const it of library){
+    const names=[displayTitle(it),it.title,it.title_english,it.title_native],fits=names.map(n=>paletteFit(q,n)),fit=Math.max(...fits);
+    if(!fit)continue;
+    const name=names[fits.indexOf(fit)];
+    titles.push({fit,now:/^(re)?(watching|reading)$/.test(it.status),name:names[0],c:{id:'title:'+it.id,it,label:names[0],
+      // Found by its other name: show that one.
+      sub:joinMeta([name!==names[0]?name:null,it.media_type==='anime'?'Anime':'Manga',it.year,STATUS_LABEL[it.status]]),run:()=>paletteOpenTitle(it.id)}});
+  }
+  titles.sort((a,b)=>b.fit-a.fit||b.now-a.now||a.name.localeCompare(b.name));
+  // Actions before titles that fit as well: there are only a few of them.
+  const items=[...found.map(x=>({...x,title:0})),...titles.slice(0,PALETTE_TITLES).map((x,i)=>({...x,i,title:1}))]
+    .sort((a,b)=>b.fit-a.fit||a.title-b.title||a.i-b.i).map(x=>({...x.c,group:null}));
+  items.push({id:'search-for',label:`Search AniList for “${q}”`,sub:'For a title that isn’t in your library',run:()=>paletteSearch(q)});
+  return {items,more:titles.length-PALETTE_TITLES};
+}
+function paletteRows(){
+  const p=state.palette,{items,more}=paletteItems(p.q);
+  p.items=items;
+  // By name, not by place: a redraw can add or drop rows above the picked one.
+  if(!items.some(x=>x.id===p.sel))p.sel=items[0].id;
+  let group=null;
+  return items.map((x,i)=>{
+    const head=x.group&&x.group!==group?`<div role="presentation" style="padding:${i?14:6}px 12px 6px;font-size:var(--fs-small);font-weight:600;color:var(--t3);">${x.group}</div>`:'';
+    group=x.group;
+    const line=(text,style)=>`<div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${style}">${esc(text)}</div>`;
+    return `${head}<div id="pal-${i}" class="pal-row" role="option" aria-selected="${x.id===p.sel}" data-act="paletteRun" data-arg="${esc(x.id)}">
+      ${x.it?titleThumb(x.it,28,40):''}
+      <div style="flex:1;min-width:0;">${line(x.label,'font-size:var(--fs-body);font-weight:600;color:var(--t1);')}${x.sub?line(x.sub,'font-size:var(--fs-small);color:var(--t3);margin-top:2px;'):''}</div>
+      ${x.it&&x.it.rating?`<span title="Your score" style="flex:0 0 auto;font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-body);color:var(--accent);">${fmtScore(x.it.rating.overall)}</span>`:''}
+    </div>`;
+  }).join('')+(more>0?`<div role="presentation" style="padding:10px 12px;font-size:var(--fs-small);color:var(--t3);">${more} more title${more===1?'':'s'} match. Type more to narrow it down.</div>`:'');
+}
+const palettePicked=()=>`pal-${state.palette.items.findIndex(x=>x.id===state.palette.sel)}`;
+function paletteModal(){
+  const p=state.palette;if(!p)return '';
+  const rows=paletteRows(),name='Search your titles, pages and actions';
+  return `<div id="modal-palette" data-act="closePalette" style="position:fixed;inset:0;z-index:95;display:flex;align-items:flex-start;justify-content:center;padding:min(12vh,90px) 20px 20px;background:var(--scrim);backdrop-filter:blur(4px);">
+    <div data-act="stop" aria-label="Command palette" style="width:600px;max-width:100%;max-height:100%;display:flex;flex-direction:column;background:var(--s1);border:1px solid var(--line);border-radius:18px;box-shadow:0 30px 80px var(--shadow);overflow:hidden;">
+      <div style="flex:0 0 auto;position:relative;padding:14px;border-bottom:1px solid var(--line2);">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="position:absolute;left:28px;top:50%;transform:translateY(-50%);color:var(--t3);"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <input id="in-palette" data-input="paletteInput" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="pal-list" aria-activedescendant="${palettePicked()}" aria-label="${name}" autocomplete="off" spellcheck="false" value="${esc(p.q)}" placeholder="${name}&hellip;" style="width:100%;height:44px;background:var(--s2);border:1px solid var(--line);border-radius:10px;padding:0 14px 0 40px;font-size:var(--fs-head);color:var(--t1);outline:none;" />
+      </div>
+      <div id="pal-list" role="listbox" aria-label="Results" data-keep-scroll style="flex:0 1 460px;min-height:0;overflow-y:auto;padding:8px;">${rows}</div>
+      <div style="flex:0 0 auto;padding:10px 20px;border-top:1px solid var(--line2);font-size:var(--fs-small);color:var(--t3);">&uarr;&darr; to choose, Enter to open, Esc to close</div>
+    </div>
+  </div>`;
+}
+H.paletteInput = (el)=>{
+  state.palette.q=el.value;state.palette.sel=null;
+  const list=document.getElementById('pal-list');
+  list.innerHTML=paletteRows();list.scrollTop=0;
+  el.setAttribute('aria-activedescendant',palettePicked());
+};
+// Only marks the row: a redraw between a press and its click would lose the click.
+function pickPaletteRow(id){
+  const p=state.palette;p.sel=id;
+  document.querySelectorAll('.pal-row').forEach(n=>n.setAttribute('aria-selected',String(n.dataset.arg===id)));
+  document.getElementById('in-palette').setAttribute('aria-activedescendant',palettePicked());
+  document.getElementById(palettePicked()).scrollIntoView({block:'nearest'});
+}
+function openPalette(){
+  if(!state.connected||state.booting||state.backendUnreachable)return;
+  if(state.backupBusy||state.exportBusy||state.logsBusy)return; // those dialogs can't be left meanwhile
+  if(_wrap)closeWrap();
+  dropKeyMove();
+  // First, so that what was being typed is saved or dropped as it is on leaving the field.
+  if(document.activeElement)document.activeElement.blur();
+  state.palette={q:'',sel:null,items:[]};
+  screenEl.insertAdjacentHTML('beforeend',paletteModal());
+  keepKeys();
+}
+H.closePalette = ()=>{
+  if(!state.palette)return;
+  state.palette=null;
+  document.getElementById('modal-palette').remove();
+  keepKeys(); // gives the focus back now, before an action that moves it
+};
+function runPalette(id){
+  const item=state.palette.items.find(x=>x.id===id);if(!item)return;
+  H.closePalette();
+  // Whatever dialog it was opened over closes as if clicked beside.
+  for(let i=0,under;i<5&&(under=topDialog());i++)under.click();
+  item.run();
+}
+H.paletteRun = (el)=>runPalette(el.dataset.arg);
+document.addEventListener('keydown',(e)=>{
+  if(e.isComposing)return;
+  // By the key's place too, for keyboards that type no Latin letters.
+  if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&(e.key.toLowerCase()==='k'||(e.code==='KeyK'&&!/^[a-z]$/i.test(e.key)))){
+    e.preventDefault();e.stopPropagation();
+    if(!e.repeat)(state.palette?H.closePalette:openPalette)();
+    return;
+  }
+  if(!state.palette||e.ctrlKey||e.metaKey||e.altKey)return;
+  // With the focus on nothing, the page beneath would hear the keys too.
+  if(!root.contains(e.target)&&e.key!=='Escape')e.stopPropagation();
+  // Typing goes to the search box wherever the focus is.
+  const field=document.getElementById('in-palette');
+  if(e.target!==field&&e.key.length===1&&e.key!==' '){field.focus();field.setSelectionRange(field.value.length,field.value.length);}
+},true);
+// The page beneath has keys of its own, such as This or That's arrows: none of
+// these may reach it. On `document`, those listen after `root` does.
+root.addEventListener('keydown',(e)=>{
+  if(!state.palette)return;
+  if(e.key!=='Escape')e.stopPropagation();
+  if(e.altKey&&/^Arrow(Left|Right)$/.test(e.key)&&e.target.id!=='in-palette')e.preventDefault(); // the webview's Back and Forward
+  if(e.target.id!=='in-palette'||e.isComposing||e.ctrlKey||e.metaKey||e.altKey||e.shiftKey)return;
+  const p=state.palette,dir={ArrowDown:1,ArrowUp:-1}[e.key];
+  if(dir){
+    e.preventDefault();
+    const n=p.items.length;
+    pickPaletteRow(p.items[(p.items.findIndex(x=>x.id===p.sel)+dir+n)%n].id);
+  }else if(e.key==='Enter'){
+    e.preventDefault();
+    if(!e.repeat)runPalette(p.sel);
+  }
+});
+root.addEventListener('focusin',(e)=>{if(state.palette&&e.target.dataset.act==='paletteRun')pickPaletteRow(e.target.dataset.arg);});
 
 /* ============================================================= events */
 root.addEventListener('click',(e)=>{

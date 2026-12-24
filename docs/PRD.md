@@ -614,6 +614,18 @@ Every button, card, menu, dialog and the tray mini-player can be reached and use
 | FR-245 | **Next stays put.** The rating page's calibration list always takes the room its longest version needs, so changing a score never moves Previous and Next. |
 | FR-246 | **Typing a date.** A typed start or finish date (4.31) is saved when you leave the field or press Enter, never key by key, and Escape puts the old one back. A half-typed date is dropped, not saved. A date goes away only when every part of it is erased. One picked from the calendar is saved at once. A date that can't be saved, such as a start after the finish, stays in its field with a message and goes out again with the next change to that pair, so both dates can be moved in either order. "Put it back" wins over a save that is still being tried again. If you've left the page by then, a bar says so and leads back. |
 
+## 4.47 Command Palette
+
+Ctrl+K (Cmd+K on a Mac) opens a search box over any page, to jump to any title or action (backlog idea 34). UI only: no endpoint or schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-247 | **Open and close.** Works from every page once you're logged in, over an open dialog too, except one that is busy, such as a restore. Escape, Ctrl+K again or a click beside it closes it, and the focus goes back where it was. What was being typed counts as left, so it's saved or dropped as usual. The wrap closes for it. |
+| FR-248 | **Titles.** Finds the titles in your library by English, romaji or native name, whatever the capitals, accents, punctuation or word order, best match first. Each shows its type, year, status and score. The first 50 are listed, with a count of the rest. The last row searches AniList for what was typed. Back returns to the page you were on, or, out of a rating, to where that rating began. |
+| FR-249 | **Pages and actions.** Before anything is typed it lists them all: what the open title can do (rate, +1, status, favorite, franchise), every page, the Rank menu and Pick for both types, Pull, the dialogs in Settings, and the themes. Each does what its button does, so a rewatch that would reset progress still asks first. Deleting a title and disconnecting AniList don't ask today, so they aren't offered. |
+| FR-250 | **Keys.** The arrows choose, Enter opens. The page beneath gets none of the keys. A redraw keeps the text and the chosen row. |
+| FR-251 | **Typing while the title changes.** A date or progress number being typed belongs to its own title: when another title opens in its place, such as one that was slow to load, it's saved on the title it was typed for (a half-typed date is dropped, FR-246). A page that was slow to open doesn't open any more once you've gone elsewhere. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1747,6 +1759,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M41 | Notes (4.44, FR-230 to FR-234, backlog idea 35): a note per title, synced with AniList's list-entry notes, and a clean start when another account signs in; PUT /media/{id}/notes, schema version 11. |
 | M42 | Themes (4.45, FR-235 to FR-239, backlog idea 40): six themes over every screen, the wrap and its share image, and the mini-player, from one list of colors; no endpoint or schema change. |
 | M43 | Keyboard access (4.46, FR-240 to FR-246): every control and the mini-player from the keyboard, a focus outline in every theme, and a rating page whose Next button stays put; no endpoint or schema change. |
+| M44 | Command palette (4.47, FR-247 to FR-251, backlog idea 34): Ctrl+K to jump to any title, page or action; no endpoint or schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
