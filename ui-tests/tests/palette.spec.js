@@ -64,7 +64,7 @@ test('finds a title by any of its names, however it is typed', async ({ ui, page
   }
   // Letters that aren't on every keyboard.
   await page.evaluate("Object.assign(library.find((x) => x.anilist_id === 1005), { title: 'HUNTER×HUNTER Łódź', title_english: null })");
-  for (const typed of ['hunter x hunter', 'hunterxhunter', 'hunter×hunter', 'lodz']) {
+  for (const typed of ['hunter x hunter', 'hunterxhunter', 'hunter×hunter', 'hunterhunter', 'lodz']) {
     await box(page).fill(typed);
     await expect(rows(page).first()).toContainText('HUNTER×HUNTER');
   }
@@ -276,6 +276,98 @@ test('Back goes through the titles jumped between', async ({ ui, page }) => {
   await expect(page.getByRole('tab', { name: 'Tags & details' })).toHaveAttribute('aria-selected', 'true');
   await back('backView');
   await expect(ui.act('openGuess')).toBeVisible();
+});
+
+test.describe('Back, after a jump from a title opened on another page,', () => {
+  const heading = (page, name) => expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
+  const back = async (ui, act) => { await ui.settle(); await ui.act(act).click(); };
+
+  test('goes through both franchise pages', async ({ ui, page }) => {
+    const onFranchise = (title) => expect(page.locator('#main-scroll')).toContainText(new RegExp(`Franchise\\s*${title} ·`));
+    await ui.open();
+    await ui.nav('discover');
+    await run(page, 'Harbor of Glass');
+    await ui.act('openFranchise').click();
+    await ui.settle();
+    await ui.act('openRelation').filter({ hasText: 'Harbor of Glass II' }).first().click();
+    await heading(page, 'Harbor of Glass II');
+    await ui.settle();
+    await run(page, 'Harbor of Glass');
+    await heading(page, 'Harbor of Glass');
+    await ui.act('openFranchise').click();
+    await onFranchise('Harbor of Glass');
+    await back(ui, 'backFranchise');
+    await heading(page, 'Harbor of Glass');
+    await back(ui, 'backView');
+    await heading(page, 'Harbor of Glass II');
+    await back(ui, 'backView');
+    await onFranchise('Harbor of Glass');
+    await back(ui, 'backFranchise');
+    await heading(page, 'Harbor of Glass');
+    await back(ui, 'backView');
+    await expect(ui.act('openGuess')).toBeVisible();
+  });
+
+  test('goes through both comparisons, each with its own friend', async ({ ui, page }) => {
+    const withFriend = (name) => expect(page.locator('#main-scroll')).toContainText(name);
+    const compare = async (id) => { await page.evaluate(`H.openCompare({ dataset: { arg: '${id}', mt: 'anime' } })`); await expect(ui.act('backCompare')).toBeVisible(); await ui.settle(); };
+    await ui.open();
+    await ui.nav('social');
+    await ui.settle();
+    await ui.openTitle('Harbor of Glass');
+    await compare(9002);
+    await withFriend('Aiko');
+    await page.evaluate("openDetail({ source: 'lib', item: library.find((x) => x.anilist_id === 1005) })");
+    await heading(page, 'Moth Parade');
+    await ui.settle();
+    await run(page, 'Two Left Shoes');
+    await heading(page, 'Two Left Shoes');
+    await ui.settle();
+    await compare(9003);
+    await withFriend('Ben');
+    await back(ui, 'backCompare');
+    await heading(page, 'Two Left Shoes');
+    await back(ui, 'backView');
+    await heading(page, 'Moth Parade');
+    await back(ui, 'backView');
+    await withFriend('Aiko');
+    await back(ui, 'backCompare');
+    await heading(page, 'Harbor of Glass');
+    await back(ui, 'backView');
+    await heading(page, 'Your Anime');
+  });
+
+  test('goes through two people, studios and users', async ({ ui, page }) => {
+    await ui.open();
+    await ui.nav('discover');
+    for (const [open, act, first, second] of [
+      ['openPerson', 'backPerson', ['3001', 'character', 'Nagi Asakura'], ['4001', 'staff', 'Rin Okabe']],
+      ['openStudio', 'backStudio', ['5001', '', 'Studio Kite'], ['5002', '', 'Studio Heron']],
+      ['openUser', 'backUser', ['9002', '', 'Aiko'], ['9003', '', 'Ben']],
+    ]) {
+      const show = async ([arg, kind, name]) => {
+        await page.evaluate(`void H.${open}({ dataset: { arg: '${arg}', kind: '${kind}' } })`);
+        await expect(ui.act(act)).toBeVisible();
+        await expect(page.locator('#main-scroll')).toContainText(name);
+        await ui.settle();
+      };
+      await show(first);
+      await run(page, 'Moth Parade');
+      await heading(page, 'Moth Parade');
+      await ui.settle();
+      await show(second);
+      await run(page, 'Two Left Shoes');
+      await heading(page, 'Two Left Shoes');
+      await back(ui, 'backView');
+      await expect(page.locator('#main-scroll')).toContainText(second[2]);
+      await back(ui, act);
+      await heading(page, 'Moth Parade');
+      await back(ui, 'backView');
+      await expect(page.locator('#main-scroll')).toContainText(first[2]);
+      await back(ui, act);
+      await expect(ui.act('openGuess')).toBeVisible();
+    }
+  });
 });
 
 test('Back passes over a title deleted since', async ({ ui, page }) => {

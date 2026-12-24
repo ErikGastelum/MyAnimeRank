@@ -1699,11 +1699,32 @@ H.reviewYear = (el)=>{
 };
 
 /* detail */
+// There is one of each of these pages at a time, so opening a second franchise,
+// comparison, person and so on takes the place of the first. This keeps the ones
+// there are now, with where each leads back to, and restorePages() puts them back.
+const PAGE_STATE=['franchise','season','seasonTab',
+  'compare','compareReturn','compareReturnTab','compareReturnDetail','compareTab','compareSort','compareShowAll','compareScroll','compareOpen',
+  'person','personStack','personReturn','personReturnTab','personFrom','studio','studioReturn','studioReturnTab','studioFrom','user','userReturn','userReturnTab','userFrom'];
+function keepPages(){return {...Object.fromEntries(PAGE_STATE.map(k=>[k,state[k]])),personStack:[...state.personStack]};}
+function restorePages(pages){
+  // What was loaded belongs to the page that goes.
+  if(pages.franchise!==state.franchise){_franchise=undefined;_franchiseSeq++;}
+  if(pages.compare!==state.compare)_compare=undefined;
+  Object.assign(state,pages);
+}
 // The open title and where its Back leads, for coming back to it from another
 // title, or from a person, studio or user page that led on to one.
-function titlePlace(){return state.view==='detail'&&state.current?{current:state.current,detailReturn:state.detailReturn,detailReturnTab:state.detailReturnTab,detailTab:state.detailTab,navTab:state.navTab}:null;}
+function titlePlace(){return state.view==='detail'&&state.current?{current:state.current,detailReturn:state.detailReturn,detailReturnTab:state.detailReturnTab,detailTab:state.detailTab,navTab:state.navTab,pages:keepPages()}:null;}
+// Where a person, studio or user page was opened from.
+const openedFrom=()=>({title:titlePlace(),pages:keepPages()});
+function backFrom(from,view,tab){
+  restorePages(from.pages);
+  if(from.title&&state.current!==from.title.current)backToTitle(from.title);
+  else backTo(view,tab);
+}
 function backToTitle(p){
   const {source,item}=p.current,mine=library.find(x=>x.anilist_id===item.anilist_id); // a Pull can have replaced it
+  restorePages(p.pages);
   state.detailReturn=p.detailReturn;state.detailReturnTab=p.detailReturnTab;
   if(source==='lib'&&!mine){H.backView();return;} // deleted since: on to the page before it
   state.view='detail';state.navTab=p.navTab;
@@ -2160,7 +2181,8 @@ H.openPerson = async (el)=>{
   if(state.view==='person'&&state.person){
     state.personStack.push(state.person);
   }else{
-    state.personReturn=state.view;state.personReturnTab=navTab();state.personFrom=titlePlace();
+    const from=openedFrom();
+    state.personReturn=state.view;state.personReturnTab=navTab();state.personFrom=from;
     state.personStack=[];
   }
   state.workListSearch='';state.workListOnMyList=false;state.charListSearch='';state.charListOnMyList=false;
@@ -2177,9 +2199,7 @@ H.revealSpoiler = (el,e)=>{
 };
 H.backPerson = ()=>{
   if(state.personStack.length){ state.person=state.personStack.pop(); render(); return; }
-  const r=state.personReturn;state.person=null;state.personReturn=null;
-  if(state.personFrom&&state.current!==state.personFrom.current){backToTitle(state.personFrom);return;}
-  backTo(r||(state.current?'detail':'library'),state.personReturnTab);
+  backFrom(state.personFrom,state.personReturn,state.personReturnTab);
 };
 // Mirrors H.toggleFav's real toggle exactly (optimistic flip, real API call,
 // _profileFavorites sync, rollback on failure) -- previously this only ever
@@ -2202,22 +2222,26 @@ H.togglePersonFav = async (el,e)=>{
 };
 
 let _studioCache={};
+function showStudio(studio){
+  const from=openedFrom();
+  Object.assign(state,{studio,studioReturn:state.view,studioReturnTab:navTab(),studioFrom:from});
+  go('studio');
+}
 H.openStudio = async (el)=>{
-  state.studioReturn=state.view;state.studioReturnTab=navTab();state.studioFrom=titlePlace();
   state.workListSearch='';state.workListOnMyList=false;
   const anilistId=el&&el.dataset.arg&&/^\d+$/.test(el.dataset.arg)?+el.dataset.arg:null;
   if(!anilistId)return;
-  if(_studioCache[anilistId]){ state.studio=_studioCache[anilistId]; go('studio'); return; }
+  if(_studioCache[anilistId]){ showStudio(_studioCache[anilistId]); return; }
   const from=screenKey();
   try{
     const [r]=await Promise.all([api.getStudio(anilistId), ensureFavoritesLoaded()]);
     if(screenKey()!==from)return; // gone elsewhere since
     r._fav=!!(_profileFavorites&&_profileFavorites.studios.some(f=>f.anilist_id===anilistId));
-    _studioCache[anilistId]=r;state.studio=r;
-    go('studio');
+    _studioCache[anilistId]=r;
+    showStudio(r);
   }catch(e){ console.error('open studio failed:',e); }
 };
-H.backStudio = ()=>{const r=state.studioReturn;state.studio=null;state.studioReturn=null;if(state.studioFrom&&state.current!==state.studioFrom.current){backToTitle(state.studioFrom);return;}backTo(r||'search',state.studioReturnTab);};
+H.backStudio = ()=>{backFrom(state.studioFrom,state.studioReturn,state.studioReturnTab);};
 H.toggleStudioFav = async (el,e)=>{
   if(e)e.stopPropagation();
   const s=state.studio;if(!s)return;
@@ -2235,18 +2259,22 @@ H.toggleStudioFav = async (el,e)=>{
 };
 
 let _userCache={};
+function showUser(user){
+  const from=openedFrom();
+  Object.assign(state,{user,userReturn:state.view,userReturnTab:navTab(),userFrom:from});
+  go('user');
+}
 H.openUser = async (el)=>{
-  state.userReturn=state.view;state.userReturnTab=navTab();state.userFrom=titlePlace();
   if(state.friendError&&state.friendError.id==='user')state.friendError=null;
   const anilistId=el&&el.dataset.arg&&/^\d+$/.test(el.dataset.arg)?+el.dataset.arg:null;
   if(!anilistId)return;
-  if(_userCache[anilistId]){ state.user=_userCache[anilistId]; go('user'); return; }
+  if(_userCache[anilistId]){ showUser(_userCache[anilistId]); return; }
   const from=screenKey();
   try{
     const r=await api.getUser(anilistId);
     if(screenKey()!==from)return; // gone elsewhere since
-    _userCache[anilistId]=r;state.user=r;
-    go('user');
+    _userCache[anilistId]=r;
+    showUser(r);
   }catch(e){
     console.error('open user failed:',e);
     if(state.view==='friends'){
@@ -2255,7 +2283,7 @@ H.openUser = async (el)=>{
     }
   }
 };
-H.backUser = ()=>{const r=state.userReturn;state.user=null;state.userReturn=null;if(state.userFrom&&state.current!==state.userFrom.current){backToTitle(state.userFrom);return;}backTo(r||'search',state.userReturnTab);};
+H.backUser = ()=>{backFrom(state.userFrom,state.userReturn,state.userReturnTab);};
 
 /* friends (PRD 4.12) */
 H.friendInput = (el)=>{state.friendInput=el.value;};
@@ -7818,7 +7846,8 @@ function paletteFit(q,name){
   if(words.every(w=>(' '+has).includes(' '+w)))return 4;
   if(words.every(w=>has.includes(w)))return 3;
   const joined=want.replace(/ /g,'');
-  return joined.length>2&&has.replace(/ /g,'').includes(joined)?2:0; // "kon" for "K-On!"
+  // "kon" for "K-On!", and "spyfamily" for "SPY×FAMILY".
+  return joined.length>2&&[name,name.replace(/×/g,' ')].some(n=>plainText(n).replace(/ /g,'').includes(joined))?2:0;
 }
 // What the open title's page can do.
 function paletteTitleActions(){
