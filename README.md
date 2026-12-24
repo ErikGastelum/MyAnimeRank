@@ -46,6 +46,8 @@ The tray icon opens a mini-player with +1 for everything you're watching or
 reading. Closing the window quits the app; to keep it in the tray instead, turn
 on **Keep running in the tray when closed** in Settings.
 
+Settings also has six themes: four dark, two light.
+
 ## Setup (Windows)
 
 1. Install Rust from <https://rustup.rs> (it sets up the MSVC build tools it

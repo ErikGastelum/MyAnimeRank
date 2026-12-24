@@ -1,0 +1,109 @@
+/* Every color in the app, one block per theme (PRD 4.45). index.html and the
+   tray mini-player both load this file, and neither may write a theme color of
+   its own: use a name from here. Text colors are 4.5:1 or better on every
+   surface of their theme (tests/themes.rs checks).
+
+   bg0 bars, bg1 page, glow the light at a page's top; s1 cards, s2 controls,
+   s3 raised; line, line2 borders; bar, bar2 the wrap's quiet bars; t1 to t4
+   text, strongest first; muted a line that isn't one of the season's top eight.
+   accent is yours, friend a friend's (FR-83). on, on-soft: text on an accent,
+   warn or streak fill; accent-dim: a quiet mark on an accent fill. fade: what
+   a bar's gradient fades towards. badge: behind text on a cover. scrim: behind
+   a pop-up. hue1 to hue8: the season chart's lines, 3:1 or better. */
+
+/* Midnight: today's look, and the default */
+:root,
+[data-theme="midnight"]{
+  color-scheme:dark;
+  --bg0:#060709;--bg1:#0c0d10;--glow:#101218;
+  --s1:#131419;--s2:#181a21;--s3:#1e212a;
+  --line:#262a35;--line2:#1b1e27;--bar:#2c303b;--bar2:#4a4d58;
+  --t1:#eef1f6;--t2:#c2c8d2;--t3:#a3abb8;--t4:#868e9c;--muted:#7d8593;
+  --accent:#34a8f0;--accent-hover:#5bbaf4;--accent-dim:#1f6fa3;
+  --on:#04121d;--on-soft:#0a2a40;
+  --friend:#f2a65a;--friend-dim:#6d4b28;
+  --good:#6bd08a;--bad:#e57373;--warn:#e0a24a;--streak:#f0a35b;--fav:#e76078;
+  --thumb:#232733;--thumb2:#2e3340;--fade:#000;
+  --shadow:rgba(0,0,0,.5);--badge:rgba(6,7,9,.72);--scrim:rgba(4,5,7,.78);
+  --hue1:#338ced;--hue2:#e76624;--hue3:#00a888;--hue4:#d28e05;--hue5:#e24d8b;--hue6:#0aac23;--hue7:#9887ef;--hue8:#eb6263;
+}
+
+/* Twilight: violet */
+[data-theme="twilight"]{
+  color-scheme:dark;
+  --bg0:#0a0814;--bg1:#110e1f;--glow:#18132c;
+  --s1:#1a1630;--s2:#211c3b;--s3:#2a2449;
+  --line:#383059;--line2:#251f41;--bar:#3b3460;--bar2:#5d5488;
+  --t1:#f2effc;--t2:#cdc6e3;--t3:#b0a7cc;--t4:#958bb4;--muted:#857da8;
+  --accent:#a893ff;--accent-hover:#bdadff;--accent-dim:#7a66c9;
+  --on:#120a2e;--on-soft:#231747;
+  --friend:#f5b06a;--friend-dim:#704e2c;
+  --good:#6fd694;--bad:#f07f8d;--warn:#e8ae58;--streak:#f3ab66;--fav:#f0608a;
+  --thumb:#302953;--thumb2:#40376b;--fade:#0a0814;
+  --shadow:rgba(4,2,14,.55);--badge:rgba(10,8,20,.76);--scrim:rgba(4,5,7,.78);
+  --hue1:#338ced;--hue2:#e76624;--hue3:#00a888;--hue4:#d28e05;--hue5:#e24d8b;--hue6:#0aac23;--hue7:#9887ef;--hue8:#eb6263;
+}
+
+/* Sakura: plum and pink */
+[data-theme="sakura"]{
+  color-scheme:dark;
+  --bg0:#120910;--bg1:#1a0e17;--glow:#26121f;
+  --s1:#26151f;--s2:#301b28;--s3:#3c2332;
+  --line:#4d2e41;--line2:#341d2b;--bar:#4a2c3e;--bar2:#75506a;
+  --t1:#fceff4;--t2:#e2c9d4;--t3:#c8a9b7;--t4:#ad8c9b;--muted:#9c8290;
+  --accent:#ff9ec4;--accent-hover:#ffb8d4;--accent-dim:#c06a8c;
+  --on:#2e0718;--on-soft:#451329;
+  --friend:#7fc8f0;--friend-dim:#35586b;
+  --good:#7bd49a;--bad:#ff8468;--warn:#ecb35c;--streak:#f5b56e;--fav:#ff5f86;
+  --thumb:#452838;--thumb2:#5a354a;--fade:#120910;
+  --shadow:rgba(14,3,9,.55);--badge:rgba(18,9,16,.76);--scrim:rgba(4,5,7,.78);
+  --hue1:#338ced;--hue2:#e76624;--hue3:#00a888;--hue4:#d28e05;--hue5:#e24d8b;--hue6:#0aac23;--hue7:#9887ef;--hue8:#eb6263;
+}
+
+/* Lantern: warm brown and gold */
+[data-theme="lantern"]{
+  color-scheme:dark;
+  --bg0:#0d0905;--bg1:#15100a;--glow:#20170c;
+  --s1:#201810;--s2:#291f15;--s3:#34281b;
+  --line:#453625;--line2:#2d2217;--bar:#46382a;--bar2:#6e5b44;
+  --t1:#faf3e6;--t2:#dfd1ba;--t3:#c2b297;--t4:#a5957a;--muted:#978a74;
+  --accent:#f5bd4f;--accent-hover:#f8cd78;--accent-dim:#b58529;
+  --on:#241503;--on-soft:#3a2708;
+  --friend:#86c5ee;--friend-dim:#38566a;
+  --good:#86cf86;--bad:#f08070;--warn:#f09358;--streak:#f58f4a;--fav:#f0707b;
+  --thumb:#3d3021;--thumb2:#50402c;--fade:#0d0905;
+  --shadow:rgba(8,4,0,.55);--badge:rgba(13,9,5,.76);--scrim:rgba(4,5,7,.78);
+  --hue1:#338ced;--hue2:#e76624;--hue3:#00a888;--hue4:#d28e05;--hue5:#e24d8b;--hue6:#0aac23;--hue7:#9887ef;--hue8:#eb6263;
+}
+
+/* Daylight: light */
+[data-theme="daylight"]{
+  color-scheme:light;
+  --bg0:#ffffff;--bg1:#f3f5f9;--glow:#ffffff;
+  --s1:#ffffff;--s2:#eef1f6;--s3:#e2e7ef;
+  --line:#ccd4e0;--line2:#dde3ec;--bar:#ccd4e0;--bar2:#8e9bb0;
+  --t1:#131a24;--t2:#28313f;--t3:#4a5565;--t4:#596474;--muted:#75809a;
+  --accent:#0a5ea6;--accent-hover:#084c88;--accent-dim:#6fa9d8;
+  --on:#ffffff;--on-soft:#e6f1fa;
+  --friend:#a04a08;--friend-dim:#e3b48f;
+  --good:#1a7440;--bad:#c0332f;--warn:#8a5600;--streak:#a34e00;--fav:#ab1c3b;
+  --thumb:#c3ccd9;--thumb2:#a9b5c5;--fade:#ffffff;
+  --shadow:rgba(30,45,70,.18);--badge:rgba(255,255,255,.9);--scrim:rgba(25,35,52,.45);
+  --hue1:#1f74cf;--hue2:#c04c0c;--hue3:#007f68;--hue4:#946200;--hue5:#c42f6f;--hue6:#077d18;--hue7:#6f5bd0;--hue8:#c43c3d;
+}
+
+/* Manga page: ink on paper */
+[data-theme="manga"]{
+  color-scheme:light;
+  --bg0:#fbf8f1;--bg1:#f4f0e6;--glow:#fbf8f1;
+  --s1:#fdfbf6;--s2:#ebe6d9;--s3:#dfd9c9;
+  --line:#bcb4a1;--line2:#d6cfbe;--bar:#cfc7b4;--bar2:#8d8471;
+  --t1:#171410;--t2:#2c2821;--t3:#4f493e;--t4:#5d5649;--muted:#7c735f;
+  --accent:#1b1814;--accent-hover:#38332b;--accent-dim:#6b645a;
+  --on:#fdfbf6;--on-soft:#e6dfd0;
+  --friend:#944004;--friend-dim:#dcae8a;
+  --good:#226b3c;--bad:#b02820;--warn:#7f5000;--streak:#994800;--fav:#a01a38;
+  --thumb:#c4bca8;--thumb2:#a79e89;--fade:#f4f0e6;
+  --shadow:rgba(50,40,20,.2);--badge:rgba(253,251,246,.92);--scrim:rgba(40,33,20,.45);
+  --hue1:#1f74cf;--hue2:#c04c0c;--hue3:#007f68;--hue4:#946200;--hue5:#c42f6f;--hue6:#077d18;--hue7:#6f5bd0;--hue8:#c43c3d;
+}
