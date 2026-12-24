@@ -39,20 +39,23 @@ fn news(known: Option<&str>, now: &Sequel, since: Option<i64>) -> Option<&'stati
     match (known, since) {
         (Some("NOT_YET_RELEASED"), _) if released && now.status != "CANCELLED" => Some("released"),
         (Some(_), _) | (None, None) => None,
-        (None, Some(_)) => Some(if released { "released" } else { "announced" }),
+        (None, Some(t)) if released => started_since(now, t).then_some("released"),
+        (None, Some(_)) => Some("announced"),
     }
 }
 
-/// A sequel is stored once it's coming, and kept up to date from then on. One
-/// that is already out is only stored when it came out since the last check;
-/// anything older is a link AniList added late, not a new sequel.
-fn worth_storing(known: bool, s: &Sequel, since: Option<i64>) -> bool {
-    if known || COMING.contains(&s.status.as_str()) {
-        return true;
-    }
+/// Whether a sequel came out since a check. If not (or its full date isn't
+/// known), it's a link AniList added late, not a new sequel.
+fn started_since(s: &Sequel, check: i64) -> bool {
     let started = s.start_date.as_deref().and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
-    let since = since.and_then(|t| DateTime::from_timestamp(t, 0)).map(|t| t.date_naive());
-    s.status == "FINISHED" && matches!((started, since), (Some(d), Some(t)) if d >= t)
+    let check = DateTime::from_timestamp(check, 0).map(|t| t.date_naive());
+    matches!((started, check), (Some(s), Some(c)) if s >= c)
+}
+
+/// A sequel is stored once it's coming, and kept up to date from then on. One
+/// that has finished is only stored when it came out since the last check.
+fn worth_storing(known: bool, s: &Sequel, since: Option<i64>) -> bool {
+    known || COMING.contains(&s.status.as_str()) || (s.status == "FINISHED" && since.is_some_and(|t| started_since(s, t)))
 }
 
 impl Db {
@@ -242,7 +245,12 @@ mod tests {
         let since = Some(1_000);
         assert_eq!(news(None, &sequel("NOT_YET_RELEASED", None), None), None, "a first check is a baseline");
         assert_eq!(news(None, &sequel("NOT_YET_RELEASED", None), since), Some("announced"));
-        assert_eq!(news(None, &sequel("RELEASING", None), since), Some("released"));
+        for status in ["RELEASING", "HIATUS", "FINISHED"] {
+            assert_eq!(news(None, &sequel(status, Some("1970-01-01")), since), Some("released"), "{status}, since the check");
+            for old in [Some("1969-12-31"), Some("1969"), None] {
+                assert_eq!(news(None, &sequel(status, old), since), None, "{status} since {old:?}: a link AniList added late");
+            }
+        }
         assert_eq!(news(Some("NOT_YET_RELEASED"), &sequel("RELEASING", None), since), Some("released"));
         assert_eq!(news(Some("NOT_YET_RELEASED"), &sequel("FINISHED", None), since), Some("released"));
         for (known, now) in [("NOT_YET_RELEASED", "NOT_YET_RELEASED"), ("NOT_YET_RELEASED", "CANCELLED"), ("RELEASING", "FINISHED"), ("HIATUS", "RELEASING")] {

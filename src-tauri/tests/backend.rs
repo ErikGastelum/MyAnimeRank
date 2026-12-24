@@ -9895,3 +9895,20 @@ async fn airing_calendar_lists_what_you_watch_by_when_it_airs() {
     call(&st, "POST", "/upcoming/airing", None).await;
     assert_eq!(fake.calls().len(), 2, "a show AniList doesn't answer for isn't asked about every time");
 }
+
+#[tokio::test]
+async fn sequel_radar_lists_a_late_link_to_a_running_sequel_without_news() {
+    let (_fake, nodes, st) = upcoming_state().await;
+    add_title(&st, &fields(1, "manga"), "completed", Some(8.0));
+    nodes.lock().unwrap().insert(1, with_relations(1, "MANGA", &[]));
+    check_sequels_at(&st, chrono::Utc::now()).await;
+    let next_year = chrono::Datelike::year(&chrono::Utc::now()) + 1; // after the check on any day
+    nodes.lock().unwrap().insert(1, with_relations(1, "MANGA", &[
+        ("SEQUEL", sequel_node(11, "MANGA", "RELEASING", json!({"year": 2008, "month": 3, "day": 1}))),
+        ("SEQUEL", sequel_node(12, "MANGA", "HIATUS", json!({"year": 2009, "month": 3, "day": 1}))),
+        ("SEQUEL", sequel_node(13, "MANGA", "RELEASING", json!({"year": next_year, "month": 1, "day": 1}))),
+    ]));
+    let r = check_sequels_at(&st, later()).await;
+    let news: Vec<Option<&str>> = r["sequels"].as_array().unwrap().iter().map(|s| s["news"].as_str()).collect();
+    assert_eq!((radar_ids(&r), news), (vec![11, 12, 13], vec![None, None, Some("released")]));
+}

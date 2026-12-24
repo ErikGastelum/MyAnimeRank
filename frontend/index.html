@@ -4815,7 +4815,7 @@ function airsIn(at){
   if(min<60)return `in ${min} min`;
   const h=Math.floor(min/60);
   if(h<24)return `in ${h}h${min%60?` ${min%60}m`:''}`;
-  const d=Math.floor(h/24);return `in ${d} day${d===1?'':'s'}`;
+  const d=daysAway(at*1000);return `in ${d} day${d===1?'':'s'}`; // as the day headings count
 }
 const airTime=(at)=>new Date(at*1000).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'});
 // Calendar days between now and `date`, by this computer's clock.
