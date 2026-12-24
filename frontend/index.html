@@ -448,7 +448,7 @@ const isFullDate=d=>!!d&&/^\d{4}-\d{2}-\d{2}$/.test(d);
 function dateField(label,value,act,arg,busy){
   return `<label style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
     <span style="font-size:var(--fs-small);color:var(--t4);">${label}${value&&!isFullDate(value)?` &middot; <span title="AniList only has part of this date" style="color:var(--t3);">${esc(fmtListDate(value))}</span>`:''}</span>
-    <input type="date" data-change="${act}" data-arg="${arg}" value="${isFullDate(value)?value:''}" max="${new Date().toISOString().slice(0,10)}" ${busy?'disabled':''} style="height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 8px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t1);color-scheme:dark;outline:none;min-width:0;" />
+    <input type="date" data-change="${act}" data-arg="${arg}" value="${isFullDate(value)?value:''}" max="${new Date().toISOString().slice(0,10)}" ${busy?'disabled':''} style="height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 8px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t1);outline:none;min-width:0;" />
   </label>`;
 }
 // What the overall did around one rewatch (ties into backlog idea 5).
@@ -2984,7 +2984,7 @@ function libraryView(){
   const menu=(k,trigger,width,inner)=>`<div data-libmenu style="position:relative;">${trigger}
       <div id="menu-lib${k}" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:10;width:${width}px;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:6px;box-shadow:0 16px 40px var(--shadow);opacity:${state[`lib${k}MenuOpen`]?'1':'0'};pointer-events:${state[`lib${k}MenuOpen`]?'auto':'none'};">${inner}</div>
     </div>`;
-  const opt=(act,arg,text,on)=>`<div data-act="${act}" data-arg="${esc(String(arg))}" data-hover="background:var(--s3)" style="padding:6px 10px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:${on?'var(--accent)':'var(--t2)'};">${esc(text)}</div>`;
+  const opt=(act,arg,text,on)=>`<div data-act="${act}" data-arg="${esc(String(arg))}" data-hover="background:var(--s3)" style="padding:6px 10px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:${on?800:600};color:${on?'var(--accent)':'var(--t2)'};">${esc(text)}</div>`;
 
   // Every way to rate or rank, each with a line saying what it does. The
   // number is what's still unrated; the dot is new ratings worth a round of
@@ -3236,7 +3236,7 @@ function searchView(){
       <div style="position:relative;">
         <div data-act="toggleSearchCategoryMenu" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:8px;height:42px;padding:0 16px;border-radius:11px;background:var(--s1);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-weight:600;font-size:var(--fs-body);">${catLabel}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
         <div style="position:absolute;top:100%;right:0;margin-top:6px;z-index:10;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px var(--shadow);min-width:160px;opacity:${state.searchCategoryMenuOpen?'1':'0'};pointer-events:${state.searchCategoryMenuOpen?'auto':'none'};">
-          ${CATS.map(c=>`<div data-act="setSearchCategory" data-arg="${c[0]}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:${state.searchCategory===c[0]?'var(--accent)':'var(--t2)'};">${c[1]}</div>`).join('')}
+          ${CATS.map(c=>`<div data-act="setSearchCategory" data-arg="${c[0]}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:${state.searchCategory===c[0]?800:600};color:${state.searchCategory===c[0]?'var(--accent)':'var(--t2)'};">${c[1]}</div>`).join('')}
         </div>
       </div>
     </div>
@@ -3717,7 +3717,7 @@ function favoritesShelf(f){
   };
   const tabs=[['all','All',have.reduce((n,[k])=>n+f[k].length,0)],...have.map(([k,lbl])=>[k,lbl,f[k].length])];
   return `<div style="display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px;"><h2 style="font-size:var(--fs-head);font-weight:700;">Favorites</h2>
-    <div role="tablist" style="display:flex;gap:20px;">${tabs.map(([k,lbl,n])=>`<div data-act="setFavTab" data-arg="${k}" role="tab" aria-selected="${k===on}" ${k===on?'':'data-hover="color:var(--t1)"'} style="cursor:pointer;padding:4px 0;font-size:var(--fs-body);font-weight:600;color:${k===on?'var(--accent)':'var(--t3)'};">${lbl} ${n}</div>`).join('')}</div></div>
+    <div role="tablist" style="display:flex;gap:20px;">${tabs.map(([k,lbl,n])=>`<div data-act="setFavTab" data-arg="${k}" role="tab" aria-selected="${k===on}" ${k===on?'':'data-hover="color:var(--t1)"'} style="cursor:pointer;padding:4px 0;font-size:var(--fs-body);font-weight:${k===on?800:600};color:${k===on?'var(--accent)':'var(--t3)'};">${lbl} ${n}</div>`).join('')}</div></div>
     ${on==='all'?all():on==='studios'?studios():realShelfCover('fav-'+on,f[on],act(on),'')}`;
 }
 function profileView(){
@@ -4401,7 +4401,7 @@ function detailView(){
             <div id="synopsis-more" data-act="toggleSynopsis" data-hover="filter:brightness(1.2)" style="width:fit-content;margin-top:2px;font-size:var(--fs-body);font-weight:600;color:var(--accent);cursor:pointer;">${state.synopsisOpen?'Less':'More'}</div>`:''}
             ${inLib?`<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px;">
               <div data-detailmenu="status" style="position:relative;"><div data-act="toggleStatusEditor" title="Change status" data-hover="border-color:var(--accent)" style="${quiet}">${STATUS_LABEL[it.status]}${caret}</div>
-              <div id="menu-status" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px var(--shadow);min-width:150px;opacity:${state.editStatus?'1':'0'};pointer-events:${state.editStatus?'auto':'none'};">${STATUS[it.media_type].map(s=>`<div data-act="setStatus" data-arg="${s}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:${it.status===s?'var(--accent)':'var(--t2)'};">${STATUS_LABEL[s]}</div>`).join('')}</div></div>
+              <div id="menu-status" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px var(--shadow);min-width:150px;opacity:${state.editStatus?'1':'0'};pointer-events:${state.editStatus?'auto':'none'};">${STATUS[it.media_type].map(s=>`<div data-act="setStatus" data-arg="${s}" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:${it.status===s?800:600};color:${it.status===s?'var(--accent)':'var(--t2)'};">${STATUS_LABEL[s]}</div>`).join('')}</div></div>
               <div data-detailmenu="progress" style="position:relative;"><div data-act="toggleProgressEditor" title="Change progress" data-hover="border-color:var(--accent)" style="${quiet}">${esc(progressLabel(it))}${caret}</div>
               <div id="menu-progress" style="position:absolute;top:100%;left:0;margin-top:6px;z-index:20;white-space:nowrap;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:12px;box-shadow:0 16px 40px var(--shadow);display:flex;align-items:center;gap:10px;opacity:${state.editProgress?'1':'0'};pointer-events:${state.editProgress?'auto':'none'};"><div data-act="dDecProgress" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">−</div><input id="in-dprogress" data-change="setProgressManual" type="number" min="0" ${totalCount(it)!=null?`max="${totalCount(it)}" `:''}value="${it.progress}" style="width:52px;height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;text-align:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--t1);outline:none;" style-focus="border-color:var(--accent)" /><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);min-width:46px;">${totalCount(it)!=null?`/ ${totalCount(it)} `:''}${it.media_type==='anime'?'eps':'ch'}</span><div data-act="dIncProgress" style="width:32px;height:32px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:var(--fs-head);color:var(--t2);">+</div><div data-act="closeEditors" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:var(--accent);color:var(--on);font-weight:700;font-size:var(--fs-small);cursor:pointer;">Done</div></div></div>
               <div data-act="editCurrent" title="${rated?'Edit your rating':'Rate this '+it.media_type}" data-hover="${solidScore?'filter:brightness(1.1)':'border-color:var(--accent)'}" style="${solidScore?pillBox+'background:var(--accent);color:var(--on);font-weight:700;':quiet}">${rated?`Your score ${fmtScore(it.rating.overall)}`:`Rate this ${it.media_type}`}</div>
@@ -6333,12 +6333,15 @@ function guessView(){
   const t=g.titles[g.idx],shown=g.phase==='reveal',x=g.guesses[g.idx];
   const length=g.mt==='manga'?(t.chapters?`${t.chapters} ch`:null):(t.episodes?`${t.episodes} ep`:null);
   const nudge=(d,label)=>`<div data-act="guessNudge" data-arg="${d}" data-hover="border-color:var(--accent);color:var(--t1)" style="width:42px;height:42px;border-radius:10px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t2);font-size:var(--fs-big);">${label}</div>`;
-  const big=(label,v,color,id)=>`<div><div style="font-size:var(--fs-small);color:var(--t4);">${label}</div><div${id?` id="${id}"`:''} style="margin-top:6px;font-family:'Overpass Mono',monospace;font-size:var(--fs-score);font-weight:700;line-height:1;letter-spacing:-1.5px;color:${color};">${fmtScore(v)}</div></div>`;
+  // Your guess is a ring and AniList's average a dot, here and on the line
+  // below: in Manga page their two colors are nearly the same.
+  const markStyle=(color,ring)=>`box-sizing:border-box;width:12px;height:12px;border-radius:50%;${ring?`background:var(--s1);border:3px solid ${color};`:`background:${color};`}`;
+  const big=(label,v,color,ring,id)=>`<div><div style="display:flex;align-items:center;gap:6px;font-size:var(--fs-small);color:var(--t4);"><span aria-hidden="true" style="${markStyle(color,ring)}"></span>${label}</div><div${id?` id="${id}"`:''} style="margin-top:6px;font-family:'Overpass Mono',monospace;font-size:var(--fs-score);font-weight:700;line-height:1;letter-spacing:-1.5px;color:${color};">${fmtScore(v)}</div></div>`;
   // Both marks on the 1-10 line, so the miss is something you can see.
-  const mark=(v,color,z)=>`<div style="position:absolute;left:${pct(v-1,9)};top:50%;transform:translate(-50%,-50%);width:18px;height:18px;border-radius:50%;background:${color};border:3px solid var(--s1);z-index:${z};"></div>`;
+  const mark=(v,color,ring,z)=>`<div style="position:absolute;left:${pct(v-1,9)};top:50%;transform:translate(-50%,-50%);${markStyle(color,ring)}box-shadow:0 0 0 3px var(--s1);z-index:${z};"></div>`;
   const panel=shown?`
-      <div style="display:flex;gap:34px;align-items:flex-end;">${big('Your guess',x.guess,'var(--t2)')}${big('AniList',t.avg_score,'var(--accent)','guess-actual')}</div>
-      <div style="position:relative;height:30px;margin-top:18px;"><div style="position:absolute;left:0;right:0;top:11px;height:8px;border-radius:5px;background:var(--s3);"></div>${mark(x.guess,'var(--t2)',1)}${mark(t.avg_score,'var(--accent)',2)}</div>
+      <div style="display:flex;gap:34px;align-items:flex-end;">${big('Your guess',x.guess,'var(--t2)',true)}${big('AniList',t.avg_score,'var(--accent)',false,'guess-actual')}</div>
+      <div style="position:relative;height:30px;margin-top:18px;"><div style="position:absolute;left:0;right:0;top:11px;height:8px;border-radius:5px;background:var(--s3);"></div>${mark(x.guess,'var(--t2)',true,1)}${mark(t.avg_score,'var(--accent)',false,2)}</div>
       <div style="margin-top:14px;font-size:var(--fs-body);font-weight:700;color:${guessColor(x.points)};"><span id="guess-points">+${x.points}</span> <span style="font-weight:600;color:var(--t3);font-size:var(--fs-body);">${guessMiss(x.guess,t.avg_score)}</span></div>
       ${t.your_score!=null?`<div style="margin-top:6px;font-size:var(--fs-small);color:var(--t4);">You scored it ${fmtScore(t.your_score)}.</div>`:''}
       <div style="display:flex;gap:10px;margin-top:22px;flex-wrap:wrap;">${btn('guessNext',g.idx+1<g.titles.length?'Next title':'See your total',true)}${btn('guessOpen','Open title',false,t.anilist_id)}</div>`:`
@@ -6540,7 +6543,7 @@ function franchiseRankingHtml(F){
     if(!e.rating)return `<div style="${col(w)}font-size:var(--fs-small);color:var(--t4);">·</div>`;
     if(k!=='overall'&&!real(e))return `<div title="Only an overall from AniList, no criteria yet" style="${col(w)}font-size:var(--fs-small);color:var(--t4);">·</div>`;
     const v=e.rating[k],top=best[k]!=null&&v===best[k];
-    return `<div style="${col(w)}font-size:var(--fs-${k==='overall'?'body':'small'});font-weight:${k==='overall'||top?700:500};color:${top?'var(--accent)':k==='overall'?'var(--t1)':'var(--t2)'};">${fmtScore(v)}</div>`;
+    return `<div style="${col(w)}font-size:var(--fs-${k==='overall'?'body':'small'});font-weight:${top?700:500};color:${top?'var(--accent)':k==='overall'?'var(--t1)':'var(--t2)'};">${fmtScore(v)}</div>`;
   };
   const tag=(t)=>`<span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:600;color:var(--t3);background:var(--s3);border-radius:5px;padding:2px 6px;">${esc(t)}</span>`;
   const row=(e)=>{

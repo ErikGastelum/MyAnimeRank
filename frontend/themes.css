@@ -22,7 +22,7 @@
   --accent:#34a8f0;--accent-hover:#5bbaf4;--accent-dim:#1f6fa3;
   --on:#04121d;--on-soft:#0a2a40;
   --friend:#f2a65a;--friend-dim:#6d4b28;
-  --good:#6bd08a;--bad:#e57373;--warn:#e0a24a;--streak:#f0a35b;--fav:#e5566f;
+  --good:#6bd08a;--bad:#e57373;--warn:#e0a24a;--streak:#f0a35b;--fav:#e76078;
   --thumb:#232733;--thumb2:#2e3340;--fade:#000;
   --shadow:rgba(0,0,0,.5);--badge:rgba(6,7,9,.72);--scrim:rgba(4,5,7,.78);
   --hue1:#338ced;--hue2:#e76624;--hue3:#00a888;--hue4:#d28e05;--hue5:#e24d8b;--hue6:#0aac23;--hue7:#9887ef;--hue8:#eb6263;
@@ -70,7 +70,7 @@
   --accent:#f5bd4f;--accent-hover:#f8cd78;--accent-dim:#b58529;
   --on:#241503;--on-soft:#3a2708;
   --friend:#86c5ee;--friend-dim:#38566a;
-  --good:#86cf86;--bad:#f08070;--warn:#f09358;--streak:#f58f4a;--fav:#ee6470;
+  --good:#86cf86;--bad:#f08070;--warn:#f09358;--streak:#f58f4a;--fav:#f0707b;
   --thumb:#3d3021;--thumb2:#50402c;--fade:#0d0905;
   --shadow:rgba(8,4,0,.55);--badge:rgba(13,9,5,.76);--scrim:rgba(4,5,7,.78);
   --hue1:#338ced;--hue2:#e76624;--hue3:#00a888;--hue4:#d28e05;--hue5:#e24d8b;--hue6:#0aac23;--hue7:#9887ef;--hue8:#eb6263;
@@ -86,7 +86,7 @@
   --accent:#0a5ea6;--accent-hover:#084c88;--accent-dim:#6fa9d8;
   --on:#ffffff;--on-soft:#e6f1fa;
   --friend:#a04a08;--friend-dim:#e3b48f;
-  --good:#1a7440;--bad:#c0332f;--warn:#8a5600;--streak:#a34e00;--fav:#c22446;
+  --good:#1a7440;--bad:#c0332f;--warn:#8a5600;--streak:#a34e00;--fav:#ab1c3b;
   --thumb:#c3ccd9;--thumb2:#a9b5c5;--fade:#ffffff;
   --shadow:rgba(30,45,70,.18);--badge:rgba(255,255,255,.9);--scrim:rgba(25,35,52,.45);
   --hue1:#1f74cf;--hue2:#c04c0c;--hue3:#007f68;--hue4:#946200;--hue5:#c42f6f;--hue6:#077d18;--hue7:#6f5bd0;--hue8:#c43c3d;
@@ -102,7 +102,7 @@
   --accent:#1b1814;--accent-hover:#38332b;--accent-dim:#6b645a;
   --on:#fdfbf6;--on-soft:#e6dfd0;
   --friend:#944004;--friend-dim:#dcae8a;
-  --good:#226b3c;--bad:#b02820;--warn:#7f5000;--streak:#994800;--fav:#b02040;
+  --good:#226b3c;--bad:#b02820;--warn:#7f5000;--streak:#994800;--fav:#a01a38;
   --thumb:#c4bca8;--thumb2:#a79e89;--fade:#f4f0e6;
   --shadow:rgba(50,40,20,.2);--badge:rgba(253,251,246,.92);--scrim:rgba(40,33,20,.45);
   --hue1:#1f74cf;--hue2:#c04c0c;--hue3:#007f68;--hue4:#946200;--hue5:#c42f6f;--hue6:#077d18;--hue7:#6f5bd0;--hue8:#c43c3d;

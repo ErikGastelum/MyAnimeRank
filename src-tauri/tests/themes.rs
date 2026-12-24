@@ -46,6 +46,13 @@ fn every_theme_has_every_color_and_a_tile_in_settings() {
     }
 }
 
+/// `color` at `share` over `under`, as `color-mix(in srgb, …, transparent)` draws it.
+fn tint(color: &str, share: f64, under: &str) -> String {
+    let channel = |hex: &str, i: usize| f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap());
+    let mix = |i| (channel(color, i) * share + channel(under, i) * (1.0 - share)).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", mix(1), mix(3), mix(5))
+}
+
 #[test]
 fn text_can_be_read_in_every_theme() {
     let mut low = Vec::new();
@@ -69,8 +76,34 @@ fn text_can_be_read_in_every_theme() {
         for n in 1..=8 {
             check(&format!("hue{n}"), "bg1", 3.0);
         }
+        // "Favorited" sits on an 18% tint of its own color, on the page.
+        for page in ["bg1", "glow"] {
+            let c = contrast(&t["fav"], &tint(&t["fav"], 0.18, &t[page]));
+            if c < 4.5 {
+                low.push(format!("{id}: fav on its tint over {page} is {c:.2}"));
+            }
+        }
     }
     assert!(low.is_empty(), "{low:#?}");
+}
+
+/// `color-scheme` picks the look of what the browser draws itself, such as a
+/// date field's calendar icon, so it belongs to the theme alone.
+#[test]
+fn only_the_theme_says_whether_it_is_light_or_dark() {
+    for part in CSS.split("[data-theme=\"").skip(1) {
+        let (id, rest) = part.split_once("\"]{").expect("a theme's block");
+        let page = &themes()[id]["bg1"];
+        let scheme = if luminance(page) > 0.5 { "light" } else { "dark" };
+        let body = rest.split_once('}').expect("the block's end").0;
+        assert!(body.contains(&format!("color-scheme:{scheme};")), "{id} should be {scheme}");
+    }
+    for (page, html) in [("index.html", INDEX), ("mini.html", MINI)] {
+        for (n, line) in html.lines().enumerate() {
+            let line = line.to_ascii_lowercase();
+            assert!(!line.contains("color-scheme") && !line.contains("colorscheme"), "{page}:{} sets its own color-scheme", n + 1);
+        }
+    }
 }
 
 /// Colors that stay the same in every theme: the initials and edge of a cover
