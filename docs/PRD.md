@@ -612,7 +612,7 @@ Every button, card, menu, dialog and the tray mini-player can be reached and use
 | FR-243 | **Menus and dialogs.** Escape, or tabbing out, closes a menu; Escape closes a dialog, the same as clicking beside it. An open dialog takes the focus and keeps it (the window's own buttons aside), and closing it gives the focus back to what opened it. |
 | FR-244 | **Reordering.** Where a title can be dragged (4.18), Alt+Up and Alt+Down move it, Enter drops it and shows the suggested changes, and Escape puts it back. |
 | FR-245 | **Next stays put.** The rating page's calibration list always takes the room its longest version needs, so changing a score never moves Previous and Next. |
-| FR-246 | **Typing a date.** A typed start or finish date (4.31) is saved when you leave the field or press Enter, never key by key, and Escape puts the old one back. A half-typed date is dropped, not saved. A date goes away only when every part of it is erased. One picked from the calendar is saved at once. |
+| FR-246 | **Typing a date.** A typed start or finish date (4.31) is saved when you leave the field or press Enter, never key by key, and Escape puts the old one back. A half-typed date is dropped, not saved. A date goes away only when every part of it is erased. One picked from the calendar is saved at once. A date that can't be saved, such as a start after the finish, stays in its field with a message and goes out again with the next change to that pair, so both dates can be moved in either order. If you've left the page by then, a bar says so and leads back. |
 
 # 5. Data Model
 

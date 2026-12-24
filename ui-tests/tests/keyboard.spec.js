@@ -27,8 +27,10 @@ async function skippedByTab(page) {
 /** Presses Tab until the control has the focus. */
 async function tabTo(page, control) {
   for (let i = 0; i < 150; i++) {
-    if (await control.evaluate((el) => el === document.activeElement)) return;
-    await page.keyboard.press('Tab');
+    // A redraw can swap the element just as it's looked up: then look again.
+    const at = await control.evaluate((el) => (el.isConnected ? el === document.activeElement : null));
+    if (at) return;
+    if (at === false) await page.keyboard.press('Tab');
   }
   throw new Error(`Tab never reached ${control}`);
 }
@@ -313,17 +315,16 @@ test('the Next button stays put whatever the score', async ({ ui, page }) => {
     await ui.act('editCurrent').click();
     for (const size of [{ width: 1180, height: 760 }, { width: 900, height: 600 }]) {
       await page.setViewportSize(size);
-      const places = new Set();
       for (const scope of ['genre', 'all']) {
         await ui.act('setAnchorScope', scope).last().click();
         const inScope = new Set();
         for (let score = 1; score <= 10; score += 1.5) {
           await page.locator('#rs-track-input').fill(String(score));
           await ui.placed(score);
-          inScope.add(await ui.act('nextStep').evaluate((el) => el.offsetTop));
+          // From the row of steps above, as the whole page slides in when it opens.
+          inScope.add(await ui.act('nextStep').evaluate((el) => Math.round(el.getBoundingClientRect().top - document.getElementById('rs-steps').getBoundingClientRect().top)));
         }
         expect([...inScope]).toHaveLength(1);
-        places.add(...inScope);
       }
     }
     await page.setViewportSize({ width: 1180, height: 760 });
@@ -409,13 +410,65 @@ test.describe('typing a date', () => {
     await page.keyboard.type('03152024', { delay: 30 });
     await expect(start(page)).toHaveValue('2024-03-15');
     expect(sent).toEqual([]);
-    await tabTo(page, finish(page));
+    // Past the calendar button. The save's redraw comes while the next one is typed.
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Tab');
     await page.keyboard.type('04202024', { delay: 30 });
     await page.keyboard.press('Enter');
     await expect.poll(() => anilist.entry(1003)).toMatchObject({ startedAt: date(2024, 3, 15), completedAt: date(2024, 4, 20) });
     await ui.settle();
     await expect(finish(page)).toBeFocused();
     expect(sent).toEqual([{ started_at: '2024-03-15', completed_at: '2024-07-01' }, { started_at: '2024-03-15', completed_at: '2024-04-20' }]);
+  });
+
+  test('both dates can move later, start first', async ({ ui, page, anilist }) => {
+    ui.expectError(/422|date save failed/);
+    await page.keyboard.type('08012024');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Tab');
+    await page.keyboard.type('08202024');
+    await page.keyboard.press('Enter');
+    await expect.poll(() => anilist.entry(1003)).toMatchObject({ startedAt: date(2024, 8, 1), completedAt: date(2024, 8, 20) });
+    await ui.settle();
+    await expect(start(page)).toHaveValue('2024-08-01');
+    await expect(page.locator('#watch-dates [role="alert"]')).toHaveCount(0);
+  });
+
+  test('a refused date stays, says so, and can be put back', async ({ ui, page, anilist }) => {
+    ui.expectError(/422|date save failed/);
+    const alert = page.locator('#watch-dates [role="alert"]');
+    await page.keyboard.type('08012024');
+    await page.keyboard.press('Enter');
+    await expect(alert).toContainText("Not saved: the start date can't be after the finish date.");
+    await expect(start(page)).toHaveValue('2024-08-01');
+    await tabTo(page, ui.act('dropDates'));
+    await page.keyboard.press('Enter');
+    await expect(alert).toHaveCount(0);
+    await expect(start(page)).toHaveValue('2024-06-01');
+    expect(anilist.entry(1003).startedAt).toEqual(date(2024, 6, 1));
+
+    // Leaving at once: the bar says it, and leads back.
+    await tabTo(page, start(page));
+    await page.keyboard.type('08012024');
+    await ui.nav('manga');
+    const bar = page.locator('#sync-warning');
+    await expect(bar).toContainText('Date not saved');
+    await expect(bar).toContainText('Clockwork Orchard');
+    await ui.act('openUnsavedDates').click();
+    await expect(start(page)).toHaveValue('2024-08-01');
+    await expect(alert).toBeVisible();
+    await expect(bar).toBeHidden();
+  });
+
+  test('a date that failed to save can be tried again', async ({ ui, page, anilist }) => {
+    ui.expectError(/500|date save failed/);
+    await page.route('**/dates', (route) => route.fulfill({ status: 500, json: { detail: 'no' } }), { times: 1 });
+    await page.keyboard.type('03152024');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#watch-dates [role="alert"]')).toContainText("Couldn't save the date.");
+    await ui.act('retryDates').click();
+    await expect.poll(() => anilist.entry(1003).startedAt).toEqual(date(2024, 3, 15));
+    await expect(page.locator('#watch-dates [role="alert"]')).toHaveCount(0);
   });
 
   test('never saves half a date', async ({ ui, page, anilist }) => {

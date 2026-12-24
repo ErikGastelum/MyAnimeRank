@@ -484,49 +484,64 @@ function watchDatesHtml(it){
   const w=rewatchWord(it);const W=w==='reread'?'Reread':'Rewatch';
   const log=_rewatches[it.id];
   if(log===undefined)loadRewatches(it.id);
+  const shown=(n,at,field)=>{const u=unsavedDate(it,n,field);return u===undefined?at[field]:u;};
   const rows=Array.isArray(log)?log.map(e=>`<div style="padding:10px 0;border-top:1px solid var(--line2);">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
         <span style="font-size:var(--fs-small);font-weight:700;color:var(--t2);">${W} #${e.number}</span>
         ${e.in_progress?`<span style="font-size:var(--fs-small);color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);border-radius:5px;padding:2px 7px;">Now</span>`:''}
         ${rewatchRerateNote(it,e)}
       </div>
-      <div style="display:flex;gap:10px;">${dateField('Started',e.started_at,'setRewatchStart',e.number)}${dateField('Finished',e.finished_at,'setRewatchEnd',e.number,e.in_progress)}</div>
+      <div style="display:flex;gap:10px;">${dateField('Started',shown(e.number,e,'started_at'),'setRewatchStart',e.number)}${dateField('Finished',shown(e.number,e,'finished_at'),'setRewatchEnd',e.number,e.in_progress)}</div>${unsavedDatesHtml(it,e.number)}
     </div>`).join(''):'';
   return `<div id="watch-dates" style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;">
     <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Dates</div>
-    <div style="display:flex;gap:10px;">${dateField('Started',it.started_at,'setStartedAt','')}${dateField('Finished',it.completed_at,'setCompletedAt','')}</div>
-    ${state.datesError&&state.datesError.id===it.id?`<div style="font-size:var(--fs-small);color:var(--bad);margin-top:8px;">${esc(state.datesError.message)}</div>`:''}
+    <div style="display:flex;gap:10px;">${dateField('Started',shown('',it,'started_at'),'setStartedAt','')}${dateField('Finished',shown('',it,'completed_at'),'setCompletedAt','')}</div>
+    ${unsavedDatesHtml(it,'')}
     ${Array.isArray(log)&&log.length?`<div style="font-size:var(--fs-small);color:var(--t4);margin:16px 0 2px;">${W} log</div>${rows}`
       :log===false?`<div style="font-size:var(--fs-small);color:var(--t4);margin-top:12px;">Couldn't load the ${w} log.</div>`:''}
   </div>`;
 }
-// Saves the title's dates (pushed to AniList) or one rewatch's (kept here).
-// A date the server refuses (say, a start after the finish) is put back.
-// One at a time, each starting from what the one before it saved. The page is
+// Saves the title's dates (pushed to AniList) or one rewatch's (kept here), one
+// save at a time, each starting from what the one before it left. The page is
 // redrawn only once a save is in, so the next date can be typed meanwhile.
+// A date that isn't saved, because the start would be after the finish or the
+// save failed, stays in its field with a message, and goes out again with the
+// next change to its pair: moving both dates later works in either order.
+const DATE_FIELDS={setStartedAt:'started_at',setCompletedAt:'completed_at',setRewatchStart:'started_at',setRewatchEnd:'finished_at'};
+const _unsavedDates=new Map(); // "title:rewatch" (no rewatch for the title's own) -> {it, dates, refused, hidden}
+const unsavedDate=(it,n,field)=>{const u=_unsavedDates.get(it.id+':'+n);return u&&field in u.dates?u.dates[field]:undefined;};
 let _dateSaves=Promise.resolve();
-function saveDates(it,fn){
+function saveDates(it,n,change){
+  const log=_rewatches[it.id];
+  const at=n===''?it:Array.isArray(log)&&log.find(x=>x.number===+n);if(!at)return;
+  const key=it.id+':'+n;
   _dateSaves=_dateSaves.then(async()=>{
-    state.datesError=null;
-    try{ await fn(); }
-    catch(e){
+    const before=_unsavedDates.get(key),dates={...(before&&before.dates),...change};
+    try{
+      const r=n===''?await api.putDates(it.id,{started_at:it.started_at||null,completed_at:it.completed_at||null,...dates})
+        :await api.putRewatch(it.id,{number:+n,started_at:at.started_at||null,finished_at:at.finished_at||null,...dates});
+      if(n===''){it.started_at=r.started_at;it.completed_at=r.completed_at;it.updated_at=new Date().toISOString();}else Object.assign(at,r);
+      _unsavedDates.delete(key);
+    }catch(e){
       console.error('date save failed:',e);
-      state.datesError={id:it.id,message:/can't be after/.test(e.detail||'')?"The start date can't be after the finish date.":"Couldn't save the date. Try again."};
+      _unsavedDates.set(key,{it,dates,refused:/can't be after/.test(e.detail||'')});
     }
     renderSoon();
   });
 }
-function setTitleDate(el,key){
-  const it=state.current&&state.current.item;if(!it)return;
-  const value=el.value||null;
-  saveDates(it,async()=>{const r=await api.putDates(it.id,{started_at:it.started_at||null,completed_at:it.completed_at||null,[key]:value});it.started_at=r.started_at;it.completed_at=r.completed_at;it.updated_at=new Date().toISOString();});
+function setDate(el){
+  const it=state.current&&state.current.item;
+  if(it)saveDates(it,el.dataset.arg,{[DATE_FIELDS[el.dataset.change]]:el.value||null});
 }
-function setRewatchDate(el,key){
-  const it=state.current&&state.current.item;if(!it)return;
-  const log=_rewatches[it.id];const n=+el.dataset.arg;
-  const e=Array.isArray(log)&&log.find(x=>x.number===n);if(!e)return;
-  const value=el.value||null;
-  saveDates(it,async()=>{const r=await api.putRewatch(it.id,{number:n,started_at:e.started_at||null,finished_at:e.finished_at||null,[key]:value});Object.assign(e,r);});
+function unsavedDatesHtml(it,n){
+  const key=it.id+':'+n,u=_unsavedDates.get(key);if(!u)return '';
+  const link=(act,text)=>`<span data-act="${act}" data-arg="${key}" style="color:var(--accent);font-weight:600;cursor:pointer;white-space:nowrap;">${text}</span>`;
+  return `<div role="alert" style="display:flex;flex-wrap:wrap;gap:4px 12px;font-size:var(--fs-small);color:var(--bad);margin-top:8px;"><span>${u.refused?"Not saved: the start date can't be after the finish date.":"Couldn't save the date."}</span>${u.refused?'':link('retryDates','Try again')}${link('dropDates','Put it back')}</div>`;
+}
+// Left the page before the answer came: the bar at the bottom says so instead.
+function unsavedDatesElsewhere(){
+  const here=state.view==='detail'&&state.detailTab==='details'&&state.current&&state.current.item.id;
+  return [..._unsavedDates].find(([,u])=>!u.hidden&&u.it.id!==here&&byId(u.it.id));
 }
 // A date field reports a change at every key: a year half typed is a date in
 // the year 202, and a part not filled in yet is no date at all. So a typed date
@@ -535,11 +550,11 @@ function setRewatchDate(el,key){
 let _typedDate=null; // {el, erased}: the field being typed in, and whether the last key erased
 const isDateField=el=>el.tagName==='INPUT'&&el.type==='date';
 function finishDate(keep){
-  const {el,erased}=_typedDate,old=el.defaultValue;_typedDate=null;
+  const {el,erased}=_typedDate,shown=el.defaultValue;_typedDate=null;
   // Empty means "no date" only when it was erased; half a date is badInput.
   const whole=el.value?el.value>='1900':erased&&!el.validity.badInput;
-  if(!keep||!whole)el.value=old;
-  else if(el.value!==old){H[el.dataset.change](el);el.defaultValue=el.value;}
+  if(!keep||!whole)el.value=shown;
+  else if(el.value!==shown){setDate(el);el.defaultValue=el.value;}
   if(_heldRender)renderSoon();
 }
 document.addEventListener('keydown',(e)=>{
@@ -1079,6 +1094,7 @@ async function takeTrayEdit(path){
 }
 async function openTrayTitle(){
   if(!TAURI||state.booting||!state.connected)return; // boot() asks again at its end
+  if(_typedDate)finishDate(true);
   const id=await TAURI.core.invoke('take_open_title');
   const it=id!=null&&byId(id);
   if(it&&state.view!=='rating')openDetail({source:'lib',item:it}); // never out of a half-done rating
@@ -1166,14 +1182,19 @@ function updateSettingsRow(){
 function syncWarning(){
   const list=state.pendingConflicts||[];
   const failed=state.conflictLoadFailed;
-  if(!state.connected||state.syncWarningHidden||!(list.length||failed))return `<div id="sync-warning" style="display:none;"></div>`;
+  const dates=state.connected&&unsavedDatesElsewhere();
+  if(!dates&&(!state.connected||state.syncWarningHidden||!(list.length||failed)))return `<div id="sync-warning" style="display:none;"></div>`;
+  if(dates)return syncBar('Date not saved',`${esc(displayTitle(dates[1].it))}${dates[1].refused?": the start can't be after the finish":''}`,'openUnsavedDates','Review','hideUnsavedDates');
   const what=list.length===1?displayTitle(list[0]):list.length?`${list.length} titles`:failed;
   const verb=list.length>1?'changed':'also changed';
+  return syncBar('Not synced to AniList',`${esc(what)} ${verb} there`,list.length?'openConflicts':'pull',list.length?'Review':'Pull','hideSyncWarning');
+}
+function syncBar(title,text,act,label,hide){
   return `<div id="sync-warning" role="alert" style="position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:12px;width:max-content;max-width:calc(100vw - 32px);padding:10px 12px 10px 14px;border-radius:11px;background:var(--s1);border:1px solid color-mix(in srgb,var(--warn) 55%,transparent);box-shadow:0 12px 40px var(--shadow);font-size:var(--fs-small);color:var(--t2);">
-    <span style="color:var(--warn);font-weight:700;flex:0 0 auto;">Not synced to AniList</span>
-    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${esc(what)} ${verb} there</span>
-    <span data-act="${list.length?'openConflicts':'pull'}" style="flex:0 0 auto;color:var(--warn);font-weight:700;cursor:pointer;">${list.length?'Review':'Pull'}</span>
-    <span data-act="hideSyncWarning" aria-label="Hide" style="flex:0 0 auto;color:var(--t4);cursor:pointer;padding:0 2px;">&times;</span>
+    <span style="color:var(--warn);font-weight:700;flex:0 0 auto;">${title}</span>
+    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${text}</span>
+    <span data-act="${act}" style="flex:0 0 auto;color:var(--warn);font-weight:700;cursor:pointer;">${label}</span>
+    <span data-act="${hide}" aria-label="Hide" style="flex:0 0 auto;color:var(--t4);cursor:pointer;padding:0 2px;">&times;</span>
   </div>`;
 }
 
@@ -1743,10 +1764,14 @@ H.rerateLater = ()=>{closeRerateOffer();};
 H.undoHistory=()=>{const it=state.current&&state.current.item;if(it)restoreHistory(it.id,null);};
 H.restoreHistory=(el)=>{const it=state.current&&state.current.item;if(it)restoreHistory(it.id,+el.dataset.arg);};
 // Dates and rewatch log on Detail (watchDatesHtml).
-H.setStartedAt=(el)=>setTitleDate(el,'started_at');
-H.setCompletedAt=(el)=>setTitleDate(el,'completed_at');
-H.setRewatchStart=(el)=>setRewatchDate(el,'started_at');
-H.setRewatchEnd=(el)=>setRewatchDate(el,'finished_at');
+for(const act in DATE_FIELDS)H[act]=setDate;
+H.retryDates=(el)=>{const [id,n]=el.dataset.arg.split(':');const u=_unsavedDates.get(el.dataset.arg);if(u&&byId(+id))saveDates(u.it,n,{});};
+H.dropDates=(el)=>{_unsavedDates.delete(el.dataset.arg);render();};
+H.openUnsavedDates=()=>{
+  const found=unsavedDatesElsewhere();if(!found)return;
+  openDetail({source:'lib',item:byId(found[1].it.id)});state.detailTab='details';render();
+};
+H.hideUnsavedDates=()=>{const found=unsavedDatesElsewhere();if(found)found[1].hidden=true;render();};
 H.toggleHistoryAll=()=>{const it=state.current&&state.current.item;if(!it)return;state.historyAll=state.historyAll===it.id?null:it.id;render();};
 // FR-44/FR-69: a title's franchise comes from GET /media/{id}/series. A complete
 // answer is the same from every entry in it, so it serves all of them for the
@@ -2761,9 +2786,10 @@ function isMidEdit(){
   const el=(_typedDate&&_typedDate.el)||_keyMove;
   return !!el&&el.isConnected&&screenKey()===_screenKey;
 }
-// Not between a press and its click either: the click would be lost.
+// Not between a press and its click either: the click would be lost. Dragging
+// the window by its title bar never reports the release, so it doesn't count.
 let _pressed=false;
-for(const [type,down] of [['pointerdown',true],['pointerup',false],['pointercancel',false],['dragend',false]])document.addEventListener(type,()=>{_pressed=down;},true);
+for(const [type,down] of [['pointerdown',true],['pointerup',false],['pointercancel',false],['dragend',false]])document.addEventListener(type,(e)=>{_pressed=down&&!(e.target.closest&&e.target.closest('[data-tauri-drag-region]'));},true);
 function renderSoon(){setTimeout(()=>{if(_pressed)document.addEventListener('pointerup',renderSoon,{once:true});else render();});}
 
 function render(){
