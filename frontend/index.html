@@ -1133,8 +1133,10 @@ function loginWarningHidden(){
   if(state.loginWarningHidden)return true;
   try{return Date.now()<+(localStorage.getItem(LOGIN_HIDE_KEY)||0);}catch(e){return false;}
 }
+// Hidden means hidden, whatever the bar is saying: after "Log in again" too. A
+// login finished in the browser later is still picked up (startAuthPolling).
 H.hideLoginWarning = ()=>{
-  state.loginWarningHidden=true;
+  state.loginWarningHidden=true;state.loginWaiting=false;state.loginError=null;
   const x=loginExpiry();
   if(x&&!x.expired)try{localStorage.setItem(LOGIN_HIDE_KEY,String(Math.min(Date.now()+7*864e5,Date.parse(state.loginExpiresAt))));}catch(e){}
   refreshModal('login-warning',loginWarning);
@@ -1599,7 +1601,13 @@ function closeDetailMenus(keep){
   for(const k in DETAIL_MENUS)if(k!==keep&&state[DETAIL_MENUS[k]]){state[DETAIL_MENUS[k]]=false;setMenuOpen('menu-'+k,false);}
 }
 document.addEventListener('pointerdown',(e)=>{const m=e.target.closest('[data-detailmenu]');closeDetailMenus(m&&m.dataset.detailmenu);},true);
-document.addEventListener('keydown',(e)=>{if(e.key==='Escape')closeDetailMenus();});
+document.addEventListener('keydown',(e)=>{
+  if(e.key!=='Escape')return;
+  // Escape drops a number typed but not saved yet, so leaving the field saves nothing.
+  const n=e.target;
+  if(n.id==='in-dprogress'){n.value=state.current.item.progress;n.blur();}
+  closeDetailMenus();
+});
 H.toggleDetailMenu = (el,e)=>{e.stopPropagation();state.detailMenuOpen=!state.detailMenuOpen;setMenuOpen('menu-detail',state.detailMenuOpen);};
 H.setDetailTab = (el)=>{state.detailTab=el.dataset.arg;render();};
 H.toggleSynopsis = ()=>{state.synopsisOpen=!state.synopsisOpen;render();};
@@ -1651,7 +1659,7 @@ H.rewatchConfirm = ()=>{const it=state.current.item;it.status=state.rewatchConfi
 H.rewatchCancel = ()=>{state.rewatchConfirm=null;setMenuOpen('modal-rewatch',false);};
 H.dIncProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress+1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
 H.dDecProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress-1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
-H.setProgressManual = (el)=>{const it=state.current.item;const n=parseInt(el.value,10);if(!isNaN(n)){applyProgress(it,n);backgroundSync(()=>api.putProgress(it.id,it.progress));}render();};
+H.setProgressManual = (el)=>{const it=state.current.item;const n=parseInt(el.value,10);if(!isNaN(n)&&n!==it.progress){applyProgress(it,n);backgroundSync(()=>api.putProgress(it.id,it.progress));}render();};
 // FR-52: import the currently-viewed (unimported) title with a chosen status,
 // then switch the detail view into its normal in-library state.
 H.addStatus = async (el)=>{const added=await addFromCatalog(state.current.item,el.dataset.arg);if(!added)return;state.current={source:'lib',item:added};render();};
