@@ -35,6 +35,10 @@ tower = { version = "0.5.3", features = ["util"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.7"
 
+# Tells the desktop widget when the desktop is shown.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+
 [dev-dependencies]
 tempfile = "3.27.0"
 

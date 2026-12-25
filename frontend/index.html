@@ -1140,12 +1140,21 @@ H.toggleCloseToTray = async ()=>{
   catch(e){console.error('saving the tray setting failed:',e);}
   loadTrayInfo();
 };
+// The desktop widget (Rust: widget.rs) is mini.html too. The backend answers a
+// switch with 'tray-changed', wherever it was made.
+H.toggleWidget = ()=>TAURI.core.invoke('set_widget',{on:!state.tray.widget.on}).catch(e=>console.error('switching the widget failed:',e));
 function traySettingsRow(){
   if(!state.tray||!state.tray.available)return '';
-  const on=state.tray.close_to_tray;
-  return settingsRow('Keep running in the tray when closed','The tray icon stays, ready to add episodes',
+  return switchRow('Keep running in the tray when closed','The tray icon stays, ready to add episodes','toggleCloseToTray',state.tray.close_to_tray);
+}
+function widgetSettingsRow(){
+  if(!state.tray)return '';
+  return switchRow('Desktop widget','Stays on your desktop when you close the app','toggleWidget',state.tray.widget.on);
+}
+function switchRow(title,sub,act,on){
+  return settingsRow(title,sub,
     `<div style="width:34px;height:20px;border-radius:10px;padding:3px;background:${on?'var(--accent)':'var(--s3)'};"><div style="width:14px;height:14px;border-radius:50%;background:${on?'var(--on)':'var(--t3)'};margin-left:${on?14:0}px;"></div></div>`,
-    `data-act="toggleCloseToTray" role="switch" aria-checked="${on}"`);
+    `data-act="${act}" role="switch" aria-checked="${on}"`);
 }
 
 /* ---- auto-update ----
@@ -4253,6 +4262,7 @@ function profileSettingsModal(){
       ])}
       ${settingsGroup('App',[
         traySettingsRow(),
+        widgetSettingsRow(),
         updateSettingsRow(),
         link('App logs','See what the app logged, or save a bug report','openLogs'),
       ])}
@@ -8104,6 +8114,7 @@ function paletteCommands(){
     action('backups','Backups & restore','restore copy library',H.openBackups),
     action('export','Export rankings','csv json save file',H.openExport),
     action('logs','App logs','bug report',H.openLogs),
+    state.tray?action('widget',state.tray.widget.on?'Hide the desktop widget':'Show the desktop widget','next episode watching desktop',H.toggleWidget):null,
     TAURI?action('update','Check for updates','version upgrade',settings(H.checkUpdate)):null,
     ...THEMES.map(([id,name])=>({id:'theme-'+id,group:'Theme',label:`${name} theme`,words:'color dark light look',sub:id===currentTheme()?'In use':'',run:()=>H.setTheme({dataset:{arg:id}})})),
   ].filter(Boolean);
@@ -8331,6 +8342,8 @@ async function pullThenLoadLibrary(){
     // Heard as this window: a plain listen() would also get the mini-player's events.
     appWindow().listen('library-changed',e=>takeTrayEdit(e.payload));
     appWindow().listen('open-title',openTrayTitle);
+    appWindow().listen('tray-changed',loadTrayInfo);
+    loadTrayInfo(); // the command palette offers the widget before Settings has been open
     checkForUpdate(false); // in the background; the banner appears when it answers
   }
   let status;

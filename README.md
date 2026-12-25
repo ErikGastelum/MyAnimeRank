@@ -46,6 +46,10 @@ The tray icon opens a mini-player with +1 for everything you're watching or
 reading. Closing the window quits the app; to keep it in the tray instead, turn
 on **Keep running in the tray when closed** in Settings.
 
+**Desktop widget** in Settings or the tray menu puts a small window on your
+desktop with the next episode to air and what you're watching. It stays there
+when you close the app, which keeps running until you hide the widget.
+
 Settings also has six themes: four dark, two light.
 
 **Select** on the Anime and Manga tabs changes the status of many titles at once.
