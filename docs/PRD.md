@@ -639,6 +639,17 @@ One status for many titles at once, from the Anime or Manga tab (backlog idea 37
 | FR-256 | **What didn't change.** A line on both tabs follows it: how many are done, and by name every title AniList refused (with its reason), that also changed there (with Review), or that hasn't gone out yet. It stays in view over the list, so it shows wherever the change was made. When AniList no longer accepts the sign-in, it says that the rest wait for a new login and offers one. It goes away once those are settled. The line isn't kept over a restart; the queue, the conflicts and the "AniList refused" marks are. |
 | FR-257 | **Keyboard.** The rows are check boxes: the arrows move, Space or Enter ticks. The command palette (4.47) starts a selection, and sets the selected titles from anywhere in the list, asking first as the bar does. After Change, the focus is on the line that follows it. |
 
+## 4.50 Home
+
+A page of sections to put in your own order, and the one the app opens on (backlog idea 89). UI only: no endpoint or schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-262 | **Where.** Home is the first tab of the bottom bar, and the app opens on it. A title or page opened from it leads back to it. The actions under "Rate and rank" run as from that tab's Rank menu (FR-207) and end on that tab. |
+| FR-263 | **Sections.** Continue watching and reading (with +1; titles keep their places while you count), Airing this week (up to 5 episodes within 7 days, FR-225's dates), Daily duel (both media types, FR-209), Next in your backlog (the top 5 Planning titles of each type, ranked ones first, with Pick for me), Rate and rank, Sequels to what you rated (3, news first), Your top titles (5 of each type), and Your stats and year (Profile's two previews). A section with nothing to show is left out. |
+| FR-264 | **Customize.** Lists every section with its place, what it's for, and whether it has anything to show now. A section moves by dragging it or with its up and down buttons, and Hide takes it off the page. Each change is saved at once, on this computer. "Reset to the original layout" shows once something was changed. All of it works from the keyboard, and the command palette (4.47) has Home and Customize Home. |
+| FR-265 | **Adding sections.** Each section is one entry in `HOME_SECTIONS` (frontend/index.html), in the original order. In a layout already saved, a new section comes right after the section before it in that order, and one that no longer exists is ignored. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1717,11 +1728,13 @@ The existing app has an established dark visual identity — keep it, don't rede
 - Palette: six themes since 4.45, all in `frontend/themes.css`. The default, Midnight: near-black background (#0c0d10 / #060709), surfaces in #131419–#1e212a, single blue accent (#34a8f0 family), muted text scale (#eef1f6 → #868e9c, FR-211), text sizes from the `--fs-*` set (FR-210). Friend Comparison adds one more: `--friend`, a soft amber (#f2a65a, with `--friend-dim` for gradients), used only for the friend's side (FR-83).
 - Frameless custom titlebar (minimize/maximize/close), since this runs inside a Tauri window, not a browser chrome.
 
-**Bottom nav is six tabs: Anime, Manga, Discover, Social, Achievements, Profile. Search (AniList catalog, for import) and Rankings (anchored-score sort) are NOT separate tabs — they live inside the Anime/Manga tabs as described below. None of these six tabs is reachable until login (FR-47) — the Login/Connect screen is what a fresh launch actually shows first. On a page reached from a tab (a title's detail view, a user, character, staff or studio page, Stats, the rating stepper) the tab you came from stays highlighted; a friend comparison, and any page opened from it, highlights Social, where Friends lives. Back restores the tab that was highlighted on the page you return to.**
+**Bottom nav is seven tabs: Home, Anime, Manga, Discover, Social, Achievements, Profile. Search (AniList catalog, for import) and Rankings (anchored-score sort) are NOT separate tabs — they live inside the Anime/Manga tabs as described below. None of these seven tabs is reachable until login (FR-47) — the Login/Connect screen is what a fresh launch actually shows first. On a page reached from a tab (a title's detail view, a user, character, staff or studio page, Stats, the rating stepper) the tab you came from stays highlighted; a friend comparison, and any page opened from it, highlights Social, where Friends lives. Back restores the tab that was highlighted on the page you return to.**
 
 **Screens to design:**
 
 - **Login / Connect (FR-47)** — the app's actual entry point. AniList branding, a single "Connect AniList" action that opens the OAuth flow in-window (FR-22), no way to reach any tab behind it. Shown on every fresh launch until login completes, and again immediately after logout (FR-48).
+
+- **Home tab** (4.50) — the page the app opens on: a stack of sections, and Customize to move and hide them.
 
 - **Anime tab / Manga tab** — each is that media type's Library: collapsible accordion sections by status (FR-18, FR-30), with a Rank menu (FR-207), Filter and Sort buttons (by title/progress/score/updated/criterion — this is where the anchored-overall Rankings sort lives, FR-13) and a search-within-tab field (FR-31) at the top. Completed splits into format sub-sections (FR-29). Each entry shows progress ("12 / 24 eps") with a quick +1 control, and a score badge only if rated.
 - **Discover tab** — horizontal shelves per FR-32: Currently Trending, Current/Upcoming Season, Top Ranked, Top Ranked Movies, Popular — scoped to whichever of Anime/Manga is active. This is also where AniList-catalog Search lives (a search icon opens it, per FR-1/FR-2) — separate from the search-within-tab field on Anime/Manga.
@@ -1789,6 +1802,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M43 | Keyboard access (4.46, FR-240 to FR-246): every control and the mini-player from the keyboard, a focus outline in every theme, and a rating page whose Next button stays put; no endpoint or schema change. |
 | M44 | Command palette (4.47, FR-247 to FR-251, backlog idea 34): Ctrl+K to jump to any title, page or action; no endpoint or schema change. |
 | M45 | Bulk edit (4.48, FR-252 to FR-257, backlog idea 37): one status for many titles from the Anime and Manga tabs; PUT /library/status and GET /sync/unsent, no schema change. |
+| M47 | Home (4.50, FR-262 to FR-265, backlog idea 89): a first tab of sections to move and hide, and the page the app opens on; UI only. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

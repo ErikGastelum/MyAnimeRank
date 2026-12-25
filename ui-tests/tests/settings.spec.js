@@ -34,6 +34,14 @@ for (const theme of THEMES) {
     await page.addInitScript((t) => localStorage.setItem('mar_theme', t), theme);
     await ui.open();
     await isReadable(ui, 'on the Anime tab');
+    await ui.nav('home');
+    await ui.settle();
+    await isReadable(ui, 'on Home');
+    await page.locator('#main-scroll').evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    await isReadable(ui, 'further down Home');
+    await ui.act('homeCustomize').click();
+    await ui.act('homeToggle', 'daily').click();
+    await isReadable(ui, 'customizing Home');
     await ui.openTitle('Harbor of Glass');
     await isReadable(ui, 'on a title');
     await page.getByRole('tab', { name: 'Tags & details' }).click();
