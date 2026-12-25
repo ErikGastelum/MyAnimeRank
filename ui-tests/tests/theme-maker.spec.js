@@ -142,6 +142,21 @@ test('a page that redraws meanwhile leaves the maker alone', async ({ ui, page }
   await expect(code(page, 'page')).toHaveValue('#1');
 });
 
+test('a redraw that waited for the color never takes the next click away', async ({ ui, page }) => {
+  await ui.open();
+  await openMaker(ui);
+  const pick = page.locator('#in-theme-accent');
+  await pick.focus();
+  await pick.fill('#44ddee');
+  await page.evaluate('render()');
+  await ui.act('themeSave').hover();
+  await page.mouse.down();
+  await page.waitForTimeout(80);
+  await page.mouse.up();
+  await ui.isClosed(MAKER);
+  expect(await color(page, 'accent')).toBe('#44ddee');
+});
+
 test('when it can’t be saved it says so and keeps your colors', async ({ ui, page }) => {
   await ui.open();
   await openMaker(ui);
@@ -224,7 +239,7 @@ test('any colors at all keep text readable', async ({ ui, page }) => {
       const theme = { base: bases[random(6)], picks };
       const { colors } = MyThemes.colorsOf(theme);
       const check = (text, on, least) => { if (!(contrast(colors[text], colors[on]) >= least)) found.push(`${text} on ${on} in ${JSON.stringify(theme)}`); };
-      for (const surface of ['bg0', 'bg1', 's1', 's2', 's3']) {
+      for (const surface of ['bg0', 'bg1', 'glow', 's1', 's2', 's3']) {
         for (const text of ['t1', 't2', 't3', 't4', 'accent', 'friend', 'good', 'bad', 'warn', 'streak', 'fav']) check(text, surface, 4.5);
       }
       for (const fill of ['accent', 'accent-hover', 'warn', 'streak']) check('on', fill, 4.5);
@@ -237,6 +252,7 @@ test('any colors at all keep text readable', async ({ ui, page }) => {
 });
 
 const HARD = {
+  'cards darker than the page': { page: '#1f2a44', cards: '#0a0f1c', text: '#8d99b3' },
   'grey on grey': { page: '#808080', cards: '#808080', text: '#808080', accent: '#808080', friend: '#808080', warn: '#808080', fav: '#808080' },
   'white with yellow': { page: '#ffffff', cards: '#ffffff', text: '#ffff00', accent: '#ffff00', warn: '#ffff00', bad: '#ffff00' },
   'saturated blue': { page: '#0000ff', cards: '#2020ff', accent: '#ff0000', friend: '#0000ff', good: '#004400' },
@@ -246,6 +262,12 @@ for (const [name, picks] of Object.entries(HARD)) {
     await withThemes(page, { id: 'my-hard', name, base: 'midnight', picks });
     await ui.open();
     await isReadable(ui, 'on the Anime tab');
+    await ui.nav('social');
+    await ui.settle();
+    await isReadable(ui, 'on Social');
+    await ui.nav('profile');
+    await ui.settle();
+    await isReadable(ui, 'on Profile');
     await ui.openTitle('Harbor of Glass');
     await isReadable(ui, 'on a title');
     await ui.openSettings();

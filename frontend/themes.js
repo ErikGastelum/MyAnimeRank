@@ -103,7 +103,7 @@ const MyThemes=(()=>{
     move(over,ref.s1,c.s1);
     if(c.bg0!==ref.bg0){const alpha=/([\d.]+)\)$/.exec(ref.badge)[1];c.badge=`rgba(${toRgb(c.bg0)},${alpha})`;}
 
-    const surfaces=['bg0','bg1','s1','s2','s3'].map(n=>c[n]);
+    const surfaces=['bg0','bg1','glow','s1','s2','s3'].map(n=>c[n]);
     const reads=(hex,least)=>surfaces.every(s=>contrast(hex,s)>=least);
     // Labels sit on a tint of their own color, too.
     const onTint=(hex,share,on)=>on.every(n=>contrast(hex,mix(hex,c[n],share))>=4.5);
@@ -113,7 +113,7 @@ const MyThemes=(()=>{
     c.t2=text(c.t2,5.5);c.t3=text(c.t3);c.t4=text(c.t4);
     c.muted=fit(c.muted,dark,x=>contrast(x,c.bg1)>=3);
 
-    const label=(hex,share)=>fit(hex,dark,x=>reads(x,4.5)&&onTint(x,share,['bg1','s1']));
+    const label=(hex,share)=>fit(hex,dark,x=>reads(x,4.5)&&onTint(x,share,['bg1','glow','s1']));
     c.accent=label(picks.accent||ref.accent,.16);
     c.friend=text(picks.friend||ref.friend);
     c.good=text(picks.good||ref.good);

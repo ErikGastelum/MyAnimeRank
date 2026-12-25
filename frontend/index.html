@@ -2894,7 +2894,7 @@ let _heldRender=false;
 const isMidMove=()=>!!_keyMove&&_keyMove.isConnected&&screenKey()===_screenKey;
 // Nor may one shut the browser's own color window (the theme maker).
 const isPickingColor=()=>!!state.themeMaker&&!!document.activeElement&&document.activeElement.type==='color';
-root.addEventListener('focusout',(e)=>{if(e.target.type==='color')setTimeout(()=>{if(_heldRender&&!isPickingColor())render();});});
+root.addEventListener('focusout',(e)=>{if(e.target.type==='color'&&_heldRender)renderSoon();}); // not under the click that took the focus
 // A date or number field can't be redrawn while it has the focus: what's typed
 // so far, and which part of the date you're on, can't be put back into a new
 // one. So the page is redrawn around it. False when the field isn't on the new
