@@ -30,6 +30,7 @@ pub mod review;
 pub mod scoring;
 pub mod season;
 pub mod sync;
+pub mod taste;
 pub mod tray;
 pub mod upcoming;
 pub mod updater;

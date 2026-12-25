@@ -10998,3 +10998,162 @@ async fn keeping_my_rating_never_overwrites_what_changed_on_anilist_while_it_wai
     sync::pull(&st).await.unwrap();
     assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().progress, 21);
 }
+
+// ------------------------------------- taste profile and map (PRD 4.52) ----
+
+/// A title with these genres and tags, scored unless `score` is None.
+fn taste_title(st: &Shared, id: i64, genres: &[&str], tags: &[&str], score: Option<f64>, more: impl Fn(&mut db::MediaFields)) -> i64 {
+    let mut f = fields(id, "anime");
+    f.genres = genres.iter().map(|s| s.to_string()).collect();
+    f.tags = tags.iter().map(|s| s.to_string()).collect();
+    more(&mut f);
+    let media = st.db.insert_or_update_media(&f, Some("completed")).unwrap();
+    if let Some(s) = score {
+        st.db.upsert_rating(media, &scores(s)).unwrap();
+    }
+    media
+}
+
+#[tokio::test]
+async fn taste_detail_finds_leanings_the_best_mix_and_what_length_suits_you() {
+    let st = offline_state().await;
+    login(&st);
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    assert_eq!(i["taste_detail"]["anime"]["count"], 0);
+    assert_eq!(i["taste_detail"]["anime"]["baseline"], Value::Null);
+
+    let mut id = 0;
+    let mut add = |n: usize, genres: &[&str], score: f64, episodes: i64, format: &str| {
+        for _ in 0..n {
+            id += 1;
+            taste_title(&st, id, genres, &["Everywhere"], Some(score), |f| {
+                f.episodes = Some(episodes);
+                f.format = Some(format.into());
+                f.avg_score = Some(score - 1.0);
+            });
+        }
+    };
+    add(3, &["Drama", "Mystery"], 9.5, 12, "TV");
+    add(3, &["Drama"], 7.0, 24, "TV");
+    add(2, &["Mystery"], 7.0, 1, "MOVIE");
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    let d = &i["taste_detail"]["anime"];
+    assert_eq!((&d["range"], &d["crowd"]), (&Value::Null, &Value::Null), "eight titles are too few: {d}");
+    add(4, &["Ecchi"], 4.0, 13, "TV");
+    add(1, &["Sports"], 10.0, 100, "OVA");
+
+    let (_, i) = call(&st, "GET", "/insights", None).await;
+    let d = &i["taste_detail"]["anime"];
+    // 28.5 + 21 + 14 + 16 + 10 over 13 titles.
+    assert!((d["baseline"].as_f64().unwrap() - 89.5 / 13.0).abs() < 1e-9, "{d}");
+    let names = |k: &str| d[k].as_array().unwrap().iter().map(|l| l["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    // Sports has one title, and every title has the tag Everywhere.
+    assert_eq!(names("likes"), ["Mystery", "Drama"]);
+    assert_eq!(names("dislikes"), ["Ecchi"]);
+    assert_eq!(d["dislikes"][0]["avg_overall"], 4.0);
+    assert_eq!(d["mix"], json!({"genres": ["Drama", "Mystery"], "count": 3, "avg_overall": 9.5, "apart": [7.0, 7.0]}));
+    assert_eq!(d["range"], json!({"low": 4.0, "high": 9.5}));
+    assert!((d["crowd"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    // The OVA and the 100 episodes are one title each.
+    assert_eq!(names("formats"), ["TV", "MOVIE"]);
+    let lengths: Vec<_> = d["lengths"].as_array().unwrap().iter().map(|l| (l["from"].clone(), l["to"].clone(), l["count"].clone())).collect();
+    assert_eq!(lengths, [(json!(1), json!(1), json!(2)), (json!(2), json!(13), json!(7)), (json!(14), json!(26), json!(3))]);
+    assert_eq!(i["taste_detail"]["manga"]["count"], 0);
+}
+
+#[tokio::test]
+async fn taste_map_keeps_alike_titles_together_and_leaves_out_planned_ones() {
+    let st = offline_state().await;
+    login(&st);
+    let kinds: [(&[&str], &[&str]); 3] =
+        [(&["Mystery", "Thriller"], &["Detective", "Crime"]), (&["Sports"], &["School Club", "Volleyball"]), (&["Romance", "Drama"], &["Coming of Age"])];
+    let mut kind_of = std::collections::HashMap::new();
+    for n in 0..7 {
+        let (genres, tags) = kinds[n % 3];
+        kind_of.insert(taste_title(&st, n as i64 + 1, genres, tags, Some(5.0 + n as f64 % 3.0), |_| {}), n % 3);
+    }
+    let blank = taste_title(&st, 90, &[], &[], Some(8.0), |_| {});
+    let planned = taste_title(&st, 91, &["Sports"], &[], None, |_| {});
+    st.db.update_status(planned, "planning").unwrap();
+
+    let (code, m) = call(&st, "GET", "/taste-map?media_type=anime", None).await;
+    assert_eq!((code, &m["count"], &m["min_titles"], &m["unplaced"]), (200, &json!(7), &json!(8), &json!(1)));
+    assert_eq!(m["groups"], json!([]), "seven titles are too few");
+
+    for n in 7..60 {
+        let (genres, tags) = kinds[n % 3];
+        kind_of.insert(taste_title(&st, n as i64 + 1, genres, tags, (n % 10 != 0).then_some(5.0 + n as f64 % 3.0), |_| {}), n % 3);
+    }
+    let (_, m) = call(&st, "GET", "/taste-map?media_type=anime", None).await;
+    let groups = m["groups"].as_array().unwrap();
+    let ids = |g: &Value| g["titles"].as_array().unwrap().iter().map(|t| t["media_id"].as_i64().unwrap()).collect::<Vec<_>>();
+    let mut placed: Vec<i64> = groups.iter().flat_map(ids).collect();
+    placed.sort_unstable();
+    let mut mine: Vec<i64> = kind_of.keys().copied().collect();
+    mine.sort_unstable();
+    assert_eq!(placed, mine, "every title once, without {blank} and {planned}");
+    let mut names = std::collections::HashSet::new();
+    for g in groups {
+        let kinds: std::collections::HashSet<_> = ids(g).iter().map(|id| kind_of[id]).collect();
+        assert_eq!(kinds.len(), 1, "a group mixes kinds: {g}");
+        assert!(names.insert(g["name"].clone()), "two groups are called {}", g["name"]);
+        let rated: Vec<f64> = ids(g).iter().filter_map(|id| Some(st.db.get_media_by_id(*id).unwrap()?.rating?.overall)).collect();
+        assert_eq!(g["rated"], rated.len());
+        assert!((g["avg_overall"].as_f64().unwrap() - rated.iter().sum::<f64>() / rated.len() as f64).abs() < 1e-9);
+    }
+    assert_eq!(call(&st, "GET", "/taste-map?media_type=anime", None).await.1, m, "the same library gives the same map");
+    let (_, manga) = call(&st, "GET", "/taste-map?media_type=manga", None).await;
+    assert_eq!((&manga["count"], &manga["baseline"]), (&json!(0), &Value::Null));
+    assert_eq!(call(&st, "GET", "/taste-map?media_type=film", None).await.0, 422);
+    assert_eq!(call(&st, "GET", "/taste-map", None).await.0, 422);
+}
+
+/// Mixed-up libraries of every size: nothing lies on top of anything else or
+/// off the map, and the grouping is quick.
+#[tokio::test]
+async fn taste_map_draws_nothing_over_anything_else() {
+    let st = offline_state().await;
+    login(&st);
+    let genres = ["Action", "Comedy", "Drama", "Fantasy", "Horror", "Mystery", "Romance", "Sci-Fi", "Sports", "Thriller"];
+    let tags = ["Magic", "School", "Mecha", "Time Loop", "Travel", "War", "Music", "Isekai", "Detective", "Urban", "Tragedy", "Found Family"];
+    let mut seed = 11u64;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    let mut id = 0;
+    for size in [8, 9, 20, 81, 260] {
+        while id < size {
+            id += 1;
+            let g = [genres[next(10)], genres[next(10)]];
+            let t = [tags[next(12)], tags[next(12)], tags[next(12)]];
+            taste_title(&st, id, &g, &t, Some(6.0), |_| {});
+        }
+        let m = st.db.taste_map("anime").unwrap();
+        let n = |v: &Value| v.as_f64().unwrap();
+        let (width, height, dot) = (n(&m["width"]), n(&m["height"]), n(&m["dot"]));
+        let groups = m["groups"].as_array().unwrap();
+        assert!((2..=12).contains(&groups.len()), "{size}: {} groups", groups.len());
+        // Its name takes 190 by 60 above each circle.
+        let boxes: Vec<[f64; 4]> = groups
+            .iter()
+            .map(|g| {
+                let (x, y, r) = (n(&g["x"]), n(&g["y"]), n(&g["radius"]));
+                [x - r.max(95.0), y - r - 60.0, x + r.max(95.0), y + r]
+            })
+            .collect();
+        for (i, a) in boxes.iter().enumerate() {
+            assert!(a[0] >= -1.0 && a[1] >= -1.0 && a[2] <= width + 1.0 && a[3] <= height + 1.0, "{size}: {a:?} is off the map");
+            for b in &boxes[i + 1..] {
+                assert!(a[0] >= b[2] || b[0] >= a[2] || a[1] >= b[3] || b[1] >= a[3], "{size}: {a:?} covers {b:?}");
+            }
+        }
+        for g in groups {
+            let dots: Vec<(f64, f64)> = g["titles"].as_array().unwrap().iter().map(|t| (n(&t["x"]), n(&t["y"]))).collect();
+            for (i, a) in dots.iter().enumerate() {
+                assert!((a.0 - n(&g["x"])).hypot(a.1 - n(&g["y"])) + dot / 2.0 <= n(&g["radius"]), "{size}: a dot leaves its circle");
+                assert!(dots[i + 1..].iter().all(|b| (a.0 - b.0).hypot(a.1 - b.1) >= dot), "{size}: dots overlap");
+            }
+        }
+    }
+}

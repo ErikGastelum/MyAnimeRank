@@ -100,7 +100,7 @@ The app runs entirely on your machine: a Rust backend running in-process inside 
 
 ## 4.4 Stats (nice-to-have)
 
-Opened from the Stats card on Profile, which previews it (FR-206). The page was called Personal Insights until 2026-12; the code and `GET /insights` keep the old name. The page is laid out in three tabs, one media type at a time (4.40).
+Opened from the Stats card on Profile, which previews it (FR-206). The page was called Personal Insights until 2026-12; the code and `GET /insights` keep the old name. The page is laid out in tabs, one media type at a time (4.40). The Taste tab and the taste map are described in 4.52.
 
 | **ID** | **Requirement** |
 | --- | --- |
@@ -543,7 +543,7 @@ Stats was one page of twelve sections, most of them drawn twice, for anime and f
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-217 | **One media type at a time.** An Anime/Manga switch at the end of the tab row sets the whole page. It opens on Taste and on the type you've rated more of. Community divergence (FR-62) and predicted score accuracy (FR-131), which mixed both types, are now split: `GET /insights` adds `by_type` to each. |
-| FR-218 | **Taste:** genres (FR-60, the 8 you rate highest, then "Show all"), taste profile (FR-116) with your highest-scored category (FR-61), studios (FR-117, anime only) and tags (FR-118). **Scoring:** score distribution (FR-63), you and the community (FR-62), bias trends (FR-120) and predicted score (FR-131). **Habits:** calibration health (FR-138), This or That? consistency (FR-94) and drops (FR-119). |
+| FR-218 | (Taste was extended in 4.52, which also adds the Taste map tab.) **Taste:** genres (FR-60, the 8 you rate highest, then "Show all"), taste profile (FR-116) with your highest-scored category (FR-61), studios (FR-117, anime only) and tags (FR-118). **Scoring:** score distribution (FR-63), you and the community (FR-62), bias trends (FR-120) and predicted score (FR-131). **Habits:** calibration health (FR-138), This or That? consistency (FR-94) and drops (FR-119). |
 | FR-219 | **Nothing half-empty.** A section without enough data isn't drawn. One note at the bottom of the tab names it and says what it needs, such as "Tags (rate at least three titles with the same tag)". Most above and Most below list only titles that really are above or below the community. AniList has no release year for manga, so their bias trends show only "Are you getting harsher?". |
 
 ## 4.41 Friend Comparison Tabs
@@ -638,6 +638,21 @@ One status for many titles at once, from the Anime or Manga tab (backlog idea 37
 | FR-255 | **Sending.** All of them are on the saved push queue (FR-26) before the answer comes, and go to AniList one after another in the background (FR-86), about 9 a minute, each checked for a change made there right before its own save (FR-58). If AniList can't be reached, says to slow down or no longer accepts the sign-in, the rest wait for the retries. |
 | FR-256 | **What didn't change.** A line on both tabs follows it: how many are done, and by name every title AniList refused (with its reason), that also changed there (with Review), or that hasn't gone out yet. It stays in view over the list, so it shows wherever the change was made. When AniList no longer accepts the sign-in, it says that the rest wait for a new login and offers one. It goes away once those are settled. The line isn't kept over a restart; the queue, the conflicts and the "AniList refused" marks are. |
 | FR-257 | **Keyboard.** The rows are check boxes: the arrows move, Space or Enter ticks. The command palette (4.47) starts a selection, and sets the selected titles from anywhere in the list, asking first as the bar does. After Change, the focus is on the line that follows it. |
+
+## 4.52 Detailed Taste Profile and Taste Map
+
+The Taste tab said which category moves your scores and listed averages. It now says what you're drawn to and why, and every row opens to the titles behind it. A new Stats tab, Taste map, groups your titles by similarity (backlog idea 78). Both read only stored data: one new endpoint, one new field on `GET /insights`, no schema change and no AniList call. The math is in `src-tauri/src/taste.rs`.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-270 | **Profile.** One card across the top of the Taste tab, headed by your strongest category (FR-116). Beside the category bars it says: up to 3 genres or tags you're drawn to and 3 you aren't, with how far each is from your average (4+ rated titles; ordered after pulling each average towards yours as if by 3 more titles, and left out under 0.2; a label on every rated title is skipped); the two genres you score best together (3+ titles with both, at least 0.2 above the titles with only one of them); your kindest and strictest category; the range 8 in 10 of your scores fall in; and how far you agree with AniList on what's good, from the correlation of your scores with its averages (0.6 and up mostly, 0.3 and up partly). The last two need 10 titles. A line without enough data is left out. |
+| FR-271 | **Formats and lengths.** Your average per format (TV, Movie and so on) and per length (anime: 1, 2 to 13, 14 to 26, 27 to 60, 61 or more episodes; manga: 1 to 20, 21 to 60, 61 to 150, 151 or more chapters) against your overall average, for those with 2+ rated titles, and only when there are two to compare. |
+| FR-272 | **Rows that open.** A category, genre, format, length, studio or tag opens in place, one at a time, to its titles: all of them up to 8, else the 5 highest and 3 lowest. It also shows how those titles do in each category against your usual (3+ titles rated here). A title opens its page, and Back finds the row open and the page scrolled as it was. |
+| FR-273 | **Taste map: groups.** Every title of one media type except planned ones, grouped by the predicted score's similarity (FR-127: genres 50%, tags 35%, studios 15%), taken both ways round and averaged. Ward's clustering makes about √n ÷ 1.6 groups, from 2 to 12. A group is named after the two genres or tags that set it apart most, and no two share a name. It needs 8 titles; a title with neither genres nor tags on AniList is counted in a line under the map. The same library always gives the same map. |
+| FR-274 | **Taste map: drawing.** Each group is a circle of dots, one per title, with its name, size and average against yours. Similar groups are near each other, and the titles most typical of a group are in its middle. A dot is brighter the higher you scored it, in five steps, and hollow without a score. Pointing at it shows the title and your score. |
+| FR-275 | **Taste map: a group.** Picking a group shows below the map what its titles share, with the share that has each, and their covers, best first (14, then "Show all"). Your best-scored group with 3+ scores is picked at first. Clicking a dot picks its group, or opens the title if that group is picked already. Groups are buttons for the keyboard; the dots repeat what the covers below offer. |
+| FR-276 | **Command palette.** "Taste map" opens it (4.47). |
+| FR-277 | **Back to Stats.** Stats loads again when an edit on a title opened from it made it stale; before, it stayed on "Loading stats…". |
 
 # 5. Data Model
 
@@ -1123,6 +1138,9 @@ Response: {
                                   drift: { rated, rescored, moved, avg_change: number | null, stability: number | null, min_rescored,
                                            biggest: [ { media_id, title, title_english, cover_url, first, current, delta } ] } }, manga: { ... } },
   taste_profile: { anime: { count, top: string | null, criteria: [ { criterion, correlation: number | null, avg_score } ] }, manga: { ... } },
+  taste_detail: { anime: { baseline: number | null, count, likes: [ { label, kind: "genre"|"tag", count, avg_overall, delta } ], dislikes: [ ... ],
+                           mix: { genres: [ a, b ], count, avg_overall, apart: [ only_a, only_b ] } | null, range: { low, high } | null, crowd: number | null,
+                           formats: [ { label, avg_overall, count, delta } ], lengths: [ { label, avg_overall, count, delta, from, to: number | null } ] }, manga: { ... } },
   studio_affinity: { baseline: number | null, count, rows: [ { studio, avg_overall, count, delta } ] },
   tag_insights: { anime: { baseline, count, rows: [ { tag, avg_overall, count, delta } ] }, manga: { ... } },
   drop_analysis: { anime: { dropped, finished, drop_rate: number | null, median_progress: number | null, median_percent: number | null,
@@ -1132,6 +1150,7 @@ Response: {
                           by_quarter: [ { period: "2026 Q3", avg_overall, count } ], time_slope_per_year: number | null, time_count }, manga: { ... } }
 }
 // prediction_accuracy is FR-131 (titles: the 10 biggest misses; the numbers are null when count is 0).
+// taste_detail is FR-270 and FR-271.
 // taste_profile through bias_trends are FR-116 to FR-120. top is null under 5 real ratings; rows are sorted by delta, highest first.
 // calibration_health is FR-137/FR-138: score 0 to 100 blends agreement (5+ picks) and stability (3+ re-scored titles).
 // duel_consistency is FR-94: answered This or That? picks (skips excluded) that agreed with the scores at the time.
@@ -1325,6 +1344,20 @@ Pair = { a, b, match }
 // PRD 4.20 (FR-132 to FR-136). ids: 1 to 8 friend ids, comma-separated; repeats count once. 400 outside 1 to 8 or for a bad media_type, 422 for a non-integer id, 404 if one isn't a (visible) friend.
 // FR-81 per friend, all fetches at once: 403 "X's list is private on AniList" for a private friend with nothing stored, or that fetch's error.
 // media_id is set when the title is in your library. Everything is rounded to one decimal; sorting uses the unrounded values.
+```
+
+## GET /taste-map?media_type=anime|manga
+
+```
+Response: {
+  count, min_titles: 8, unplaced, baseline: number | null,   // unplaced: titles with neither genres nor tags
+  width: 1000, height, dot,                                  // the space the positions are in, and a dot's diameter
+  groups: [ { id, name, count, rated, avg_overall: number | null, delta: number | null,
+              shared: [ { label, share } ],                  // up to 6, what sets the group apart first
+              x, y, radius, titles: [ { media_id, x, y } ] } ]
+}
+// FR-273 to FR-275. groups is empty under min_titles, largest group first; a group's titles start at its middle.
+// Each group's name has 60 above its circle, at least 190 wide. 422 for another media_type.
 ```
 
 ## GET /season?season=FALL&year=2026
@@ -1735,7 +1768,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 - **User profile (FR-66)** — avatar, banner, about, stats block, favorite shelves. Read-only (FR-67), plus a "Compare lists" button (FR-70).
 - **Friends (FR-70, FR-79, FR-205)** — a page of the Social tab: one clickable row per friend, closest taste first, with avatar, name, shared count, skew, match bar and percent; Add friend opens the username field; Manage shows "Sync from AniList" with last-synced time, the everyone / mutual-only setting with a tooltip, the collapsed "Hidden (N)" list with Unhide, and per row the source, list status, View profile, Refresh and Remove (a friend you added) or Hide (a friend from AniList).
 - **Friend comparison (FR-74–FR-83)** — Anime/Manga toggle; overlap, taste match (with a tooltip explaining it) and skew; biggest disagreements and strongest agreements side by side; a sortable shared-titles table; rows in both cards and the table expand in place to your criteria and the friend's status (FR-82); "They've completed, you haven't" and "You've completed, they haven't" as top-10 grids with Show all; side-by-side genre averages. You in `--accent`, the friend in `--friend` (FR-83). The detail view shows friends' scores for that title.
-- **Stats** — an Anime/Manga switch and three tabs: Taste, Scoring and Habits (4.40).
+- **Stats** — an Anime/Manga switch and four tabs: Taste, Taste map, Scoring and Habits (4.40, 4.52).
 - **Pick an anime (FR-84)** — a modal opened from the Anime tab's header: On Planning / Not on Planning toggle, filters, and one result card with Reroll, Add to Planning, Start Watching and Open details.
 
 *Design deliverable: a single-file HTML/React mockup (or component set) using the API contract in Section 7 as the data shape, so wiring it to the real backend afterward is a drop-in, not a rewrite.*
@@ -1789,6 +1822,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M43 | Keyboard access (4.46, FR-240 to FR-246): every control and the mini-player from the keyboard, a focus outline in every theme, and a rating page whose Next button stays put; no endpoint or schema change. |
 | M44 | Command palette (4.47, FR-247 to FR-251, backlog idea 34): Ctrl+K to jump to any title, page or action; no endpoint or schema change. |
 | M45 | Bulk edit (4.48, FR-252 to FR-257, backlog idea 37): one status for many titles from the Anime and Manga tabs; PUT /library/status and GET /sync/unsent, no schema change. |
+| M49 | Detailed taste profile and taste map (4.52, FR-270 to FR-277, backlog idea 78): a fuller Taste tab whose rows open to their titles, and your titles grouped by similarity; GET /taste-map and `taste_detail` on GET /insights, no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

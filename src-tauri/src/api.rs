@@ -269,6 +269,7 @@ pub fn router(st: Shared) -> Router {
         .route("/library", get(get_library))
         .route("/library/status", put(put_statuses))
         .route("/insights", get(get_insights))
+        .route("/taste-map", get(get_taste_map))
         .route("/year-review", get(get_year_review))
         .route("/season", get(get_season))
         .route("/upcoming", get(get_upcoming))
@@ -1641,6 +1642,15 @@ async fn delete_media(State(st): State<Shared>, Id(id): Id) -> ApiResult {
 
 async fn get_insights(State(st): State<Shared>) -> ApiResult {
     ok(st.db.get_insights()?)
+}
+
+/// PRD 4.52: your titles of one media type, grouped by similarity.
+async fn get_taste_map(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    if !["anime", "manga"].contains(&media_type) {
+        return Err(ApiError::new(422, "media_type must be 'anime' or 'manga'"));
+    }
+    ok(st.db.taste_map(media_type)?)
 }
 
 /// Year in Review: `year` defaults to the current local year.

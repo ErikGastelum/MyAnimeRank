@@ -245,6 +245,7 @@ const api={
   pickOptions:()=>apiFetch('/pick/options'),
   pick:(body)=>apiFetch('/pick',{method:'POST',body:JSON.stringify(body)}),
   getInsights:()=>apiFetch('/insights'),
+  getTasteMap:(mt)=>apiFetch(`/taste-map?media_type=${mt}`),
   getYearReview:(year)=>apiFetch(year?`/year-review?year=${year}`:'/year-review'),
   getSeason:(s)=>apiFetch(s?`/season?season=${s.season}&year=${s.year}`:'/season'),
   getUpcoming:()=>apiFetch('/upcoming'),
@@ -316,7 +317,25 @@ let _insights=null;
 async function loadInsights(){
   try{ _insights=await api.getInsights(); }
   catch(e){ console.error('insights fetch failed:',e); _insights=false; }
-  render();
+  render();keepStatsScroll();
+}
+// The taste map (PRD 4.52), by media type: {gen, data}, data undefined while
+// the first load runs and false when it failed. A change to the library makes
+// it stale: it loads again when next shown, with the old one there until then.
+let _tasteMaps={},_tasteMapGen=0;
+function tasteMapData(mt){
+  const e=_tasteMaps[mt];
+  if(!e||e.gen!==_tasteMapGen)loadTasteMap(mt,{gen:_tasteMapGen,data:e&&e.data||undefined});
+  return _tasteMaps[mt].data;
+}
+async function loadTasteMap(mt,entry){
+  _tasteMaps[mt]=entry;
+  let data;
+  try{ data=await api.getTasteMap(mt); }
+  catch(e){ console.error('taste map fetch failed:',e); data=entry.data||false; }
+  if(_tasteMaps[mt]!==entry)return; // a newer load took over
+  entry.data=data;
+  if(state.view==='insights'&&state.statsTab==='map'){render();keepStatsScroll();}
 }
 // Achievements tab (PRD 4.30): null = loading, false = last fetch failed
 // (opening the tab again retries). The backend lists a badge as new only on
@@ -357,7 +376,7 @@ async function askAgain(cache,key,ask){
   cache[key]=got;
   if(state.view==='detail')render();
 }
-function invalidateInsights(){ _insights=null; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); }
+function invalidateInsights(){ _insights=null; _tasteMapGen++; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -956,6 +975,9 @@ const state = {
   // detail
   current:null,             // {source:'lib'|'catalog', item}
   statsTab:'taste', statsType:null, statsAllGenres:false,
+  tasteOpen:null,            // FR-272: the one row open on the Taste tab, "genre:Drama" and the like
+  tasteGroup:null, tasteGroupAll:false, // FR-275: a title of the group picked on the taste map, and whether all of it shows
+  statsScroll:0,             // where Stats was scrolled when a title was opened from it
   detailTab:'rating', synopsisOpen:false, historyOpen:false, // reset whenever a title opens
   detailMenuOpen:false, editStatus:false, editProgress:false, rewatchConfirm:null, rerateOffer:null,
   // rating
@@ -1030,6 +1052,8 @@ function enterView(view){
     if(!_insights)loadInsights();
     if(!_review.now)loadReview(null);
   }
+  // A rating or status changed on a title opened from Stats drops them.
+  if(view==='insights'&&!_insights)loadInsights();
   if(view==='feed'&&!_feedCache[state.feedType])loadFeed(state.feedType);
   if(view==='friends'){loadFriends();if(!_profileStats)loadProfileData();}
   if(view==='friends'||view==='taste')loadTaste(!!_taste);
@@ -1637,7 +1661,7 @@ H.disconnect = async ()=>{
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.friendError=null;state.friendInput='';
   state.bulk=null;dropBulkJob();
-  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_review={};
+  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_tasteMaps={};_review={};
   render();
 };
 H.pull = async ()=>{
@@ -1688,14 +1712,35 @@ H.resolveConflict = async (el)=>{
   state.conflictIdx=state.pendingConflicts.length?Math.min(idx,state.pendingConflicts.length-1):null;
   render();
 };
-H.openInsights = ()=>{
+H.openInsights = ()=>openStats('taste');
+function openStats(tab){
   state.profileSettingsOpen=false;
-  state.statsTab='taste';state.statsType=mostRatedType();state.statsAllGenres=false;
-  if(!_insights)loadInsights();
+  state.statsType=mostRatedType();state.statsScroll=0;
+  closeTaste();setStatsTab(tab);
   go('insights');
+}
+function closeTaste(){state.statsAllGenres=false;state.tasteOpen=null;state.tasteGroup=null;state.tasteGroupAll=false;}
+function setStatsTab(tab){
+  state.statsTab=tab;
+  // Opening it again retries a map that didn't load.
+  for(const mt in _tasteMaps)if(_tasteMaps[mt].data===false)delete _tasteMaps[mt];
+}
+H.setStatsTab = (el)=>{setStatsTab(el.dataset.arg);render();};
+H.setStatsType = (el)=>{state.statsType=el.dataset.arg;closeTaste();render();};
+H.toggleTasteRow = (el)=>{state.tasteOpen=state.tasteOpen===el.dataset.arg?null:el.dataset.arg;render();};
+H.pickTasteGroup = (el)=>{
+  state.tasteGroup=+el.dataset.arg;state.tasteGroupAll=false;render();
+  // Its titles are below the map: bring the first row of them into view.
+  const first=document.querySelector('#taste-group>*');if(first)first.scrollIntoView({block:'nearest'});
 };
-H.setStatsTab = (el)=>{state.statsTab=el.dataset.arg;render();};
-H.setStatsType = (el)=>{state.statsType=el.dataset.arg;state.statsAllGenres=false;render();};
+H.toggleTasteGroup = ()=>{state.tasteGroupAll=!state.tasteGroupAll;render();};
+// Back to Stats finds it scrolled as it was left, once there's a page to scroll.
+function keepStatsScroll(){
+  const sc=document.getElementById('main-scroll');
+  if(!state.statsScroll||state.view!=='insights'||!sc)return;
+  sc.scrollTop=state.statsScroll;
+  if(sc.scrollTop>=state.statsScroll-1)state.statsScroll=0;
+}
 H.toggleStatsGenres = ()=>{state.statsAllGenres=!state.statsAllGenres;render();};
 H.backInsights = ()=>go('profile');
 H.openReview = ()=>{
@@ -1752,6 +1797,7 @@ H.backView = ()=>{
   if(state.detailReturn==='compare'&&state.compare){backToCompare();return;}
   if(state.detailReturn==='franchise'&&state.franchise)loadFranchise(true);
   backTo(state.detailReturn||'library',state.detailReturnTab);
+  keepStatsScroll();
 };
 function backToCompare(){
   loadCompare(true);go('compare');
@@ -2560,6 +2606,7 @@ async function ensureFavoritesLoaded(){
 }
 function openDetail(cur){
   if(state.view==='compare'){const sc=document.getElementById('main-scroll');state.compareScroll=sc?sc.scrollTop:0;}
+  if(state.view==='insights'){const sc=document.getElementById('main-scroll');state.statsScroll=sc?sc.scrollTop:0;}
   if(state.view&&state.view!=='detail'){state.detailReturn=state.view;state.detailReturnTab=navTab();}
   state.current=cur;state.detailMenuOpen=false;state.editStatus=false;state.editProgress=false;state.rewatchConfirm=null;state.chainError=null;
   state.detailTab='rating';state.synopsisOpen=false;state.historyOpen=false;
@@ -4879,8 +4926,8 @@ function detailView(){
 }
 
 /* ---- stats (the Insights page until it was renamed; code and API keep that name) ---- */
-const STATS_TABS=[['taste','Taste'],['scoring','Scoring'],['habits','Habits']];
-// Stats for one media type at a time, in three tabs. A section without enough
+const STATS_TABS=[['taste','Taste'],['map','Taste map'],['scoring','Scoring'],['habits','Habits']];
+// Stats for one media type at a time, in four tabs. A section without enough
 // data isn't drawn: it is named, with what it needs, in one note at the end.
 function insightsView(){
   // _insights: null = loading, false = last fetch failed (H.openInsights retries).
@@ -4899,7 +4946,7 @@ function insightsView(){
   // A label + count + avg row with a bar centred on your own average.
   const deltaRow=(label,count,avg,delta,span)=>{
     const w=Math.min(50,Math.abs(delta)/(span||2)*50);
-    return `<div style="display:grid;grid-template-columns:minmax(0,1fr) 120px 92px;align-items:center;gap:12px;padding:5px 0;"><span style="font-size:var(--fs-body);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(label)}">${esc(label)}</span><div style="position:relative;height:8px;border-radius:5px;background:var(--s3);"><div style="position:absolute;top:0;bottom:0;left:50%;width:1px;background:var(--line);"></div><div style="position:absolute;top:0;bottom:0;${delta>=0?'left:50%':'right:50%'};width:${w}%;background:${deltaColor(delta)};border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);text-align:right;white-space:nowrap;">${count} &middot; ${fmtScore(avg)} <span style="color:${deltaColor(delta)};">${signed(delta)}</span></span></div>`;
+    return `<div style="display:grid;grid-template-columns:minmax(0,1fr) 110px 106px;align-items:center;gap:10px;"><span style="font-size:var(--fs-body);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(label)}">${esc(label)}</span><div style="position:relative;height:8px;border-radius:5px;background:var(--s3);"><div style="position:absolute;top:0;bottom:0;left:50%;width:1px;background:var(--line);"></div><div style="position:absolute;top:0;bottom:0;${delta>=0?'left:50%':'right:50%'};width:${w}%;background:${deltaColor(delta)};border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);text-align:right;white-space:nowrap;">${count} &middot; ${fmtScore(avg)} <span style="color:${deltaColor(delta)};">${signed(delta)}</span></span></div>`;
   };
   // Best rows on top, worst at the bottom, never the same row twice.
   const splitRows=(rows,top,bottom)=>{
@@ -4920,45 +4967,97 @@ function insightsView(){
   const need=(name,what)=>{missing.push([name,what]);return '';};
 
   /* Taste */
+  const D=(I.taste_detail||{})[mt]||{},mono="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);";
+  const rated=library.filter(x=>x.media_type===mt&&x.rating);
+  // FR-272: a row that opens in place to the titles behind it, one at a time.
+  const openRow=(key,label,row,mine,by)=>{
+    const open=state.tasteOpen===key;
+    return `<div><div data-act="toggleTasteRow" data-arg="${esc(key)}" aria-expanded="${open}" data-hover="background:var(--s2)" style="margin:0 -8px;padding:5px 8px;border-radius:8px;cursor:pointer;${open?'background:var(--s2);':''}">${row}</div>${open?behindRow(label,mine(),by):''}</div>`;
+  };
+  // What a row opens to: how its titles do in each category against your usual,
+  // and the titles. by: the category to sort and show, instead of the overall.
+  const behindRow=(label,items,by)=>{
+    const value=(x)=>by?x.rating[by]:x.rating.overall;
+    const sorted=items.slice().sort((a,b)=>value(b)-value(a)||displayTitle(a).localeCompare(displayTitle(b)));
+    const list=(xs)=>xs.map(x=>`<div data-act="openDetail" data-arg="${x.id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:10px;padding:4px 6px;border-radius:6px;cursor:pointer;">${titleThumb(x,22,31)}<span style="flex:1;min-width:0;font-size:var(--fs-body);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(x))}</span><span style="${mono}font-weight:700;color:var(--t1);">${fmtScore(value(x))}</span></div>`).join('');
+    const own=(xs)=>xs.filter(x=>x.rating.source==='app'),all=own(rated),here=own(items);
+    const avg=(xs,k)=>xs.reduce((n,x)=>n+x.rating[k],0)/xs.length;
+    const against=!by&&here.length>=3&&here.length<all.length?`<div style="display:flex;flex-wrap:wrap;gap:4px 14px;font-size:var(--fs-small);color:var(--t3);padding:0 6px 8px;"><span style="color:var(--t4);">Against your usual</span>${crits(mt).map(c=>{const d=avg(here,c.key)-avg(all,c.key);return `<span>${esc(c.label)} <span style="${mono}color:${Math.abs(d)<0.05?'var(--t4)':deltaColor(d)};">${Math.abs(d)<0.05?'0.0':signed(d)}</span></span>`;}).join('')}</div>`:'';
+    const titles=sorted.length<=8?list(sorted):`${list(sorted.slice(0,5))}<div style="font-size:var(--fs-small);color:var(--t4);padding:6px 6px 2px;">Lowest of ${sorted.length}</div>${list(sorted.slice(-3))}`;
+    return `<div role="group" aria-label="${esc(label)}" style="margin:6px 0 10px;padding-left:10px;border-left:2px solid var(--line);">${against}${titles}</div>`;
+  };
+  const withLabel=(field,label)=>()=>rated.filter(x=>(x[field]||[]).includes(label));
   const genres=()=>{
     const rows=I.by_genre.filter(g=>g.media_type===mt).sort((a,b)=>b.avg_overall-a.avg_overall);
     if(!rows.length)return need('Genres',`rate a few ${mt}`);
     const shown=state.statsAllGenres?rows:rows.slice(0,8);
-    return card('Genres','How many you rated, and your average',`<div style="display:flex;flex-direction:column;gap:13px;">${shown.map(g=>`<div style="display:grid;grid-template-columns:104px minmax(0,1fr) 70px;align-items:center;gap:12px;"><span style="font-size:var(--fs-body);color:var(--t2);">${esc(g.genre)}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${(g.avg_overall/10*100).toFixed(0)}%;background:var(--accent);border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);text-align:right;white-space:nowrap;">${g.count} &middot; ${fmtScore(g.avg_overall)}</span></div>`).join('')}</div>
+    return card('Genres','How many you rated, and your average',`<div style="display:flex;flex-direction:column;gap:3px;">${shown.map(g=>openRow('genre:'+g.genre,g.genre,`<div style="display:grid;grid-template-columns:104px minmax(0,1fr) 70px;align-items:center;gap:12px;"><span style="font-size:var(--fs-body);color:var(--t2);">${esc(g.genre)}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${(g.avg_overall/10*100).toFixed(0)}%;background:var(--accent);border-radius:5px;"></div></div><span style="${mono}color:var(--t3);text-align:right;white-space:nowrap;">${g.count} &middot; ${fmtScore(g.avg_overall)}</span></div>`,withLabel('genres',g.genre))).join('')}</div>
       ${rows.length>8?`<div data-act="toggleStatsGenres" data-hover="color:var(--t1)" style="display:inline-block;margin-top:14px;font-size:var(--fs-small);font-weight:600;color:var(--accent);cursor:pointer;">${state.statsAllGenres?'Show fewer':`Show all ${rows.length}`}</div>`:''}`);
   };
-  // FR-116, and the category you score highest on average.
+  // FR-116 with what else your scores say (FR-270). Each line is left out when
+  // there's too little to go on.
   const tasteProfile=()=>{
-    const t=(I.taste_profile||{})[mt],best=I.top_criterion[mt];
-    const highest=best?`<div style="display:flex;justify-content:space-between;gap:12px;font-size:var(--fs-body);color:var(--t2);"><span>Highest-scored category</span><span style="font-weight:600;color:var(--t1);">${esc(duelCritLabel(mt,best.criterion))}, ${fmtScore(best.avg_score)} average</span></div>`:'';
-    if(!t||!t.top){
-      need('Taste profile',`rate at least 5 ${mt} with the stepper${t&&t.count?`, ${t.count} so far`:''}`);
-      return highest?card('Your categories','',highest):'';
-    }
+    const t=(I.taste_profile||{})[mt],best=I.top_criterion[mt],known=t&&t.top;
+    if(!known)need('What moves your scores',`rate at least 5 ${mt} with the stepper${t&&t.count?`, ${t.count} so far`:''}`);
+    const num=(x)=>`<span style="${mono}color:var(--t3);">${x}</span>`;
+    const leanings=(xs)=>xs.map(l=>`${esc(l.label)}&nbsp;<span style="${mono}color:${deltaColor(l.delta)};">${signed(l.delta)}</span>`).join(', ');
+    const byAvg=known?t.criteria.slice().sort((a,b)=>b.avg_score-a.avg_score):[];
+    const kind=byAvg[0],strict=byAvg[byAvg.length-1];
+    const crit=(c)=>`${esc(duelCritLabel(mt,c.criterion))} ${num(fmtScore(c.avg_score))}`;
+    const c=D.crowd;
+    const facts=[
+      (D.likes||[]).length?['Drawn to',leanings(D.likes)]:null,
+      (D.dislikes||[]).length?['Not so much',leanings(D.dislikes)]:null,
+      D.mix?['Best together',`${D.mix.genres.map(esc).join(' with ')} ${num(`${fmtScore(D.mix.avg_overall)} over ${D.mix.count}`)}, against ${num(fmtScore(D.mix.apart[0]))} and ${num(fmtScore(D.mix.apart[1]))} apart`]:null,
+      known&&kind.avg_score-strict.avg_score>=0.05?['Kindest and strictest',`${crit(kind)}, down to ${crit(strict)}`]:best?['Highest-scored category',`${esc(duelCritLabel(mt,best.criterion))} ${num(fmtScore(best.avg_score))}`]:null,
+      D.range?['Your usual range',`8 in 10 of your scores are from ${num(fmtScore(D.range.low))} to ${num(fmtScore(D.range.high))}`]:null,
+      c!=null?['Next to the crowd',c>=0.6?"You mostly agree with AniList on what's good":c>=0.3?"You partly agree with AniList on what's good":"What you score high has little to do with what AniList does"]:null,
+    ].filter(Boolean);
+    if(!facts.length)return '';
+    const list=`<dl style="display:flex;flex-direction:column;gap:12px;">${facts.map(([k,v])=>`<div><dt style="font-size:var(--fs-small);color:var(--t4);margin-bottom:2px;">${k}</dt><dd style="font-size:var(--fs-body);color:var(--t1);line-height:1.5;">${v}</dd></div>`).join('')}</dl>`;
+    if(!known)return card('Your taste so far','',list);
     const top=duelCritLabel(mt,t.top);
     const bars=t.criteria.map(c=>{
-      const r=c.correlation;
-      const w=r==null?0:Math.max(0,r)*100;
-      return `<div style="display:grid;grid-template-columns:90px minmax(0,1fr) 44px;align-items:center;gap:10px;"><span style="font-size:var(--fs-small);color:${c.criterion===t.top?'var(--t1)':'var(--t3)'};">${esc(duelCritLabel(mt,c.criterion))}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${w.toFixed(0)}%;background:${c.criterion===t.top?'var(--accent)':'color-mix(in srgb,var(--accent) 45%,var(--s3))'};border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);text-align:right;">${r==null?'—':r.toFixed(2)}</span></div>`;
+      const r=c.correlation,w=r==null?0:Math.max(0,r)*100;
+      return openRow('category:'+c.criterion,duelCritLabel(mt,c.criterion),`<div style="display:grid;grid-template-columns:84px minmax(0,1fr) 40px;align-items:center;gap:10px;"><span style="font-size:var(--fs-body);color:${c.criterion===t.top?'var(--t1)':'var(--t3)'};">${esc(duelCritLabel(mt,c.criterion))}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${w.toFixed(0)}%;background:${c.criterion===t.top?'var(--accent)':'color-mix(in srgb,var(--accent) 45%,var(--s3))'};border-radius:5px;"></div></div><span style="${mono}color:var(--t4);text-align:right;">${r==null?'—':r.toFixed(2)}</span></div>`,()=>rated.filter(x=>x.rating.source==='app'),c.criterion);
     }).join('');
-    return card(`You're ${/^[aeiou]/i.test(top)?'an':'a'} ${esc(top)} person`,`How closely each category moves with the rest of your scores, across ${t.count} titles you rated here.`,`<div style="display:flex;flex-direction:column;gap:9px;">${bars}</div>${highest?`<div style="border-top:1px solid var(--line2);margin-top:16px;padding-top:14px;">${highest}</div>`:''}`);
+    return card(`You're ${/^[aeiou]/i.test(top)?'an':'a'} ${esc(top)} person`,`From ${t.count} titles you rated here. Open any row on this page for the titles behind it.`,
+      halves(list,`<div>${listHead('What moves your scores')}<div style="font-size:var(--fs-small);color:var(--t4);line-height:1.5;margin-bottom:8px;">How closely each category follows the rest of your scores</div><div style="display:flex;flex-direction:column;gap:2px;">${bars}</div></div>`));
+  };
+  // FR-271
+  const kinds=()=>{
+    const f=D.formats||[],l=D.lengths||[],unit=anime?'episodes':'chapters';
+    // One row of either compares nothing.
+    const part=(title,rows,key,label,mine)=>rows.length<2?'':`<div>${listHead(title)}${rows.map(r=>openRow(`${key}:${r.label}`,label(r),deltaRow(label(r),r.count,r.avg_overall,r.delta),()=>rated.filter(mine(r)))).join('')}</div>`;
+    const inner=part('Format',f,'format',r=>enumLabel(r.label),r=>x=>x.format===r.label)
+      +part(`Length in ${unit}`,l,'length',r=>r.label,r=>x=>x[unit]>=r.from&&(r.to==null||x[unit]<=r.to));
+    return inner?card('Formats and lengths','Your average for each, against your overall average',`<div style="display:flex;flex-direction:column;gap:18px;">${inner}</div>`)
+      :need('Formats and lengths',`rate at least two ${mt} each of two formats or lengths`);
   };
   // FR-117, FR-118: what you rate above and below your own average.
-  const highLow=(title,sub,rows,key,top,bottom)=>{
+  const highLow=(title,sub,rows,key,field,top,bottom)=>{
     const {hi,lo}=splitRows(rows,top,bottom);
-    const list=(rs)=>rs.map(r=>deltaRow(r[key],r.count,r.avg_overall,r.delta)).join('');
+    const list=(rs)=>rs.map(r=>openRow(`${key}:${r[key]}`,r[key],deltaRow(r[key],r.count,r.avg_overall,r.delta),withLabel(field,r[key]))).join('');
     return card(title,sub,halves(`<div>${listHead('You rate higher')}${hi.length?list(hi):empty('None above your average.')}</div>`,`<div>${listHead('You rate lower')}${lo.length?list(lo):empty('None below your average.')}</div>`));
   };
   const studios=()=>{
     if(!anime)return ''; // AniList lists studios for anime only
     const sa=I.studio_affinity||{rows:[]};
-    return sa.rows.length?highLow('Studios',`Your anime average is ${fmtScore(sa.baseline)}. Studios with at least two rated titles.`,sa.rows,'studio',6,4)
+    return sa.rows.length?highLow('Studios',`Your anime average is ${fmtScore(sa.baseline)}. Studios with at least two rated titles.`,sa.rows,'studio','producers',6,4)
       :need('Studios','rate at least two anime from the same studio');
   };
   const tags=()=>{
     const t=(I.tag_insights||{})[mt]||{rows:[]};
-    return t.rows.length?highLow('Tags','Your average by AniList tag, against your overall average. Tags with at least three rated titles.',t.rows,'tag',8,5)
+    return t.rows.length?highLow('Tags','Your average by AniList tag, against your overall average. Tags with at least three rated titles.',t.rows,'tag','tags',8,5)
       :need('Tags','rate at least three titles with the same tag');
+  };
+
+  /* Taste map */
+  const tasteMap=()=>{
+    const M=tasteMapData(mt);
+    if(!M)return empty(M===false?"Couldn't load your taste map. Open this tab again to retry.":'Loading your taste map…');
+    if(!M.groups.length)return need('Taste map',`have at least ${M.min_titles} ${mt} on your list besides planned ones, ${M.count} so far`);
+    return tasteMapCards(M,mt,card);
   };
 
   /* Scoring */
@@ -5053,7 +5152,8 @@ function insightsView(){
 
   const sections=(tab==='scoring'?[distribution(),community(),bias(),predictions()]
     :tab==='habits'?[pair(health(),consistency()),drops()]
-    :[pair(genres(),tasteProfile()),studios(),tags()]).filter(Boolean);
+    :tab==='map'?[tasteMap()]
+    :[tasteProfile(),pair(genres(),kinds()),studios(),tags()]).filter(Boolean);
   const note=missing.length?`<div id="stats-missing" style="font-size:var(--fs-small);color:var(--t4);line-height:1.6;">Not enough data yet: ${missing.map(([n,w])=>`<span style="color:var(--t3);font-weight:600;">${n}</span> (${w})`).join(', ')}.</div>`:'';
   return page(`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:12px 0 20px;">
       <div role="tablist" style="display:flex;gap:26px;">${STATS_TABS.map(([k,lbl])=>{const on=k===tab;return `<div data-act="setStatsTab" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${lbl}</div>`;}).join('')}</div>
@@ -5061,6 +5161,70 @@ function insightsView(){
     </div>
     <div style="display:flex;flex-direction:column;gap:18px;">${sections.join('')}${note}</div>`);
 }
+
+/* ---- taste map (PRD 4.52) ---- */
+// The backend groups the titles and says where each goes (GET /taste-map), in a
+// space M.width wide that is stretched to the page. Here a dot is colored by
+// your score, in five steps from your low scores to your high ones.
+const MAP_LABEL=60,MAP_SHADES=[0,25,50,75,100].map(p=>`color-mix(in srgb,var(--accent) ${p}%,var(--bar2))`);
+function tasteMapPick(M){
+  const rated=M.groups.filter(g=>g.rated>=3).sort((a,b)=>b.avg_overall-a.avg_overall);
+  return M.groups.find(g=>g.titles.some(t=>t.media_id===state.tasteGroup))||rated[0]||M.groups[0];
+}
+function tasteMapCards(M,mt,card){
+  const picked=tasteMapPick(M),mono="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);";
+  const scores=M.groups.flatMap(g=>g.titles).map(t=>byId(t.media_id)).filter(x=>x&&x.rating).map(x=>x.rating.overall).sort((a,b)=>a-b);
+  const low=scores[Math.round((scores.length-1)*.1)],high=scores[Math.round((scores.length-1)*.9)];
+  const shade=(x)=>MAP_SHADES[high>low?Math.max(0,Math.min(4,Math.floor((x.rating.overall-low)/(high-low)*5))):2];
+  const pct=(x,of)=>`${(x/of*100).toFixed(3)}%`;
+  const against=(g)=>g.avg_overall==null?'':` &middot; ${fmtScore(g.avg_overall)} <span style="color:${Math.abs(g.delta)<0.05?'var(--t3)':deltaColor(g.delta)};">${Math.abs(g.delta)<0.05?'0.0':fmtDelta(g.delta)}</span>`;
+  // A group is one button: its name over a circle. The dots are drawn on top.
+  const groups=M.groups.map(g=>{
+    const w=Math.max(g.radius*2,190),h=g.radius*2+MAP_LABEL,on=g===picked;
+    return `<div data-act="pickTasteGroup" data-arg="${g.id}" role="button" aria-pressed="${on}" data-map-group style="position:absolute;left:${pct(g.x-w/2,M.width)};top:${pct(g.y-g.radius-MAP_LABEL,M.height)};width:${pct(w,M.width)};height:${pct(h,M.height)};cursor:pointer;border-radius:14px;">
+      <div style="position:absolute;left:0;right:0;bottom:${pct(g.radius*2+4,h)};text-align:center;line-height:1.25;"><div style="font-size:var(--fs-small);font-weight:700;color:var(--t1);">${esc(g.name)}</div><div style="${mono}color:var(--t3);">${g.count}${against(g)}</div></div>
+      <div data-map-ring style="position:absolute;left:50%;bottom:0;width:${pct(g.radius*2,w)};height:${pct(g.radius*2,h)};transform:translateX(-50%);border-radius:50%;background:var(--s2);border:2px solid ${on?'var(--accent)':'var(--line)'};"></div>
+    </div>`;
+  }).join('');
+  const dots=M.groups.map(g=>g.titles.map(t=>{
+    const x=byId(t.media_id);if(!x)return '';
+    const scored=!!x.rating;
+    return `<circle data-map-id="${x.id}" data-map-in="${g.id}" cx="${t.x}" cy="${t.y}" r="${scored?M.dot/2:M.dot/2-1}" fill="${scored?shade(x):'var(--s2)'}"${scored?'':' stroke="var(--t4)" stroke-width="2"'} style="pointer-events:auto;cursor:pointer;"/>`;
+  }).join('')).join('');
+  const legend=`<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 20px;font-size:var(--fs-small);color:var(--t3);margin-top:16px;">
+    <span style="display:inline-flex;align-items:center;gap:8px;">You score it low<span style="display:inline-flex;gap:3px;">${MAP_SHADES.map(c=>`<span style="width:12px;height:12px;border-radius:50%;background:${c};"></span>`).join('')}</span>high</span>
+    ${M.groups.some(g=>g.rated<g.count)?`<span style="display:inline-flex;align-items:center;gap:8px;"><span style="width:12px;height:12px;border-radius:50%;border:2px solid var(--t4);"></span>Not scored</span>`:''}
+    <span>${M.unplaced?`${M.unplaced} ${M.unplaced===1?"title isn't":"titles aren't"} here: AniList has no genres or tags for ${M.unplaced===1?'it':'them'}.`:''}</span></div>`;
+  const items=picked.titles.map(t=>byId(t.media_id)).filter(Boolean).sort((a,b)=>(b.rating?b.rating.overall:0)-(a.rating?a.rating.overall:0));
+  const shown=state.tasteGroupAll?items:items.slice(0,14);
+  const chips=picked.shared.map(l=>`<span style="padding:5px 11px;border-radius:999px;background:var(--s2);font-size:var(--fs-small);color:var(--t2);">${esc(l.label)} <span style="${mono}color:var(--t3);">${Math.round(l.share*100)}%</span></span>`).join('');
+  const sub=`${picked.count} ${mt}${picked.avg_overall==null?'':`, ${fmtScore(picked.avg_overall)} on average. Your ${mt} average is ${fmtScore(M.baseline)}.`}`;
+  return card('Taste map',`Your ${mt} grouped by genre, tags and studio, planned ones left out. Groups that are alike sit near each other. Pick one to see its titles.`,
+      `<div id="taste-map" style="position:relative;width:100%;aspect-ratio:${M.width}/${M.height};">${groups}<svg viewBox="0 0 ${M.width} ${M.height}" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">${dots}</svg><div id="map-tip" style="position:absolute;z-index:5;pointer-events:none;opacity:0;max-width:280px;background:var(--s3);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:var(--fs-small);color:var(--t1);box-shadow:0 8px 24px var(--shadow);"></div></div>${legend}`)
+    +card(esc(picked.name),sub,`${chips?`<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px;">${chips}</div>`:''}
+      <div id="taste-group" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:16px 14px;">${shown.map(x=>realCover(x,`data-act="openDetail" data-arg="${x.id}"`,'',x.rating?fmtScore(x.rating.overall):'Not scored')).join('')}</div>
+      ${items.length>14?`<div data-act="toggleTasteGroup" data-hover="color:var(--t1)" style="display:inline-block;margin-top:16px;font-size:var(--fs-small);font-weight:600;color:var(--accent);cursor:pointer;">${state.tasteGroupAll?'Show fewer':`Show all ${items.length}`}</div>`:''}`);
+}
+// Pointing at a dot names its title. Clicking one picks its group, or opens the
+// title when that group is picked already.
+function mapHover(dot){
+  const tip=document.getElementById('map-tip');if(!tip)return;
+  const x=dot&&byId(+dot.dataset.mapId);
+  if(!x){tip.style.opacity='0';return;}
+  tip.innerHTML=`<div style="font-weight:700;">${esc(displayTitle(x))}</div><div style="color:var(--t2);margin-top:2px;">${x.rating?`Your score ${fmtScore(x.rating.overall)}`:'Not scored'}</div>`;
+  const box=tip.parentElement.getBoundingClientRect(),at=dot.getBoundingClientRect(),left=at.left-box.left+at.width/2,top=at.top-box.top;
+  tip.style.left=Math.max(0,Math.min(left-tip.offsetWidth/2,box.width-tip.offsetWidth))+'px';
+  tip.style.top=(top>tip.offsetHeight+6?top-tip.offsetHeight-6:top+at.height+6)+'px';
+  tip.style.opacity='1';
+}
+screenEl.addEventListener('mouseover',(e)=>{if(state.view==='insights')mapHover(e.target.closest('[data-map-id]'));});
+screenEl.addEventListener('mouseleave',()=>mapHover(null));
+screenEl.addEventListener('click',(e)=>{
+  const dot=e.target.closest('[data-map-id]');if(!dot)return;
+  const group=document.querySelector(`[data-map-group][data-arg="${dot.dataset.mapIn}"]`);
+  if(group.getAttribute('aria-pressed')==='true')openDetail({source:'lib',item:byId(+dot.dataset.mapId)});
+  else H.pickTasteGroup(group);
+});
 
 /* ---- year in review (backlog idea 13) ---- */
 // A recap of one calendar year from the titles rated in this app that year.
@@ -8084,6 +8248,7 @@ function paletteCommands(){
     page('achievements','Achievements','badges streak',nav('achievements')),
     page('profile','Profile','favorites favourites',nav('profile')),
     page('stats','Stats','insights taste scoring habits calibration',()=>{from('profile');H.openInsights();}),
+    page('tastemap','Taste map','stats similar titles groups clusters',()=>{from('profile');openStats('map');}),
     page('review','Year in Review','recap',()=>{from('profile');H.openReview();}),
     page('wrap',`Your ${year} wrap`,'recap share',()=>H.openWrap({dataset:{arg:year}})),
     page('season','This season','seasonal ranking weekly',season('ranking')),
