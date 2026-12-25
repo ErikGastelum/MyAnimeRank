@@ -155,6 +155,71 @@ test('+1 counts without the titles trading places', async ({ ui, page, anilist }
   await expect.poll(async () => (await titles()).length).toBe(3);
 });
 
+for (const path of ['insights', 'year-review', 'upcoming']) {
+  test(`no +1 is lost to an answer while the button is down: ${path}`, async ({ ui, page }) => {
+    await ui.openHome();
+    const plus = section(page, 'now').getByRole('button', { name: '+1 for Paper Comets' });
+    const box = await plus.boundingBox();
+    await page.mouse.move(box.x + 8, box.y + 8);
+    let answer;
+    const held = new Promise((ok) => { answer = ok; });
+    const asked = page.waitForRequest(`**/${path}`);
+    await page.route(`**/${path}`, async (route) => {
+      const response = await route.fetch();
+      await held;
+      await route.fulfill({ response });
+    });
+    await page.mouse.down();
+    await page.mouse.up(); // the first +1 has it asked again
+    await asked;
+    await page.waitForTimeout(500); // the other answers are in
+    await page.mouse.down();
+    const answered = page.waitForResponse(`**/${path}`);
+    answer();
+    await answered;
+    await page.waitForTimeout(100);
+    await page.mouse.up();
+    await expect(section(page, 'now')).toContainText('5 / 12 eps');
+    await ui.settle(); // that one asked again as well
+    await page.unrouteAll({ behavior: 'wait' });
+  });
+}
+
+test('titles keep their places after Back too', async ({ ui, page }) => {
+  await ui.openHome();
+  const now = section(page, 'now');
+  const titles = () => now.locator('[data-act="openDetail"]').evaluateAll((els) => els.map((el) => el.title));
+  await ui.act('incProgress', undefined, now).last().click();
+  await section(page, 'top').getByText('Last Train to Hoshimi').click();
+  await ui.act('backView').click();
+  await ui.settle();
+  const back = await titles();
+  expect(back.indexOf('Paper Comets')).toBeGreaterThan(0);
+  await now.getByRole('button', { name: '+1 for Paper Comets' }).click();
+  await ui.settle();
+  expect(await titles()).toEqual(back);
+});
+
+test('Stats and Year in Review lead back to where they were opened', async ({ ui, page }) => {
+  await ui.openHome();
+  for (const [tab, title] of [['home', 'Home'], ['profile', 'Tester']]) {
+    await ui.nav(tab);
+    for (const open of ['openInsights', 'openReview']) {
+      await ui.act(open).click();
+      await ui.act('backInsights').click();
+      await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+    }
+  }
+});
+
+test("logging out clears the last account's stats", async ({ ui, page }) => {
+  await ui.openHome();
+  await expect(section(page, 'stats')).toContainText('Your anime average');
+  /* global _homeStats */
+  await page.evaluate(() => H.disconnect());
+  expect(await page.evaluate(() => _homeStats)).toBe('');
+});
+
 test('a title opened from Home leads back to it', async ({ ui, page }) => {
   await ui.openHome();
   await section(page, 'top').getByText('Last Train to Hoshimi').click();

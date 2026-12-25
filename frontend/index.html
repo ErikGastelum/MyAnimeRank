@@ -316,7 +316,7 @@ let _insights=null;
 async function loadInsights(){
   try{ _insights=await api.getInsights(); }
   catch(e){ console.error('insights fetch failed:',e); _insights=false; }
-  render();
+  renderSoon(); // each +1 on Home asks again, and must not cost the next click
 }
 // Achievements tab (PRD 4.30): null = loading, false = last fetch failed
 // (opening the tab again retries). The backend lists a badge as new only on
@@ -366,7 +366,7 @@ async function loadReview(year){
   delete _review[key];
   try{ const r=await api.getYearReview(year); _review[key]=r; _review[r.year]=r; }
   catch(e){ console.error('year review fetch failed:',e); _review[key]=false; }
-  render();
+  renderSoon();
 }
 function invalidateReview(){ _review={}; if(state.view==='review')loadReview(state.reviewYear); else if(state.view==='profile')loadReview(null); }
 function timeAgo(iso){
@@ -1020,13 +1020,14 @@ H.winClose = ()=>{ if(TAURI)appWindow().close(); };
 function go(view){
   state.view=view;closeLibMenus();state.detailMenuOpen=false;
   if((view==='friends'||view==='taste')&&!state.taste)state.taste={mediaType:state.mediaType==='manga'?'manga':'anime'};
+  if(view==='home'){_homeNow=null;state.homeEdit=false;}
   render();enterView(view);
 }
 // What a page needs each time it's opened, from its tab or by Back: a rating or
 // a friend's list can have changed since. What's on screen stays until the
 // answer is in.
 function enterView(view){
-  if(view==='home'){_homeNow=null;state.homeEdit=false;loadHome();}
+  if(view==='home')loadHome();
   if(view==='profile'){
     if(!_profileStats)loadProfileData();
     if(!_insights)loadInsights();
@@ -1639,7 +1640,7 @@ H.disconnect = async ()=>{
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.friendError=null;state.friendInput='';
   state.bulk=null;dropBulkJob();
-  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_review={};
+  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_review={};_homeStats='';
   render();
 };
 H.pull = async ()=>{
@@ -1694,17 +1695,20 @@ H.openInsights = ()=>{
   state.profileSettingsOpen=false;
   state.statsTab='taste';state.statsType=mostRatedType();state.statsAllGenres=false;
   if(!_insights)loadInsights();
-  go('insights');
+  statsOpenedFrom();go('insights');
 };
 H.setStatsTab = (el)=>{state.statsTab=el.dataset.arg;render();};
 H.setStatsType = (el)=>{state.statsType=el.dataset.arg;state.statsAllGenres=false;render();};
 H.toggleStatsGenres = ()=>{state.statsAllGenres=!state.statsAllGenres;render();};
-H.backInsights = ()=>go('profile');
+// Stats and Year in Review open from Profile or Home, and lead back there.
+let _statsFrom=null;
+const statsOpenedFrom=()=>{_statsFrom={view:state.view,tab:navTab()};};
+H.backInsights = ()=>backTo(_statsFrom.view,_statsFrom.tab);
 H.openReview = ()=>{
   state.profileSettingsOpen=false;
   state.reviewYear=null;
   if(_review.now===undefined||_review.now===false)loadReview(null);
-  go('review');
+  statsOpenedFrom();go('review');
 };
 H.reviewYear = (el)=>{
   const y=+el.dataset.arg;
@@ -5548,7 +5552,7 @@ function setUpcoming(r,seq){
   if(!same)renderUpcoming();
   return true;
 }
-function renderUpcoming(){if(!_drag&&['home','season','library'].includes(state.view))render();}
+function renderUpcoming(){if(!_drag&&['home','season','library'].includes(state.view))renderSoon();}
 // Any edit can change both lists (a show started, a title rated), so they're
 // read again; that never asks AniList.
 async function loadUpcoming(){
@@ -6754,7 +6758,7 @@ async function loadDaily(mt){
   _daily[mt]=null;
   try{ _daily[mt]=await api.daily(mt); }
   catch(e){ console.error('daily duel fetch failed:',e); _daily[mt]=false; }
-  if(state.view==='library'||state.view==='home')render();
+  if(state.view==='library'||state.view==='home')renderSoon();
 }
 function dailyHiddenKey(mt){return 'mar_daily_hidden_'+mt;}
 function dailyHidden(mt,day){try{return localStorage.getItem(dailyHiddenKey(mt))===day;}catch(e){return false;}}
@@ -7252,7 +7256,7 @@ async function loadBacklogOrder(mt,force){
   try{const r=await api.backlogGet(mt);backlogOrder[mt]=r.ranked.map(x=>x.title.id);}
   catch(e){console.error('backlog load failed:',e);backlogOrder[mt]=backlogOrder[mt]||[];}
   _backlogLoading[mt]=false;
-  render();
+  renderSoon();
 }
 // Rank (from 1) of each title still on Planning, by the stored order.
 function backlogRanks(mt){
