@@ -313,6 +313,14 @@ impl AniList {
         }
     }
 
+    /// Up to 50 titles in one request, in no particular order; ones AniList
+    /// doesn't have are left out.
+    pub async fn get_by_ids(&self, ids: &[i64]) -> AlResult<Vec<MediaFields>> {
+        let q = format!("query ($idIn: [Int]) {{ Page(page: 1, perPage: 50) {{ media(id_in: $idIn) {{ {MEDIA_FIELDS} }} }} }}");
+        let data = self.graphql(&q, Some(json!({"idIn": ids})), None, 15).await?;
+        map_nodes(&data["Page"]["media"])
+    }
+
     // ---------------------------------------------------- authenticated ----
     // Everything below requires an access token and is the ONLY place in this
     // app that writes to the user's real AniList account.

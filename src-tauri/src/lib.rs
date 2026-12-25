@@ -19,6 +19,7 @@ pub mod db;
 pub mod duel;
 pub mod export;
 pub mod franchise;
+pub mod friend_codes;
 pub mod group;
 pub mod guess;
 pub mod reorder;

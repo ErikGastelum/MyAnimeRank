@@ -501,7 +501,7 @@ Profile had become a second home for everything social, with its friend rows, se
 
 | **ID** | **Requirement** |
 | --- | --- |
-| FR-204 | **Social tab.** Replaces Feed in the bottom bar. One header with four pages: Activity (4.8), Friends (FR-205), Recommended (FR-162, FR-163) and Group ranking (4.20). The first visit opens Activity, later ones the page last open, until the app closes. Friends and Recommended share the Anime/Manga toggle. Comparisons, profiles and titles opened from Social keep it highlighted, and Back returns to the page they were opened from. |
+| FR-204 | **Social tab.** Replaces Feed in the bottom bar. One header with five pages: Activity (4.8), Friends (FR-205), Recommended (FR-162, FR-163), Group ranking (4.20) and Duels & recs (4.57, 4.58). The first visit opens Activity, later ones the page last open, until the app closes. Friends and Recommended share the Anime/Manga toggle. Comparisons, profiles and titles opened from Social keep it highlighted, and Back returns to the page they were opened from. |
 | FR-205 | **Friends page.** Rows run closest taste first (FR-161), then friends with too few shared titles, then the rest. A row is one click to the comparison; a private friend with no stored list opens their AniList profile instead, and the row says so when that can't be opened. "Add friend" opens the username field. "Manage" shows the friend sync, the everyone or mutual setting (FR-79) and the Hidden list, and gives each row View profile, Refresh and Hide or Remove (FR-70). With no friends yet, the username field and the sync are shown without a click. Your AniList following and follower counts are at the top. |
 | FR-206 | **Profile.** Banner and avatar, name, one line of totals (FR-42), a Settings button (FR-43), two preview cards and the Favorites shelf (FR-40). The Stats card shows your strongest criterion (FR-116), your average and your score distribution for the media type you've rated more of, and opens Stats. The "<year> in Review" card shows how many titles you rated this year, your top pick and up to three covers, and opens Year in Review. |
 
@@ -638,6 +638,28 @@ One status for many titles at once, from the Anime or Manga tab (backlog idea 37
 | FR-255 | **Sending.** All of them are on the saved push queue (FR-26) before the answer comes, and go to AniList one after another in the background (FR-86), about 9 a minute, each checked for a change made there right before its own save (FR-58). If AniList can't be reached, says to slow down or no longer accepts the sign-in, the rest wait for the retries. |
 | FR-256 | **What didn't change.** A line on both tabs follows it: how many are done, and by name every title AniList refused (with its reason), that also changed there (with Review), or that hasn't gone out yet. It stays in view over the list, so it shows wherever the change was made. When AniList no longer accepts the sign-in, it says that the rest wait for a new login and offers one. It goes away once those are settled. The line isn't kept over a restart; the queue, the conflicts and the "AniList refused" marks are. |
 | FR-257 | **Keyboard.** The rows are check boxes: the arrows move, Space or Enter ticks. The command palette (4.47) starts a selection, and sets the selected titles from anywhere in the list, asking first as the bar does. After Change, the focus is on the line that follows it. |
+
+## 4.57 Friend Duel
+
+You and a friend answer the same This or That questions and see where you agree (backlog idea 86). The app has no server and AniList doesn't share these answers, so a duel travels as a code inside a message: you copy it into any chat, and your friend pastes it into their app. Nothing is posted on AniList. Schema version 12.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-318 | **Starting one.** From "Duels & recs" on the Social tab (FR-204) or a friend's comparison page. Up to 10 This or That pairs (FR-87) of one media type, among titles you've rated here and your friend has finished or scored, same genre first; pairs from earlier duels with them aren't asked again. The answers and keys are This or That's (FR-89, FR-95). Pairs you skip are left out. Then there's a message to copy, which stays available until the answers come. |
+| FR-319 | **Answering one.** Your friend gets the same pairs in the same order, also for titles they don't have. Your picks are hidden until they've answered all of them, and their first answers stand. They see the result right away, and get a message to send back. |
+| FR-320 | **The code.** `MAR-1-` and letters and digits only, so chat apps don't format it; a duel of 10 pairs takes under 140 characters. It holds the sender's AniList name, AniList ids and the picks. The whole message can be pasted. What's pasted is checked before use (length, checksum, every value), and text from it is shown as plain text. A cut or changed code, a code from a newer version of the app, and your own code each say so. The name in a code can't be proven: anyone could write any name. |
+| FR-321 | **Comparing.** "You agreed on 3 of 5", then each pair with both picks. Picking the same side is agreeing, whatever the margin; a pair either of you skipped isn't counted. The same duel can go to several friends, each with a result of their own. A duel never changes a score, This or That's history or a badge. |
+
+## 4.58 Recommend to a Friend
+
+Send a title to a friend with a note (backlog idea 87), as a code like a friend duel's (FR-320).
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-322 | **Recommending.** "Recommend" on a title's page, or the command palette (4.47) with a title open. It works for titles outside your library too. |
+| FR-323 | **The note.** Optional, up to 280 characters. It's inside the code; the message around it names only the title. Your private notes (4.44) are never used. |
+| FR-324 | **Getting one.** Pasted in the same box as a duel, it's listed under "Recommended to you" with the title, who sent it and the note as plain text. The same title from the same friend again replaces the note. |
+| FR-325 | **Your list stays yours.** Opening a recommendation adds nothing. "Add to Planning" does, and a title you already have shows its status instead. Remove takes the recommendation off the page only. |
 
 # 5. Data Model
 
@@ -860,9 +882,37 @@ FR-225 to FR-228. Created on open if missing; schema version 10. All keyed by An
 | sequel_link | source_id (the rated title), sequel_id; PK both |
 | sequel_check | source_id (PK), checked_at |
 
+## friend_duel
+
+FR-318 to FR-321. One row per duel and friend. Created on open if missing; schema version 12. Separate from `comparison`: these answers never reach a score.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| id | INTEGER PK | |
+| duel_id | TEXT | 12 hex digits, the same in both apps; UNIQUE with mine and friend_name |
+| mine | INTEGER | 1 when you started it |
+| friend_name | TEXT | The AniList name, case ignored; not a reference to `friend`, as a code can come from anyone |
+| media_type | TEXT | 'anime' \| 'manga', CHECK |
+| questions | TEXT (JSON) | The pairs, with what it takes to show titles you don't have |
+| my_picks / their_picks | TEXT (JSON) | In the order of `questions`; NULL until known |
+| created_at / answered_at | TEXT | ISO timestamps (UTC); answered_at is NULL until both sides are in |
+
+## recommendation
+
+FR-324. Recommendations you received. Created on open if missing; schema version 12.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| id | INTEGER PK | |
+| friend_name / anilist_id | TEXT / INTEGER | UNIQUE together; the name ignores case |
+| media_type | TEXT | 'anime' \| 'manga', CHECK |
+| title | TEXT (JSON) | What it takes to show the title without AniList |
+| note | TEXT | Up to 280 characters, '' without one |
+| received_at | TEXT | ISO timestamp (UTC) |
+
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 11: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 12: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -1417,6 +1467,50 @@ Friend = { anilist_user_id, name, avatar_url, fetched_at, overlap, taste_match: 
 // 400 for a bad media_type, 422 without one. media_id is set when the title is on your Planning list. recommenders: highest weight first.
 ```
 
+## GET /friends/{anilist_user_id}/duel-round?media_type=anime|manga
+
+```
+Response: { friend: { name, anilist_user_id, avatar_url }, media_type, shared: number, pairs: [ { criterion, a: Title, b: Title } ] }
+// PRD 4.57 (FR-318). Up to 10 pairs; `shared` is how many titles they could come from. Fetches the friend's list first when it's missing or stale, as FR-81.
+// 404 for an unknown friend, 400 for a bad media_type, 422 without one.
+```
+
+## GET /friend-codes
+
+```
+Response: { duels: [ Duel ], recommendations: [ Title & { id, friend_name, friend, media_type, note, received_at } ] }   // newest first
+Duel = { id, state: "to_answer" | "waiting" | "done", mine: boolean, friend: { name, anilist_user_id: number | null, avatar_url }, media_type,
+         pairs: [ { criterion, a: Title, b: Title, mine: Pick | null, theirs: Pick | null, same: boolean | null } ],
+         agreed: number, total: number, created_at, answered_at, message: string | null }
+// PRD 4.57, 4.58. Never calls AniList. `theirs` is null while state is "to_answer" (FR-319). `message` is what to send: your duel while waiting, your answers to a friend's.
+```
+
+## POST /friend-codes/open
+
+```
+Request:  { "text": string }   // the whole message, up to 20,000 bytes
+Response: { kind: "duel" | "answers", duel: Duel } | { kind: "recommendation", recommendation }
+// FR-320, FR-324. Titles you don't have are read from AniList. Changes no score and no title. Opening the same code twice keeps one row.
+// 422: no code, a damaged one, one from a newer version, or answers that don't fit. 409: your own code. 404: the duel or a title is gone.
+```
+
+## POST /friend-duels, POST /friend-duels/{id}/answers and DELETE /friend-duels/{id}
+
+```
+POST /friend-duels               { friend_id, media_type, answers: [ { a, b, criterion, result: "a"|"b"|"tie"|"skip", margin? } ] }   // a, b: AniList ids; 1 to 25
+POST /friend-duels/{id}/answers  { answers: [ { result, margin? } ] }                                                               // one per pair, in order
+Response: Duel; DELETE: { "deleted": true }
+// FR-318, FR-319. 422 for bad answers or when every pair was skipped, 409 when already answered or your own duel, 404 for an unknown one.
+```
+
+## POST /recommendations and DELETE /recommendations/{id}
+
+```
+POST:   { "anilist_id": number, "note"?: string }  ->  { "message": string }   // only makes the message: stores and posts nothing
+DELETE: { "deleted": true }
+// FR-322 to FR-325. 422 for a note over 280 characters, 404 for an unknown title or recommendation.
+```
+
 ## GET /media/by-anilist/{anilist_id}/friend-scores
 
 ```
@@ -1725,7 +1819,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 
 - **Anime tab / Manga tab** — each is that media type's Library: collapsible accordion sections by status (FR-18, FR-30), with a Rank menu (FR-207), Filter and Sort buttons (by title/progress/score/updated/criterion — this is where the anchored-overall Rankings sort lives, FR-13) and a search-within-tab field (FR-31) at the top. Completed splits into format sub-sections (FR-29). Each entry shows progress ("12 / 24 eps") with a quick +1 control, and a score badge only if rated.
 - **Discover tab** — horizontal shelves per FR-32: Currently Trending, Current/Upcoming Season, Top Ranked, Top Ranked Movies, Popular — scoped to whichever of Anime/Manga is active. This is also where AniList-catalog Search lives (a search icon opens it, per FR-1/FR-2) — separate from the search-within-tab field on Anime/Manga.
-- **Social tab (FR-204)** — one header over four pages: Activity, Friends, Recommended, Group ranking. Activity: Yours/Following/Global picker (FR-34), activity list with cover thumbnails and relative timestamps (FR-35), tap-through to detail.
+- **Social tab (FR-204)** — one header over five pages: Activity, Friends, Recommended, Group ranking, Duels & recs (4.57, 4.58). Activity: Yours/Following/Global picker (FR-34), activity list with cover thumbnails and relative timestamps (FR-35), tap-through to detail.
 - **Rating stepper** — must visibly differ by media type: 5 steps with "Animation" + "Audio" for anime, 4 steps with "Art" and no Audio step for manga. Score control snaps to 0.5 steps. Anchors panel beside each step, headed "Your calibration — how you scored [Criterion] on similar anime/manga. Place this title against them," with a genre/all pill switch (FR-8). Opened from a title's score pill, not a separate tab. Rate Series mode (FR-44–46) chains this across a title's prequel/sequel entries, with a season-level back control distinct from the per-criterion back.
 - **Profile tab** — avatar and banner (the banner across the top with the avatar overlapping its bottom edge; no banner area when the account has none), one line of totals (FR-42), Stats and Year in Review preview cards (FR-206), one Favorites section with All and a category switch (FR-40), and a Settings button (FR-43, 4.42).
 - **Detail view (anime/manga)** — cover, title, genres, two lines of synopsis, then status, progress and score, with five tabs below: Your rating, Relations, Characters, Similar titles, Tags & details (4.39). Two states: in-library shows the status/progress/score buttons; not-yet-imported (reached via Discover, FR-52) shows "Add to your library as" with a status picker instead.
@@ -1789,6 +1883,8 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M43 | Keyboard access (4.46, FR-240 to FR-246): every control and the mini-player from the keyboard, a focus outline in every theme, and a rating page whose Next button stays put; no endpoint or schema change. |
 | M44 | Command palette (4.47, FR-247 to FR-251, backlog idea 34): Ctrl+K to jump to any title, page or action; no endpoint or schema change. |
 | M45 | Bulk edit (4.48, FR-252 to FR-257, backlog idea 37): one status for many titles from the Anime and Manga tabs; PUT /library/status and GET /sync/unsent, no schema change. |
+| M54 | Friend duel (4.57, FR-318 to FR-321, backlog idea 86): the same This or That pairs answered by two friends, passed between their apps as a code in a message; the `friend_duel` table (schema version 12). |
+| M55 | Recommend to a friend (4.58, FR-322 to FR-325, backlog idea 87): a title and a note as a code, listed for the friend and added only when they choose; the `recommendation` table (schema version 12). |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

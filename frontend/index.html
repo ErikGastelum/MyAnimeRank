@@ -265,6 +265,14 @@ const api={
   getFriendScores:(anilistId)=>apiFetch(`/media/by-anilist/${anilistId}/friend-scores`),
   groupConsensus:(ids,mediaType)=>apiFetch(`/friends/group?ids=${ids.join(',')}&media_type=${mediaType}`),
   friendTaste:(mediaType,recs)=>apiFetch(`/friends/taste?media_type=${mediaType}${recs?'&recs=true':''}`),
+  friendCodes:()=>apiFetch('/friend-codes'),
+  openFriendCode:(text)=>apiFetch('/friend-codes/open',{method:'POST',body:JSON.stringify({text})}),
+  friendDuelRound:(id,mediaType)=>apiFetch(`/friends/${id}/duel-round?media_type=${mediaType}`),
+  createFriendDuel:(body)=>apiFetch('/friend-duels',{method:'POST',body:JSON.stringify(body)}),
+  answerFriendDuel:(id,answers)=>apiFetch(`/friend-duels/${id}/answers`,{method:'POST',body:JSON.stringify({answers})}),
+  deleteFriendDuel:(id)=>apiFetch(`/friend-duels/${id}`,{method:'DELETE'}),
+  recommend:(anilistId,note)=>apiFetch('/recommendations',{method:'POST',body:JSON.stringify({anilist_id:anilistId,note})}),
+  deleteRecommendation:(id)=>apiFetch(`/recommendations/${id}`,{method:'DELETE'}),
   duelRound:(mediaType,scope)=>apiFetch(`/duel/round?media_type=${mediaType}&scope=${scope}`),
   duelAnswers:(body)=>apiFetch('/duel/answers',{method:'POST',body:JSON.stringify(body)}),
   duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
@@ -972,7 +980,7 @@ const state = {
   // friends: friendBusy is what's fetching from AniList ('add', 'user' or a
   // friend's id), friendError {id, message} is shown next to whatever failed.
   friendInput:'', friendBusy:null, friendError:null, groupError:null,
-  socialTab:'feed',          // the Social sub-tab last open: feed, friends, taste or group
+  socialTab:'feed',          // the Social sub-tab last open: feed, friends, taste, group or swap
   friendsManage:false, friendAddOpen:false,  // Friends: the Manage panel and the add-by-username field
   favTab:null,               // Profile's favorites: null (All), anime, manga, characters, staff or studios
   favShowAll:false,          // All: every cover, not only the first of each category
@@ -982,6 +990,9 @@ const state = {
   groupShowAll:false,
   taste:null,                // PRD 4.26: {mediaType}
   tasteShowAll:false,
+  swap:{mediaType:'anime',text:'',busy:false,error:null,note:null,adding:null}, // PRD 4.57: Social's Duels & recs page
+  fduel:null,                // PRD 4.57 friend duel, see openFriendDuel
+  recommend:null,            // PRD 4.58: the Recommend dialog, {anilistId, title, note, busy, error, message}
   seasonTab:'ranking',       // the season page's tab: ranking, airing or sequels (PRD 4.43)
   season:null,               // PRD 4.34 seasonal tracker: {pick: null (the current season) | {season,year}, col: null (latest) | column index, back, backTab}
   compareTab:'overview', compareSort:{key:'your_score',dir:-1}, compareReturn:null,
@@ -1033,6 +1044,7 @@ function enterView(view){
   if(view==='feed'&&!_feedCache[state.feedType])loadFeed(state.feedType);
   if(view==='friends'){loadFriends();if(!_profileStats)loadProfileData();}
   if(view==='friends'||view==='taste')loadTaste(!!_taste);
+  if(view==='swap'){loadFriends();loadSwap();}
 }
 // Fast path for the 4 open/close-only dropdowns below: mutating opacity/pointer-events
 // directly (instead of calling render()) avoids destroying+recreating their box-shadow
@@ -1636,6 +1648,7 @@ H.disconnect = async ()=>{
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.friendError=null;state.friendInput='';
+  _swap=undefined;state.fduel=null;state.recommend=null;Object.assign(state.swap,{text:'',error:null,note:null});
   state.bulk=null;dropBulkJob();
   state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_review={};
   render();
@@ -1715,7 +1728,7 @@ H.reviewYear = (el)=>{
 // There is one of each of these pages at a time, so opening a second franchise,
 // comparison, person and so on takes the place of the first. This keeps the ones
 // there are now, with where each leads back to, and restorePages() puts them back.
-const PAGE_STATE=['franchise','season','seasonTab',
+const PAGE_STATE=['franchise','season','seasonTab','fduel',
   'compare','compareReturn','compareReturnTab','compareReturnDetail','compareTab','compareSort','compareShowAll','compareScroll','compareOpen',
   'person','personStack','personReturn','personReturnTab','personFrom','studio','studioReturn','studioReturnTab','studioFrom','user','userReturn','userReturnTab','userFrom'];
 function keepPages(){return {...Object.fromEntries(PAGE_STATE.map(k=>[k,state[k]])),personStack:[...state.personStack]};}
@@ -2877,6 +2890,7 @@ function screenKey(){
     group:state.group&&state.group.mediaType,franchise:state.franchise&&state.franchise.mediaId,
     taste:state.taste&&state.taste.mediaType,friends:state.taste&&state.taste.mediaType,
     guess:state.guess&&state.guess.idx+(state.guess.phase==='done'?'done':''),
+    fduel:state.fduel&&state.fduel.key+state.fduel.phase+state.fduel.idx,
     duel:state.duel&&state.duel.phase+state.duel.idx,backlog:state.backlog&&state.backlog.phase+state.backlog.idx,reorder:state.reorder&&state.reorder.phase}[v];
   return `${state.connected}:${v}:${sub}`;
 }
@@ -2959,7 +2973,7 @@ function view(){
   if(state.booting)return bootView();
   // The warnings come first so the CSS that makes room for them can see the
   // page after them.
-  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + bulkDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
+  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + recommendModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + bulkDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -3143,6 +3157,8 @@ function shell(){
     case 'group': body=groupView(); break;
     case 'franchise': body=franchiseView(); break;
     case 'taste': body=tasteView(); break;
+    case 'swap': body=swapView(); break;
+    case 'fduel': body=friendDuelView(); break;
     case 'duel': body=duelView(); break;
     case 'guess': body=guessView(); break;
     case 'backlog': body=backlogView(); break;
@@ -3166,7 +3182,7 @@ function navTab(){
   const v=state.view;
   if(v==='library')return state.navTab=state.mediaType;
   if(v==='discover'||v==='achievements'||v==='profile')return state.navTab=v;
-  if(v==='feed'||v==='friends'||v==='compare'||v==='group'||v==='taste')return state.navTab='social';
+  if(v==='feed'||v==='friends'||v==='compare'||v==='group'||v==='taste'||v==='swap'||v==='fduel')return state.navTab='social';
   return state.navTab;
 }
 function backTo(view,tab){if(tab)state.navTab=tab;go(view);}
@@ -3904,12 +3920,12 @@ function feedSkeleton(){
 }
 // The four Social pages share one header, so moving between them only changes
 // what's under the tabs. `tools` sits at the right end of the tab row.
-const SOCIAL_TABS=[['feed','Activity'],['friends','Friends'],['taste','Recommended'],['group','Group ranking']];
+const SOCIAL_TABS=[['feed','Activity'],['friends','Friends'],['taste','Recommended'],['group','Group ranking'],['swap','Duels & recs']];
 function socialPage(tab,tools,body){
   return `<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
     <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Social</h1>
     <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:12px 0 20px;">
-      <div role="tablist" style="display:flex;gap:26px;">${SOCIAL_TABS.map(([k,lbl])=>{const on=k===tab;return `<div data-act="openSocial" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${lbl}</div>`;}).join('')}</div>
+      <div role="tablist" style="display:flex;gap:26px;">${SOCIAL_TABS.map(([k,lbl])=>{const on=k===tab;return `<div data-act="openSocial" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${esc(lbl)}</div>`;}).join('')}</div>
       <div style="padding-bottom:8px;">${tools}</div>
     </div>
     ${body}
@@ -4819,6 +4835,7 @@ function detailView(){
           <div style="display:flex;align-items:center;gap:8px;position:relative;">
             ${inLib?`${hasFranchise?`<div data-act="openFranchise" title="Rank every entry of this franchise, and see it beside its adaptation" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h10M4 12h16M4 18h7"/></svg>Franchise</div>`:''}
             ${hasSeries?`<div data-act="startRatingChain" title="Rate every entry in this series, in order" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:${state.chainLoading?'default':'pointer'};color:var(--t2);font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4v16l13-8z"/><path d="M18 4v16" stroke-linecap="round"/></svg>${state.chainLoading?'Loading series…':'Rate Series'}</div>`:''}`:''}
+            <div data-act="openRecommend" title="Recommend this to a friend, with a note" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;">Recommend</div>
             ${heart}
             ${inLib?`<div data-detailmenu="detail" style="position:relative;"><div data-act="toggleDetailMenu" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;">More${caret}</div>
             <div id="menu-detail" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px var(--shadow);min-width:190px;opacity:${state.detailMenuOpen?'1':'0'};pointer-events:${state.detailMenuOpen?'auto':'none'};"><div data-act="deleteCurrent" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--bad);">Remove from library</div></div></div>`:''}
@@ -6419,11 +6436,12 @@ H.openDuel=()=>startDuel(state.mediaType,(state.duel&&state.duel.mt===state.medi
 H.duelScope=(el)=>{const d=state.duel;if(d&&d.idx===0&&el.dataset.arg!==d.scope)startDuel(d.mt,el.dataset.arg);};
 H.duelRetry=()=>{const d=state.duel;startDuel(d.mt,d.scope);};
 H.duelExit=()=>{state.duel=null;backTo('library');};
+// 'left' or 'right' as the pair's own a or b; 'tie' and 'skip' stay.
+const pickedSide=(side,flip)=>side==='left'?(flip?'b':'a'):side==='right'?(flip?'a':'b'):side;
 // margin (FR-95): 'slightly' (a plain pick), 'clearly' or 'way'; only for a side.
 function duelPick(side,margin){
   const d=state.duel;if(!d||d.phase!=='pick')return;
-  const p=d.pairs[d.idx],flip=d.flips[d.idx];
-  const result=side==='left'?(flip?'b':'a'):side==='right'?(flip?'a':'b'):side;
+  const p=d.pairs[d.idx],result=pickedSide(side,d.flips[d.idx]);
   const ans={a_id:p.a.id,b_id:p.b.id,criterion:p.criterion,result};
   if(result==='a'||result==='b')ans.margin=margin||'slightly';
   d.answers.push(ans);
@@ -6489,31 +6507,46 @@ H.duelApply=async()=>{
   }
   render();
 };
-document.addEventListener('keydown',(e)=>{
-  const d=state.duel;
-  // Alt+Left/Right is the webview's Back/Forward (WebView2 on Windows): never
-  // let it through on this screen, in any phase, or a "way" pick navigates.
-  if(state.view==='duel'&&e.altKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight'))e.preventDefault();
-  if(state.view!=='duel'||!d||d.phase!=='pick'||e.isComposing||e.ctrlKey||e.metaKey)return;
-  if(e.target&&/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
-  // FR-95: an arrow alone is "slightly", Shift+arrow "clearly", Alt+arrow "way".
-  const side={ArrowLeft:'left',ArrowRight:'right'}[e.key];
-  if(side){e.preventDefault();duelPick(side,e.altKey?'way':e.shiftKey?'clearly':'slightly');return;}
-  if(e.altKey)return;
-  const map={ArrowDown:'tie',s:'skip',S:'skip'};
-  if(map[e.key]){e.preventDefault();duelPick(map[e.key]);}
-  else if(e.key==='Backspace'||e.key==='z'||e.key==='Z'){e.preventDefault();H.duelUndo();}
-});
+// The keys of a page that asks which of two is better: This or That?, and a
+// friend duel (4.57). `round` is what's on it, `pick` and `undo` its actions.
+function duelKeys(view,round,pick,undo){
+  document.addEventListener('keydown',(e)=>{
+    if(state.view!==view)return;
+    // Alt+Left/Right is the webview's Back/Forward (WebView2 on Windows): never
+    // let it through on this screen, in any phase, or a "way" pick navigates.
+    if(e.altKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight'))e.preventDefault();
+    const d=round();
+    if(!d||d.phase!=='pick'||e.isComposing||e.ctrlKey||e.metaKey)return;
+    if(e.target&&/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
+    // FR-95: an arrow alone is "slightly", Shift+arrow "clearly", Alt+arrow "way".
+    const side={ArrowLeft:'left',ArrowRight:'right'}[e.key];
+    if(side){e.preventDefault();pick(side,e.altKey?'way':e.shiftKey?'clearly':'slightly');return;}
+    if(e.altKey)return;
+    const map={ArrowDown:'tie',s:'skip',S:'skip'};
+    if(map[e.key]){e.preventDefault();pick(map[e.key]);}
+    else if(e.key==='Backspace'||e.key==='z'||e.key==='Z'){e.preventDefault();undo();}
+  });
+}
+duelKeys('duel',()=>state.duel,duelPick,H.duelUndo);
+const DUEL_KEYS_LINE=`<div style="text-align:center;margin-top:14px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">&larr; / &rarr; pick (Shift clearly, Alt way) &middot; &darr; about equal &middot; S skip &middot; Backspace undo</div>`;
+function duelQuestion(mt,criterion){
+  return `<div style="text-align:center;margin-bottom:18px;">
+        <div style="font-size:var(--fs-small);color:var(--t4);">Which has the better</div>
+        <div style="font-size:var(--fs-hero);font-weight:800;letter-spacing:-.5px;color:var(--accent);margin-top:4px;">${esc(duelCritLabel(mt,criterion))}</div>
+        <div style="font-size:var(--fs-small);color:var(--t3);margin-top:4px;">${esc(duelCritDesc(mt,criterion))}</div>
+      </div>`;
+}
 
-function duelCard(t,side){
+// `act` handles a pick, and `act`Margin one with a margin.
+function duelCard(t,side,act='duelPick'){
   const meta=joinMeta([t.year,t.format?enumLabel(t.format):null]);
-  return `<div data-act="duelPick" data-arg="${side}" data-hover="border-color:var(--accent);transform:translateY(-2px)" style="flex:1;min-width:0;max-width:220px;background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:14px;cursor:pointer;transition:transform .12s,border-color .12s;">
+  return `<div data-act="${act}" data-arg="${side}" data-hover="border-color:var(--accent);transform:translateY(-2px)" style="flex:1;min-width:0;max-width:220px;background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:14px;cursor:pointer;transition:transform .12s,border-color .12s;">
     <div style="position:relative;width:100%;aspect-ratio:2/3;border-radius:10px;overflow:hidden;background:${cover(t.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.8);">${esc(initials(displayTitle(t)))}</span>${povr(t.cover_url,displayTitle(t))}</div>
     <div style="margin-top:12px;font-size:var(--fs-body);font-weight:700;line-height:1.3;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(displayTitle(t))}</div>
     <div style="margin-top:4px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">${esc(meta)}</div>
     <div style="margin-top:10px;display:flex;align-items:center;gap:6px;">
       <span style="flex:1;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);letter-spacing:.5px;">${side==='left'?'&larr; LEFT':'RIGHT &rarr;'}</span>
-      ${[['clearly','Clearly'],['way','Way']].map(([m,label])=>`<span data-act="duelPickMargin" data-arg="${side}:${m}" title="${label} better (${m==='way'?'Alt':'Shift'}+${side==='left'?'&larr;':'&rarr;'})" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:4px 9px;border-radius:7px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t3);">${label}</span>`).join('')}
+      ${[['clearly','Clearly'],['way','Way']].map(([m,label])=>`<span data-act="${act}Margin" data-arg="${side}:${m}" title="${label} better (${m==='way'?'Alt':'Shift'}+${side==='left'?'&larr;':'&rarr;'})" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:4px 9px;border-radius:7px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t3);">${label}</span>`).join('')}
     </div>
   </div>`;
 }
@@ -6840,11 +6873,7 @@ function duelView(){
         <div style="font-size:var(--fs-small);color:var(--t4);">Pick the better one: click it, or Clearly / Way if the gap is big. Scores stay hidden until the round ends.</div>
         <div title="${d.idx===0?'Which titles to pair':'Scope is fixed once the round starts'}" style="display:flex;gap:2px;background:var(--s1);border:1px solid var(--line);border-radius:9px;padding:3px;opacity:${d.idx===0?1:.55};">${scopePill('genre','Shared genre')}${scopePill('all','All '+mtLabel)}</div>
       </div>
-      <div style="text-align:center;margin-bottom:18px;">
-        <div style="font-size:var(--fs-small);color:var(--t4);">Which has the better</div>
-        <div style="font-size:var(--fs-hero);font-weight:800;letter-spacing:-.5px;color:var(--accent);margin-top:4px;">${esc(duelCritLabel(d.mt,p.criterion))}</div>
-        <div style="font-size:var(--fs-small);color:var(--t3);margin-top:4px;">${esc(duelCritDesc(d.mt,p.criterion))}</div>
-      </div>
+      ${duelQuestion(d.mt,p.criterion)}
       <div style="display:flex;gap:18px;justify-content:center;align-items:stretch;">${duelCard(left,'left')}<div style="align-self:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">vs</div>${duelCard(right,'right')}</div>
       <div style="display:flex;gap:10px;justify-content:center;margin-top:20px;flex-wrap:wrap;">
         ${btn('duelPick','About equal &darr;',false,'tie')}
@@ -6852,7 +6881,7 @@ function duelView(){
         ${d.idx>0?btn('duelUndo','Undo last',false):''}
         ${d.answers.length?btn('duelFinish','Finish round now',false):''}
       </div>
-      <div style="text-align:center;margin-top:14px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">&larr; / &rarr; pick (Shift clearly, Alt way) &middot; &darr; about equal &middot; S skip &middot; Backspace undo</div>`);
+      ${DUEL_KEYS_LINE}`);
   }
   if(d.phase==='review'){
     const r=d.result,sug=r.suggestions;
@@ -6906,6 +6935,291 @@ function duelView(){
     </div><div style="display:flex;gap:10px;margin-top:16px;">${btn('duelRetry','Another round',true)}${btn('duelExit','Done',false)}</div>`);
   }
   return shell('');
+}
+
+/* ============================================================= duels and recommendations between friends (PRD 4.57, 4.58) */
+// Backlog ideas 86 and 87. The app has no server and AniList has no place for
+// these, so they travel as a code in a message you send yourself. _swap is
+// GET /friend-codes: undefined = not loaded, false = failed. What a friend's
+// code holds is only ever shown; nothing here touches a score or the library
+// but the Add button on a recommendation.
+let _swap;
+const NOTE_LIMIT=280;      // as friend_codes.rs NOTE_MAX
+const DUEL_ID='fduel:';    // the friend duel page's key for a saved duel
+async function loadSwap(){
+  try{ _swap=await api.friendCodes(); }
+  catch(e){ console.error('friend codes failed:',e); if(!_swap)_swap=false; }
+  if(state.view==='swap')render();
+}
+// A detail meant for people (these routes write theirs so), or AniList being away.
+const swapError=e=>[403,404,409,422].includes(e.status)&&e.detail?e.detail:'Could not reach AniList, try again shortly.';
+function keepDuel(duel){
+  if(!_swap)return;
+  const i=_swap.duels.findIndex(d=>d.id===duel.id);
+  if(i<0)_swap.duels.unshift(duel);else _swap.duels[i]=duel;
+}
+H.codeInput=(el)=>{state.swap.text=el.value;};
+H.retrySwap=()=>{_swap=undefined;loadSwap();render();};
+H.openCode=async()=>{
+  const s=state.swap;if(s.busy||!s.text.trim())return;
+  Object.assign(s,{busy:true,error:null,note:null});render();
+  try{
+    const r=await api.openFriendCode(s.text);
+    s.text='';
+    if(r.duel)keepDuel(r.duel);
+    if(r.recommendation){
+      const rec=r.recommendation;
+      if(_swap)_swap.recommendations=[rec,..._swap.recommendations.filter(x=>x.id!==rec.id)];
+      s.note=`${rec.friend.name} recommends ${displayTitle(rec)}. It's under Recommended to you.`;
+    }else if(state.view==='swap')openSavedDuel(r.duel);
+  }catch(e){ console.error('open friend code failed:',e); s.error=swapError(e); }
+  s.busy=false;render();
+};
+H.setSwapType=(el)=>{state.swap.mediaType=el.dataset.arg;render();};
+H.removeDuel=async(el)=>{
+  const id=+el.dataset.arg;
+  try{ await api.deleteFriendDuel(id); }catch(e){ if(e.status!==404){console.error('remove duel failed:',e);state.swap.error="Couldn't remove that duel.";render();return;} }
+  if(_swap)_swap.duels=_swap.duels.filter(d=>d.id!==id);
+  render();
+};
+H.removeRec=async(el)=>{
+  const id=+el.dataset.arg;
+  try{ await api.deleteRecommendation(id); }catch(e){ if(e.status!==404){console.error('remove recommendation failed:',e);state.swap.error="Couldn't remove that recommendation.";render();return;} }
+  if(_swap)_swap.recommendations=_swap.recommendations.filter(r=>r.id!==id);
+  render();
+};
+H.addRec=async(el)=>{
+  const s=state.swap,id=+el.dataset.arg;if(s.adding)return;
+  s.adding=id;s.error=null;render();
+  try{ const {in_library,...fields}=await api.getMediaByAnilist(id); if(!in_library)await importToLibrary(fields,'planning'); }
+  catch(e){ console.error('add recommendation failed:',e); s.error="Couldn't add it to Planning. Try again."; }
+  s.adding=null;render();
+};
+
+// ---- a message to send ----
+// Read-only, so the whole of it can also be selected and copied by hand.
+function codeBox(text){
+  return `<div>
+    <textarea id="in-code" readonly rows="5" aria-label="Message to send" style="display:block;width:100%;box-sizing:border-box;resize:none;background:var(--bg1);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);line-height:1.5;color:var(--t2);overflow-wrap:anywhere;outline-color:var(--accent);">
+${esc(text)}</textarea>
+    <div style="display:flex;align-items:center;gap:12px;margin-top:10px;">${actBtn('Copy message','copyCode','',true)}<span id="code-copied" role="status" style="font-size:var(--fs-small);color:var(--t3);"></span></div>
+  </div>`;
+}
+// Copied from the box itself: that works in every webview, and the clipboard
+// API doesn't. When neither does, the text is left selected.
+H.copyCode=async()=>{
+  const box=document.getElementById('in-code');if(!box)return;
+  box.focus();box.select();
+  let ok=false;
+  try{ ok=document.execCommand('copy'); }catch(e){}
+  if(!ok)try{ await navigator.clipboard.writeText(box.value); ok=true; }catch(e){}
+  const say=document.getElementById('code-copied');
+  if(say)say.textContent=ok?'Copied. Paste it in a chat with your friend.':`Press ${/Mac/.test(navigator.platform)?'Cmd':'Ctrl'}+C to copy it.`;
+};
+
+// ---- recommend a title ----
+// Notes not sent yet, by AniList id: a click beside the dialog closes it.
+const _recNotes={};
+H.openRecommend=()=>{const it=state.current&&state.current.item;if(!it)return;state.recommend={anilistId:it.anilist_id,title:displayTitle(it),note:_recNotes[it.anilist_id]||'',busy:false,error:null,message:null};render();};
+H.closeRecommend=()=>{state.recommend=null;render();};
+const noteRoom=r=>NOTE_LIMIT-[...r.note.trim()].length;
+function recommendCount(){
+  const left=noteRoom(state.recommend);
+  return `<span id="rec-count" style="font-size:var(--fs-small);color:${left<0?'var(--bad)':'var(--t3)'};">${left<0?`${-left} too many`:`${left} left`}</span>`;
+}
+H.recommendNote=(el)=>{
+  const r=state.recommend;r.note=_recNotes[r.anilistId]=el.value;
+  document.getElementById('rec-count').outerHTML=recommendCount();
+};
+H.makeRecommend=async()=>{
+  const r=state.recommend;if(!r||r.busy||noteRoom(r)<0)return;
+  r.busy=true;r.error=null;render();
+  try{ r.message=(await api.recommend(r.anilistId,r.note)).message; }
+  catch(e){ console.error('recommend failed:',e); r.error=swapError(e); }
+  r.busy=false;if(state.recommend===r)render();
+};
+H.editRecommend=()=>{state.recommend.message=null;render();};
+function recommendModal(){
+  const r=state.recommend;if(!r)return '';
+  const body=r.message?`<p style="font-size:var(--fs-body);color:var(--t2);line-height:1.5;margin-bottom:12px;">Send this message to your friend in any chat. They paste it into their own MyAnimeRank.</p>
+      ${codeBox(r.message)}
+      <div style="margin-top:14px;display:flex;">${actBtn('Change the note','editRecommend','',false)}</div>`
+    :`<label for="in-recnote" style="display:block;font-size:var(--fs-body);color:var(--t2);line-height:1.5;margin-bottom:10px;">Why should they try it? A note is optional.</label>
+      <textarea id="in-recnote" data-input="recommendNote" rows="4" ${r.busy?'readonly':''} placeholder="Give it three episodes&hellip;" style="display:block;width:100%;box-sizing:border-box;resize:vertical;min-height:90px;max-height:260px;background:var(--s2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-family:inherit;font-size:var(--fs-body);line-height:1.5;color:var(--t1);outline-color:var(--accent);">
+${esc(r.note)}</textarea>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;">${recommendCount()}${actBtn(r.busy?'Making it…':'Make the message','makeRecommend','',true,r.busy)}</div>
+      ${r.error?`<div role="alert" style="font-size:var(--fs-small);color:var(--bad);margin-top:10px;">${esc(r.error)}</div>`:''}`;
+  return `<div id="modal-recommend" data-act="closeRecommend" style="position:fixed;inset:0;z-index:72;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--scrim);backdrop-filter:blur(4px);">
+    <div data-act="stop" aria-label="Recommend to a friend" style="width:480px;max-width:100%;max-height:100%;overflow-y:auto;box-sizing:border-box;background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 30px 80px var(--shadow);">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px;">
+        <span style="font-size:var(--fs-head);font-weight:700;color:var(--t1);line-height:1.35;overflow-wrap:anywhere;">Recommend ${esc(r.title)}</span>
+        <div data-act="closeRecommend" title="Close" data-hover="background:var(--s3);color:var(--t1)" style="flex:0 0 28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
+      </div>
+      ${body}
+    </div>
+  </div>`;
+}
+
+// ---- the duel itself ----
+// state.fduel: {key, back, mt, friend, phase: loading|pick|saving|done|empty|error, pairs, flips, idx, picks, duel, error}.
+// Yours to send has a friendId and no duel until it's saved; one to answer
+// starts with its duel. Once answered, `duel` is what the page shows.
+function openFriendDuel(d){
+  const from=state.view==='fduel'&&state.fduel?state.fduel.back:state.view==='compare'?'compare':'swap';
+  const f=state.fduel={back:from,idx:0,picks:[],flips:[],pairs:[],duel:null,error:null,...d};
+  go('fduel');
+  return f;
+}
+function askPairs(f,pairs){
+  // Which side each title shows on is random, so "left" never means anything.
+  Object.assign(f,{pairs,flips:pairs.map(()=>Math.random()<.5),idx:0,picks:[],phase:pairs.length?'pick':'empty'});
+}
+async function startFriendDuel(friendId,mt){
+  const known=Array.isArray(_friends)&&_friends.find(x=>x.anilist_user_id===friendId);
+  const f=openFriendDuel({key:`new:${friendId}:${mt}`,friendId,mt,friend:known||{name:'your friend'},phase:'loading'});
+  try{
+    const r=await api.friendDuelRound(friendId,mt);
+    if(state.fduel!==f)return;
+    f.friend=r.friend;f.shared=r.shared;askPairs(f,r.pairs);
+  }catch(e){
+    if(state.fduel!==f)return;
+    console.error('friend duel failed:',e);f.phase='error';f.error=swapError(e);
+  }
+  render();
+}
+function openSavedDuel(duel){
+  const f=openFriendDuel({key:DUEL_ID+duel.id,mt:duel.media_type,friend:duel.friend,duel,phase:'done'});
+  if(duel.state==='to_answer')askPairs(f,duel.pairs);
+  render();
+}
+H.startFriendDuel=(el)=>startFriendDuel(+el.dataset.arg,state.view==='compare'?state.compare.mediaType:state.swap.mediaType);
+H.openDuelRow=(el)=>{const d=_swap&&_swap.duels.find(x=>x.id===+el.dataset.arg);if(d)openSavedDuel(d);};
+H.fduelExit=()=>{
+  const f=state.fduel;state.fduel=null;
+  if(f&&f.back==='compare'&&state.compare)backToCompare();else openSocial('swap');
+};
+H.fduelRetry=()=>{const f=state.fduel;if(f.picks.length===f.pairs.length&&f.pairs.length)finishFriendDuel();else startFriendDuel(f.friendId,f.mt);};
+H.fduelAgain=()=>{const f=state.fduel,id=f.friendId||f.duel.friend.anilist_user_id;startFriendDuel(id,f.mt);};
+function fduelPick(side,margin){
+  const f=state.fduel;if(!f||f.phase!=='pick')return;
+  const result=pickedSide(side,f.flips[f.idx]),pick={result};
+  if(result==='a'||result==='b')pick.margin=margin||'slightly';
+  f.picks.push(pick);f.idx++;
+  if(f.idx>=f.pairs.length)finishFriendDuel();else render();
+}
+H.fduelPick=(el)=>fduelPick(el.dataset.arg);
+H.fduelPickMargin=(el)=>fduelPick(...el.dataset.arg.split(':'));
+H.fduelUndo=()=>{const f=state.fduel;if(f&&f.phase==='pick'&&f.idx>0){f.picks.pop();f.idx--;render();}};
+duelKeys('fduel',()=>state.fduel,fduelPick,H.fduelUndo);
+async function finishFriendDuel(){
+  const f=state.fduel;f.phase='saving';f.error=null;render();
+  try{
+    const duel=f.duel?await api.answerFriendDuel(f.duel.id,f.picks)
+      :await api.createFriendDuel({friend_id:f.friendId,media_type:f.mt,answers:f.pairs.map((p,i)=>({a:p.a.anilist_id,b:p.b.anilist_id,criterion:p.criterion,...f.picks[i]}))});
+    keepDuel(duel);
+    if(state.fduel!==f)return;
+    f.duel=duel;f.phase='done';
+  }catch(e){
+    if(state.fduel!==f)return;
+    console.error('friend duel not saved:',e);f.phase='error';f.error=e.status===409||e.status===422?e.detail:"Couldn't save your answers. Try again.";
+    if(e.status===422)f.picks=[]; // nothing worth sending again: Try again asks anew
+  }
+  render();
+}
+// "7 of 10" in words, and what's worth saying when there's nothing to count.
+function duelScoreText(d){
+  if(!d.total)return 'No pair you both answered';
+  return `You agreed on ${d.agreed} of ${d.total}`;
+}
+function friendDuelView(){
+  const f=state.fduel;if(!f)return swapView();
+  const name=esc(f.friend.name),d=f.duel;
+  const page=(inner)=>`<div style="padding:24px 24px 60px;max-width:1000px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;">
+      <div data-act="fduelExit" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:var(--fs-body);color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>${f.phase==='pick'&&f.picks.length?"Leave (your answers won't be kept)":'Back'}</div>
+      ${f.phase==='pick'?`<div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);">${f.idx+1} / ${f.pairs.length}</div>`:''}
+    </div>
+    <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;margin-bottom:4px;overflow-wrap:anywhere;">Friend duel with ${name}</h1>
+    ${inner}</div>`;
+  const text=(msg,color)=>`<div style="margin-top:14px;font-size:var(--fs-body);color:${color||'var(--t3)'};line-height:1.6;">${msg}</div>`;
+  if(f.phase==='loading')return page(`<div style="padding:40px 0;">${syncingBlock('Finding titles you both know…')}</div>`);
+  if(f.phase==='saving')return page(`<div style="padding:40px 0;">${syncingBlock('Saving your answers…')}</div>`);
+  if(f.phase==='error')return page(`<div role="alert">${text(esc(f.error),'var(--bad)')}</div><div style="display:flex;gap:10px;margin-top:16px;">${actBtn('Try again','fduelRetry','',true)}</div>`);
+  if(f.phase==='empty')return page(text(f.shared<2
+    ?`This needs at least two ${f.mt} that you rated in this app and ${name} has finished or scored. You share ${f.shared} so far.`
+    :`No new close calls among the ${f.shared} ${f.mt} you share. Rate more titles, or try the other media type.`));
+  if(f.phase==='pick'){
+    const p=f.pairs[f.idx],flip=f.flips[f.idx];
+    return page(`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;margin-bottom:20px;">${d?`${name} already answered these. You'll see their picks after yours.`:`Answer these, then send them to ${name}, who answers the same ones.`} Your scores stay as they are.</div>
+      ${duelQuestion(f.mt,p.criterion)}
+      <div style="display:flex;gap:18px;justify-content:center;align-items:stretch;">${duelCard(flip?p.b:p.a,'left','fduelPick')}<div style="align-self:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">vs</div>${duelCard(flip?p.a:p.b,'right','fduelPick')}</div>
+      <div style="display:flex;gap:10px;justify-content:center;margin-top:20px;flex-wrap:wrap;">${actBtn('About equal ↓','fduelPick','tie',false)}${actBtn("Can't say (S)",'fduelPick','skip',false)}${f.idx?actBtn('Undo last','fduelUndo','',false):''}</div>
+      ${DUEL_KEYS_LINE}`);
+  }
+  const waiting=d.state==='waiting';
+  const send=d.message?`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;margin-top:16px;">
+      <div style="font-size:var(--fs-head);font-weight:700;margin-bottom:4px;">${waiting?`Send this to ${name}`:`Send your answers back to ${name}`}</div>
+      <div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;margin-bottom:12px;">${waiting?'Copy it into any chat. They answer in their own app and send you a message back. Paste that under Duels &amp; recs to compare.':'Then they can compare too.'}</div>
+      ${codeBox(d.message)}</div>`:'';
+  const who=(label,pick,color)=>`<span style="display:inline-flex;max-width:100%;box-sizing:border-box;padding:3px 9px;border-radius:999px;font-size:var(--fs-small);font-weight:600;color:${color};background:var(--s2);border:1px solid ${color};"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${label}${{clearly:', clearly',way:', by a lot'}[pick.margin]||''}</span></span>`;
+  const picks=(p)=>[[p.mine,'You','var(--accent)'],[p.theirs,name,'var(--friend)']].filter(x=>x[0]);
+  const chips=(p,result)=>picks(p).filter(([x])=>x.result===result).map(([x,label,color])=>who(label,x,color)).join('');
+  const side=(p,k)=>`<div data-act="openRelation" data-arg="${p[k].anilist_id}" data-hover="background:var(--s2)" style="flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:8px;border-radius:10px;cursor:pointer;">${titleThumb(p[k],40,58)}<div style="min-width:0;"><div style="font-size:var(--fs-body);font-weight:600;line-height:1.35;overflow-wrap:anywhere;">${esc(displayTitle(p[k]))}</div><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">${chips(p,k)}</div></div></div>`;
+  const rows=d.pairs.map(p=>{
+    const even=[['tie','about equal'],['skip',"can't say"]].flatMap(([r,words])=>picks(p).filter(([x])=>x.result===r).map(([,label])=>`${label}: ${words}`)).join('<br>');
+    return `<div class="fduel-row" style="padding:12px 6px;border-bottom:1px solid var(--line2);">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 8px 4px;"><span style="font-size:var(--fs-small);font-weight:600;color:var(--t3);">Better ${esc(duelCritLabel(d.media_type,p.criterion).toLowerCase())}</span>${p.same==null?'':`<span style="font-size:var(--fs-small);font-weight:700;color:${p.same?'var(--good)':'var(--t3)'};">${p.same?'Agreed':'Split'}</span>`}</div>
+      <div style="display:flex;align-items:stretch;gap:12px;">${side(p,'a')}${side(p,'b')}</div>
+      ${even?`<div style="padding:4px 8px 0;font-size:var(--fs-small);color:var(--t3);line-height:1.5;">${even}</div>`:''}</div>`;
+  }).join('');
+  const again=!waiting&&d.friend.anilist_user_id!=null?`<div style="display:flex;margin-top:18px;">${actBtn('Start another duel','fduelAgain','',!d.message)}</div>`:'';
+  return page(`${waiting?text(`Waiting for ${name}'s answers.`):`<div style="font-size:var(--fs-hero);font-weight:800;letter-spacing:-.5px;margin-top:10px;color:var(--t1);">${duelScoreText(d)}</div>`}
+    ${send}
+    <h2 style="font-size:var(--fs-head);font-weight:700;margin:26px 0 6px;">${waiting?'Your answers':'Pair by pair'}</h2>
+    <div>${rows}</div>${again}`);
+}
+
+// ---- Social's Duels & recs page ----
+function swapView(){
+  const s=state.swap,S=_swap,fr=Array.isArray(_friends)?_friends:[];
+  const h2=(t,first)=>`<h2 style="font-size:var(--fs-head);font-weight:700;margin:${first?0:32}px 0 6px;">${t}</h2>`;
+  const note=(msg)=>`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.6;">${msg}</div>`;
+  const row=(inner)=>`<div style="display:flex;align-items:flex-start;gap:14px;padding:14px 8px;border-bottom:1px solid var(--line2);">${inner}</div>`;
+  const chip=(f)=>{const noList=f.list_status==='private'&&!f.fetched_at;
+    return `<div data-act="${noList?'':'startFriendDuel'}" data-arg="${f.anilist_user_id}" title="${noList?'Their list is private on AniList, so there are no shared titles to ask about.':`Start a duel with ${esc(f.name)}`}" ${noList?'':'data-hover="border-color:var(--friend)"'} style="display:flex;align-items:center;gap:7px;background:var(--s1);border:1px solid var(--line);border-radius:999px;padding:3px 12px 3px 3px;cursor:${noList?'default':'pointer'};${noList?'opacity:.5;':''}">${avatarBox(f.avatar_url,f.name,26,'50%')}<span style="font-size:var(--fs-small);font-weight:600;color:var(--t2);">${esc(f.name)}</span></div>`;};
+  const duelRow=(d)=>{
+    const n=esc(d.friend.name),what=`${d.pairs.length} ${d.media_type} pair${d.pairs.length===1?'':'s'}`;
+    const [line,label]=d.state==='to_answer'?[`${n} challenged you`,'Answer']:d.state==='waiting'?[`Waiting for ${n}`,'Show message']:[`${duelScoreText(d)} with ${n}`,'See answers'];
+    return row(`${avatarBox(d.friend.avatar_url,d.friend.name,40)}
+      <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:600;overflow-wrap:anywhere;">${line}</div><div style="font-size:var(--fs-body);color:var(--t3);margin-top:3px;">${what} · ${esc(timeAgo(d.answered_at||d.created_at))}</div></div>
+      ${actBtn(label,'openDuelRow',d.id,d.state==='to_answer')}${actBtn('Remove','removeDuel',d.id,false,false,'Removes it from this app only')}`);
+  };
+  const recRow=(r)=>{
+    const mine=library.find(x=>x.anilist_id===r.anilist_id);
+    return row(`<div data-act="openRelation" data-arg="${r.anilist_id}" title="Open ${esc(displayTitle(r))}" style="cursor:pointer;">${titleThumb(r,56,80)}</div>
+      <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:600;overflow-wrap:anywhere;">${esc(displayTitle(r))}</div>
+        <div style="font-size:var(--fs-body);color:var(--t3);margin-top:3px;overflow-wrap:anywhere;">${esc(joinMeta([`From ${r.friend.name}`,enumLabel(r.format)||(r.media_type==='manga'?'Manga':'Anime'),r.year,timeAgo(r.received_at)]))}</div>
+        ${r.note?`<div class="rec-note" style="font-size:var(--fs-body);color:var(--t2);line-height:1.55;margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere;">${esc(r.note)}</div>`:''}</div>
+      ${mine?`<div style="flex:0 0 auto;padding:9px 0;font-size:var(--fs-small);color:var(--t3);">On your list: ${esc(STATUS_LABEL[mine.status]||mine.status)}</div>`:actBtn(s.adding===r.anilist_id?'Adding…':'Add to Planning','addRec',r.anilist_id,true,!!s.adding)}${actBtn('Remove','removeRec',r.id,false,false,'Removes the recommendation, not the title')}`);
+  };
+  const kept=S===undefined?note('Loading…'):S===false?`<div style="display:flex;align-items:center;gap:12px;">${note("Couldn't load your duels and recommendations.")}${actBtn('Retry','retrySwap','',false)}</div>`:null;
+  return socialPage('swap','',`
+    ${h2('Paste a message from a friend',true)}
+    ${note('Paste all of it. It opens a duel, their answers, or a recommendation.')}
+    <div style="display:flex;align-items:stretch;gap:10px;margin-top:10px;">
+      <textarea id="in-swap" data-input="codeInput" rows="2" aria-label="Message from a friend" placeholder="Paste it here" spellcheck="false" ${s.busy?'readonly':''} style="flex:1;min-width:0;box-sizing:border-box;resize:none;height:62px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:10px 14px;font-family:inherit;font-size:var(--fs-body);line-height:1.5;color:var(--t1);outline-color:var(--accent);">
+${esc(s.text)}</textarea>
+      <div style="display:flex;align-items:center;">${actBtn(s.busy?'Opening…':'Open','openCode','',true,s.busy)}</div>
+    </div>
+    ${s.error?`<div role="alert" style="font-size:var(--fs-body);color:var(--bad);margin-top:8px;line-height:1.5;">${esc(s.error)}</div>`:''}
+    ${s.note?`<div role="status" style="font-size:var(--fs-body);color:var(--good);margin-top:8px;line-height:1.5;">${esc(s.note)}</div>`:''}
+    <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-top:32px;"><h2 style="font-size:var(--fs-head);font-weight:700;">Start a friend duel</h2>${segSwitch('setSwapType',MEDIA_SEG,s.mediaType)}</div>
+    ${note('You both answer the same This or That questions about titles you share, then see where you agree.')}
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">${fr.length?fr.map(chip).join(''):note(_friends===null?'Loading friends…':_friends===false?"Couldn't load your friends. Open this tab again to retry.":'No friends yet. Add some on the Friends tab first.')}</div>
+    ${h2('Your duels')}
+    ${kept||(S.duels.length?S.duels.map(duelRow).join(''):note('None yet. Pick a friend above to start one.'))}
+    ${h2('Recommended to you')}
+    ${kept?'':S.recommendations.length?S.recommendations.map(recRow).join(''):note('Nothing yet. To recommend something yourself, open a title and press Recommend.')}`);
 }
 
 /* ============================================================= franchise view (PRD 4.24, 4.25) */
@@ -7572,7 +7886,7 @@ function compareView(){
         <div style="min-width:0;"><h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">You vs ${esc(name)}</h1>
         <div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);margin-top:4px;">${friend.fetched_at?`Their list was fetched ${esc(timeAgo(friend.fetched_at))}`:'&nbsp;'}</div></div>
       </div>
-      ${actBtn(busy?'Refreshing…':'Refresh','refreshFriend',c.friendId,false,busy)}
+      <div style="display:flex;gap:10px;">${actBtn('Friend duel','startFriendDuel',c.friendId,false,false,'Answer the same This or That questions and see where you agree')}${actBtn(busy?'Refreshing…':'Refresh','refreshFriend',c.friendId,false,busy)}</div>
     </div>
     ${friendErrorNote(c.friendId)}
     <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:14px 0 20px;">
@@ -8053,13 +8367,15 @@ function paletteTitleActions(){
   const it=cur.item,sub=displayTitle(it),event={stopPropagation(){}};
   const act=(id,label,words,run)=>({id:`${id}:${it.anilist_id}`,group:'This title',label,sub,words,run});
   const fav=act('fav',it._fav?'Remove from favorites':'Add to favorites','favourite heart',()=>H.toggleFav(null,event));
-  if(cur.source!=='lib')return [...STATUS[it.media_type].map(s=>act('add-'+s,`Add as ${STATUS_LABEL[s]}`,'library status',()=>H.addStatus({dataset:{arg:s}}))),fav];
+  const tell=act('recommend','Recommend to a friend','send share note message',H.openRecommend);
+  if(cur.source!=='lib')return [...STATUS[it.media_type].map(s=>act('add-'+s,`Add as ${STATUS_LABEL[s]}`,'library status',()=>H.addStatus({dataset:{arg:s}}))),fav,tell];
   const total=totalCount(it),links=seriesLinks(it);
   return [
     act('rate',it.rating?'Edit your rating':`Rate this ${it.media_type}`,'score rate',H.editCurrent),
     total==null||it.progress<total?act('plus',it.media_type==='manga'?'+1 chapter':'+1 episode','progress next one plus',H.dIncProgress):null,
     ...STATUS[it.media_type].filter(s=>s!==it.status).map(s=>act('mark-'+s,`Mark as ${STATUS_LABEL[s]}`,'set change status',()=>H.setStatus({dataset:{arg:s}}))),
     fav,
+    tell,
     links.franchise?act('franchise','Open its franchise','series sequel adaptation',H.openFranchise):null,
     links.series?act('series','Rate its series','rate series chain',H.startRatingChain):null,
   ].filter(Boolean);
@@ -8080,7 +8396,7 @@ function paletteCommands(){
     page('anime','Anime','library list tab',nav('anime')),
     page('manga','Manga','library list tab',nav('manga')),
     page('discover','Discover','trending popular browse',nav('discover')),
-    ...SOCIAL_TABS.map(([k,label])=>page('social-'+k,label,'social '+({feed:'feed',friends:'compare taste match',taste:'recommendations',group:'consensus'}[k]||''),()=>H.openSocial({dataset:{arg:k}}),'Social')),
+    ...SOCIAL_TABS.map(([k,label])=>page('social-'+k,label,'social '+({feed:'feed',friends:'compare taste match',taste:'recommendations',group:'consensus',swap:'friend duel recommendations code paste message'}[k]||''),()=>H.openSocial({dataset:{arg:k}}),'Social')),
     page('achievements','Achievements','badges streak',nav('achievements')),
     page('profile','Profile','favorites favourites',nav('profile')),
     page('stats','Stats','insights taste scoring habits calibration',()=>{from('profile');H.openInsights();}),

@@ -13,6 +13,7 @@ const PAGES = [
   ['Friends', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'friends').click(); }, ['2 friends', 'Aiko', 'Ben', '2 following']],
   ['Recommended', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'taste').click(); }, ["Your friends' favorites"]],
   ['Group ranking', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'group').click(); }, ['Pick at least one friend']],
+  ['Duels & recs', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'swap').click(); }, ['Paste a message from a friend', 'Start a friend duel', 'Aiko', 'None yet', 'Nothing yet']],
   ['Achievements', (ui) => ui.nav('achievements'), ['1 of 12 earned', 'Getting started']],
   ['Profile', (ui) => ui.nav('profile'), ['Tester', '5 days watched', 'Favorites', 'Nagi Asakura']],
   ['Stats', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); }, ['Genres', 'Mystery', 'Studio Heron']],

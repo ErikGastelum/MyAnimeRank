@@ -69,6 +69,7 @@ src-tauri/src/calibration.rs  Calibration health and cross-genre anchors (ideas 
 src-tauri/src/predict.rs  Predicted score (idea 24): the blended guess and how close kept guesses got
 src-tauri/src/franchise.rs  Franchise view and adaptation face-off (ideas 16, 10, PRD 4.24, 4.25)
 src-tauri/src/duel.rs     This or That? (PRD 4.15): pair picking and suggested 0.5-step fixes
+src-tauri/src/friend_codes.rs  Friend duels and recommendations as codes to paste (ideas 86, 87, PRD 4.57, 4.58)
 src-tauri/src/daily.rs    Daily duel streaks and achievements (ideas 42, 45, PRD 4.28)
 src-tauri/src/guess.rs    Guess the community score: picking a round's titles (idea 43, PRD 4.33)
 src-tauri/src/anilist.rs  all GraphQL through one graphql() (errors/404/429 handling)

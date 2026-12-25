@@ -20,6 +20,7 @@ use rusqlite::{named_params, params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::friend_codes::{Pick, Question, Title};
 use crate::predict::{FriendSignal, NoPrediction, Prediction};
 
 pub type DbResult<T> = rusqlite::Result<T>;
@@ -29,7 +30,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -318,6 +319,38 @@ CREATE TABLE IF NOT EXISTS sequel_check (
     source_id INTEGER PRIMARY KEY,
     checked_at INTEGER NOT NULL
 );
+
+-- Friend duels (backlog idea 86): This or That? pairs you and a friend both
+-- answer, passed between the two apps as codes. `duel_id` is the same in
+-- both; `mine` says whether you started it. `questions` holds the pairs with
+-- their titles as JSON, since a friend's can be titles you don't have, and
+-- the picks are JSON in the same order (NULL: not answered yet). Kept apart
+-- from `comparison`: these answers never move a score.
+CREATE TABLE IF NOT EXISTS friend_duel (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    duel_id TEXT NOT NULL,
+    mine INTEGER NOT NULL,
+    friend_name TEXT NOT NULL COLLATE NOCASE,
+    media_type TEXT NOT NULL CHECK (media_type IN ('anime','manga')),
+    questions TEXT NOT NULL,
+    my_picks TEXT,
+    their_picks TEXT,
+    created_at TEXT NOT NULL,
+    answered_at TEXT,
+    UNIQUE (duel_id, mine, friend_name)
+);
+
+-- Titles friends recommended to you (backlog idea 87), from their codes.
+CREATE TABLE IF NOT EXISTS recommendation (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    friend_name TEXT NOT NULL COLLATE NOCASE,
+    anilist_id INTEGER NOT NULL,
+    media_type TEXT NOT NULL CHECK (media_type IN ('anime','manga')),
+    title TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    received_at TEXT NOT NULL,
+    UNIQUE (friend_name, anilist_id)
+);
 ";
 
 pub const ANIME_CRITERIA: [&str; 5] = ["story", "characters", "animation", "audio", "enjoyment"];
@@ -598,6 +631,74 @@ pub struct Friend {
     pub fetched_at: Option<String>,
     pub anime_count: i64,
     pub manga_count: i64,
+}
+
+/// A friend duel (PRD 4.57), whichever of you started it. `my_picks` and
+/// `their_picks` are in the order of `questions`, None until they're known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FriendDuel {
+    pub id: i64,
+    pub duel_id: String,
+    pub mine: bool,
+    pub friend_name: String,
+    pub media_type: String,
+    pub questions: Vec<Question<Title>>,
+    pub my_picks: Option<Vec<Pick>>,
+    pub their_picks: Option<Vec<Pick>>,
+    pub created_at: String,
+    pub answered_at: Option<String>,
+}
+
+const FRIEND_DUEL_SELECT: &str = "SELECT id, duel_id, mine, friend_name, media_type, questions, my_picks, their_picks, created_at, answered_at FROM friend_duel";
+
+fn row_to_friend_duel(r: &Row) -> DbResult<FriendDuel> {
+    Ok(FriendDuel {
+        id: r.get(0)?,
+        duel_id: r.get(1)?,
+        mine: r.get(2)?,
+        friend_name: r.get(3)?,
+        media_type: r.get(4)?,
+        questions: from_text(r, 5)?.unwrap_or_default(),
+        my_picks: from_text(r, 6)?,
+        their_picks: from_text(r, 7)?,
+        created_at: r.get(8)?,
+        answered_at: r.get(9)?,
+    })
+}
+
+/// A title a friend recommended (PRD 4.58).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Recommendation {
+    pub id: i64,
+    pub friend_name: String,
+    pub media_type: String,
+    #[serde(flatten)]
+    pub title: Title,
+    pub note: String,
+    pub received_at: String,
+}
+
+fn row_to_recommendation(r: &Row) -> DbResult<Recommendation> {
+    Ok(Recommendation {
+        id: r.get(0)?,
+        friend_name: r.get(1)?,
+        media_type: r.get(2)?,
+        title: from_text(r, 3)?.ok_or(rusqlite::Error::InvalidQuery)?,
+        note: r.get(4)?,
+        received_at: r.get(5)?,
+    })
+}
+
+fn to_text<T: Serialize + ?Sized>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+/// A column of JSON; None for NULL.
+fn from_text<T: serde::de::DeserializeOwned>(r: &Row, column: usize) -> DbResult<Option<T>> {
+    let Some(text) = r.get::<_, Option<String>>(column)? else { return Ok(None) };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e)))
 }
 
 /// Someone on your AniList following list (FR-79); also a hidden friend in
@@ -2564,6 +2665,90 @@ impl Db {
     }
 
     // ---------------------------------------------------------- insights ----
+
+    // ------------------------------------------------------ friend codes ----
+
+    pub fn new_duel_id(&self) -> DbResult<String> {
+        self.conn().query_row("SELECT lower(hex(randomblob(6)))", [], |r| r.get(0))
+    }
+
+    /// FR-318/FR-319: keeps a duel. One that's already here (the same code
+    /// opened twice) stays as it is. Returns its row either way.
+    pub fn add_friend_duel(&self, d: &FriendDuel) -> DbResult<FriendDuel> {
+        self.conn().execute(
+            "INSERT INTO friend_duel (duel_id, mine, friend_name, media_type, questions, my_picks, their_picks, created_at, answered_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            params![
+                d.duel_id,
+                d.mine,
+                d.friend_name,
+                d.media_type,
+                to_text(&d.questions),
+                d.my_picks.as_ref().map(to_text),
+                d.their_picks.as_ref().map(to_text),
+                d.created_at,
+                d.answered_at
+            ],
+        )?;
+        self.conn().query_row(
+            &format!("{FRIEND_DUEL_SELECT} WHERE duel_id = ? AND mine = ? AND friend_name = ?"),
+            params![d.duel_id, d.mine, d.friend_name],
+            row_to_friend_duel,
+        )
+    }
+
+    /// Newest first.
+    pub fn friend_duels(&self) -> DbResult<Vec<FriendDuel>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!("{FRIEND_DUEL_SELECT} ORDER BY id DESC"))?;
+        let duels = stmt.query_map([], row_to_friend_duel)?.collect();
+        duels
+    }
+
+    pub fn friend_duel(&self, id: i64) -> DbResult<Option<FriendDuel>> {
+        self.conn().query_row(&format!("{FRIEND_DUEL_SELECT} WHERE id = ?"), [id], row_to_friend_duel).optional()
+    }
+
+    /// The missing side's picks, once: the first answers stand. False if
+    /// they were already in.
+    pub fn answer_friend_duel(&self, id: i64, picks: &[Pick]) -> DbResult<bool> {
+        let changed = self.conn().execute(
+            "UPDATE friend_duel SET answered_at = ?2,
+                my_picks = CASE mine WHEN 1 THEN my_picks ELSE ?3 END,
+                their_picks = CASE mine WHEN 1 THEN ?3 ELSE their_picks END
+             WHERE id = ?1 AND answered_at IS NULL",
+            params![id, now_iso(), to_text(&picks)],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_friend_duel(&self, id: i64) -> DbResult<bool> {
+        Ok(self.conn().execute("DELETE FROM friend_duel WHERE id = ?", [id])? > 0)
+    }
+
+    /// FR-324: the same title from the same friend again takes the new note.
+    pub fn add_recommendation(&self, friend_name: &str, media_type: &str, title: &Title, note: &str) -> DbResult<Recommendation> {
+        self.conn().query_row(
+            "INSERT INTO recommendation (friend_name, anilist_id, media_type, title, note, received_at) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (friend_name, anilist_id) DO UPDATE SET title = excluded.title, note = excluded.note, received_at = excluded.received_at
+             RETURNING id, friend_name, media_type, title, note, received_at",
+            params![friend_name, title.anilist_id, media_type, to_text(title), note, now_iso()],
+            row_to_recommendation,
+        )
+    }
+
+    /// Newest first.
+    pub fn recommendations(&self) -> DbResult<Vec<Recommendation>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT id, friend_name, media_type, title, note, received_at FROM recommendation ORDER BY received_at DESC, id DESC")?;
+        let recs = stmt.query_map([], row_to_recommendation)?.collect();
+        recs
+    }
+
+    pub fn delete_recommendation(&self, id: i64) -> DbResult<bool> {
+        Ok(self.conn().execute("DELETE FROM recommendation WHERE id = ?", [id])? > 0)
+    }
 
     // ------------------------------------------------------- this or that ----
 
