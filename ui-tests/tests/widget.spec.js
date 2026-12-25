@@ -111,6 +111,11 @@ test('its own buttons, by keyboard', async ({ ui, page }) => {
   await openWidget(ui);
   const pin = page.getByRole('button', { name: 'Keep on top' });
   await expect(pin).toHaveAttribute('aria-pressed', 'true');
+  // Its place is only remembered once the title bar has been held.
+  await pin.dispatchEvent('mousedown');
+  expect(await asked(page, 'widget_grabbed')).toEqual([]);
+  await page.getByText('Next episode').dispatchEvent('mousedown');
+  expect(await asked(page, 'widget_grabbed')).toHaveLength(1);
   await pin.focus();
   await page.keyboard.press('Enter');
   await expect(pin).toHaveAttribute('aria-pressed', 'false');

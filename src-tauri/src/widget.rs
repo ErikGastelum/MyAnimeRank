@@ -41,8 +41,10 @@ pub struct WidgetSettings {
 pub struct Widget {
     /// Held while the window is made or closed, so two clicks can't make two.
     making: Mutex<()>,
-    /// Where the app itself put it, which isn't a move of yours.
-    placed: Mutex<Option<(i32, i32)>>,
+    /// You took hold of its title bar since it opened. Until then a move isn't
+    /// yours: Linux may report [0, 0] for a window that has just been placed,
+    /// and a window manager may shift it.
+    grabbed: AtomicBool,
     moved_to: Mutex<Option<(i32, i32)>>,
     moves: AtomicU64,
     saving: AtomicBool,
@@ -91,7 +93,7 @@ fn apply(app: &AppHandle) {
 }
 
 fn show(app: &AppHandle) -> tauri::Result<()> {
-    let state = app.state::<Widget>();
+    app.state::<Widget>().grabbed.store(false, Ordering::SeqCst);
     let settings = tray::settings(app);
     let window = WebviewWindowBuilder::new(app, WIDGET, WebviewUrl::App("mini.html?widget".into()))
         .title("MyAnimeRank widget")
@@ -114,7 +116,6 @@ fn show(app: &AppHandle) -> tauri::Result<()> {
     let mut screens: Vec<_> = app.primary_monitor()?.iter().map(screen).collect();
     screens.extend(app.available_monitors()?.iter().map(screen));
     if let Some((x, y)) = place(settings.widget.position, &screens) {
-        *locked(&state.placed) = Some((x, y));
         window.set_position(PhysicalPosition::new(x, y))?;
     }
     stack(&window, settings.widget.pinned)?;
@@ -153,11 +154,7 @@ fn place(saved: Option<(i32, i32)>, screens: &[(Area, f64)]) -> Option<(i32, i32
 /// Remembers where you dragged it.
 pub fn moved(app: &AppHandle, to: PhysicalPosition<i32>) {
     let state = app.state::<Widget>();
-    let to = (to.x, to.y);
-    if *locked(&state.placed) == Some(to) {
-        return;
-    }
-    *locked(&state.moved_to) = Some(to);
+    *locked(&state.moved_to) = Some((to.x, to.y));
     state.moves.fetch_add(1, Ordering::SeqCst);
     if state.saving.swap(true, Ordering::SeqCst) {
         return;
@@ -174,6 +171,10 @@ pub fn moved(app: &AppHandle, to: PhysicalPosition<i32>) {
         }
         // Cleared first: a move from here on starts a save of its own.
         state.saving.store(false, Ordering::SeqCst);
+        // Asked only now: the page's word may come after the first steps.
+        if !state.grabbed.load(Ordering::SeqCst) {
+            return;
+        }
         let position = *locked(&state.moved_to);
         // A failure is logged there, and only costs the place.
         let _ = tray::change_settings(&app.state::<Tray>(), |s| s.widget.position = position);
@@ -193,6 +194,12 @@ pub async fn set_widget_pinned(app: AppHandle, pinned: bool) -> Result<(), Strin
         stack(&window, pinned).map_err(|e| e.to_string())?;
     }
     tray::change_settings(&app.state::<Tray>(), |s| s.widget.pinned = pinned)
+}
+
+/// The mouse went down on the widget's title bar, so a move from here is yours.
+#[tauri::command]
+pub fn widget_grabbed(state: tauri::State<'_, Widget>) {
+    state.grabbed.store(true, Ordering::SeqCst);
 }
 
 /// The widget's page calls this now and then.

@@ -307,6 +307,9 @@ if(TAURI){
 }
 if(WIDGET){
   tabsEl.removeAttribute('role');tabsEl.dataset.tauriDragRegion='';
+  // Only a move that starts here is remembered. On window, as Tauri's own
+  // handler starts the drag and stops the event.
+  window.addEventListener('mousedown',e=>{if(e.button===0&&e.target.closest('[data-tauri-drag-region]')&&!e.target.closest('button'))command('widget_grabbed');},true);
   if(TAURI)TAURI.core.invoke('tray_info').then(t=>{pinned=t.widget.pinned;render();}).catch(e=>console.error('tray info failed:',e));
   // The times tick on their own, without a redraw. An episode that comes out
   // changes the rows too, and has the next one looked up.
