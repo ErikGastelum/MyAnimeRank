@@ -64,7 +64,8 @@ src-tauri/src/review.rs   Year in Review: the yearly recap built from stored rat
 src-tauri/src/season.rs   Seasonal tracker (idea 15, PRD 4.34): a season ranked week by week from score history
 src-tauri/src/upcoming.rs Sequel radar and airing calendar (ideas 28, 29, PRD 4.43): what's due a check, what's news
 src-tauri/src/insights.rs Insights batch (ideas 19-23): taste profile, studios, tags, drops, bias trends
-src-tauri/src/group.rs    Group consensus (idea 31, PRD 4.20): group ranking, harmony, watch together
+src-tauri/src/group.rs    Group consensus (idea 31, PRD 4.20): group ranking, harmony, what's new to all of you
+src-tauri/src/together.rs Watch together (idea 85, PRD 4.56): titles on both your and a friend's Planning list
 src-tauri/src/calibration.rs  Calibration health and cross-genre anchors (ideas 11, 12, PRD 4.21)
 src-tauri/src/predict.rs  Predicted score (idea 24): the blended guess and how close kept guesses got
 src-tauri/src/franchise.rs  Franchise view and adaptation face-off (ideas 16, 10, PRD 4.24, 4.25)

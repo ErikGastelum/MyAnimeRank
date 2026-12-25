@@ -285,6 +285,7 @@ pub fn router(st: Shared) -> Router {
         .route("/friends/settings", put(friends_settings))
         .route("/friends/group", get(friends_group))
         .route("/friends/taste", get(friends_taste))
+        .route("/friends/together", get(friends_together))
         .route("/friends/{id}", delete(friends_delete))
         .route("/friends/{id}/refresh", post(friends_refresh))
         .route("/friends/{id}/unhide", post(friends_unhide))
@@ -1950,6 +1951,14 @@ async fn friends_group(State(st): State<Shared>, q: Params) -> ApiResult {
         return Err(refused.remove(&f.anilist_user_id).unwrap_or_else(|| private_list(&f.name)));
     }
     found(st.db.group_consensus(&ids, media_type)?, "friend")
+}
+
+/// PRD 4.56: your Planning titles that friends plan too. Reads the stored
+/// lists: no friend's list is fetched for it.
+async fn friends_together(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    ok(st.db.watch_together(media_type)?)
 }
 
 /// FR-78: works whether or not the title is in the library.

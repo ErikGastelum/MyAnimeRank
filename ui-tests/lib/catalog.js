@@ -104,8 +104,8 @@ const ENTRIES = [
 
 const ME = { id: 9001, name: 'Tester' };
 const FRIENDS = [
-  { id: 9002, name: 'Aiko', advanced: true, scores: { 1001: 9, 1002: 8.5, 1003: 7, 1004: 8, 1005: 6.5, 1006: 9.5, 1021: 9.5, 1022: 6, 2001: 9, 2008: 9 } },
-  { id: 9003, name: 'Ben', advanced: false, scores: { 1001: 6, 1002: 5, 1003: 9, 1004: 6, 1005: 9.5, 1006: 5, 1007: 9 } },
+  { id: 9002, name: 'Aiko', advanced: true, scores: { 1001: 9, 1002: 8.5, 1003: 7, 1004: 8, 1005: 6.5, 1006: 9.5, 1021: 9.5, 1022: 6, 2001: 9, 2008: 9 }, planning: [1012, 1014, 2006] },
+  { id: 9003, name: 'Ben', advanced: false, scores: { 1001: 6, 1002: 5, 1003: 9, 1004: 6, 1005: 9.5, 1006: 5, 1007: 9 }, planning: [1012, 1013] },
 ];
 
 const CHARACTERS = [{ id: 3001, name: 'Nagi Asakura', media: [1001, 1002] }];

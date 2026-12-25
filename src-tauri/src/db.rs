@@ -2438,6 +2438,24 @@ impl Db {
         Ok((yours, friends))
     }
 
+    /// Watch together (PRD 4.56) for one media type, from stored data only:
+    /// your Planning list and what of it each visible friend plans too.
+    pub fn watch_together(&self, media_type: &str) -> DbResult<Value> {
+        let planned = self.get_library(Some(media_type), Some("planning"), "overall")?;
+        let friends = self.get_friends()?;
+        let shared = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT e.friend_id, e.anilist_id
+                 FROM friend_entry e JOIN friend f ON f.anilist_user_id = e.friend_id JOIN media m ON m.anilist_id = e.anilist_id
+                 WHERE f.hidden = 0 AND e.status = 'planning' AND m.status = 'planning' AND m.media_type = ?",
+            )?;
+            let rows = stmt.query_map([media_type], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<DbResult<Vec<(i64, i64)>>>()?
+        };
+        Ok(crate::together::build(media_type, &planned, &friends, &shared))
+    }
+
     // ------------------------------------------------- predicted score ----
 
     /// Backlog idea 24: the live guess for `target` (in the library or not),
