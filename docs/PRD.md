@@ -639,6 +639,17 @@ One status for many titles at once, from the Anime or Manga tab (backlog idea 37
 | FR-256 | **What didn't change.** A line on both tabs follows it: how many are done, and by name every title AniList refused (with its reason), that also changed there (with Review), or that hasn't gone out yet. It stays in view over the list, so it shows wherever the change was made. When AniList no longer accepts the sign-in, it says that the rest wait for a new login and offers one. It goes away once those are settled. The line isn't kept over a restart; the queue, the conflicts and the "AniList refused" marks are. |
 | FR-257 | **Keyboard.** The rows are check boxes: the arrows move, Space or Enter ticks. The command palette (4.47) starts a selection, and sets the selected titles from anywhere in the list, asking first as the bar does. After Change, the focus is on the line that follows it. |
 
+## 4.49 Theme Maker
+
+Backlog idea 88. Themes with colors you choose yourself, next to the six (4.45). No endpoint or schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-258 | **Making one.** "Make your own theme" under Settings' themes, or in the command palette (4.47), opens a dialog with a name, the theme to start from, ten colors (page, cards, text, you, friends, higher, lower, warnings, streaks, favorites) and a small preview that follows every change. A color is picked in the system's color window or typed as a code. Colors left alone come from the starting theme and follow the page color; a light page on a dark theme takes Daylight's, and a dark page on a light one Midnight's. Each picked color has a Reset. |
+| FR-259 | **Always readable.** Whatever is picked, the contrast FR-237 asks for holds: a color that couldn't be read is lightened on a dark page or darkened on a light one just enough, a page or card color too close to mid-grey is moved away from it, and the row says which color is shown instead. The picked one is kept. The dialog also says when you and your friends, or higher and lower, look almost the same, but doesn't stop you. |
+| FR-260 | **Keeping them.** "Save and use" switches to it. Yours are tiles after the six, each with an edit button; deleting one asks first, and if it was in use the theme it started from takes over. Cancel, Escape and a click beside the dialog ask before dropping colors you changed. They are kept on this computer, like the choice of theme (FR-235), and aren't part of a library backup. |
+| FR-261 | **Everywhere a theme goes.** The wrap and its share image, the windows' background, the mini-player and the first paint at launch all follow a theme of yours as they do the six (FR-238, FR-239). `frontend/themes.js`, loaded by every page right after `themes.css`, works out all of a theme's colors from the ones picked, again at each launch. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1789,6 +1800,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M43 | Keyboard access (4.46, FR-240 to FR-246): every control and the mini-player from the keyboard, a focus outline in every theme, and a rating page whose Next button stays put; no endpoint or schema change. |
 | M44 | Command palette (4.47, FR-247 to FR-251, backlog idea 34): Ctrl+K to jump to any title, page or action; no endpoint or schema change. |
 | M45 | Bulk edit (4.48, FR-252 to FR-257, backlog idea 37): one status for many titles from the Anime and Manga tabs; PUT /library/status and GET /sync/unsent, no schema change. |
+| M46 | Theme maker (4.49, FR-258 to FR-261, backlog idea 88): themes with your own colors, kept readable; no endpoint or schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
@@ -1801,7 +1813,7 @@ You asked for MyAniList (a third-party AniList client) to be used as a reference
 | Discover/search series, characters, voice actors | In scope — v2 | Series browsing is Discover (4.7); catalog search stays the import Search flow. Character/staff search and detail is now 4.9. |
 | Follow friends, see their lists/favorites | In scope — v2 | Activity is on the Social tab (4.8) — live pass-through to AniList's Activity API, scoped to the connected account's own follow graph. Comparing your list against a friend's public list is 4.12. Following/unfollowing stays out of scope (FR-67). |
 | Mark series/characters/VAs as favorites | In scope — v2 | Section 4.9 — favoriting is a live toggle on the real AniList account, not local state. |
-| Custom app theme / list style / icon | Partly — 4.45 | Six built-in themes. Making your own theme, list styles and icons stay out of scope. |
+| Custom app theme / list style / icon | Partly — 4.45, 4.49 | Six built-in themes, and your own. List styles and icons stay out of scope. |
 | Live broadcast/episode-airing notifications | Partly — 4.43 | Air dates and sequel news show inside the app, checked while it's open. OS-level notifications and checking while it's closed stay out of scope. |
 
 *If any "Non-goal" row above is actually wanted for v2, say so explicitly and it goes into the data model and API contract before frontend work starts on it — that's the discipline this rebuild is meant to enforce.*

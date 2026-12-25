@@ -80,6 +80,7 @@ src-tauri/src/cache.rs    TTL cache: Discover 10 min, Feed 60 s, pick lists 24 h
 src-tauri/src/config.rs   built-in AniList client ID + optional overrides
 src-tauri/tests/backend.rs  integration tests: in-memory DB, fake AniList server
 frontend/themes.css       every color, one block per theme (idea 40, PRD 4.45)
+frontend/themes.js        your own themes: all their colors, from the ones picked (idea 88, PRD 4.49)
 ui-tests/                 the app's pages in a real browser, against a fake AniList
 frontend/index.html       entire UI; talks to the API via Tauri, or fetch under --serve
 ```

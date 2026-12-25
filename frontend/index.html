@@ -14,10 +14,8 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Overpass:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800&family=Overpass+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="themes.css">
-<script>
-// Before anything is drawn, so the app never opens in the wrong colors.
-try{document.documentElement.dataset.theme=localStorage.getItem('mar_theme')||'midnight';}catch(e){}
-</script>
+<!-- Before anything is drawn, so the app never opens in the wrong colors. -->
+<script src="themes.js"></script>
 <style>
   :root{
     /* Every text size in the app, except the wrap's poster cards. */
@@ -48,10 +46,18 @@ try{document.documentElement.dataset.theme=localStorage.getItem('mar_theme')||'m
   #app{display:flex;flex-direction:column;height:100vh;width:100%;background:var(--bg1);color:var(--t1);font-size:14px;overflow:hidden;transform:translateZ(0);will-change:transform}
   #titlebar{flex:0 0 auto}
   .theme-switch *{transition:none!important}
-  .theme-tile{text-align:left;padding:10px 12px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg1);color:var(--t1);cursor:pointer}
+  .theme-tile{display:block;width:100%;text-align:left;padding:10px 12px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg1);color:var(--t1);cursor:pointer}
   .theme-tile:hover{border-color:var(--accent)}
   .theme-tile[aria-checked="true"]{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
   .theme-tile:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  .theme-edit{position:absolute;top:4px;right:4px;width:26px;height:26px;border:0;border-radius:7px;background:none;color:var(--t3);cursor:pointer;display:flex;align-items:center;justify-content:center}
+  .theme-edit:hover{background:var(--s3);color:var(--t1)}
+  .theme-color{flex:0 0 44px;width:44px;height:32px;padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--s2);cursor:pointer}
+  .theme-color::-webkit-color-swatch-wrapper{padding:0}
+  .theme-color::-webkit-color-swatch{border:0;border-radius:5px}
+  .theme-hex{flex:0 0 88px;width:88px;height:32px;padding:0 8px;border:1px solid var(--line);border-radius:8px;background:var(--s2);font-family:'Overpass Mono',monospace;font-variant-ligatures:none;font-size:var(--fs-small);color:var(--t1)}
+  .theme-hex[aria-invalid="true"]{border-color:var(--bad)}
+  .theme-reset{flex:0 0 auto;padding:6px 4px;border:0;background:none;color:var(--accent);font-size:var(--fs-small);font-weight:600;cursor:pointer}
   /* The outline on whatever the keyboard is on, from the first Tab to the next
      click (see "keyboard" in the script). Accent on a page-colored gap shows up
      on any fill, in every theme. Where the control's surroundings would cut the
@@ -948,6 +954,7 @@ const state = {
   backupsOpen:false, backups:null, backupBusy:null, backupConfirm:null, backupError:null, backupNotice:null,
   // Export (backlog 39) and app logs (backlog 41), also from Settings.
   exportOpen:false, exportFormat:'csv', exportMedia:'all', exportBusy:false, exportNotice:null, exportError:null,
+  themeMaker:null, // see openThemeMaker
   logsOpen:false, logs:null, logsLevel:'info', logsBusy:false, logsNotice:null, logsError:null,
   // auto-update (desktop only): checked once at launch and from Settings
   appVersion:null, update:null, updateHidden:false, updateBusy:false, updateError:null,
@@ -2885,6 +2892,9 @@ function screenKey(){
 // on the same page it waits for that to end.
 let _heldRender=false;
 const isMidMove=()=>!!_keyMove&&_keyMove.isConnected&&screenKey()===_screenKey;
+// Nor may one shut the browser's own color window (the theme maker).
+const isPickingColor=()=>!!state.themeMaker&&!!document.activeElement&&document.activeElement.type==='color';
+root.addEventListener('focusout',(e)=>{if(e.target.type==='color')setTimeout(()=>{if(_heldRender&&!isPickingColor())render();});});
 // A date or number field can't be redrawn while it has the focus: what's typed
 // so far, and which part of the date you're on, can't be put back into a new
 // one. So the page is redrawn around it. False when the field isn't on the new
@@ -2918,7 +2928,7 @@ for(const [type,down] of [['pointerdown',true],['pointerup',false],['pointercanc
 function renderSoon(){setTimeout(()=>{if(_pressed)document.addEventListener('pointerup',renderSoon,{once:true});else render();});}
 
 function render(){
-  if(isMidMove()){_heldRender=true;return;}
+  if(isMidMove()||isPickingColor()){_heldRender=true;return;}
   _heldRender=false;
   // Another page, such as a title that was slow to open, takes the field being
   // typed in away. That counts as leaving it, so what was typed is saved first.
@@ -2959,7 +2969,7 @@ function view(){
   if(state.booting)return bootView();
   // The warnings come first so the CSS that makes room for them can see the
   // page after them.
-  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + bulkDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
+  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + themeMakerModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + bulkDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -4197,15 +4207,16 @@ function settingsGroup(title,rows){
    paint; the backend is told so it can color the windows behind the pages
    and pass a change on to the mini-player. */
 const THEMES=[['midnight','Midnight'],['twilight','Twilight'],['sakura','Sakura'],['lantern','Lantern'],['daylight','Daylight'],['manga','Manga page']];
-const currentTheme=()=>{const t=document.documentElement.dataset.theme;return THEMES.some(([id])=>id===t)?t:'midnight';};
+// Yours come after the six (themes.js).
+const allThemes=()=>[...THEMES,...MyThemes.all().map(t=>[t.id,t.name])];
+const currentTheme=()=>{const t=document.documentElement.dataset.theme;return allThemes().some(([id])=>id===t)?t:'midnight';};
 function tellTheme(){
   if(!TAURI)return;
   const hex=getComputedStyle(document.documentElement).getPropertyValue('--bg1').trim();
   TAURI.core.invoke('set_theme',{theme:currentTheme(),background:wrapHexToRgb(hex)}).catch(e=>console.error('coloring the windows failed:',e));
 }
-H.setTheme = (el)=>{
-  const theme=el.dataset.arg;
-  if(theme===currentTheme())return;
+H.setTheme = (el)=>{ if(el.dataset.arg!==currentTheme())wearTheme(el.dataset.arg); };
+function wearTheme(theme){
   // Buttons fade between colors; a new theme should land everywhere at once.
   const root=document.documentElement;
   root.classList.add('theme-switch');root.dataset.theme=theme;void root.offsetWidth;
@@ -4213,15 +4224,190 @@ H.setTheme = (el)=>{
   try{localStorage.setItem('mar_theme',theme);}catch(e){}
   tellTheme();
   document.querySelectorAll('[data-act="setTheme"]').forEach(b=>{b.setAttribute('aria-checked',b.dataset.arg===theme);});
-};
+}
 // Each tile wears its own theme.
 function themePicker(){
   const now=currentTheme();
   return `<h3 id="theme-label" style="font-size:var(--fs-small);font-weight:600;color:var(--t3);margin:16px 0 7px;">Theme</h3>
-    <div role="radiogroup" aria-labelledby="theme-label" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">${THEMES.map(([id,name])=>`<button type="button" class="theme-tile" role="radio" aria-checked="${id===now}" data-act="setTheme" data-arg="${id}" data-theme="${id}">
-      <span style="display:block;font-size:var(--fs-small);font-weight:600;">${name}</span>
+    <div role="radiogroup" aria-labelledby="theme-label" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">${allThemes().map(([id,name],i)=>`<div data-theme="${id}" style="position:relative;min-width:0;"><button type="button" class="theme-tile" role="radio" aria-checked="${id===now}" data-act="setTheme" data-arg="${id}" title="${esc(name)}">
+      <span style="display:block;font-size:var(--fs-small);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${i<THEMES.length?'':'padding-right:24px;'}">${esc(name)}</span>
       <span style="display:block;height:5px;border-radius:3px;margin-top:8px;background:linear-gradient(90deg,var(--accent) 62%,var(--s3) 62%);"></span>
-    </button>`).join('')}</div>`;
+    </button>${i<THEMES.length?'':`<button type="button" class="theme-edit" data-act="editTheme" data-arg="${id}" title="Edit ${esc(name)}" aria-label="Edit ${esc(name)}"><svg width="13" height="13" viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19z" stroke="currentColor" stroke-width="2" fill="none" stroke-linejoin="round"/></svg></button>`}</div>`).join('')}</div>
+    <div style="margin-top:8px;background:var(--s2);border:1px solid var(--line2);border-radius:12px;overflow:hidden;">${settingsRow('Make your own theme','Choose the colors yourself','<svg width="14" height="14" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>','data-act="newTheme"')}</div>`;
+}
+
+/* ---- the theme maker (PRD 4.49) ----
+   state.themeMaker is the theme being made: {id (null for a new one), name,
+   base, picks, before, typed, ask, error}. A pick only touches what shows it
+   (paintThemeMaker): redrawing the dialog would shut the browser's own color
+   window halfway through a choice. */
+const THEME_PICKS=[
+  ['page','Page','Behind everything'],
+  ['cards','Cards','Cards, lists and dialogs'],
+  ['text','Text','Titles; quieter text follows'],
+  ['accent','You','Your scores, buttons and links'],
+  ['friend','Friends',"A friend's side in Compare"],
+  ['good','Higher','Went up, or in sync'],
+  ['bad','Lower','Went down, or removes something'],
+  ['warn','Warnings','Something to look at'],
+  ['streak','Streaks','Daily streaks'],
+  ['fav','Favorites','The heart on a title'],
+];
+const THEME_NAME_MAX=24;
+const themeDraft=m=>JSON.stringify([m.name.trim(),m.base,Object.entries(m.picks).sort()]);
+function openThemeMaker(from){
+  state.profileSettingsOpen=false;setMenuOpen('modal-profileSettings',false);
+  const m=state.themeMaker={id:null,typed:null,ask:null,error:null,...from,picks:{...from.picks}};
+  m.before=themeDraft(m);
+  MyThemes.preview(m);refreshThemeMaker();
+}
+// A new one starts from the theme you're looking at.
+H.newTheme = ()=>{
+  const now=currentTheme(),mine=MyThemes.all().find(t=>t.id===now),names=allThemes().map(([,n])=>n);
+  let name='My theme';for(let n=2;names.includes(name);n++)name=`My theme ${n}`;
+  openThemeMaker({name,base:mine?mine.base:now,picks:mine?mine.picks:{}});
+};
+H.editTheme = (el)=>{ const t=MyThemes.all().find(x=>x.id===el.dataset.arg);if(t)openThemeMaker(t); };
+function shutThemeMaker(){
+  state.themeMaker=null;MyThemes.preview(null);refreshThemeMaker();
+  refreshModal('modal-profileSettings',profileSettingsModal); // its tiles
+  if(_heldRender)render();
+}
+// Clicking beside it or Escape never loses colors you picked.
+H.closeThemeMaker = ()=>{
+  const m=state.themeMaker;if(!m)return;
+  if(m.ask)m.ask=null;
+  else if(themeDraft(m)!==m.before)m.ask='discard';
+  else return shutThemeMaker();
+  refreshThemeMaker();
+};
+H.themeAsk = (el)=>{ state.themeMaker.ask=el.dataset.arg||null;refreshThemeMaker(); };
+H.themeDiscard = shutThemeMaker;
+function keepThemes(list){
+  try{MyThemes.save(list);return true;}
+  catch(e){console.error('saving a theme failed:',e);state.themeMaker.error="Couldn't save this on your computer. Try again.";state.themeMaker.ask=null;refreshThemeMaker();return false;}
+}
+H.themeSave = ()=>{
+  const m=state.themeMaker,mine=MyThemes.all();
+  const t={id:m.id||'my-'+Date.now().toString(36),name:m.name.trim()||'My theme',base:m.base,picks:m.picks};
+  if(!keepThemes(m.id?mine.map(x=>x.id===m.id?t:x):[...mine,t]))return;
+  shutThemeMaker();wearTheme(t.id);
+};
+H.themeDelete = ()=>{
+  const m=state.themeMaker,worn=currentTheme()===m.id;
+  if(!keepThemes(MyThemes.all().filter(x=>x.id!==m.id)))return;
+  shutThemeMaker();if(worn)wearTheme(m.base);
+};
+H.themeName = (el)=>{ state.themeMaker.name=el.value; };
+H.themeBase = (el)=>{ const m=state.themeMaker;m.base=el.dataset.arg;MyThemes.preview(m);refreshThemeMaker(); };
+H.themePick = (el)=>{ const m=state.themeMaker;m.typed=null;m.picks[el.dataset.key]=el.value;paintThemeMaker(); };
+// A code counts as soon as it's a whole color, of three digits or six; until
+// then the last one stays.
+H.themeType = (el)=>{
+  const m=state.themeMaker,hex=MyThemes.readHex(el.value);
+  m.typed={key:el.dataset.key,text:el.value};
+  if(hex)m.picks[el.dataset.key]=hex;
+  paintThemeMaker();
+};
+H.themeTyped = ()=>{ state.themeMaker.typed=null;paintThemeMaker(); };
+H.themeReset = (el)=>{ const m=state.themeMaker;m.typed=null;delete m.picks[el.dataset.arg];paintThemeMaker();document.getElementById('in-theme-'+el.dataset.arg).focus(); };
+// What each row shows: the color picked, or the one that follows from the others.
+function themeRow(m,key){
+  const {dark,colors}=MyThemes.colorsOf(m),shown=colors[MyThemes.PICKS[key]],picked=m.picks[key];
+  const typed=m.typed&&m.typed.key===key?m.typed.text:null,hex=picked||shown;
+  return {hex,text:typed==null?hex:typed,wrong:typed!=null&&!MyThemes.readHex(typed),picked:!!picked,
+    note:picked&&picked!==shown?`Shown ${(key==='page'||key==='cards')===dark?'darker':'lighter'}, as ${shown}, ${key==='page'||key==='cards'?'so text on it can be read':'so it can be read'}`:''};
+}
+// Two colors that mean different things and look the same.
+function themeAlike(m){
+  const {colors:c}=MyThemes.colorsOf(m),alike=(a,b)=>MyThemes.distance(c[a],c[b])<.1;
+  return [alike('accent','friend')?'You and your friends look almost the same, so Compare will be hard to follow.':'',
+    alike('good','bad')?'Higher and lower look almost the same.':''].filter(Boolean).join(' ');
+}
+function paintThemeMaker(){
+  const m=state.themeMaker;m.error=null;MyThemes.preview(m);
+  for(const [key] of THEME_PICKS){
+    const r=themeRow(m,key),color=document.getElementById('in-theme-'+key),text=document.getElementById('in-theme-hex-'+key);
+    if(color.value!==r.hex)color.value=r.hex;
+    if(text.value!==r.text)text.value=r.text;
+    text.setAttribute('aria-invalid',r.wrong);
+    document.getElementById('theme-note-'+key).textContent=r.note;
+    document.getElementById('theme-reset-'+key).style.visibility=r.picked?'visible':'hidden';
+  }
+  document.getElementById('theme-alike').textContent=themeAlike(m);
+}
+// The app in small, wearing the theme being made.
+function themePreview(){
+  const mono="font-family:'Overpass Mono',monospace;font-weight:700;";
+  const bar=(who,score,fill)=>`<div style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:var(--fs-small);"><span style="flex:0 0 44px;color:var(--t3);">${who}</span><span style="flex:1;height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><span style="display:block;height:100%;width:${score*10}%;border-radius:5px;background:var(${fill});"></span></span><span style="${mono}color:var(${fill});">${score}</span></div>`;
+  return `<div data-theme="draft" role="img" aria-label="Preview of your theme" style="border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--bg1);color:var(--t1);">
+    <div style="padding:14px;background:radial-gradient(120% 80% at 50% -10%, var(--glow) 0%, var(--bg1) 60%);">
+      <div style="font-size:var(--fs-head);font-weight:700;">Your anime</div>
+      <div style="font-size:var(--fs-small);color:var(--t4);margin-top:2px;">24 titles, 18 rated</div>
+      <div style="margin-top:12px;padding:10px;background:var(--s1);border:1px solid var(--line);border-radius:10px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:600;">A title you like</div><div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">7 / 12 eps</div></div>
+          <span style="${mono}font-size:var(--fs-body);color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:7px;padding:4px 8px;">8.5</span>
+          <span style="font-size:var(--fs-small);font-weight:700;background:var(--accent);color:var(--on);border-radius:8px;padding:6px 9px;">+1</span>
+        </div>
+        ${bar('You',8.5,'--accent')}${bar('Friend',7,'--friend')}
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:12px;font-size:var(--fs-small);font-weight:600;">
+        <span style="color:var(--good);">▲ 0.5 higher</span><span style="color:var(--bad);">▼ 0.5 lower</span><span style="color:var(--streak);">5 day streak</span><span style="color:var(--warn);">Needs a look</span>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:12px;font-size:var(--fs-small);font-weight:600;">
+        <span style="padding:6px 10px;border-radius:8px;color:var(--fav);background:color-mix(in srgb,var(--fav) 18%,transparent);">♥ Favorited</span>
+        <span style="padding:6px 10px;border-radius:8px;background:var(--s2);border:1px solid var(--line);color:var(--t2);">Edit</span>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:space-around;padding:10px;background:var(--bg0);border-top:1px solid var(--line2);font-size:var(--fs-small);font-weight:600;"><span style="color:var(--accent);">Anime</span><span style="color:var(--t3);">Manga</span><span style="color:var(--t3);">Discover</span></div>
+  </div>`;
+}
+function refreshThemeMaker(){
+  const at=()=>document.getElementById('theme-colors')||{},top=at().scrollTop;
+  refreshModal('modal-themeMaker',themeMakerModal);at().scrollTop=top||0;
+}
+function themeMakerModal(){
+  // Always there, like the other dialogs, but empty until it's opened.
+  const m=state.themeMaker;
+  const frame=inner=>`<div id="modal-themeMaker" data-act="closeThemeMaker" style="position:fixed;inset:0;z-index:72;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--scrim);backdrop-filter:blur(4px);opacity:${m?'1':'0'};pointer-events:${m?'auto':'none'};">
+    <div data-act="stop" style="width:780px;max-width:100%;max-height:100%;display:flex;flex-direction:column;background:var(--s1);border:1px solid var(--line);border-radius:18px;box-shadow:0 30px 80px var(--shadow);overflow:hidden;">${inner}</div></div>`;
+  if(!m)return frame('');
+  const head=t=>`<h3 style="font-size:var(--fs-small);font-weight:600;color:var(--t3);margin:16px 0 7px;">${t}</h3>`;
+  const row=([key,name,what])=>{
+    const r=themeRow(m,key);
+    return `<div style="display:flex;align-items:center;gap:10px;padding:7px 0;border-top:1px solid var(--line2);">
+      <input id="in-theme-${key}" type="color" class="theme-color" data-input="themePick" data-key="${key}" value="${r.hex}" aria-label="${name}: choose a color">
+      <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:600;color:var(--t1);">${name}</div>
+        <div style="font-size:var(--fs-small);color:var(--t3);margin-top:1px;">${esc(what)}</div>
+        <div id="theme-note-${key}" style="font-size:var(--fs-small);color:var(--warn);">${r.note}</div></div>
+      <button type="button" id="theme-reset-${key}" class="theme-reset" data-act="themeReset" data-arg="${key}" aria-label="Reset ${name}" style="visibility:${r.picked?'visible':'hidden'};">Reset</button>
+      <input id="in-theme-hex-${key}" class="theme-hex" data-input="themeType" data-change="themeTyped" data-key="${key}" value="${esc(r.text)}" maxlength="7" spellcheck="false" autocomplete="off" aria-label="${name}: color code" aria-invalid="${r.wrong}">
+    </div>`;
+  };
+  const btn=(act,arg,label,look)=>`<div data-act="${act}" data-arg="${arg}" style="padding:10px 18px;border-radius:10px;cursor:pointer;font-weight:700;font-size:var(--fs-body);white-space:nowrap;${look}">${label}</div>`;
+  const quiet='background:var(--s3);color:var(--t2);',loud='background:var(--accent);color:var(--on);',red='color:var(--bad);border:1px solid var(--line);';
+  const foot=m.ask?`<span role="alert" style="flex:1;font-size:var(--fs-body);font-weight:600;">${m.ask==='delete'?'Delete this theme?':'Leave without saving?'}</span>
+      ${btn('themeAsk','',m.ask==='delete'?'Keep it':'Keep editing',quiet)}${m.ask==='delete'?btn('themeDelete','','Delete',red):btn('themeDiscard','','Leave',red)}`
+    :`${m.id?btn('themeAsk','delete','Delete',red):''}<span role="alert" style="flex:1;font-size:var(--fs-small);color:var(--bad);">${m.error||''}</span>
+      ${btn('closeThemeMaker','','Cancel',quiet)}${btn('themeSave','','Save and use',loud)}`;
+  return frame(`<div style="padding:18px 22px 14px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line2);">
+      <h2 style="font-size:var(--fs-head);font-weight:700;color:var(--t1);">${m.id?'Edit theme':'Make a theme'}</h2>
+      <div data-act="closeThemeMaker" title="Close" data-hover="background:var(--s3);color:var(--t1)" style="width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
+    </div>
+    <div style="flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 298px;">
+      <div id="theme-colors" data-keep-scroll style="overflow-y:auto;padding:0 22px 18px;">
+        ${head('<label for="in-theme-name">Name</label>')}
+        <input id="in-theme-name" data-input="themeName" data-enter="themeSave" value="${esc(m.name)}" maxlength="${THEME_NAME_MAX}" autocomplete="off" style="width:100%;height:38px;background:var(--s2);border:1px solid var(--line);border-radius:9px;padding:0 12px;font-size:var(--fs-body);color:var(--t1);">
+        <h3 id="theme-base" style="font-size:var(--fs-small);font-weight:600;color:var(--t3);margin:16px 0 7px;">Start from</h3>
+        <div role="radiogroup" aria-labelledby="theme-base" style="display:flex;flex-wrap:wrap;gap:6px;">${THEMES.map(([id,name])=>`<button type="button" class="theme-tile" role="radio" aria-checked="${id===m.base}" data-act="themeBase" data-arg="${id}" data-theme="${id}" style="width:auto;padding:7px 11px;font-size:var(--fs-small);font-weight:600;"><span aria-hidden="true" style="display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;background:var(--accent);"></span>${name}</button>`).join('')}</div>
+        <p style="font-size:var(--fs-small);color:var(--t3);line-height:1.5;margin-top:8px;">Colors you haven't changed come from here.</p>
+        ${head('Colors')}${THEME_PICKS.map(row).join('')}
+      </div>
+      <div style="overflow-y:auto;padding:16px 22px 18px 8px;">${themePreview()}
+        <p id="theme-alike" role="status" style="font-size:var(--fs-small);color:var(--warn);line-height:1.5;margin-top:10px;">${themeAlike(m)}</p></div>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;padding:14px 22px;border-top:1px solid var(--line2);">${foot}</div>`);
 }
 function profileSettingsModal(){
   // Always rendered (never conditionally excluded), same convention as
@@ -8105,7 +8291,8 @@ function paletteCommands(){
     action('export','Export rankings','csv json save file',H.openExport),
     action('logs','App logs','bug report',H.openLogs),
     TAURI?action('update','Check for updates','version upgrade',settings(H.checkUpdate)):null,
-    ...THEMES.map(([id,name])=>({id:'theme-'+id,group:'Theme',label:`${name} theme`,words:'color dark light look',sub:id===currentTheme()?'In use':'',run:()=>H.setTheme({dataset:{arg:id}})})),
+    action('make-theme','Make your own theme','custom color palette',settings(H.newTheme)),
+    ...allThemes().map(([id,name])=>({id:'theme-'+id,group:'Theme',label:/theme/i.test(name)?name:`${name} theme`,words:'color dark light look',sub:id===currentTheme()?'In use':'',run:()=>H.setTheme({dataset:{arg:id}})})),
   ].filter(Boolean);
 }
 // The search page, already searching when something was typed here.
@@ -8211,7 +8398,11 @@ function runPalette(id){
   const item=state.palette.items.find(x=>x.id===id);if(!item)return;
   H.closePalette();
   // Whatever dialog it was opened over closes as if clicked beside.
-  for(let i=0,under;i<5&&(under=topDialog());i++)under.click();
+  for(let i=0,under;i<5&&(under=topDialog());i++){
+    const m=state.themeMaker;if(m)m.ask=null;
+    under.click();
+    if(m&&state.themeMaker)return; // it asks about unsaved colors first
+  }
   item.run();
 }
 H.paletteRun = (el)=>runPalette(el.dataset.arg);

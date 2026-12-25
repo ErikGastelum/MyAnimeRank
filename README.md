@@ -46,7 +46,8 @@ The tray icon opens a mini-player with +1 for everything you're watching or
 reading. Closing the window quits the app; to keep it in the tray instead, turn
 on **Keep running in the tray when closed** in Settings.
 
-Settings also has six themes: four dark, two light.
+Settings also has six themes, four dark and two light, and **Make your own theme**
+to choose the colors yourself.
 
 **Select** on the Anime and Manga tabs changes the status of many titles at once.
 It says how many before it does, and names any title AniList didn't take.
