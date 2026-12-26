@@ -1,0 +1,125 @@
+from lib import *
+import sqlite3, base64, io, re
+exe,label,part=sys.argv[1:4]
+THEMES={'midnight':'#0c0d10','twilight':'#110e1f','sakura':'#1a0e17','lantern':'#15100a','daylight':'#f3f5f9','manga':'#f4f0e6','my-test1':'#123456'}
+fails=0
+def chk(name,ok,extra=''):
+    global fails; fails+=not ok; say('PASS' if ok else 'FAIL',name,extra)
+def b64(im,name):
+    im=im.convert('RGB'); im.thumbnail((1024,768)); f=io.BytesIO(); im.save(f,'JPEG',quality=70); s=base64.b64encode(f.getvalue()).decode()
+    say(f'IMG {name} '+s)
+def prog(a,mid):
+    c=sqlite3.connect(a.db); t=[r[0] for r in c.execute("select name from sqlite_master where type='table'")]
+    try:
+        for x in t:
+            cols=[r[1] for r in c.execute(f'pragma table_info({x})')]
+            if 'progress' in cols and 'anilist_id' in cols:
+                r=c.execute(f'select progress from {x} where anilist_id=?',(mid,)).fetchone()
+                if r: return r[0]
+    finally: c.close()
+def near(a,b,d=3):
+    p=lambda s:[int(s[i:i+2],16) for i in (1,3,5)]; return all(abs(x-y)<=d for x,y in zip(p(a),p(b)))
+def pages(port):
+    from playwright.sync_api import sync_playwright
+    pw=sync_playwright().start(); b=pw.chromium.connect_over_cdp(f'http://127.0.0.1:{port}'); return pw,b
+def page(b,what):
+    for c in b.contexts:
+        for p in c.pages:
+            if what in p.url or what=='main' and 'mini.html' not in p.url and 'tauri' in p.url: return p
+def warm():
+    configure(close_to_tray=True); a=App(exe); chk('starts',a.ready(9)); promote(); time.sleep(3); chk('tray icon on the taskbar',bool(a.tray()),a.tray()); return a
+def opened(a,t=10): return wait(lambda:a.visible(a.mini),t,.01)
+def pick(a,downs):
+    a.click_tray(right=True); time.sleep(.8)
+    for _ in range(downs): key(0x28)
+    key(0x0D)
+def neutral(): click(300,760 if False else 5); time.sleep(.4)
+
+if part=='themes':
+    warm().kill()
+    for i,(t,bg) in enumerate(THEMES.items()):
+        configure(close_to_tray=True)
+        a=App(exe,cdp=9333); a.ready(6); pw,b=pages(9333); m=page(b,'main')
+        m.evaluate("()=>{localStorage.setItem('mar_themes',JSON.stringify([{id:'my-test1',name:'Test',base:'midnight',picks:{page:'#123456'}}]));MyThemes.load()}")
+        m.evaluate("t=>wearTheme(t)",t); time.sleep(1.5)
+        got=json.load(open(SET)).get('background'); 
+        if t=='my-test1': bg=m.evaluate("()=>getComputedStyle(document.documentElement).getPropertyValue('--bg1').trim()")
+        chk(f'{t}: saved for the windows',got and near('#%02x%02x%02x'%tuple(got),bg,0),got)
+        b.close(); pw.stop(); time.sleep(2)
+        a.kill()  # the next copy is one nobody drives
+        a=App(exe); a.ready(5); a.close_main(); time.sleep(1)
+        stale=i%2==0
+        if stale: shift(20*60)
+        a.click_tray(); ok=opened(a); frames=[]
+        if ok:
+            r=rect(a.mini); e=time.monotonic()+1.5
+            while time.monotonic()<e: frames.append(hexpx(ImageGrab.grab(r),170,330))
+        time.sleep(1.5); alive=a.answers(8000)
+        end=ImageGrab.grab(rect(a.mini)) if ok else shot('x')
+        odd=[f for f in frames if not near(f,bg)]
+        chk(f'{t}: first open{" after 20 min in the tray" if stale else ""}, right color from the first frame',bool(ok and alive and frames and not odd and near(hexpx(end,170,330),bg)),f'want {bg}, {len(frames)} frames, odd {sorted(set(odd))}, alive {alive}')
+        b64(end,'mini-'+t)
+        if stale: unshift()
+        a.kill()
+
+if part=='mini':
+    warm().kill(); configure(close_to_tray=True)
+    a=App(exe,cdp=9333); chk('ready',a.ready(8)); a.close_main(); time.sleep(1); shift(20*60)
+    a.click_tray(); chk('first open after 20 min in the tray',bool(opened(a)) and a.answers()); time.sleep(3)
+    h=a.mini; r=rect(h); tr=a.tray(); W_,H_=u.GetSystemMetrics(0),u.GetSystemMetrics(1)
+    chk('340x460, on screen, above the taskbar',(r[2]-r[0],r[3]-r[1])==(340,460) and r[0]>=0 and r[2]<=W_ and r[3]<=tr[1],(r,tr,(W_,H_)))
+    chk('centered on the icon or pushed in from the edge',abs((r[0]+r[2])/2-(tr[0]+tr[2])/2)<=1 or r[2]==W_-8)
+    b64(shot('mini-open'),'desktop')
+    pw,b=pages(9333); mp=page(b,'mini.html'); m=page(b,'main'); chk('main page came back after starting over',m.evaluate("()=>state.connected&&!state.booting"))
+    chk('lists what you watch','Paper Comets' in mp.inner_text('body'),repr(mp.inner_text('body')[:90]))
+    p0=prog(a,1010); bx=mp.get_by_label('One more on Paper Comets').bounding_box()
+    for _ in range(2): click(r[0]+bx['x']+bx['width']/2,r[1]+bx['y']+bx['height']/2); time.sleep(.3)
+    time.sleep(2); chk('two real clicks on +1 are saved',prog(a,1010)==p0+2,(p0,prog(a,1010)))
+    chk('the main page has the new count',m.evaluate("()=>byId(1010).progress")==p0+2)
+    bx=mp.get_by_role('tab',name='Reading').bounding_box(); click(r[0]+bx['x']+30,r[1]+bx['y']+12); time.sleep(.6)
+    chk('Reading tab',mp.get_by_role('tab',name='Reading').get_attribute('aria-selected')=='true'); mp.get_by_role('tab',name='Watching').click()
+    m.evaluate("()=>wearTheme('daylight')"); time.sleep(1); chk('an open mini-player follows a theme change',near(hexpx(ImageGrab.grab(r),170,330),'#f3f5f9'),hexpx(ImageGrab.grab(r),170,330))
+    b64(ImageGrab.grab(r),'mini-live-daylight')
+    key(0x1B); chk('Escape hides it',bool(wait(lambda:not a.visible(h),3)))
+    time.sleep(.6); a.click_tray(); chk('tray click opens it again',bool(opened(a,4))); time.sleep(1)
+    a.click_tray(); time.sleep(1.2); chk('a second tray click closes it',not a.visible(h))
+    time.sleep(.6); a.click_tray(); opened(a,4); time.sleep(1); neutral(); chk('a click elsewhere hides it',bool(wait(lambda:not a.visible(h),3)))
+    for i in range(10): time.sleep(.5); a.click_tray(); time.sleep(.5)
+    time.sleep(1); chk('20 s of clicking the icon: still answers, one mini-player',a.answers() and sum(t=='MyAnimeRank mini-player' for _,t,_,_ in wins(a.pid))==1)
+    if not a.visible(h): time.sleep(.6); a.click_tray(); opened(a,4)
+    time.sleep(1); mp.get_by_role('button',name='Nine Lives of Mio',exact=True).click(); time.sleep(2.5)
+    chk('a title opens in the main window',a.visible(a.main) and not a.visible(h) and 'Nine Lives of Mio' in m.inner_text('body')); b64(shot('title'),'title-open')
+    a.close_main(); time.sleep(1); shift(20*60); time.sleep(.5); a.click_tray(); chk('second long stay in the tray, mini-player already made',bool(opened(a)) and a.answers()); time.sleep(4)
+    chk('main page started over again',m.evaluate("()=>state.connected&&!state.booting"))
+    b.close(); pw.stop(); unshift(); a.kill()
+
+if part=='tray':
+    warm().kill(); configure(close_to_tray=True)
+    a=App(exe); chk('ready',a.ready(6)); a.click_tray(right=True); time.sleep(1); b64(shot('menu'),'tray-menu'); key(0x1B); time.sleep(.5)
+    a.close_main(); time.sleep(1); shift(20*60); pick(a,1)
+    chk('first open from the menu after 20 min in the tray',bool(opened(a))); time.sleep(3); chk('  main thread answers',a.answers(8000)); unshift(); a.kill()
+    a=App(exe); a.ready(6); a.close_main(); time.sleep(1); shift(20*60); pick(a,3); chk('Open MyAnimeRank after 20 min in the tray',bool(wait(lambda:a.visible(a.main),5))); time.sleep(3)
+    chk('  main thread answers',a.answers()); a.click_tray(); chk('  then the first mini-player',bool(opened(a)) and a.answers()); neutral(); unshift()
+    pick(a,4); 
+    try: a.p.wait(10); q=True
+    except Exception: q=False
+    chk('Quit from the menu ends the app',q); a.kill()
+    configure(close_to_tray=False); a=App(exe); a.ready(6); u.PostMessageW(a.main,0x10,0,0); time.sleep(4); b64(shot('close-ask'),'close-with-setting-off'); say('INFO close with the setting off: process running',a.p.poll() is None); a.kill()
+
+if part=='widget':
+    warm().kill(); configure(close_to_tray=True)
+    a=App(exe); a.ready(6); pick(a,2); w=wait(lambda:a.visible(a.widget) and a.widget,8); chk('Desktop widget from the menu',bool(w)); time.sleep(3)
+    chk('  saved as on',json.load(open(SET))['widget']['on']); chk('  answers',a.answers())
+    a.close_main(); time.sleep(1); r=rect(w); chk('  in the top right corner',r[1]==24 and r[2]==u.GetSystemMetrics(0)-24,r); b64(shot('widget'),'widget-on'); a.kill()
+    for n in range(1,4):
+        a=App(exe); a.ready(6); w=wait(lambda:a.visible(a.widget) and a.widget,8); chk(f'#{n} widget comes back at launch',bool(w)); a.close_main(); time.sleep(1); shift(20*60)
+        a.click_tray(); chk(f'#{n} widget on, 20 min in the tray, first mini-player',bool(opened(a))); time.sleep(3); chk('  main thread answers, widget still there',a.answers(8000) and a.visible(w))
+        if n==1: b64(shot('both'),'widget-and-mini')
+        neutral(); unshift()
+        if n==3:
+            pick(a,2); chk('widget off from the menu',bool(wait(lambda:not a.visible(w),6))); time.sleep(1); chk('  app keeps running in the tray',a.p.poll() is None and a.answers()); chk('  saved as off',not json.load(open(SET))['widget']['on'])
+            a.click_tray(); chk('  mini-player opens',bool(opened(a)) and a.answers())
+        a.kill()
+    # opening the widget itself right after a long stay in the tray
+    configure(close_to_tray=True); a=App(exe); a.ready(6); a.close_main(); time.sleep(1); shift(20*60); pick(a,2); chk('first widget after 20 min in the tray',bool(wait(lambda:a.visible(a.widget),8))); time.sleep(2); a.click_tray(); chk('  and the first mini-player after it',bool(opened(a))); time.sleep(3); chk('  main thread answers',a.answers(8000)); unshift(); a.kill()
+say(f'PART {part} on {label}: {fails} failed')
