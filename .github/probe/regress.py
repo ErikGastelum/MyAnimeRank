@@ -83,7 +83,7 @@ if part=='mini':
     p0=prog(a,1010); bx=mp.get_by_label('One more on Paper Comets').bounding_box()
     for _ in range(2): click(r[0]+bx['x']+bx['width']/2,r[1]+bx['y']+bx['height']/2); time.sleep(.3)
     time.sleep(2); chk('two real clicks on +1 are saved',prog(a,1010)==p0+2,(p0,prog(a,1010)))
-    chk('the main page has the new count',m.evaluate("()=>byId(1010).progress")==p0+2)
+    chk('the main page has the new count',m.evaluate("()=>library.find(x=>x.anilist_id===1010).progress")==p0+2)
     bx=mp.get_by_role('tab',name='Reading').bounding_box(); click(r[0]+bx['x']+30,r[1]+bx['y']+12); time.sleep(.6)
     chk('Reading tab',mp.get_by_role('tab',name='Reading').get_attribute('aria-selected')=='true'); mp.get_by_role('tab',name='Watching').click()
     m.evaluate("()=>wearTheme('daylight')"); time.sleep(1); chk('an open mini-player follows a theme change',near(hexpx(ImageGrab.grab(r),170,330),'#f3f5f9'),hexpx(ImageGrab.grab(r),170,330))
