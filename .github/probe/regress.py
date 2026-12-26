@@ -229,15 +229,15 @@ def hooks():
         m=W.MSG()
         while u.GetMessageW(C.byref(m),None,0,0)>0: u.DispatchMessageW(C.byref(m))
     threading.Thread(target=run,daemon=True).start(); time.sleep(.5)
-if part in('first','second','fresh'):
-    warm().kill(); pad(); hooks(); good=0; shut=back=tried=0; N=20 if part=='fresh' or label=='after' else 10
+if part in('first','second','fresh','wfirst','wfresh'):
+    warm().kill(); pad(); hooks(); good=0; shut=back=tried=0; N=20 if 'fresh' in part or label=='after' else 10
     for n in range(1,N+1):
-        configure(close_to_tray=True); a=App(exe); a.ready(6); a.close_main(); time.sleep(1.5)
+        configure(close_to_tray=True,widget={'on':part[0]=='w','pinned':False,'position':None}); a=App(exe); a.ready(6); a.close_main(); time.sleep(1.5)
         if part=='second': a.click_tray(); opened(a); time.sleep(2); neutral(); time.sleep(1)
-        if part!='fresh': shift(20*60)
+        if 'fresh' not in part: shift(20*60)
         EV.clear(); t0=time.monotonic(); a.click_tray(); time.sleep(5)
         v=a.visible(a.mini); good+=v; say(f'INFO {part} #{n}: still open after 5 s: {v}, answers {a.answers()}')
-        if n<=6 and part!='fresh' or part=='fresh' and not v:
+        if not v or n==1:
             for e in list(EV): say(f'INFO    {e[0]-t0:6.3f} {e[1]:10} {e[2]} | {e[3]} | in {e[4]}')
         if not v:
             a.click_tray(); time.sleep(2); say('INFO    a second click opens it:',a.visible(a.mini))
