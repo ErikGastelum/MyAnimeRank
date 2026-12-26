@@ -8602,6 +8602,79 @@ async fn export_is_signed_in_only() {
     assert_eq!(status, 401);
 }
 
+// ------------------------------------------------------- watch together ----
+
+/// You plan 1-4 and the manga 30. Amy (42) plans 1 and 2, Ben (43) plans 1, 2
+/// and 3, and Dan (45) is followed but not fetched yet.
+fn together_fixture(st: &Shared) {
+    login(st);
+    for (id, media_type, average) in [(1, "anime", Some(7.0)), (2, "anime", Some(8.5)), (3, "anime", None), (4, "anime", Some(9.0)), (30, "manga", None)] {
+        let mut f = fields(id, media_type);
+        f.avg_score = average;
+        st.db.insert_or_update_media(&f, Some("planning")).unwrap();
+    }
+    mine(st, 5, "anime", "completed", Some(8.0), &["Action"]);
+    mine(st, 6, "anime", "watching", None, &["Action"]);
+    let plans = |ids: &[i64]| ids.iter().map(|&id| their(id, "anime", "planning", None, &["Action"])).collect::<Vec<_>>();
+    let mut amy = plans(&[1, 2, 5, 6, 9]); // you've started 5 and 6, and 9 isn't yours
+    amy.push(their(4, "anime", "watching", None, &["Action"])); // Amy has started it
+    amy.push(their(30, "manga", "planning", None, &["Action"]));
+    st.db.replace_friend_list(&friend_list(42, "Amy", amy), &fresh()).unwrap();
+    st.db.replace_friend_list(&friend_list(43, "Ben", plans(&[1, 2, 3])), &fresh()).unwrap();
+    // Nothing in common, so not offered.
+    st.db.replace_friend_list(&friend_list(44, "Cal", plans(&[9])), &fresh()).unwrap();
+    let dan = db::FollowedUser { anilist_user_id: 45, name: "Dan".into(), avatar_url: None };
+    st.db.sync_followed(&[dan], &fresh()).unwrap();
+}
+
+#[tokio::test]
+async fn watch_together_lists_what_you_and_a_friend_both_plan() {
+    let fake = fake_anilist(|_, _| (500, json!({}), None)).await;
+    let st = state_with(&fake);
+    together_fixture(&st);
+    let (s, b) = call(&st, "GET", "/friends/together?media_type=anime", None).await;
+    assert_eq!(s, 200, "{b}");
+    assert!(fake.calls().is_empty()); // stored lists only, even with Dan never fetched
+
+    // Two friends plan 1 and 2, and 2 has the better average. 3 has none.
+    assert_eq!(ids(&b["titles"]), [2, 1, 3]);
+    // Ben shares more, so Ben comes first, in each title's friends too.
+    let friends: Vec<(&str, i64)> = b["friends"].as_array().unwrap().iter().map(|f| (f["name"].as_str().unwrap(), f["shared"].as_i64().unwrap())).collect();
+    assert_eq!(friends, [("Ben", 3), ("Amy", 2)]);
+    assert_eq!(b["titles"][0]["friends"], json!([43, 42]));
+    assert_eq!(b["titles"][2]["friends"], json!([43]));
+    assert_eq!((b["titles"][0]["episodes"].as_i64(), b["titles"][0]["avg_score"].as_f64()), (Some(12), Some(8.5)));
+    assert_eq!((b["planned"].as_i64(), b["not_fetched"].as_i64()), (Some(4), Some(1)));
+
+    let (_, m) = call(&st, "GET", "/friends/together?media_type=manga", None).await;
+    assert_eq!((ids(&m["titles"]), m["titles"][0]["friends"].clone()), (vec![30], json!([42])));
+
+    assert_eq!(call(&st, "GET", "/friends/together", None).await.0, 422);
+    assert_eq!(call(&st, "GET", "/friends/together?media_type=movie", None).await.0, 400);
+}
+
+#[tokio::test]
+async fn watch_together_follows_your_list_and_who_is_a_friend() {
+    let st = offline_state().await;
+    together_fixture(&st);
+    // Starting a title takes it off.
+    let id = st.db.get_library(Some("anime"), Some("planning"), "overall").unwrap().iter().find(|m| m.fields.anilist_id == 2).unwrap().id;
+    let (s, _) = call(&st, "PUT", &format!("/media/{id}/status"), Some(json!({"status": "watching"}))).await;
+    assert_eq!(s, 200);
+    let (_, b) = call(&st, "GET", "/friends/together?media_type=anime", None).await;
+    assert_eq!(ids(&b["titles"]), [1, 3]);
+
+    // A friend whose list is private now still counts by the stored copy.
+    st.db.mark_friend_private(42, &fresh()).unwrap();
+    let (_, b) = call(&st, "GET", "/friends/together?media_type=anime", None).await;
+    assert_eq!(b["titles"][0]["friends"], json!([43, 42]));
+
+    // One you removed doesn't.
+    assert_eq!(call(&st, "DELETE", "/friends/43", None).await.0, 200);
+    let (_, b) = call(&st, "GET", "/friends/together?media_type=anime", None).await;
+    assert_eq!((ids(&b["titles"]), b["friends"].as_array().unwrap().len()), (vec![1], 1));
+}
+
 // ------------------------------------- taste leaderboard and friend recs ----
 
 /// You rate 1-5 at 8 and 7 at 9, and plan 6. Amy (42) scores like you, Ben

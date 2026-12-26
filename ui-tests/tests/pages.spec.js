@@ -14,6 +14,7 @@ const PAGES = [
   ['Activity', (ui) => ui.nav('social'), ['Tester watched episode 3 of Paper Comets']],
   ['Friends', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'friends').click(); }, ['2 friends', 'Aiko', 'Ben', '2 following']],
   ['Recommended', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'taste').click(); }, ["Your friends' favorites"]],
+  ['Watch together', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'together').click(); }, ['both plan to watch']],
   ['Group ranking', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'group').click(); }, ['Pick at least one friend']],
   ['Achievements', (ui) => ui.nav('achievements'), ['1 of 12 earned', 'Getting started']],
   ['Profile', (ui) => ui.nav('profile'), ['Tester', '5 days watched', 'Favorites', 'Nagi Asakura']],
