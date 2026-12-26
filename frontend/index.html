@@ -65,6 +65,14 @@
   /* Bulk edit's tick box, in the margin that has the grip otherwise. */
   .tick{position:absolute;left:3px;top:50%;width:18px;height:18px;margin-top:-9px;border-radius:5px;border:2px solid var(--t3);color:transparent;display:flex;align-items:center;justify-content:center}
   [aria-checked="true"]>.tick{background:var(--accent);border-color:var(--accent);color:var(--on)}
+  /* Add many (PRD 4.59): a cover to tick. */
+  .add-tile{position:relative;display:block;min-width:0;cursor:pointer;border-radius:12px}
+  .add-tile[aria-disabled="true"]{cursor:default}
+  .add-cover{position:relative;aspect-ratio:2/3;border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
+  .add-tile[aria-checked="true"] .add-cover::after{content:"";position:absolute;inset:0;border:3px solid var(--accent);border-radius:inherit}
+  .add-tile>.tick,.add-row>.tick{left:auto;right:8px;top:8px;width:24px;height:24px;margin:0;border-radius:7px}
+  .add-tile:not([aria-checked="true"])>.tick{background:var(--bg1)}
+  .add-row>.tick{position:relative;right:auto;top:auto;flex:0 0 20px;width:20px;height:20px;border-radius:6px}
   /* Clear of what stays at the top of the list meanwhile (keepBulkTop). */
   html[data-keys] #app #bulk-top~* :focus{scroll-margin:calc(var(--bulk-top,0px) + 12px) 12px 12px}
   .pal-row{display:flex;align-items:center;gap:12px;min-height:44px;padding:6px 12px;border-radius:9px;cursor:pointer}
@@ -220,6 +228,9 @@ const api={
     .then(()=>apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress:0})})).then(r=>takeDates(id,r)),'list'),
   putRepeat:(id,repeat_count)=>pushes(id,()=>apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})}).then(r=>takeDates(id,r)),'list'),
   putDates:(id,dates)=>pushes(id,()=>apiFetch(`/media/${id}/dates`,{method:'PUT',body:JSON.stringify(dates)})),
+  popularTitles:(mt,page)=>apiFetch(`/catalog/popular?media_type=${mt}&page=${page}`),
+  matchTitles:(media_type,names,search)=>apiFetch('/catalog/match',{method:'POST',body:JSON.stringify({media_type,names,search})}),
+  addTitles:(media_type,ids,status)=>apiFetch('/library/add',{method:'POST',body:JSON.stringify({media_type,ids,status})}),
   putStatuses:(ids,status)=>apiFetch('/library/status',{method:'PUT',body:JSON.stringify({ids,status})}).then(r=>{ids.forEach(id=>editSaved(id,'list'));return r;}),
   getUnsent:()=>apiFetch('/sync/unsent'),
   putNotes:(id,notes,expected)=>pushes(id,()=>apiFetch(`/media/${id}/notes`,{method:'PUT',body:JSON.stringify({notes,expected})})),
@@ -1039,6 +1050,7 @@ const state = {
   pick:loadPickPrefs('anime'),
   homeEdit:false,            // Home (PRD 4.50) shows its sections as a list to arrange
   bulk:null,                 // bulk edit (PRD 4.48): {mt, ids: a Set, ask: the status being confirmed, busy, error}
+  add:null,                  // Add many (PRD 4.59), see openAddMany
   bulkJob:null,              // the last bulk edit on its way to AniList, see followBulk
   palette:null,              // Ctrl+K (PRD 4.47): {q, sel, items}, sel the picked item's id
   profileSettingsOpen:false, pulling:false, backendUnreachable:false,
@@ -1820,7 +1832,7 @@ H.disconnect = async ()=>{
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;_together=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.together=null;state.friendError=null;state.friendInput='';
   _swap=undefined;state.fduel=null;state.recommend=null;Object.assign(state.swap,{text:'',error:null,note:null});
-  state.bulk=null;dropBulkJob();
+  state.bulk=null;state.add=null;dropBulkJob();
   state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_tasteMaps={};_review={};_homeStats='';
   render();
 };
@@ -3104,7 +3116,7 @@ function wireHover(container){
 let _screenKey=null;
 function screenKey(){
   const v=state.view;
-  const sub={library:state.mediaType,home:state.homeEdit,detail:state.current&&state.current.item.anilist_id,
+  const sub={library:state.mediaType,add:state.add&&state.add.mt+state.add.tab+!!addNow().done,home:state.homeEdit,detail:state.current&&state.current.item.anilist_id,
     person:state.person&&state.person.favType+state.person.anilist_id,studio:state.studio&&state.studio.anilist_id,
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
     season:state.season&&state.season.pick&&state.season.pick.season+state.season.pick.year,
@@ -3373,6 +3385,7 @@ function shell(){
     case 'achievements': body=achievementsView(); break;
     case 'profile': body=profileView(); break;
     case 'search': body=searchView(); break;
+    case 'add': body=addView(); break;
     case 'rating': body=state.rating&&state.rating.done?queueSummaryView():(state.rating&&typeof state.rating.ids[state.rating.idx]==='object')?pendingImportView():ratingView(); break;
     case 'detail': body=detailView(); break;
     case 'insights': body=insightsView(); break;
@@ -3483,7 +3496,7 @@ function homeView(){
   </div>`;
   if(state.homeEdit)return page(actBtn('Done','homeCustomize','',true),homeCustomizer());
   if(!library.length)return page('',state.pulling?`<div style="padding:46px 0;">${syncingBlock('Syncing with AniList…')}</div>`
-    :upcomingNote(`Your library is empty. Add something you're watching or reading and this page fills up.<div style="display:flex;gap:10px;margin-top:16px;">${actBtn('Search AniList','openSearch','',true)}${actBtn('Browse Discover','homeGo','discover')}</div>`));
+    :upcomingNote(`Your library is empty. Add something you're watching or reading and this page fills up.<div style="display:flex;gap:10px;margin-top:16px;">${actBtn('Add many at once','openAddMany','anime',true)}${actBtn('Search AniList','openSearch','')}${actBtn('Browse Discover','homeGo','discover')}</div>`));
   const customize=actBtn('Customize','homeCustomize','',false,false,'Move or hide the sections of this page');
   const shown=homeShown(),sections=shown.map(s=>[s,s.body()]).filter(([,body])=>body);
   if(!sections.length)return page(customize,upcomingNote(shown.length?'None of the sections on this page has anything to show right now.':'Every section is hidden. Press Customize to bring some back.'));
@@ -3746,7 +3759,7 @@ function libraryView(){
   if(!sections.length){
     const none=(msg,act,text)=>`<div style="max-width:1000px;margin:0 auto;padding:56px 24px;text-align:center;"><div style="font-size:var(--fs-body);color:var(--t3);margin-bottom:16px;">${msg}</div><div style="display:inline-flex;">${btn(`data-act="${act}"`,text)}</div></div>`;
     return header+(tabItems.length?none(`None of your ${label} match${q?` “${esc(state.libSearch.trim())}”`:''}${filters.length?`${q?' with':''} ${esc(filters.join(', '))}`:''}.`,'clearLibSearch',q&&filters.length?'Clear search and filters':q?'Clear search':'Clear filters')
-      :none(`No ${label} in your library yet.`,'openSearch',`Add ${mt==='anime'?'an anime':'a manga'}`));
+      :none(`No ${label} in your library yet.`,`openAddMany" data-arg="${mt}`,`Add some ${mt}`));
   }
   const body=`<div style="max-width:1000px;margin:0 auto;padding:0 24px 60px;">
     ${sections.map(sec=>{
@@ -4007,6 +4020,272 @@ function paletteBulkActions(){
     .map(([s,n])=>({id:'bulk-'+s,group:'Selected titles',label:`Set ${n} selected to ${STATUS_LABEL[s]}`,words:'bulk edit status change mark',run:()=>H.bulkAsk({dataset:{arg:s}})}));
 }
 
+/* ---- add many (PRD 4.59) ----
+   For someone with a lot to put in at once: tick covers among AniList's most
+   popular titles or a search, or paste a list of names. Both fill the same
+   selection, which gets one status and goes in with one press. Anime and manga
+   each have their own, kept until it's added or the app closes. */
+const ADD_MAX=500; // as many as one call takes
+// AniList takes 30 requests a minute and a new title needs three, with room
+// left for what you do meanwhile (FR-86).
+const ADD_PER_MINUTE=6;
+const ADD_STATUSES={anime:['completed','watching','planning','paused','dropped'],manga:['completed','reading','planning','paused','dropped']};
+const newAdd=()=>({ticked:new Map(),status:'completed',only:false,
+  list:[],page:0,more:true,loading:false,failed:false, // the most popular titles
+  q:'',found:null,searching:false,searchFailed:false,
+  text:'',rows:null,left:0,note:null, // the pasted list, and what was made of it
+  busy:false,error:null,done:null});
+const addNow=()=>state.add[state.add.mt];
+H.openAddMany = (el)=>{
+  const mt=el.dataset.arg==='manga'?'manga':'anime';
+  if(!state.add)state.add={mt,tab:'popular',anime:newAdd(),manga:newAdd()};
+  state.add.mt=mt;state.searchCategoryMenuOpen=false;
+  addNow().done=null;
+  go('add');loadPopular();
+};
+H.setAddType = (el)=>{state.add.mt=el.dataset.arg;render();loadPopular();};
+H.setAddTab = (el)=>{state.add.tab=el.dataset.arg;render();loadPopular();};
+// The first page, or with `next` the one after what's there.
+async function loadPopular(next){
+  const mt=state.add.mt,a=addNow();
+  if(state.add.tab!=='popular'||a.loading||!a.more||(a.page&&!next))return;
+  a.loading=true;a.failed=false;render();
+  try{
+    const r=await api.popularTitles(mt,a.page+1),had=new Set(a.list.map(t=>t.anilist_id));
+    a.list.push(...r.results.filter(t=>!had.has(t.anilist_id)));a.page++;a.more=r.has_more;
+  }catch(e){console.error('popular titles failed:',e);a.failed=true;}
+  a.loading=false;if(state.view==='add')renderSoon();
+}
+H.addMore = ()=>loadPopular(true);
+let _addTimer=null,_addSeq=0;
+H.addQuery = (el)=>{
+  const a=addNow(),mt=state.add.mt,q=el.value,seq=++_addSeq;
+  clearTimeout(_addTimer);
+  a.q=q;a.only=false;a.searchFailed=false;a.searching=!!q.trim();
+  if(!a.searching)a.found=null;
+  else _addTimer=setTimeout(async()=>{
+    let found=null;
+    try{found=(await api.search(q.trim(),mt)).results;}catch(e){console.error('search failed:',e);}
+    if(seq!==_addSeq)return;
+    a.found=found||[];a.searchFailed=!found;a.searching=false;if(state.view==='add')renderSoon();
+  },350);
+  render();
+};
+const inLibrary=()=>new Set(library.map(x=>x.anilist_id));
+// Every title the page has shown, by AniList id.
+function addTitle(id){
+  const a=addNow();
+  return a.ticked.get(id)||[...a.list,...(a.found||[]),...(a.rows||[]).flatMap(r=>r.match?[r.match,...r.others]:[])].find(t=>t.anilist_id===id);
+}
+H.addPick = (el)=>{
+  const a=addNow(),id=+el.dataset.arg,on=!a.ticked.delete(id);
+  if(on)a.ticked.set(id,addTitle(id));
+  a.error=null;
+  // In place: a page of covers isn't drawn again for every tick.
+  document.querySelectorAll(`[data-act="addPick"][data-arg="${id}"]`).forEach(n=>n.setAttribute('aria-checked',on));
+  refreshAddBar();
+};
+function refreshAddBar(){
+  const n=document.getElementById('add-bar');if(!n)return;
+  n.outerHTML=addBar();wireHover(document.getElementById('add-bar'));
+}
+H.addAs = (el)=>{addNow().status=el.dataset.arg;refreshAddBar();};
+H.addOnly = ()=>{const a=addNow();a.only=!a.only;render();};
+H.addClear = ()=>{const a=addNow();a.ticked.clear();a.only=false;a.error=null;render();};
+
+// One name a line, without the bullet or number in front of it and any that
+// repeats. One line with several commas is a list too.
+function addNames(text){
+  let lines=text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  if(lines.length===1&&lines[0].split(',').length>2)lines=lines[0].split(',');
+  const names=new Map();
+  for(const row of lines){
+    // Of a spreadsheet's columns, the first with a word in it.
+    const cells=row.split('\t'),line=cells.find(c=>/\p{L}/u.test(c))||cells[0];
+    const name=line.replace(/^\s*(?:(?:[-*•·–—]|\[[ xX]?\]|\d{1,4}[.)])\s+|\d{1,3}[.)](?=[^\d\s]))/,'').trim().slice(0,200);
+    if(name&&!names.has(name.toLowerCase()))names.set(name.toLowerCase(),name);
+  }
+  return [...names.values()];
+}
+H.addText = (el)=>{
+  addNow().text=el.value;
+  const n=document.getElementById('add-find');if(n){n.outerHTML=addFindBtn();wireHover(document.getElementById('add-find'));}
+};
+// First all at once among the most popular titles, then a search for each one
+// that wasn't there. `a.rows` changes when another list is started meanwhile.
+H.addFind = async ()=>{
+  const a=addNow(),mt=state.add.mt,names=addNames(a.text);if(!names.length)return;
+  const rows=a.rows=names.slice(0,ADD_MAX).map(name=>({name,waiting:true,match:null,others:[]}));
+  a.note=names.length>ADD_MAX?`Only the first ${ADD_MAX} names were looked up. Do the rest after adding these.`:null;
+  a.left=rows.length;a.only=false;render();
+  const on=()=>a.rows===rows&&state.add&&state.add[mt]===a;
+  const show=()=>{a.left=rows.filter(r=>r.waiting).length;if(state.view==='add')renderSoon();};
+  try{
+    const found=(await api.matchTitles(mt,rows.map(r=>r.name),false)).results;
+    found.forEach((r,i)=>{if(r.match&&on())addMatch(a,rows[i],r);});
+    if(on()&&found.some(r=>r.unchecked))a.note=[a.note,"AniList didn't answer everything, so some titles weren't checked for remakes of the same name. They're listed first, for you to tick."].filter(Boolean).join(' ');
+  }
+  catch(e){console.error('looking titles up failed:',e);}
+  if(!on())return;show();
+  await addSearch(a,mt,rows.filter(r=>r.waiting),on,show);
+};
+async function addSearch(a,mt,rows,on,show){
+  for(const row of rows){
+    let r=null;
+    try{[r]=(await api.matchTitles(mt,[row.name],true)).results;}catch(e){console.error('looking a title up failed:',e);}
+    if(!on())return;
+    if(r)addMatch(a,row,r);else{row.waiting=false;row.failed=true;}
+    show();
+  }
+}
+function addMatch(a,row,r){
+  Object.assign(row,r,{waiting:false,failed:false});
+  // One that's worth a look waits for you to tick it.
+  if(r.match&&r.sure&&!library.some(x=>x.anilist_id===r.match.anilist_id))a.ticked.set(r.match.anilist_id,r.match);
+}
+H.addRetry = ()=>{
+  const a=addNow(),mt=state.add.mt,rows=a.rows,again=rows.filter(r=>r.failed);
+  again.forEach(r=>{r.failed=false;r.waiting=true;});a.left=again.length;render();
+  return addSearch(a,mt,again,()=>a.rows===rows&&state.add&&state.add[mt]===a,()=>{a.left=rows.filter(r=>r.waiting).length;if(state.view==='add')renderSoon();});
+};
+H.addEditList = ()=>{const a=addNow();a.rows=null;a.left=0;a.note=null;render();};
+H.addOthers = (el)=>{const r=addNow().rows[+el.dataset.arg];r.open=!r.open;render();};
+// Another title for the same name: it takes the place of the first, ticked.
+H.addSwap = (el)=>{
+  const a=addNow(),[i,id]=el.dataset.arg.split(':').map(Number),r=a.rows[i],to=r.others.find(t=>t.anilist_id===id);
+  // Another name on the list can mean the first one.
+  if(!a.rows.some(o=>o!==r&&o.match&&o.match.anilist_id===r.match.anilist_id))a.ticked.delete(r.match.anilist_id);
+  r.others=[r.match,...r.others.filter(t=>t!==to)];r.match=to;r.sure=true;r.open=false;
+  if(!inLibrary().has(id))a.ticked.set(id,to);
+  render();
+};
+H.addTickAll = ()=>{
+  const a=addNow(),have=inLibrary();
+  a.rows.forEach(r=>{if(r.match&&!r.sure&&!have.has(r.match.anilist_id))a.ticked.set(r.match.anilist_id,r.match);});render();
+};
+H.addByHand = (el)=>{state.add.tab='popular';H.addQuery({value:addNow().rows[+el.dataset.arg].name});loadPopular();};
+H.addAll = async ()=>{
+  const a=addNow(),mt=state.add.mt,status=a.status,ids=[...a.ticked.keys()];if(!ids.length||a.busy)return;
+  a.busy=true;a.error=null;refreshAddBar();
+  let r;
+  try{r=await api.addTitles(mt,ids,status);}
+  catch(e){console.error('adding titles failed:',e);a.busy=false;a.error="Couldn't reach AniList, so nothing was added. Try again.";if(state.view==='add')refreshAddBar();return;}
+  const have=inLibrary();
+  r.added.forEach(x=>{if(!have.has(x.anilist_id))library.push(x);});
+  _uid=library.reduce((m,x)=>Math.max(m,x.id||0),_uid);
+  invalidateInsights();followBulk(r.added.map(x=>x.id));
+  // One ticked while these were on their way is still to be added.
+  const later=new Map([...a.ticked].filter(([id])=>!ids.includes(id)));
+  if(state.add&&state.add[mt]===a)state.add[mt]={...newAdd(),ticked:later,list:a.list,page:a.page,more:a.more,status,
+    done:{ids:r.added.map(x=>x.id),status,missing:r.missing.map(id=>displayTitle(a.ticked.get(id)))}};
+  if(state.view==='add')render();
+};
+H.addRate = ()=>{
+  const {ids}=addNow().done,left=ids.filter(id=>byId(id)&&!byId(id).rating);state.add[state.add.mt].done=null;
+  if(left.length)openRating(left,{queue:{}});
+};
+H.addAgain = ()=>{addNow().done=null;render();loadPopular();};
+
+function addTile(t,have){
+  const id=t.anilist_id,mine=have.has(id),name=esc(displayTitle(t));
+  return `<div class="add-tile" ${mine?'aria-disabled="true"':`data-act="addPick" data-arg="${id}" role="checkbox" aria-checked="${addNow().ticked.has(id)}" aria-label="${name}"`}>
+    <div class="add-cover" style="background:${cover(t.title)};${mine?'opacity:.45;':''}"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(initials(displayTitle(t)))}</span>${povr(t.cover_url,displayTitle(t))}</div>
+    ${mine?'':ADD_TICK}
+    <div title="${name}" style="font-weight:600;font-size:var(--fs-small);line-height:1.3;margin-top:7px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${name}</div>
+    <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">${mine?'In your library':esc(joinMeta([t.year,enumLabel(t.format)]))}</div>
+  </div>`;
+}
+const ADD_TICK='<div class="tick"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>';
+const addGrid=(titles)=>{const have=inLibrary();return `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:18px 14px;">${titles.map(t=>addTile(t,have)).join('')}</div>`;};
+const addLine=(text)=>`<div style="text-align:center;padding:50px 20px;color:var(--t3);font-size:var(--fs-body);">${text}</div>`;
+const addLink=(act,arg,text)=>`<span data-act="${act}" data-arg="${arg}" data-hover="filter:brightness(1.15)" style="color:var(--accent);font-weight:600;font-size:var(--fs-body);cursor:pointer;white-space:nowrap;">${text}</span>`;
+
+function addPopular(a,mt){
+  const q=a.q.trim();
+  const body=q?a.searching?addLine('Searching…')
+      :a.searchFailed?addLine("Couldn't reach AniList. Try again shortly.")
+      :a.found.length?addGrid(a.found):addLine(`No ${mt} match “${esc(q)}”.`)
+    :(a.list.length?addGrid(a.list):'')
+      +(a.loading?addLine('Loading…'):a.failed?addLine(`Couldn't reach AniList. ${addLink('addMore','','Try again')}`)
+        :a.more?`<div style="display:flex;justify-content:center;margin-top:24px;">${actBtn('Show more','addMore','')}</div>`:'');
+  return `<div style="position:relative;margin-bottom:18px;">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" style="position:absolute;left:15px;top:50%;transform:translateY(-50%);color:var(--t3);"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <input id="in-addQuery" data-input="addQuery" value="${esc(a.q)}" placeholder="Search for ${mt}, or tick from the most popular below" style="width:100%;height:44px;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:0 16px 0 42px;font-size:var(--fs-body);color:var(--t1);outline:none;" />
+    </div>${body}`;
+}
+function addFindBtn(){
+  const n=addNames(addNow().text).length;
+  return `<div id="add-find" data-act="${n?'addFind':''}" ${n?'data-hover="filter:brightness(1.1)"':'aria-disabled="true"'} style="flex:0 0 auto;padding:12px 20px;border-radius:11px;background:var(--accent);color:var(--on);font-weight:700;font-size:var(--fs-body);cursor:${n?'pointer':'default'};${n?'':'opacity:.5;'}">${n?`Find ${nTitles(n)}`:'Find titles'}</div>`;
+}
+function addPaste(a,mt){
+  if(!a.rows)return `<div style="font-size:var(--fs-body);color:var(--t2);line-height:1.55;margin-bottom:12px;">Paste a list from a note, a chat or a spreadsheet column, one title a line. You'll see what each one was matched to before anything is added.</div>
+    <textarea id="in-addText" data-input="addText" data-keep-scroll aria-label="Titles, one a line" rows="12" placeholder="${mt==='anime'?'Death Note&#10;Demon Slayer&#10;Attack on Titan season 2':'Berserk&#10;Chainsaw Man&#10;Vagabond'}" style="display:block;width:100%;box-sizing:border-box;resize:vertical;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:14px 16px;font-family:inherit;font-size:var(--fs-body);line-height:1.6;color:var(--t1);outline-color:var(--accent);">${esc(a.text)}</textarea>
+    <div style="display:flex;justify-content:flex-end;margin-top:12px;">${addFindBtn()}</div>`;
+  const have=inLibrary(),of={check:[],found:[],mine:[],none:[],failed:[]};
+  a.rows.forEach((r,i)=>{if(!r.waiting)of[r.failed?'failed':!r.match?'none':have.has(r.match.anilist_id)?'mine':r.sure?'found':'check'].push([r,i]);});
+  const meta=t=>esc(joinMeta([t.year,enumLabel(t.format),totalCount(t)!=null?countLabel(t):null]));
+  const row=([r,i])=>{
+    const t=r.match,mine=have.has(t.anilist_id),name=esc(displayTitle(t));
+    return `<div style="border-top:1px solid var(--line2);">
+      <div style="display:flex;align-items:center;gap:12px;padding:9px 14px;">
+        <div class="add-row" ${mine?'':`data-act="addPick" data-arg="${t.anilist_id}" role="checkbox" aria-checked="${a.ticked.has(t.anilist_id)}" aria-label="${name}"`} style="flex:1;min-width:0;display:flex;align-items:center;gap:12px;border-radius:8px;${mine?'':'cursor:pointer;'}">
+          ${mine?'':ADD_TICK}${titleThumb(t,36,52)}
+          <div style="flex:1;min-width:0;"><div style="font-weight:600;font-size:var(--fs-body);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${name}</div>
+            <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${meta(t)} · you wrote “${esc(r.name)}”</div></div>
+        </div>
+        ${r.others.length?`<span data-act="addOthers" data-arg="${i}" aria-expanded="${!!r.open}" aria-label="Other matches for ${esc(r.name)}" data-hover="filter:brightness(1.15)" style="flex:0 0 auto;color:var(--accent);font-weight:600;font-size:var(--fs-small);cursor:pointer;">${r.open?'Hide':'Not this one?'}</span>`:''}
+      </div>
+      ${r.open?`<div style="padding:0 14px 12px 46px;display:flex;flex-direction:column;gap:6px;">${r.others.map(o=>`<div data-act="addSwap" data-arg="${i}:${o.anilist_id}" data-hover="border-color:var(--accent)" style="display:flex;align-items:center;gap:10px;padding:6px 10px;background:var(--s2);border:1px solid var(--line2);border-radius:9px;cursor:pointer;">${titleThumb(o,26,38)}<span style="flex:0 1 auto;min-width:0;font-weight:600;font-size:var(--fs-small);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(o))}</span><span style="flex:0 0 auto;font-size:var(--fs-small);color:var(--t3);">${meta(o)}</span></div>`).join('')}
+        <div>${addLink('addByHand',i,'Search for it')}</div></div>`:''}
+    </div>`;
+  };
+  const group=(title,rows,extra,html)=>rows.length?`<section style="background:var(--s1);border:1px solid var(--line);border-radius:13px;overflow:hidden;margin-bottom:16px;">
+      <div style="display:flex;align-items:center;gap:14px;padding:12px 14px;"><h2 style="flex:1;font-size:var(--fs-body);font-weight:700;">${title}</h2>${extra||''}</div>${html||rows.map(row).join('')}</section>`:'';
+  const names=(rows,link)=>rows.map(([r,i])=>`<div style="display:flex;align-items:center;gap:12px;padding:9px 14px;border-top:1px solid var(--line2);font-size:var(--fs-body);"><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.name)}</span>${link?addLink('addByHand',i,'Search for it'):''}</div>`).join('');
+  return `<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:14px;">
+      <span role="status" style="font-size:var(--fs-body);color:var(--t2);">${a.left?`Looking up ${nTitles(a.left)}…`:`${nTitles(a.rows.length)} looked up.`}</span>${addLink('addEditList','','Change the list')}</div>
+    ${a.note?`<div style="font-size:var(--fs-body);color:var(--warn);margin-bottom:14px;">${a.note}</div>`:''}
+    ${group(`Check these first (${of.check.length})`,of.check,addLink('addTickAll','','Tick all'))}
+    ${group(`Couldn't be looked up (${of.failed.length})`,of.failed,a.left?'':addLink('addRetry','','Try again'),names(of.failed))}
+    ${group(`Not found (${of.none.length})`,of.none,'',names(of.none,true))}
+    ${group(`Found (${of.found.length})`,of.found)}
+    ${group(`Already in your library (${of.mine.length})`,of.mine)}`;
+}
+function addBar(){
+  const a=addNow(),mt=state.add.mt,n=a.ticked.size,over=n>ADD_MAX,go=n&&!over&&!a.busy;
+  return `<div id="add-bar" style="position:sticky;top:0;z-index:5;padding:8px 0;margin-bottom:12px;">
+    <div style="background:var(--s1);border:1px solid color-mix(in srgb,var(--accent) 55%,var(--line));border-radius:12px;padding:10px 12px;box-shadow:0 12px 30px var(--shadow);">
+      <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;">
+        <span role="status" style="font-size:var(--fs-body);font-weight:700;">${n?`${n} ticked`:'Tick titles to add'}</span>
+        ${n?`<span style="display:flex;gap:12px;margin-left:4px;">${addLink('addOnly','',a.only?'Show all':'Show them')}${addLink('addClear','','Clear')}</span>`:''}
+        <span style="flex:1;"></span>
+        <div role="radiogroup" aria-label="Add them as" style="display:flex;flex-wrap:wrap;gap:6px;">${ADD_STATUSES[mt].map(s=>{const on=a.status===s;return `<div data-act="addAs" data-arg="${s}" role="radio" aria-checked="${on}" style="height:34px;padding:0 11px;border-radius:9px;display:flex;align-items:center;cursor:pointer;font-weight:600;font-size:var(--fs-body);background:${on?'color-mix(in srgb,var(--accent) 16%,transparent)':'var(--s2)'};color:${on?'var(--accent)':'var(--t2)'};border:1px solid ${on?'color-mix(in srgb,var(--accent) 40%,transparent)':'var(--line)'};">${STATUS_LABEL[s]}</div>`;}).join('')}</div>
+        <div data-act="${go?'addAll':''}" ${go?'data-hover="filter:brightness(1.1)"':'aria-disabled="true"'} style="height:34px;padding:0 15px;border-radius:9px;display:flex;align-items:center;background:var(--accent);color:var(--on);font-weight:700;font-size:var(--fs-body);white-space:nowrap;cursor:${go?'pointer':'default'};${go?'':'opacity:.5;'}">${a.busy?'Adding…':n?`Add ${n} ${mt}`:'Add'}</div>
+      </div>
+      ${a.error||over?`<div role="alert" style="font-size:var(--fs-body);color:var(--bad);margin-top:8px;">${a.error||`${ADD_MAX} at a time is the most. Untick ${n-ADD_MAX}, and add those after.`}</div>`:''}
+    </div></div>`;
+}
+function addDone(a,mt){
+  const {ids,status,missing}=a.done,n=ids.length;
+  return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:30px;max-width:640px;">
+    <h2 role="status" style="font-size:var(--fs-head);font-weight:700;margin-bottom:10px;">${n?`Added ${n} ${mt} as ${STATUS_LABEL[status]}`:'Nothing new to add'}</h2>
+    <div style="font-size:var(--fs-body);color:var(--t2);line-height:1.6;margin-bottom:20px;">${n?`They're in your library now. ${n>ADD_PER_MINUTE?`AniList gets them in the background, which takes about ${Math.ceil(n/ADD_PER_MINUTE)} minutes. You can keep using the app, or close it and the rest go out next time.`:'AniList gets them in a moment.'}`:missing.length?'':'You have all of these already.'}
+      ${missing.length?`<div style="margin-top:8px;">AniList no longer has ${missing.map(esc).join(', ')}.</div>`:''}</div>
+    <div style="display:flex;flex-wrap:wrap;gap:10px;">${n&&status!=='planning'?actBtn('Rate them now','addRate','',true):''}${actBtn(`Go to your ${mt}`,'nav',mt,!n||status==='planning')}${actBtn('Add more','addAgain','')}</div>
+  </div>`;
+}
+function addView(){
+  const {mt,tab}=state.add,a=addNow();
+  const seg=(t,lbl)=>{const on=mt===t;return `<div data-act="setAddType" data-arg="${t}" aria-pressed="${on}" style="padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600;font-size:var(--fs-body);background:${on?'var(--s3)':'transparent'};color:${on?'var(--t1)':'var(--t3)'};">${lbl}</div>`;};
+  const body=a.done?addDone(a,mt):`<div role="tablist" style="display:flex;gap:26px;border-bottom:1px solid var(--line);margin-bottom:8px;">${[['popular','Tick titles'],['paste','Paste a list']].map(([k,lbl])=>{const on=k===tab;return `<div data-act="setAddTab" data-arg="${k}" role="tab" aria-selected="${on}" style="padding:0 2px 11px;margin-bottom:-1px;cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};border-bottom:2px solid ${on?'var(--accent)':'transparent'};">${lbl}</div>`;}).join('')}</div>
+    ${addBar()}
+    ${a.only&&a.ticked.size?addGrid([...a.ticked.values()]):tab==='paste'?addPaste(a,mt):addPopular(a,mt)}`;
+  return `<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px;"><h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Add many at once</h1>
+      <div style="display:flex;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:3px;gap:3px;">${seg('anime','Anime')}${seg('manga','Manga')}</div></div>
+    ${body}</div>`;
+}
+
 /* ---- discover ---- */
 function discoverView(){
   const mt=state.discoverType;
@@ -4114,7 +4393,8 @@ function searchView(){
   const emptyMsg=q&&!_searchPending&&!count?`no ${emptyNoun} match "${esc(state.query)}"`:'';
   return `<div style="padding:24px 24px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">
     <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin-bottom:22px;">
-      <div><h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Find something to rate</h1></div>
+      <h1 style="flex:1;font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Find something to rate</h1>
+      <div data-act="openAddMany" data-arg="${state.searchType}" title="Tick titles or paste a list, and add them together" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;height:42px;padding:0 16px;border-radius:11px;background:var(--s1);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-weight:600;font-size:var(--fs-body);">Add many at once</div>
       <div data-searchmenu style="position:relative;">
         <div data-act="toggleSearchCategoryMenu" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:8px;height:42px;padding:0 16px;border-radius:11px;background:var(--s1);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-weight:600;font-size:var(--fs-body);">${catLabel}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
         <div id="menu-searchCategory" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:10;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px var(--shadow);min-width:160px;opacity:${state.searchCategoryMenuOpen?'1':'0'};pointer-events:${state.searchCategoryMenuOpen?'auto':'none'};">
@@ -9204,6 +9484,7 @@ function paletteCommands(){
     ]),
     action('customize-home','Customize Home','arrange move hide sections layout widgets',()=>{H.nav({dataset:{arg:'home'}});state.homeEdit=true;render();}),
     action('guess','Guess the score','game community average',()=>{from('discover');H.openGuess();}),
+    ...['anime','manga'].map(mt=>action('add-many-'+mt,`Add many ${mt} at once`,'bulk import paste list several multiple new titles',()=>{from('library',mt);H.openAddMany({dataset:{arg:mt}});})),
     action('search','Search AniList','add new title find character staff studio user',()=>paletteSearch('')),
     action('pull','Pull from AniList','sync refresh update',settings(H.pull),'Bring in changes made on AniList'),
     conflicts?action('conflicts','Review sync conflicts','anilist resolve',H.openConflicts,`${conflicts} to review`):null,

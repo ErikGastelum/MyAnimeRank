@@ -24,10 +24,8 @@ impl TtlCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Value, E>>,
     {
-        if let Some((expires, value)) = self.lock().get(key) {
-            if Instant::now() < *expires {
-                return Ok(value.clone());
-            }
+        if let Some(value) = self.get(key) {
+            return Ok(value);
         }
         let value = fetch().await?;
         let mut store = self.lock();
@@ -36,6 +34,11 @@ impl TtlCache {
         store.retain(|_, (expires, _)| now < *expires);
         store.insert(key.to_string(), (now + ttl, value.clone()));
         Ok(value)
+    }
+
+    /// What's stored and still fresh, without fetching it.
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.lock().get(key).filter(|(expires, _)| Instant::now() < *expires).map(|(_, value)| value.clone())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, Value)>> {

@@ -76,6 +76,7 @@ type Media {
   duration: Int
   averageScore: Int
   popularity: Int
+  synonyms: [String]
   status(version: Int): MediaStatus
   startDate: FuzzyDate
   isAdult: Boolean
