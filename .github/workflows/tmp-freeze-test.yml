@@ -1,0 +1,41 @@
+name: Temporary mini-player test
+on:
+  push:
+    branches: [claude/project-thread-doz859]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: 13c76c5c954bfad228efc91663529b7affcf86da }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+        shell: bash
+        working-directory: src-tauri
+      - uses: actions/upload-artifact@v4
+        with: { name: after-installer, path: src-tauri/target/release/bundle/nsis/*-setup.exe }
+  look:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          pip install -q pillow playwright
+          echo "127.0.0.1 graphql.anilist.co" >> /c/Windows/System32/drivers/etc/hosts
+          gh release download v2.4.0 -p '*windows-x64-setup.exe' -O before.exe
+          ./before.exe //S; sleep 5
+          ls "$LOCALAPPDATA/MyAnimeRank"
+          exe=$(ls "$LOCALAPPDATA"/MyAnimeRank/*.exe | grep -vi uninst | head -1)
+          python .github/probe/freeze.py "$(cygpath -w "$exe")" before 3 jump
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: look, path: out }
