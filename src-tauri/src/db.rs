@@ -1038,6 +1038,31 @@ impl Db {
         Ok(id)
     }
 
+    /// Add many titles (PRD 4.59), in one transaction: all of them or none.
+    /// One that's in the library already is left as it is. Completed ones get
+    /// every episode or chapter counted. No dates are stamped: these are
+    /// mostly titles from years ago, not from today. Every added title is on
+    /// the push queue when this returns. Returns the new ids.
+    pub fn add_titles(&self, titles: &[MediaFields], status: &str) -> DbResult<Vec<i64>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        let mut added = Vec::new();
+        for f in titles {
+            if tx.query_row("SELECT 1 FROM media WHERE anilist_id = ?", [f.anilist_id], |_| Ok(())).optional()?.is_some() {
+                continue;
+            }
+            let id = Self::upsert_media(&tx, f, Some(status))?;
+            let total = if f.media_type == "manga" { f.chapters } else { f.episodes };
+            let progress = if status == "completed" { total.unwrap_or(0) } else { 0 };
+            tx.execute("UPDATE media SET progress = ?, updated_at = ? WHERE id = ?", params![progress, now, id])?;
+            tx.execute("INSERT OR REPLACE INTO push_queue (media_id, queued_at) VALUES (?, ?)", params![id, now])?;
+            added.push(id);
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
     fn upsert_media(conn: &Connection, f: &MediaFields, status: Option<&str>) -> DbResult<i64> {
         let existing: Option<i64> = conn
             .query_row("SELECT id FROM media WHERE anilist_id = ?", [f.anilist_id], |r| r.get(0))

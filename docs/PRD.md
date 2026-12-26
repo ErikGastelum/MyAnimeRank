@@ -722,6 +722,20 @@ Send a title to a friend with a note (backlog idea 87), as a code like a friend 
 | FR-324 | **Getting one.** Pasted in the same box as a duel, it's listed under "Recommended to you" with the title, who sent it and the note as plain text. The same title from the same friend again replaces the note. |
 | FR-325 | **Your list stays yours.** Opening a recommendation adds nothing. "Add to Planning" does, and a title you already have shows its status instead. Remove takes the recommendation off the page only. |
 
+## 4.59 Add Many Titles
+
+For someone who arrives without an AniList history, or with a long list somewhere else: put many titles in at once instead of one at a time. An AniList account is still needed (FR-47); it can be a new, empty one.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-328 | **The page.** "Add many at once", for anime or manga, opened from Search, an empty Home, an empty library tab or the command palette (4.47). Two tabs, "Tick titles" and "Paste a list", fill one selection. Anime and manga each keep their own until it's added or the app closes. |
+| FR-329 | **Tick titles.** AniList's most popular titles as covers, 50 more with each "Show more", and a search in the same place. Ticks stay while you search or change tabs. Titles you already have say so and can't be ticked. |
+| FR-330 | **Paste a list.** One title a line (or one line with commas), with or without numbers and bullets. Each name shows the title it was matched to. A certain match is ticked. One worth a look, such as a name two titles share, is listed first and left unticked, with other titles to swap in. A name that isn't found can be searched for by hand. |
+| FR-331 | **Matching.** Names are looked for among the most popular titles first (up to 500, kept 24 hours), then the rest are searched one request each, through the shared limiter (FR-86). A lookup that fails can be tried again without starting over. |
+| FR-332 | **Adding.** One status for the whole selection, Completed by default, and up to 500 titles at a time. All are added or none. Completed sets progress to the last episode or chapter; no start or finish date is made up. A title already in the library is left as it is. |
+| FR-333 | **AniList.** Titles are in the library right away and saved to AniList in the background through the saved queue, about 6 a minute, also after a restart. An entry AniList already has is never overwritten (FR-24). |
+| FR-334 | **Rating.** After adding, "Rate them now" goes through the new titles one by one (not offered for Planning). |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1603,6 +1617,18 @@ DELETE: { "deleted": true }
 // FR-322 to FR-325. 422 for a note over 280 characters, 404 for an unknown title or recommendation.
 ```
 
+## GET /catalog/popular, POST /catalog/match and POST /library/add
+
+```
+GET  /catalog/popular?media_type=&page=   ->  { results: [ Title ], has_more: boolean }            // most popular first, 50 a page, page 1 to 100, cached 24 h
+POST /catalog/match  { media_type, names: [string], search: boolean }
+     ->  { results: [ { name, match: Title | null, sure: boolean, others: [ Title ] } ] }          // in the order asked
+     // search false: up to 500 names, among the most popular titles only. search true: one name, searched on AniList.
+POST /library/add    { media_type, ids: [anilist_id], status }
+     ->  { added: [ full media rows ], missing: [anilist_id] }                                     // missing: AniList doesn't have them
+// PRD 4.59. 422 for more than 500, an unknown status, or rewatching/rereading. 502 when AniList can't be reached: nothing was added.
+```
+
 ## GET /media/by-anilist/{anilist_id}/friend-scores
 
 ```
@@ -1984,6 +2010,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M53 | Watch together (4.56, FR-314 to FR-317, backlog idea 85): a Social page of the titles on both your Planning list and a friend's; GET /friends/together, no schema change. |
 | M54 | Friend duel (4.57, FR-318 to FR-321, backlog idea 86): the same This or That pairs answered by two friends, passed between their apps as a code in a message; the `friend_duel` table (schema version 12). |
 | M55 | Recommend to a friend (4.58, FR-322 to FR-325, backlog idea 87): a title and a note as a code, listed for the friend and added only when they choose; the `recommendation` table (schema version 12). |
+| M56 | Add many titles (4.59, FR-328 to FR-334): tick covers or paste a list, and add them together with one status; GET /catalog/popular, POST /catalog/match and POST /library/add, no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

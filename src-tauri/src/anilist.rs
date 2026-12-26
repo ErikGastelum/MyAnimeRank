@@ -12,6 +12,7 @@ use chrono::{DateTime, Datelike, Local, SecondsFormat};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::bulk_add::{self, CatalogTitle};
 use crate::db::{normalize_score, round1, FollowedUser, FriendEntry, FriendList, ListDates, MediaFields, Scores};
 use crate::limiter::{Hold, Lane, Limiter, Priority, MAX_PAUSE_WAIT};
 use crate::scoring::{self, ListOptions, LIST_OPTIONS_FIELDS};
@@ -319,6 +320,30 @@ impl AniList {
         let q = format!("query ($idIn: [Int]) {{ Page(page: 1, perPage: 50) {{ media(id_in: $idIn) {{ {MEDIA_FIELDS} }} }} }}");
         let data = self.graphql(&q, Some(json!({"idIn": ids})), None, 15).await?;
         map_nodes(&data["Page"]["media"])
+    }
+
+    // ----------------------------------------------- add many titles (4.59) ----
+
+    /// One page of AniList's most popular titles, adult ones and music videos
+    /// left out.
+    pub async fn popular_page(&self, media_type: &str, page: usize) -> AlResult<Vec<CatalogTitle>> {
+        let q = format!(
+            "query ($type: MediaType, $page: Int, $perPage: Int) {{ Page(page: $page, perPage: $perPage) {{
+               media(type: $type, isAdult: false, format_not_in: [MUSIC], sort: POPULARITY_DESC) {{ {CATALOG_FIELDS} }} }} }}"
+        );
+        let vars = json!({"type": al_type(media_type), "page": page, "perPage": bulk_add::PER_PAGE});
+        let data = self.graphql(&q, Some(vars), None, 15).await?;
+        map_catalog(&data["Page"]["media"])
+    }
+
+    /// `search`, for finding the title a typed name means.
+    pub async fn search_catalog(&self, query: &str, media_type: &str) -> AlResult<Vec<CatalogTitle>> {
+        let q = format!(
+            "query ($q: String, $type: MediaType) {{ Page(page: 1, perPage: 10) {{
+               media(search: $q, type: $type, format_not_in: [MUSIC], sort: SEARCH_MATCH) {{ {CATALOG_FIELDS} }} }} }}"
+        );
+        let data = self.graphql(&q, Some(json!({"q": query, "type": al_type(media_type)})), None, 15).await?;
+        map_catalog(&data["Page"]["media"])
     }
 
     // ---------------------------------------------------- authenticated ----
@@ -1881,6 +1906,10 @@ const MEDIA_FIELDS: &str = "id type title { romaji english native } coverImage {
     studios(isMain: true) { nodes { name } } seasonYear season format episodes chapters volumes duration
     description(asHtml: false) averageScore popularity";
 
+/// MEDIA_FIELDS without what only a stored title needs, and what else it's called.
+const CATALOG_FIELDS: &str = "id type title { romaji english native } synonyms coverImage { large } seasonYear startDate { year }
+    format episodes chapters popularity";
+
 const FAVOURITES_FIELDS: &str = "favourites {
     anime { nodes { id title { romaji english native } coverImage { large } } }
     manga { nodes { id title { romaji english native } coverImage { large } } }
@@ -2137,6 +2166,20 @@ fn map_media(node: &Value) -> AlResult<MediaFields> {
 
 fn map_nodes(nodes: &Value) -> AlResult<Vec<MediaFields>> {
     arr(nodes).iter().map(map_media).collect()
+}
+
+fn map_catalog(nodes: &Value) -> AlResult<Vec<CatalogTitle>> {
+    arr(nodes)
+        .iter()
+        .map(|n| {
+            Ok(CatalogTitle {
+                fields: map_media(n)?,
+                synonyms: arr(&n["synonyms"]).iter().filter_map(str_of).collect(),
+                start_year: n["startDate"]["year"].as_i64(),
+                popularity: n["popularity"].as_i64().unwrap_or(0),
+            })
+        })
+        .collect()
 }
 
 fn list_entry(e: &Value, media_type: &str) -> EntryState {

@@ -23,7 +23,7 @@ const media = (id, type, romaji, more) => ({
   startDate: { year: more.year ?? 2015, month: 4, day: 5 },
   averageScore: 75, popularity: 50_000 - (id % 1000) * 100, isAdult: false,
   description: `The story of ${romaji}.`,
-  favourites: 1200, trending: 5, nextAiring: null, relations: [], recommended: [],
+  favourites: 1200, trending: 5, synonyms: [], nextAiring: null, relations: [], recommended: [],
   ...more,
 });
 const anime = (id, romaji, more) => media(id, 'ANIME', romaji, {

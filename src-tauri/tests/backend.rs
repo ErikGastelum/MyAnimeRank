@@ -11493,3 +11493,143 @@ async fn a_code_that_cant_be_used_says_why_and_keeps_nothing() {
 fn st_duel_id(st: &Shared) -> String {
     st.db.friend_duels().unwrap()[0].duel_id.clone()
 }
+
+// ------------------------------------------------- add many titles (4.59) ----
+
+/// Answers `media(id_in:)` with whichever of `ids` were asked for, and lets
+/// every title be saved as new.
+fn catalog_by_ids(ids: Vec<(i64, &'static str)>) -> impl Fn(&str, &Value) -> Reply + Send + Sync + 'static {
+    move |q, v| {
+        if q.contains("id_in: $idIn") {
+            let asked: Vec<i64> = v["idIn"].as_array().unwrap().iter().map(|i| i.as_i64().unwrap()).collect();
+            assert!(asked.len() <= 50, "AniList sends 50 at most");
+            let media: Vec<Value> = ids.iter().filter(|(id, _)| asked.contains(id)).map(|(id, t)| media_node(*id, t)).collect();
+            return (200, json!({"data": {"Page": {"media": media}}}), None);
+        }
+        if q.contains("MediaList(userId") {
+            return (404, json!({"data": null, "errors": [{"message": "Not Found.", "status": 404}]}), None);
+        }
+        if q.contains("Viewer") {
+            return (200, json!({"data": {"Viewer": {"id": 1, "name": "me", "mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}}}}), None);
+        }
+        save_ok()
+    }
+}
+
+#[tokio::test]
+async fn adding_many_counts_what_is_finished_stamps_no_date_and_sends_each_once() {
+    let fake = fake_anilist(catalog_by_ids(vec![(1, "ANIME"), (2, "ANIME"), (3, "ANIME"), (4, "MANGA")])).await;
+    let st = state_with(&fake);
+    login(&st);
+    let mine = synced_title(&st, 2, "anime", "paused", 5);
+    // Twice, mine already, a manga, and one AniList doesn't have.
+    let body = json!({"media_type": "anime", "ids": [3, 1, 3, 2, 4, 99], "status": "completed"});
+    let (code, b) = call(&st, "POST", "/library/add", Some(body)).await;
+    assert_eq!((code, &b["missing"]), (200, &json!([4, 99])), "{b}");
+    let added: Vec<Value> = b["added"].as_array().unwrap().iter().map(|m| json!([m["anilist_id"], m["status"], m["progress"], m["completed_at"]])).collect();
+    assert_eq!(added, vec![json!([3, "completed", 12, null]), json!([1, "completed", 12, null])]);
+    let kept = st.db.get_media_by_id(mine).unwrap().unwrap();
+    assert_eq!((kept.status.as_str(), kept.progress), ("paused", 5));
+    wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+    let sent: Vec<Value> = fake
+        .calls_containing("SaveMediaListEntry")
+        .iter()
+        .map(|v| json!([v["mediaId"], v["status"], v["progress"], v.get("completedAt").is_some()]))
+        .collect();
+    assert_eq!(sent, vec![json!([3, "COMPLETED", 12, false]), json!([1, "COMPLETED", 12, false])]);
+}
+
+#[tokio::test]
+async fn adding_many_asks_for_fifty_at_a_time() {
+    let ids: Vec<i64> = (1..=120).collect();
+    let fake = fake_anilist(catalog_by_ids(ids.iter().map(|&i| (i, "MANGA")).collect())).await;
+    let st = state_with(&fake);
+    login(&st);
+    let (code, b) = call(&st, "POST", "/library/add", Some(json!({"media_type": "manga", "ids": ids, "status": "planning"}))).await;
+    assert_eq!((code, b["added"].as_array().unwrap().len()), (200, 120));
+    assert_eq!(b["added"][0]["progress"], 0);
+    assert_eq!(fake.calls_containing("id_in: $idIn").len(), 3);
+}
+
+/// The second page fails: nothing of the first is kept either.
+#[tokio::test]
+async fn adding_many_adds_all_or_nothing() {
+    let answer = catalog_by_ids((1..=80).map(|i| (i, "ANIME")).collect());
+    let fake = fake_anilist(move |q, v| {
+        if v["idIn"].as_array().is_some_and(|ids| ids.len() < 50) { (500, json!({}), None) } else { answer(q, v) }
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let add = |ids: Vec<i64>, status: &'static str| json!({"media_type": "anime", "ids": ids, "status": status});
+    let (code, _) = call(&st, "POST", "/library/add", Some(add((1..=80).collect(), "completed"))).await;
+    assert_eq!(code, 502);
+    for (ids, status) in [(vec![1], "reading"), (vec![1], "rewatching"), ((1..=501).collect(), "planning")] {
+        assert_eq!(call(&st, "POST", "/library/add", Some(add(ids, status))).await.0, 422, "{status}");
+    }
+    assert!(st.db.get_library(None, None, "title").unwrap().is_empty());
+    assert_eq!(st.db.queued_pushes().unwrap(), Vec::<i64>::new());
+}
+
+/// Added on AniList's site since the last Pull: that entry isn't written over.
+#[tokio::test]
+async fn adding_many_never_overwrites_an_entry_anilist_has() {
+    let answer = catalog_by_ids(vec![(1, "ANIME")]);
+    let fake = fake_anilist(move |q, v| if q.contains("MediaList(userId") { on_list("POINT_10_DECIMAL", 1_700_000_000) } else { answer(q, v) }).await;
+    let st = state_with(&fake);
+    login(&st);
+    let (_, b) = call(&st, "POST", "/library/add", Some(json!({"media_type": "anime", "ids": [1], "status": "planning"}))).await;
+    wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+    assert_eq!(unsent(&st).await["conflicts"], json!([b["added"][0]["id"]]));
+    assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+}
+
+#[tokio::test]
+async fn names_are_matched_among_popular_titles_first_and_then_searched() {
+    let fake = fake_anilist(|q, v| {
+        let named = |id: i64, name: &str| {
+            let mut m = media_node(id, "ANIME");
+            m["title"]["romaji"] = json!(name);
+            m["synonyms"] = json!([format!("Alias {id}")]);
+            m["startDate"] = json!({"year": 2001});
+            m["popularity"] = json!(1_000_000 - id);
+            m
+        };
+        let media = match (v["q"].as_str(), v["page"].as_i64()) {
+            (Some("rare season 2"), _) => vec![named(900, "Rare Season 2")],
+            (Some(_), _) => vec![],
+            (_, Some(page)) => (1..=50)
+                .map(|i| match page * 100 + i {
+                    105 => named(105, "Neo Comet"),
+                    205 => named(205, "Comet: The Movie"),
+                    id => named(id, &format!("Show {page} {i}")),
+                })
+                .collect(),
+            _ => panic!("unexpected request: {q}"),
+        };
+        (200, json!({"data": {"Page": {"media": media}}}), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    let look_up = |names: Value, search: bool| json!({"media_type": "anime", "names": names, "search": search});
+    let (_, b) = call(&st, "POST", "/catalog/match", Some(look_up(json!(["show 2 7", "alias 101", "Rare s2"]), false))).await;
+    let ids: Vec<&Value> = b["results"].as_array().unwrap().iter().map(|r| &r["match"]["anilist_id"]).collect();
+    assert_eq!(ids, [&json!(207), &json!(101), &Value::Null], "{b}");
+    // Three names never cost more than three requests, and the pages are kept.
+    assert_eq!(fake.calls().len(), 3);
+    // Kept with how popular each is: the series is better known than the film.
+    let (_, b) = call(&st, "POST", "/catalog/match", Some(look_up(json!(["comet", "", ""]), false))).await;
+    assert_eq!((&b["results"][0]["match"]["anilist_id"], &b["results"][0]["sure"]), (&json!(105), &json!(false)), "{b}");
+    assert_eq!(fake.calls().len(), 3);
+    let (_, page) = call(&st, "GET", "/catalog/popular?media_type=anime&page=2", None).await;
+    assert_eq!((page["results"].as_array().unwrap().len(), &page["has_more"]), (50, &json!(true)));
+    assert_eq!(fake.calls().len(), 3);
+
+    let (_, b) = call(&st, "POST", "/catalog/match", Some(look_up(json!(["Rare s2"]), true))).await;
+    assert_eq!((&b["results"][0]["match"]["anilist_id"], &b["results"][0]["sure"]), (&json!(900), &json!(true)));
+    let (_, b) = call(&st, "POST", "/catalog/match", Some(look_up(json!(["nothing"]), true))).await;
+    assert_eq!(b["results"][0]["match"], Value::Null);
+    assert_eq!(call(&st, "POST", "/catalog/match", Some(look_up(json!(["a", "b"]), true))).await.0, 422);
+    assert_eq!(call(&st, "GET", "/catalog/popular?media_type=anime&page=101", None).await.0, 422);
+}
