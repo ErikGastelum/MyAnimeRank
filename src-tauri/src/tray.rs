@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
@@ -91,7 +91,11 @@ pub struct Tray {
     refreshed_at: Mutex<Option<SystemTime>>,
     /// Held while the mini-player is made, so two clicks can't make two.
     making: Mutex<()>,
-    mini_hidden_at: Mutex<Option<SystemTime>>,
+    /// Not by the computer's clock: set back, it would make every click on
+    /// the icon look like one that closes the mini-player.
+    mini_hidden_at: Mutex<Option<Instant>>,
+    /// The mini-player is coming up and may not have the focus yet.
+    mini_opening: AtomicBool,
     /// The mini-player was open when the mouse button went down on the icon.
     open_at_press: AtomicBool,
     /// The title the mini-player asked the main window to show, kept until
@@ -198,8 +202,7 @@ fn on_icon_event(app: &AppHandle, event: TrayIconEvent) {
     match button_state {
         MouseButtonState::Down => {
             let visible = app.get_webview_window(MINI).is_some_and(|w| w.is_visible().unwrap_or(false));
-            let hidden_at = *locked(&tray.mini_hidden_at);
-            let just_hidden = hidden_at.is_some() && !older_than(hidden_at, TOGGLE_WINDOW, SystemTime::now());
+            let just_hidden = locked(&tray.mini_hidden_at).is_some_and(|at| at.elapsed() < TOGGLE_WINDOW);
             tray.open_at_press.store(visible || just_hidden, Ordering::Relaxed);
         }
         MouseButtonState::Up => {
@@ -296,8 +299,12 @@ fn show_mini(app: &AppHandle, icon: Option<Area>) -> tauri::Result<()> {
         let (x, y) = place(icon, work, (MINI_SIZE.0 * scale, MINI_SIZE.1 * scale), MINI_GAP * scale);
         window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32))?;
     }
-    window.show()?;
-    window.set_focus()?;
+    tray.mini_opening.store(true, Ordering::SeqCst);
+    let shown = window.show().and_then(|()| window.set_focus());
+    // Its answer comes after both have been done.
+    let _ = window.is_visible();
+    tray.mini_opening.store(false, Ordering::SeqCst);
+    shown?;
     app.emit_to(MINI, "mini-shown", ())
 }
 
@@ -307,10 +314,37 @@ fn paint(window: &WebviewWindow, color: Color) {
     }
 }
 
+/// The focus may have gone to another window. Like any tray flyout, the
+/// mini-player goes away then.
+pub fn mini_lost_focus(app: &AppHandle) {
+    if !mini_in_front(app) {
+        hide_mini(app);
+    }
+}
+
+/// On Windows "lost the focus" is what the page's own control says, also when
+/// the focus only moved within the window, as it does while the page is made.
+/// So ask which window is in front.
+#[cfg(windows)]
+fn mini_in_front(app: &AppHandle) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    if app.state::<Tray>().mini_opening.load(Ordering::SeqCst) {
+        return true;
+    }
+    // SAFETY: takes nothing, and gives null when no window is in front.
+    let front = unsafe { GetForegroundWindow() } as isize;
+    app.get_webview_window(MINI).and_then(|w| w.hwnd().ok()).is_some_and(|h| h.0 as isize == front)
+}
+
+#[cfg(not(windows))]
+fn mini_in_front(_: &AppHandle) -> bool {
+    false
+}
+
 fn hide_mini(app: &AppHandle) {
     let Some(window) = app.get_webview_window(MINI) else { return };
     if window.is_visible().unwrap_or(false) {
-        *locked(&app.state::<Tray>().mini_hidden_at) = Some(SystemTime::now());
+        *locked(&app.state::<Tray>().mini_hidden_at) = Some(Instant::now());
         let _ = window.hide();
     }
 }
@@ -386,8 +420,7 @@ pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
             let _ = widget::set_on(app, false);
         }
         (WIDGET, WindowEvent::Moved(to)) => widget::moved(app, *to),
-        // Like any tray flyout, it goes away when you click elsewhere.
-        (MINI, WindowEvent::Focused(false)) => hide_mini(app),
+        (MINI, WindowEvent::Focused(false)) => mini_lost_focus(app),
         _ => {}
     }
 }
