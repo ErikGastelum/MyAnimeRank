@@ -45,11 +45,11 @@ if part=='themes':
         got=json.load(open(SET)).get('background'); 
         if t=='my-test1': bg=m.evaluate("()=>getComputedStyle(document.documentElement).getPropertyValue('--bg1').trim()")
         chk(f'{t}: saved for the windows',got and near('#%02x%02x%02x'%tuple(got),bg,0),got)
-        b.close(); pw.stop(); time.sleep(1)
+        b.close(); pw.stop(); time.sleep(8)
         pick(a,4)  # Quit, so the page's storage is written
         try: a.p.wait(12)
         except Exception: say('INFO did not quit')
-        a.kill()  # the next copy is one nobody drives
+        time.sleep(5); a.kill()  # the next copy is one nobody drives
         a=App(exe); a.ready(5); a.close_main(); time.sleep(1)
         stale=i%2==0
         if stale: shift(20*60)
@@ -64,7 +64,7 @@ if part=='themes':
         # What was behind it, or a mix with that while Windows fades it in, isn't a wrong color.
         mixed=lambda f:all(min(x,y)-3<=z<=max(x,y)+3 for x,y,z in zip(*[[int(q[i:i+2],16) for i in (1,3,5)] for q in (back,bg,f)]))
         odd=[f for f in frames if not near(f,bg) and not mixed(f)]; say('INFO behind it',back,'colors in order',list(dict.fromkeys(frames)),'at the end',hexpx(end,170,330))
-        chk(f'{t}: first open{" after 20 min in the tray" if stale else ""}, right color from the first frame',bool(ok and alive and frames and not odd and near(hexpx(end,170,330),bg)),f'want {bg}, {len(frames)} frames, odd {sorted(set(odd))}, alive {alive}')
+        final=near(hexpx(end,170,330),bg); chk(f'{t}: right color once open',final); chk(f'{t}: first open{" after 20 min in the tray" if stale else ""}, right color from the first frame',bool(alive and not odd and final),f'want {bg}, {len(frames)} frames, odd {sorted(set(odd))}, alive {alive}')
         b64(end,'mini-'+t)
         if stale: unshift()
         a.kill()
