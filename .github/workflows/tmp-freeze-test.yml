@@ -1,0 +1,72 @@
+name: Temporary mini-player test
+on:
+  push:
+    branches: [claude/project-thread-doz859]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - { v: after, ref: e82e2629426a7106d0b8e3600fe24cf217916eaa }
+          - { v: main, ref: 15fa094656d9b494bb7079a554cb37b07fed14b8 }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.ref }}" }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+        shell: bash
+        working-directory: src-tauri
+      - uses: actions/upload-artifact@v4
+        with: { name: "installer-${{ matrix.v }}", path: src-tauri/target/release/bundle/nsis/*-setup.exe }
+  test:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { v: after, run: "freeze.py EXE after 12 jump" }
+          - { v: after, run: "freeze.py EXE after 1 real" }
+          - { v: main, run: "freeze.py EXE main 8 jump" }
+          - { v: after, run: "regress.py EXE after first" }
+          - { v: after, run: "regress.py EXE after first " }
+          - { v: after, run: "regress.py EXE after fresh" }
+          - { v: after, run: "regress.py EXE after fresh " }
+          - { v: after, run: "regress.py EXE after cycle" }
+          - { v: after, run: "regress.py EXE after cycle " }
+          - { v: after, run: "regress.py EXE after cycle  " }
+          - { v: after, run: "regress.py EXE after away" }
+          - { v: after, run: "regress.py EXE after mini" }
+          - { v: after, run: "regress.py EXE after tray" }
+          - { v: after, run: "regress.py EXE after widget" }
+          - { v: after, run: "regress.py EXE after widget2" }
+          - { v: after, run: "regress.py EXE after overflow" }
+          - { v: after, run: "regress.py EXE after themes" }
+          - { v: main, run: "regress.py EXE main fresh" }
+          - { v: main, run: "regress.py EXE main cycle" }
+          - { v: main, run: "regress.py EXE main away" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: "installer-${{ matrix.v }}", path: inst }
+      - shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          pip install -q pillow playwright
+          echo "127.0.0.1 graphql.anilist.co" >> /c/Windows/System32/drivers/etc/hosts
+          gh release download v2.4.0 -p '*windows-x64-setup.exe' -O before.exe
+          ./before.exe //S; sleep 5
+          d="$LOCALAPPDATA/MyAnimeRank"; sha256sum "$d/myanimerank.exe"
+          ./inst/*-setup.exe //S; sleep 5; sha256sum "$d/myanimerank.exe"
+          exe=$(cygpath -m "$d/myanimerank.exe"); cmd="${{ matrix.run }}"
+          python .github/probe/${cmd/EXE/$exe}
