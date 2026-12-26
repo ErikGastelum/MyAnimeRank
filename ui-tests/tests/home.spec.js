@@ -159,7 +159,7 @@ for (const path of ['insights', 'year-review', 'upcoming']) {
   test(`no +1 is lost to an answer while the button is down: ${path}`, async ({ ui, page }) => {
     await ui.openHome();
     const plus = section(page, 'now').getByRole('button', { name: '+1 for Paper Comets' });
-    const box = await plus.boundingBox();
+    const box = await ui.place(plus);
     await page.mouse.move(box.x + 8, box.y + 8);
     let answer;
     const held = new Promise((ok) => { answer = ok; });
@@ -172,7 +172,8 @@ for (const path of ['insights', 'year-review', 'upcoming']) {
     await page.mouse.down();
     await page.mouse.up(); // the first +1 has it asked again
     await asked;
-    await page.waitForTimeout(500); // the other answers are in
+    await expect.poll(() => ui.loading.size, 'the other answers are in').toBe(1);
+    await ui.place(plus);
     await page.mouse.down();
     const answered = page.waitForResponse(`**/${path}`);
     answer();
@@ -184,6 +185,71 @@ for (const path of ['insights', 'year-review', 'upcoming']) {
     await page.unrouteAll({ behavior: 'wait' });
   });
 }
+
+test('fast +1 clicks are saved in order, whichever answer is slow', async ({ ui, page, anilist }) => {
+  await ui.openHome();
+  const id = await page.evaluate(() => library.find((x) => x.title === 'Paper Comets').id);
+  const sent = [];
+  let out = 0;
+  // The first save takes longest: one sent beside it would arrive before it.
+  let first;
+  const held = new Promise((ok) => { first = ok; });
+  await page.route(`**/media/${id}/progress`, async (route) => {
+    sent.push(route.request().postDataJSON().progress);
+    expect(++out, 'saves on their way at once').toBe(1);
+    if (sent.length === 1) await held;
+    const response = await route.fetch();
+    out--;
+    await route.fulfill({ response });
+  });
+  const plus = section(page, 'now').getByRole('button', { name: '+1 for Paper Comets' });
+  for (let n = 4; n <= 8; n++) {
+    await plus.click();
+    await expect(section(page, 'now')).toContainText(`${n} / 12 eps`);
+  }
+  first();
+  await expect.poll(() => anilist.entry(1010).progress).toBe(8);
+  // The counts in between had been left behind before their turn came.
+  expect(sent).toEqual([4, 8]);
+  await ui.settle();
+  await expect(section(page, 'now')).toContainText('8 / 12 eps');
+  await page.unrouteAll({ behavior: 'wait' });
+});
+
+test('the last episode completes a title even when a -1 follows at once', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await ui.openTitle('Nine Lives of Mio');
+  const [id, anilistId] = await page.evaluate(() => [state.current.item.id, state.current.item.anilist_id]);
+  const sent = [];
+  await page.route(`**/media/${id}/progress`, async (route) => {
+    sent.push(route.request().postDataJSON().progress);
+    await new Promise((ok) => setTimeout(ok, 200));
+    await route.continue();
+  });
+  // 10, 11, 12, 11: only the first 11 is passed over.
+  await page.evaluate(() => { H.dDecProgress(); H.dIncProgress(); H.dIncProgress(); H.dDecProgress(); });
+  await expect.poll(() => sent).toEqual([10, 12, 11]);
+  await expect.poll(() => anilist.entry(anilistId).progress).toBe(11);
+  await ui.settle();
+  const row = await (await page.request.get(`${ui.url}/media/${id}`)).json();
+  expect([row.status, row.progress]).toEqual(['completed', 11]);
+  await page.unrouteAll({ behavior: 'wait' });
+});
+
+test('a +1 right after starting a rewatch is kept', async ({ ui, page }) => {
+  await ui.open();
+  await ui.openTitle('Nine Lives of Mio');
+  const id = await page.evaluate(() => state.current.item.id);
+  await page.route(`**/media/${id}/status`, async (route) => {
+    await new Promise((ok) => setTimeout(ok, 300));
+    await route.continue();
+  });
+  await page.evaluate(() => { state.rewatchConfirm = 'rewatching'; H.rewatchConfirm(); H.dIncProgress(); });
+  await page.evaluate(() => editsSaved());
+  const row = await (await page.request.get(`${ui.url}/media/${id}`)).json();
+  expect([row.status, row.progress]).toEqual(['rewatching', 1]);
+  await page.unrouteAll({ behavior: 'wait' });
+});
 
 test('titles keep their places after Back too', async ({ ui, page }) => {
   await ui.openHome();

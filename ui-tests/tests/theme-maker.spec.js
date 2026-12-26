@@ -157,6 +157,24 @@ test('a redraw that waited for the color never takes the next click away', async
   expect(await color(page, 'accent')).toBe('#44ddee');
 });
 
+test('a click from one color code to the next is never sent back', async ({ ui, page }) => {
+  await ui.open();
+  await openMaker(ui);
+  await code(page, 'page').fill('#402010');
+  await code(page, 'accent').fill('#77ffee');
+  // On this page color the other one needs a note, which comes while typing.
+  await code(page, 'page').click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('#e0f0ff');
+  await expect(page.locator('#theme-note-accent')).toContainText('Shown darker');
+  await code(page, 'accent').click();
+  await expect(code(page, 'accent')).toBeFocused();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('#aa0044');
+  await expect(code(page, 'accent')).toHaveValue('#aa0044');
+  await expect(code(page, 'page')).toHaveValue('#e0f0ff');
+});
+
 test('when it can’t be saved it says so and keeps your colors', async ({ ui, page }) => {
   await ui.open();
   await openMaker(ui);
