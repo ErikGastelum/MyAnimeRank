@@ -134,7 +134,7 @@ test('every page opens, and has a way back', async ({ ui, page }) => {
   const pages = await rows(page).evaluateAll((all) => all.map((el) => el.dataset.arg));
   await page.keyboard.press('Escape');
   const shows = {
-    anime: 'Your Anime', manga: 'Your Manga', discover: 'Discover', 'social-feed': 'Activity', 'social-friends': 'Aiko', 'social-taste': 'Recommended', 'social-together': 'Watch together', 'social-group': 'Group ranking',
+    anime: 'Your Anime', manga: 'Your Manga', discover: 'Discover', 'social-feed': 'Activity', 'social-friends': 'Aiko', 'social-taste': 'Recommended', 'social-together': 'Watch together', 'social-group': 'Group ranking', 'social-swap': 'Start a friend duel',
     achievements: 'Achievements', profile: 'Tester', stats: 'Stats', review: 'in Review', season: 'Ranking', airing: 'Paper Comets', sequels: 'Harbor of Glass III',
     'openDuel-anime': 'Which has the better', 'openDuel-manga': 'Which has the better', 'openBacklog-anime': 'Rank your backlog', 'openBacklog-manga': 'Rank your backlog',
     'startUnratedQueue-anime': 'Story', 'startUnratedQueue-manga': 'Story', 'startRateAll-anime': 'Story', 'startRateAll-manga': 'Story', guess: 'Guess', search: 'Find something to rate',

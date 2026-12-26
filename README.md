@@ -59,6 +59,10 @@ hides the ones you don't want.
 **Select** on the Anime and Manga tabs changes the status of many titles at once.
 It says how many before it does, and names any title AniList didn't take.
 
+**Duels & recs** on the Social tab is for friends who use the app too: answer the
+same This or That questions and compare, or recommend a title with a note. Each
+is a message to copy into any chat, which your friend pastes into their app.
+
 Everything works from the keyboard too: Tab to move, Enter or Space to press,
 the arrows within a list or menu, Escape to close. Ctrl+K (Cmd+K on a Mac)
 opens a search box over any page: type to jump to a title of yours, a page or an

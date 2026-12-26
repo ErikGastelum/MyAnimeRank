@@ -12,6 +12,7 @@ use http_body_util::BodyExt;
 use myanimerank_lib::anilist::{self, AlError, AniList, EntryState};
 use myanimerank_lib::config::{self, Config};
 use myanimerank_lib::db::{self, Db, FriendEntry, FriendList, MediaFields, Scores, SyncOutcome};
+use myanimerank_lib::friend_codes::{self, Code, Pick, Question};
 use myanimerank_lib::limiter::{self, Priority};
 use myanimerank_lib::season::Season;
 use myanimerank_lib::{api, oauth, sync, AppState, Shared};
@@ -11230,4 +11231,265 @@ async fn taste_map_draws_nothing_over_anything_else() {
             }
         }
     }
+}
+
+// ------------------------------------------------------- friend codes ----
+// PRD 4.57 and 4.58. Two apps that share nothing but the messages between them.
+
+/// AniList with every title there is, by id: below 5000 an anime, above a manga.
+async fn code_anilist() -> Fake {
+    fake_anilist(|q, v| {
+        let node = |id: i64| media_node(id, if id < 5000 { "ANIME" } else { "MANGA" });
+        if q.contains("id_in: $idIn") {
+            let nodes: Vec<Value> = v["idIn"].as_array().unwrap().iter().filter_map(Value::as_i64).filter(|id| *id != 404).map(node).collect();
+            return (200, json!({"data": {"Page": {"media": nodes}}}), None);
+        }
+        match v["id"].as_i64() {
+            Some(404) | None => (404, json!({"data": null, "errors": [{"message": "Not Found.", "status": 404}]}), None),
+            Some(id) => (200, json!({"data": {"Media": node(id)}}), None),
+        }
+    })
+    .await
+}
+
+/// An app signed in as `name`, friends with `friend`, whose list has `seen`.
+fn app_of(fake: &Fake, name: &str, friend: (i64, &str), seen: &[i64]) -> Shared {
+    let st = state_with(fake);
+    st.db.save_auth("test-token", None, 1, name, Some("POINT_10_DECIMAL")).unwrap();
+    let list = seen.iter().map(|id| their(*id, "anime", "completed", None, &["Action"])).collect();
+    st.db.replace_friend_list(&friend_list(friend.0, friend.1, list), &db::now_iso()).unwrap();
+    st
+}
+
+async fn open_code(st: &Shared, text: &str) -> (u16, Value) {
+    call(st, "POST", "/friend-codes/open", Some(json!({"text": text}))).await
+}
+
+/// Erik's app, after sending Aiko a duel about titles 1 to 4, and that duel.
+async fn sent_duel(fake: &Fake) -> (Shared, Value) {
+    let erik = app_of(fake, "Erik", (42, "Aiko"), &[1, 2, 3, 4, 9]);
+    for (id, score) in [(1, 8.0), (2, 8.0), (3, 7.5), (4, 7.0), (5, 8.0)] {
+        mine(&erik, id, "anime", "completed", Some(score), &["Action"]);
+    }
+    let answers = json!([
+        {"a": 1, "b": 2, "criterion": "story", "result": "a", "margin": "way"},
+        {"a": 3, "b": 4, "criterion": "audio", "result": "skip"},
+        {"a": 3, "b": 1, "criterion": "audio", "result": "b"},
+        {"a": 2, "b": 4, "criterion": "enjoyment", "result": "tie"},
+    ]);
+    let (status, duel) = call(&erik, "POST", "/friend-duels", Some(json!({"friend_id": 42, "media_type": "anime", "answers": answers}))).await;
+    assert_eq!(status, 200, "{duel}");
+    (erik, duel)
+}
+
+#[tokio::test]
+async fn a_friend_duel_goes_there_and_back_and_touches_nothing_else() {
+    let fake = code_anilist().await;
+    let (erik, sent) = sent_duel(&fake).await;
+    assert_eq!((sent["state"].as_str(), sent["friend"]["anilist_user_id"].as_i64()), (Some("waiting"), Some(42)));
+    // The skipped pair isn't asked.
+    assert_eq!(sent["pairs"].as_array().unwrap().len(), 3);
+    let challenge = sent["message"].as_str().unwrap();
+    assert!(challenge.starts_with("Erik challenges you"), "{challenge}");
+    assert_eq!(fake.calls().len(), 0);
+
+    // Aiko has one of the titles; the rest come from AniList in one request.
+    let aiko = app_of(&fake, "Aiko", (41, "Erik"), &[]);
+    mine(&aiko, 1, "anime", "completed", Some(6.0), &["Action"]);
+    let library = call(&aiko, "GET", "/library", None).await;
+    let (status, got) = open_code(&aiko, challenge).await;
+    assert_eq!((status, got["kind"].as_str(), got["duel"]["state"].as_str()), (200, Some("duel"), Some("to_answer")), "{got}");
+    assert_eq!(fake.calls().len(), 1);
+    let duel = &got["duel"];
+    assert_eq!((duel["friend"]["name"].as_str(), duel["friend"]["anilist_user_id"].as_i64()), (Some("Erik"), Some(41)));
+    assert_eq!((duel["pairs"][0]["a"]["anilist_id"].as_i64(), duel["pairs"][0]["criterion"].as_str()), (Some(1), Some("story")));
+    assert!(duel["pairs"][1]["a"]["title"].is_string());
+    // Erik's picks stay hidden until Aiko has answered.
+    assert!(duel["pairs"].as_array().unwrap().iter().all(|p| p["theirs"].is_null() && p["same"].is_null()), "{duel}");
+    assert!(duel["message"].is_null());
+    // Opening it again is the same duel, from the library alone.
+    assert_eq!(open_code(&aiko, challenge).await.1["duel"]["id"], duel["id"]);
+    assert_eq!(fake.calls().len(), 1);
+
+    let path = format!("/friend-duels/{}/answers", duel["id"]);
+    let answers = |list: Value| Some(json!({ "answers": list }));
+    assert_eq!(call(&aiko, "POST", &path, answers(json!([{"result": "a"}]))).await.0, 422);
+    assert_eq!(call(&aiko, "POST", &path, answers(json!([{"result": "a"}, {"result": "x"}, {"result": "tie"}]))).await.0, 422);
+    let full = json!([{"result": "a"}, {"result": "a", "margin": "clearly"}, {"result": "skip"}]);
+    let (status, done) = call(&aiko, "POST", &path, answers(full.clone())).await;
+    assert_eq!((status, done["state"].as_str(), done["agreed"].as_i64(), done["total"].as_i64()), (200, Some("done"), Some(1), Some(2)), "{done}");
+    assert_eq!(done["pairs"][0]["theirs"], json!({"result": "a", "margin": "way"}));
+    // The first answers stand.
+    assert_eq!(call(&aiko, "POST", &path, answers(full)).await.0, 409);
+    assert_eq!(open_code(&aiko, challenge).await.1["duel"]["state"], "done");
+
+    // Back to Erik, who sees the same from the other side.
+    let reply = done["message"].as_str().unwrap();
+    let (status, back) = open_code(&erik, reply).await;
+    assert_eq!((status, back["kind"].as_str(), back["duel"]["id"].as_i64()), (200, Some("answers"), sent["id"].as_i64()), "{back}");
+    assert_eq!((back["duel"]["state"].as_str(), back["duel"]["agreed"].as_i64(), back["duel"]["total"].as_i64()), (Some("done"), Some(1), Some(2)));
+    assert_eq!(back["duel"]["pairs"][1]["theirs"], json!({"result": "a", "margin": "clearly"}));
+    assert_eq!(back["duel"]["pairs"][1]["mine"], json!({"result": "b", "margin": "slightly"}));
+
+    // No score, status or This or That answer moved in either app, and
+    // nothing was sent to AniList.
+    assert_eq!(call(&aiko, "GET", "/library", None).await, library);
+    for st in [&erik, &aiko] {
+        assert!(st.db.duel_wins("anime").unwrap().is_empty());
+        assert!(st.db.queued_pushes().unwrap().is_empty());
+    }
+    assert!(fake.calls_containing("mutation").is_empty());
+}
+
+#[tokio::test]
+async fn a_duel_sent_to_two_friends_keeps_each_ones_answers() {
+    let fake = code_anilist().await;
+    let (erik, sent) = sent_duel(&fake).await;
+    let mut replies = Vec::new();
+    for (name, result) in [("Ben", "b"), ("aiko", "a")] {
+        let st = app_of(&fake, name, (41, "Erik"), &[]);
+        let (_, got) = open_code(&st, sent["message"].as_str().unwrap()).await;
+        let picks = json!({"answers": [{"result": result}, {"result": result}, {"result": result}]});
+        let (_, done) = call(&st, "POST", &format!("/friend-duels/{}/answers", got["duel"]["id"]), Some(picks)).await;
+        replies.push(done["message"].as_str().unwrap().to_string());
+    }
+    let ben = open_code(&erik, &replies[0]).await.1;
+    assert_eq!((ben["duel"]["friend"]["name"].as_str(), ben["duel"]["pairs"][0]["theirs"]["result"].as_str()), (Some("Ben"), Some("b")));
+    // Aiko's is still waiting, then filled in whatever case their name comes in.
+    let (_, all) = call(&erik, "GET", "/friend-codes", None).await;
+    let states: Vec<_> = all["duels"].as_array().unwrap().iter().map(|d| (d["friend"]["name"].as_str().unwrap(), d["state"].as_str().unwrap())).collect();
+    assert_eq!(states, [("Ben", "done"), ("Aiko", "waiting")]);
+    let aiko = open_code(&erik, &replies[1]).await.1;
+    assert_eq!((aiko["duel"]["id"].as_i64(), aiko["duel"]["pairs"][0]["theirs"]["result"].as_str()), (sent["id"].as_i64(), Some("a")));
+    assert_eq!(call(&erik, "GET", "/friend-codes", None).await.1["duels"].as_array().unwrap().len(), 2);
+
+    // Removed here: the answers have nothing to go with.
+    for d in all["duels"].as_array().unwrap() {
+        assert_eq!(call(&erik, "DELETE", &format!("/friend-duels/{}", d["id"]), None).await.0, 200);
+    }
+    let (status, e) = open_code(&erik, &replies[0]).await;
+    assert_eq!(status, 404, "{e}");
+}
+
+#[tokio::test]
+async fn a_duel_round_asks_about_titles_you_rated_and_the_friend_has_seen_once() {
+    let fake = code_anilist().await;
+    let (erik, sent) = sent_duel(&fake).await;
+    let round = call(&erik, "GET", "/friends/42/duel-round?media_type=anime", None).await;
+    assert_eq!((round.0, round.1["shared"].as_i64()), (200, Some(4)), "{}", round.1);
+    let asked = |v: &Value| -> Vec<(i64, i64, String)> {
+        v["pairs"].as_array().unwrap().iter().map(|p| duel::pair_key(p["a"]["anilist_id"].as_i64().unwrap(), p["b"]["anilist_id"].as_i64().unwrap(), p["criterion"].as_str().unwrap())).collect()
+    };
+    let (new, before) = (asked(&round.1), asked(&sent));
+    assert!(!new.is_empty());
+    assert!(new.iter().all(|(a, b, _)| *a <= 4 && *b <= 4), "{new:?}");
+    assert!(new.iter().all(|p| !before.contains(p)), "{new:?} repeats {before:?}");
+    assert!(!round.1.to_string().contains("rating"), "scores stay out of it");
+
+    let manga = call(&erik, "GET", "/friends/42/duel-round?media_type=manga", None).await;
+    assert_eq!((manga.0, manga.1["shared"].as_i64(), manga.1["pairs"].as_array().unwrap().len()), (200, Some(0), 0));
+    assert_eq!(call(&erik, "GET", "/friends/42/duel-round", None).await.0, 422);
+    assert_eq!(call(&erik, "GET", "/friends/7/duel-round?media_type=anime", None).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_duel_that_makes_no_sense_isnt_made() {
+    let fake = code_anilist().await;
+    let (erik, _) = sent_duel(&fake).await;
+    let one = |a: i64, b: i64, criterion: &str, result: &str| json!([{"a": a, "b": b, "criterion": criterion, "result": result}]);
+    for (why, media_type, answers) in [
+        ("no answers", "anime", json!([])),
+        ("only skips", "anime", one(1, 2, "story", "skip")),
+        ("itself", "anime", one(1, 1, "story", "a")),
+        ("not in the library", "anime", one(1, 77, "story", "a")),
+        ("the other media type", "manga", one(1, 2, "story", "a")),
+        ("no such criterion", "anime", one(1, 2, "overall", "a")),
+        ("more than a code holds", "anime", Value::Array(vec![one(1, 2, "story", "a")[0].clone(); 26])),
+    ] {
+        let body = json!({"friend_id": 42, "media_type": media_type, "answers": answers});
+        assert_eq!(call(&erik, "POST", "/friend-duels", Some(body)).await.0, 422, "{why}");
+    }
+    assert_eq!(call(&erik, "GET", "/friend-codes", None).await.1["duels"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_recommendation_arrives_with_its_note_as_plain_text() {
+    let fake = code_anilist().await;
+    let erik = app_of(&fake, "Erik", (42, "Aiko"), &[]);
+    mine(&erik, 1, "anime", "completed", Some(9.0), &["Action"]);
+    let recommend = |note: &str, id: i64| Some(json!({"anilist_id": id, "note": note}));
+    let note = "The <b>ending</b>! 🔥\n\nNo spoilers.";
+    let (status, made) = call(&erik, "POST", "/recommendations", recommend(&format!("  {note}\r\n"), 1)).await;
+    assert_eq!(status, 200, "{made}");
+    // Nothing is kept or looked up to make one of a title you have.
+    assert_eq!((fake.calls().len(), call(&erik, "GET", "/friend-codes", None).await.1["recommendations"].clone()), (0, json!([])));
+    assert_eq!(call(&erik, "POST", "/recommendations", recommend(&"a".repeat(281), 1)).await.0, 422);
+    assert_eq!(call(&erik, "POST", "/recommendations", recommend("", 404)).await.0, 404);
+    assert_eq!(call(&erik, "POST", "/recommendations", recommend("", -1)).await.0, 422);
+
+    let aiko = app_of(&fake, "Aiko", (41, "Erik"), &[]);
+    let (status, got) = open_code(&aiko, made["message"].as_str().unwrap()).await;
+    let rec = &got["recommendation"];
+    assert_eq!((status, got["kind"].as_str(), rec["note"].as_str()), (200, Some("recommendation"), Some(note)), "{got}");
+    assert_eq!((rec["anilist_id"].as_i64(), rec["media_type"].as_str(), rec["friend"]["anilist_user_id"].as_i64()), (Some(1), Some("anime"), Some(41)));
+    // It's a suggestion: the library is as it was.
+    assert_eq!(call(&aiko, "GET", "/library", None).await.1["results"], json!([]));
+
+    // The same title again takes the new note, and stays one row.
+    let again = call(&erik, "POST", "/recommendations", recommend("", 1)).await.1;
+    open_code(&aiko, again["message"].as_str().unwrap()).await;
+    let recs = call(&aiko, "GET", "/friend-codes", None).await.1["recommendations"].clone();
+    assert_eq!((recs.as_array().unwrap().len(), recs[0]["note"].as_str()), (1, Some("")));
+    let path = format!("/recommendations/{}", recs[0]["id"]);
+    assert_eq!(call(&aiko, "DELETE", &path, None).await.0, 200);
+    assert_eq!(call(&aiko, "DELETE", &path, None).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_code_that_cant_be_used_says_why_and_keeps_nothing() {
+    let fake = code_anilist().await;
+    let (erik, sent) = sent_duel(&fake).await;
+    let aiko = app_of(&fake, "Aiko", (41, "Erik"), &[]);
+    let challenge = sent["message"].as_str().unwrap();
+    let encode = |code: &Code| friend_codes::encode(code);
+    let gone = Code::Recommendation { from: "Erik".into(), anilist_id: 404, note: String::new() };
+    let pair = |a, b| vec![Question { criterion: "story".to_string(), a, b }];
+    let duel_of = |a, b| Code::Duel {
+        id: "0123456789ab".into(),
+        from: "Erik".into(),
+        media_type: "anime".into(),
+        questions: pair(a, b),
+        picks: vec![Pick { result: duel::Outcome::Tie, margin: None }],
+    };
+    let stranger = Code::Answers { id: "0123456789ab".into(), from: "Erik".into(), picks: vec![Pick { result: duel::Outcome::Tie, margin: None }] };
+    for (text, status, says) in [
+        ("hi there".to_string(), 422, "no code"),
+        (challenge[..challenge.len() - 9].to_string(), 422, "incomplete"),
+        (challenge.replace("MAR-1-", "MAR-2-"), 422, "Update the app"),
+        ("x".repeat(20_001), 422, "too long"),
+        (encode(&gone), 404, "AniList doesn't have"),
+        (encode(&duel_of(1, 404)), 404, "every title"),
+        (encode(&duel_of(1, 5001)), 404, "every title"),
+        (encode(&stranger), 404, "isn't in this library"),
+    ] {
+        let (got, body) = open_code(&aiko, &text).await;
+        assert_eq!(got, status, "{says}: {body}");
+        assert!(body["detail"].as_str().unwrap().contains(says), "{says}: {body}");
+    }
+    assert_eq!(call(&aiko, "GET", "/friend-codes", None).await.1, json!({"duels": [], "recommendations": []}));
+    // Your own code, pasted into your own app.
+    let (status, body) = open_code(&erik, challenge).await;
+    assert_eq!((status, body["detail"].as_str().unwrap().contains("you made")), (409, true), "{body}");
+    // Answers with the wrong number of picks.
+    let id = st_duel_id(&erik);
+    let short = Code::Answers { id, from: "Aiko".into(), picks: vec![Pick { result: duel::Outcome::Tie, margin: None }] };
+    assert_eq!(open_code(&erik, &encode(&short)).await.0, 422);
+    assert_eq!(call(&erik, "GET", "/friend-codes", None).await.1["duels"][0]["state"], "waiting");
+    // You can't answer your own.
+    let own = format!("/friend-duels/{}/answers", sent["id"]);
+    assert_eq!(call(&erik, "POST", &own, Some(json!({"answers": [{"result": "a"}, {"result": "a"}, {"result": "a"}]}))).await.0, 409);
+}
+
+fn st_duel_id(st: &Shared) -> String {
+    st.db.friend_duels().unwrap()[0].duel_id.clone()
 }
