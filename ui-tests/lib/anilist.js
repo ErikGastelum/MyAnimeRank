@@ -92,7 +92,7 @@ class FakeAniList {
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(value));
     };
-    if (this.down) return send(500, { data: null, errors: [{ message: 'Internal Server Error', status: 500 }] });
+    if (this.down || this.refuses?.test(query)) return send(500, { data: null, errors: [{ message: 'Internal Server Error', status: 500 }] });
     const signedIn = req.headers.authorization === `Bearer ${TOKEN}`;
     const out = await graphql({ schema, source: query, variableValues: variables, rootValue: this.root(signedIn) });
     const [error] = out.errors ?? [];

@@ -77,6 +77,18 @@ test('a pasted list is matched, shown and added, and only what is certain is tic
   await expect.poll(() => anilist.saved.map((s) => [s.mediaId, s.status, s.progress]).sort()).toEqual([[1022, 'PLANNING', 0], [1023, 'PLANNING', 0]]);
 });
 
+test('a list that AniList only half answers keeps its matches, for you to tick', async ({ ui, page, anilist }) => {
+  await openAddMany(ui);
+  anilist.refuses = /relations \{ nodes/;
+  await paste(ui, 'Tin Whale\nLantern Keepers');
+  await expect(section(ui, 'Check these first (2)')).toContainText('Tin Whale');
+  await expect(page.getByText("weren't checked for remakes")).toBeVisible();
+  await expect(bar(ui)).toContainText('Tick titles to add');
+  expect(anilist.requests.filter((r) => r.includes('SEARCH_MATCH'))).toEqual([]);
+  await ui.act('addTickAll').click();
+  await expect(bar(ui)).toContainText('2 ticked');
+});
+
 test('correcting one name leaves what the others ask for ticked', async ({ ui }) => {
   await openAddMany(ui);
   // Numbered without a space, and with a spreadsheet's other columns.

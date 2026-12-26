@@ -11571,6 +11571,43 @@ async fn adding_many_adds_all_or_nothing() {
     assert_eq!(st.db.queued_pushes().unwrap(), Vec::<i64>::new());
 }
 
+/// The look for titles of the same name fails: once is made up for, and when
+/// it keeps failing the matches stand, unticked, without a search for each.
+#[tokio::test]
+async fn names_keep_their_matches_when_the_same_name_check_fails() {
+    for (failures, unchecked, asked) in [(0, 0, 2), (1, 0, 3), (99, 60, 2)] {
+        let left = Mutex::new(failures);
+        let fake = fake_anilist(move |q, v| {
+            if q.contains("relations") {
+                let mut left = left.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return (500, json!({"data": null, "errors": [{"message": "Internal Server Error", "status": 500}]}), None);
+                }
+                return (200, json!({"data": {"Page": {"media": []}}}), None);
+            }
+            let page = v["page"].as_i64().unwrap();
+            let titles = (1..=50).map(|i| {
+                let mut m = media_node(page * 100 + i, "ANIME");
+                m["title"]["romaji"] = json!(format!("Show {page} {i}"));
+                m
+            });
+            (200, json!({"data": {"Page": {"media": titles.collect::<Vec<_>>()}}}), None)
+        })
+        .await;
+        let st = state_with(&fake);
+        login(&st);
+        let names: Vec<String> = (0..60).map(|i| format!("show {} {}", i / 50 + 1, i % 50 + 1)).collect();
+        let (code, b) = call(&st, "POST", "/catalog/match", Some(json!({"media_type": "anime", "names": names, "search": false}))).await;
+        assert_eq!(code, 200, "{b}");
+        let r = b["results"].as_array().unwrap();
+        let count = |key: &str, is: bool| r.iter().filter(|r| r[key] == is).count();
+        assert_eq!(r.iter().filter(|r| r["match"].is_object()).count(), 60, "{failures}");
+        assert_eq!((count("unchecked", true), count("sure", true)), (unchecked, 60 - unchecked), "{failures}");
+        assert_eq!(fake.calls().iter().filter(|(q, _)| q.contains("relations")).count(), asked, "{failures}");
+    }
+}
+
 /// Another account signs in while the titles are being read from AniList:
 /// they aren't put on its queue. Logged out and in again as the same one, they
 /// are added and sent.

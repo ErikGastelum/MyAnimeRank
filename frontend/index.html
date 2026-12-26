@@ -4120,7 +4120,11 @@ H.addFind = async ()=>{
   a.left=rows.length;a.only=false;render();
   const on=()=>a.rows===rows&&state.add&&state.add[mt]===a;
   const show=()=>{a.left=rows.filter(r=>r.waiting).length;if(state.view==='add')renderSoon();};
-  try{(await api.matchTitles(mt,rows.map(r=>r.name),false)).results.forEach((r,i)=>{if(r.match&&on())addMatch(a,rows[i],r);});}
+  try{
+    const found=(await api.matchTitles(mt,rows.map(r=>r.name),false)).results;
+    found.forEach((r,i)=>{if(r.match&&on())addMatch(a,rows[i],r);});
+    if(on()&&found.some(r=>r.unchecked))a.note=[a.note,"AniList didn't answer everything, so some titles weren't checked for remakes of the same name. They're listed first, for you to tick."].filter(Boolean).join(' ');
+  }
   catch(e){console.error('looking titles up failed:',e);}
   if(!on())return;show();
   await addSearch(a,mt,rows.filter(r=>r.waiting),on,show);

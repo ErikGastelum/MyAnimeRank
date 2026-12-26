@@ -8,7 +8,7 @@
 //! No CORS layer, deliberately: several routes write to the user's real
 //! AniList account, and nothing but the app's own page should reach them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::bulk_add::{self, CatalogTitle};
+use crate::bulk_add::{self, Catalog, CatalogTitle, Found, Typed};
 use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickKind, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
 use crate::db::{self, AnchorError, Auth, Friend, FriendDuel, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
 use crate::backlog;
@@ -1343,21 +1343,21 @@ async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> A
     if body.names.len() > most {
         return Err(ApiError::new(422, format!("at most {most} names at a time")));
     }
-    let mut titles: Vec<CatalogTitle> = Vec::new();
+    let mut catalog = Catalog::default();
     let mut searched = 0;
+    let mut unchecked = HashSet::new();
     if body.search {
         for name in &body.names {
-            titles = st.anilist.at(Priority::Normal).search_catalog(&bulk_add::search_text(name), &body.media_type).await?;
+            let titles = st.anilist.at(Priority::Normal).search_catalog(&bulk_add::search_text(name), &body.media_type).await?;
+            titles.into_iter().for_each(|t| catalog.add(t));
         }
-        searched = titles.len();
+        searched = catalog.len();
         // A search for "Evangelion" can leave the series out, so the popular
         // titles already here count too, when it found anything at all.
         if searched > 0 {
             let known = (1..=bulk_add::KNOWN_PAGES).filter_map(|page| st.cache.get(&popular_key(&body.media_type, page)));
             for t in known.flat_map(|page| serde_json::from_value::<Vec<CatalogTitle>>(page).unwrap_or_default()) {
-                if titles[..searched].iter().all(|s| s.fields.anilist_id != t.fields.anilist_id) {
-                    titles.push(t);
-                }
+                catalog.add(t);
             }
         }
     } else {
@@ -1365,52 +1365,76 @@ async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> A
         for page in 1..=body.names.len().min(bulk_add::KNOWN_PAGES) {
             let found = match popular_titles(&st, &body.media_type, page).await {
                 Ok(found) => found,
-                Err(e) if titles.is_empty() => return Err(e),
+                Err(e) if catalog.is_empty() => return Err(e),
                 Err(_) => break, // the names on the pages it has needn't wait
             };
             let more = found.len() == bulk_add::PER_PAGE;
-            titles.extend(found);
+            found.into_iter().for_each(|t| catalog.add(t));
             if !more {
                 break;
             }
         }
-        add_namesakes(&st, &body, &mut titles).await?;
+        (catalog, unchecked) = add_namesakes(&st, &body, catalog).await?;
     }
+    let (catalog, found) = find_names(catalog, body.names.clone(), searched).await?;
     let results: Vec<Value> = body
         .names
         .iter()
-        .map(|name| match bulk_add::find(name, &titles, searched) {
-            Some(f) => json!({
-                "name": name, "match": titles[f.best].brief(), "sure": f.sure,
-                "others": f.others.iter().map(|&i| titles[i].brief()).collect::<Vec<_>>(),
-            }),
-            None => json!({"name": name, "match": null, "sure": false, "others": []}),
+        .zip(found)
+        .map(|(name, found)| match found {
+            Some(f) => {
+                let best = catalog.title(f.best);
+                let unchecked = f.sure && unchecked.contains(&best.fields.anilist_id);
+                json!({
+                    "name": name, "match": best.brief(), "sure": f.sure && !unchecked, "unchecked": unchecked,
+                    "others": f.others.iter().map(|&i| catalog.title(i).brief()).collect::<Vec<_>>(),
+                })
+            }
+            None => json!({"name": name, "match": null, "sure": false, "unchecked": false, "others": []}),
         })
         .collect();
     ok(json!({"results": results}))
 }
 
+/// Every name looked up in `catalog`, on a thread of its own: 500 of them
+/// take long enough to hold up other requests.
+async fn find_names(catalog: Catalog, names: Vec<String>, searched: usize) -> Result<(Catalog, Vec<Option<Found>>), ApiError> {
+    let work = move || {
+        let found = names.iter().map(|name| catalog.find(name, searched)).collect();
+        (catalog, found)
+    };
+    tokio::task::spawn_blocking(work).await.map_err(|e| ApiError::new(500, format!("matching names failed: {e}")))
+}
+
 /// A popular title can share its name with one that isn't popular enough to be
-/// among `titles`: Hunter x Hunter of 1999 and of 2011. Those are looked for
+/// in `catalog`: Hunter x Hunter of 1999 and of 2011. Those are looked for
 /// around the titles that would pass as certain, 50 in one request, and put
-/// with the rest, so the name is no longer certain.
-async fn add_namesakes(st: &Shared, body: &MatchIn, titles: &mut Vec<CatalogTitle>) -> Result<(), ApiError> {
-    let mut certain: Vec<i64> = Vec::new();
-    for f in body.names.iter().filter_map(|name| bulk_add::find(name, titles, 0)).filter(|f| f.sure) {
-        let id = titles[f.best].fields.anilist_id;
-        if !certain.contains(&id) {
-            certain.push(id);
-        }
-    }
-    for ids in certain.chunks(bulk_add::PER_PAGE) {
-        for t in st.anilist.at(Priority::Normal).related_catalog(ids).await? {
-            let new = titles.iter().all(|has| has.fields.anilist_id != t.fields.anilist_id);
-            if new && t.fields.media_type == body.media_type && bulk_add::goes_by(&t, &body.names) {
-                titles.push(t);
+/// with the rest, so the name is no longer certain. One request that fails is
+/// tried again after the others. At the second failure the rest is given up:
+/// the ids of the titles that weren't checked come back, and their matches
+/// stand, only not as certain.
+async fn add_namesakes(st: &Shared, body: &MatchIn, catalog: Catalog) -> Result<(Catalog, HashSet<i64>), ApiError> {
+    let (mut catalog, found) = find_names(catalog, body.names.clone(), 0).await?;
+    let mut certain: Vec<i64> = found.iter().flatten().filter(|f| f.sure).map(|f| catalog.title(f.best).fields.anilist_id).collect();
+    let mut seen = HashSet::new();
+    certain.retain(|id| seen.insert(*id));
+    let typed = Typed::new(&body.names);
+    let mut left: VecDeque<&[i64]> = certain.chunks(bulk_add::PER_PAGE).collect();
+    let mut failed = false;
+    while let Some(ids) = left.pop_front() {
+        match st.anilist.at(Priority::Normal).related_catalog(ids).await {
+            Ok(titles) => titles.into_iter().filter(|t| t.fields.media_type == body.media_type && typed.has(t)).for_each(|t| catalog.add(t)),
+            Err(e) => {
+                log::warn!("looking for titles of the same name failed: {e}");
+                left.push_back(ids);
+                if failed {
+                    break;
+                }
+                failed = true;
             }
         }
     }
-    Ok(())
+    Ok((catalog, left.into_iter().flatten().copied().collect()))
 }
 
 #[derive(Deserialize)]

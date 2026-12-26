@@ -338,20 +338,24 @@ impl AniList {
 
     /// The titles related to any of `ids` (up to 50), and the ones related to
     /// those: the 1997 and 2016 Berserk have only their manga in common.
-    /// Both media types, and some more than once.
+    /// Both media types.
     pub async fn related_catalog(&self, ids: &[i64]) -> AlResult<Vec<CatalogTitle>> {
         let q = format!(
             "query ($idIn: [Int]) {{ Page(page: 1, perPage: 50) {{ media(id_in: $idIn) {{
                relations {{ nodes {{ {CATALOG_FIELDS} isAdult relations {{ nodes {{ {CATALOG_FIELDS} isAdult }} }} }} }} }} }} }}"
         );
         let data = self.graphql(&q, Some(json!({"idIn": ids})), None, 15).await?;
-        let near = arr(&data["Page"]["media"]).into_iter().flat_map(|m| arr(&m["relations"]["nodes"]));
-        let all = near.flat_map(|n| {
-            let further = arr(&n["relations"]["nodes"]);
-            std::iter::once(n).chain(further)
-        });
-        let kept: Vec<Value> = all.filter(|n| n["isAdult"] != true && n["format"] != "MUSIC").collect();
-        map_catalog(&json!(kept))
+        fn nodes(m: &Value) -> impl Iterator<Item = &Value> {
+            m["relations"]["nodes"].as_array().into_iter().flatten()
+        }
+        let asked = data["Page"]["media"].as_array().into_iter().flatten();
+        let mut seen = HashSet::new();
+        asked
+            .flat_map(nodes)
+            .flat_map(|n| std::iter::once(n).chain(nodes(n)))
+            .filter(|n| n["isAdult"] != true && n["format"] != "MUSIC" && seen.insert(n["id"].as_i64()))
+            .map(catalog_title)
+            .collect()
     }
 
     /// `search`, for finding the title a typed name means.
@@ -2187,17 +2191,16 @@ fn map_nodes(nodes: &Value) -> AlResult<Vec<MediaFields>> {
 }
 
 fn map_catalog(nodes: &Value) -> AlResult<Vec<CatalogTitle>> {
-    arr(nodes)
-        .iter()
-        .map(|n| {
-            Ok(CatalogTitle {
-                fields: map_media(n)?,
-                synonyms: arr(&n["synonyms"]).iter().filter_map(str_of).collect(),
-                start_year: n["startDate"]["year"].as_i64(),
-                popularity: n["popularity"].as_i64().unwrap_or(0),
-            })
-        })
-        .collect()
+    arr(nodes).iter().map(catalog_title).collect()
+}
+
+fn catalog_title(n: &Value) -> AlResult<CatalogTitle> {
+    Ok(CatalogTitle {
+        fields: map_media(n)?,
+        synonyms: arr(&n["synonyms"]).iter().filter_map(str_of).collect(),
+        start_year: n["startDate"]["year"].as_i64(),
+        popularity: n["popularity"].as_i64().unwrap_or(0),
+    })
 }
 
 fn list_entry(e: &Value, media_type: &str) -> EntryState {

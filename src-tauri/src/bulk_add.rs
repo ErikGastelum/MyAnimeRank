@@ -1,6 +1,8 @@
 //! Add many titles at once (PRD 4.59): which AniList title a typed name means.
 //! Pure functions over titles already fetched; api.rs does the fetching.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -35,10 +37,6 @@ impl CatalogTitle {
     fn titles(&self) -> impl Iterator<Item = &str> {
         let f = &self.fields;
         [&f.title, &f.title_english, &f.title_native].into_iter().flatten().map(String::as_str)
-    }
-
-    fn names(&self) -> impl Iterator<Item = &str> {
-        self.titles().chain(self.synonyms.iter().map(String::as_str))
     }
 
     /// What the page shows of it.
@@ -119,66 +117,137 @@ fn without_year(s: &str) -> &str {
     if year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()) && !rest.trim().is_empty() { rest.trim() } else { s }
 }
 
-/// The name before a subtitle: "Demon Slayer" of "Demon Slayer: Kimetsu no
-/// Yaiba", "Re:ZERO" of "Re:ZERO -Starting Life in Another World-".
-fn has_subtitle(name: &str, wanted: &str) -> bool {
-    name.char_indices()
-        .filter(|(i, c)| matches!(c, ':') || (matches!(c, '-' | '–' | '—' | '~') && name[..*i].ends_with(' ')))
-        .any(|(i, _)| key(&name[..i]) == wanted)
+/// One of a title's names, taken apart once: a long list is compared with
+/// every name of every title.
+struct Name {
+    key: String,
+    /// The same without the year behind it.
+    undated: String,
+    words: Vec<String>,
+    /// Where in `key` each word starts, and where the last one ends.
+    bounds: Vec<usize>,
+    /// What's before a subtitle: "Demon Slayer" of "Demon Slayer: Kimetsu no
+    /// Yaiba", "Re:ZERO" of "Re:ZERO -Starting Life in Another World-".
+    heads: Vec<String>,
 }
 
-/// `wanted` is a run of whole words somewhere in the name.
-fn has_words(name: &str, wanted: &str) -> bool {
-    let words = words(name);
-    (0..words.len()).any(|from| (from + 1..=words.len()).any(|to| words[from..to].concat() == wanted))
-}
-
-/// Whether `title` itself, and not just a nickname of it, is one of `typed`.
-/// A remake often has the very name of the first series.
-pub fn goes_by(title: &CatalogTitle, typed: &[String]) -> bool {
-    let wanted: Vec<String> = typed.iter().map(|t| key(t)).collect();
-    title.titles().any(|n| wanted.contains(&key(n)) || wanted.contains(&key(without_year(n))))
-}
-
-/// Which of `titles` was meant by `typed`. The first `searched` of them are
-/// AniList's own answer to that name, best first. Without one (0), only a
-/// title that's really called that will do; with it there's always an offer.
-pub fn find(typed: &str, titles: &[CatalogTitle], searched: usize) -> Option<Found> {
-    let wanted = key(typed);
-    if wanted.is_empty() {
-        return None;
-    }
-    let most_popular = |of: &[usize]| of.iter().copied().max_by_key(|&i| (titles[i].popularity, std::cmp::Reverse(i)));
-    let all = |fits: &dyn Fn(&str) -> bool| -> Vec<usize> { (0..titles.len()).filter(|&i| titles[i].names().any(fits)).collect() };
-    let exact = all(&|n| key(n) == wanted || key(without_year(n)) == wanted);
-    let headed = all(&|n| has_subtitle(n, &wanted));
-    let like = all(&|n| has_words(n, &wanted));
-    // "Evangelion" heads the 2007 film's title and is one of its nicknames,
-    // but the series is better known: then it's worth asking.
-    let better_known = |than: usize| most_popular(&like).filter(|&l| titles[l].popularity > titles[than].popularity);
-    let by_title = |i: usize| titles[i].titles().any(|n| key(without_year(n)) == wanted || key(n) == wanted);
-    let (best, sure) = match (most_popular(&exact), most_popular(&headed)) {
-        // An obscure short can have a famous title's nickname: "Demon Slayer"
-        // is also what a 2012 short is called.
-        (Some(e), Some(h)) if titles[h].popularity > titles[e].popularity * 10 => better_known(h).map_or((h, true), |l| (l, false)),
-        (Some(e), _) if !by_title(e) && better_known(e).is_some() => (better_known(e)?, false),
-        // Two of one name, such as a remake: say so.
-        (Some(e), _) => (e, !exact.iter().any(|&i| i != e && titles[i].popularity * 20 >= titles[e].popularity)),
-        (None, Some(h)) => better_known(h).map_or((h, true), |l| (l, false)),
-        (None, None) if searched == 0 => return None,
-        (None, None) => {
-            let start = words(typed);
-            let begins = all(&|n| words(n).starts_with(&start));
-            (most_popular(&begins).or(most_popular(&like)).unwrap_or(0), false)
+impl Name {
+    fn new(name: &str) -> Name {
+        let words = words(name);
+        let mut bounds = vec![0];
+        for w in &words {
+            bounds.push(bounds[bounds.len() - 1] + w.len());
         }
-    };
-    let mut others: Vec<usize> = Vec::new();
-    for i in exact.into_iter().chain(headed).chain(like).chain(0..searched) {
-        if i != best && !others.contains(&i) && others.len() < MAX_OTHERS {
-            others.push(i);
-        }
+        let heads = name
+            .char_indices()
+            .filter(|(i, c)| matches!(c, ':') || (matches!(c, '-' | '–' | '—' | '~') && name[..*i].ends_with(' ')))
+            .map(|(i, _)| key(&name[..i]))
+            .collect();
+        Name { key: words.concat(), undated: key(without_year(name)), words, bounds, heads }
     }
-    Some(Found { best, sure, others })
+
+    fn is(&self, wanted: &str) -> bool {
+        self.key == wanted || self.undated == wanted
+    }
+
+    /// `wanted` is a run of whole words somewhere in the name.
+    fn has_words(&self, wanted: &str) -> bool {
+        self.key.contains(wanted)
+            && self.bounds.iter().any(|&at| self.key[at..].starts_with(wanted) && self.bounds.binary_search(&(at + wanted.len())).is_ok())
+    }
+}
+
+/// The titles names are looked up among.
+#[derive(Default)]
+pub struct Catalog {
+    titles: Vec<CatalogTitle>,
+    /// Of each title, its own names first and then its nicknames, and how
+    /// many are its own.
+    names: Vec<(Vec<Name>, usize)>,
+    ids: HashSet<i64>,
+}
+
+impl Catalog {
+    /// One that's there already isn't added again.
+    pub fn add(&mut self, title: CatalogTitle) {
+        if !self.ids.insert(title.fields.anilist_id) {
+            return;
+        }
+        let own: Vec<Name> = title.titles().map(Name::new).collect();
+        let count = own.len();
+        self.names.push((own.into_iter().chain(title.synonyms.iter().map(|n| Name::new(n))).collect(), count));
+        self.titles.push(title);
+    }
+
+    pub fn title(&self, at: usize) -> &CatalogTitle {
+        &self.titles[at]
+    }
+
+    pub fn len(&self) -> usize {
+        self.titles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.titles.is_empty()
+    }
+
+    /// Which title was meant by `typed`. The first `searched` of them are
+    /// AniList's own answer to that name, best first. Without one (0), only a
+    /// title that's really called that will do; with it there's always an
+    /// offer.
+    pub fn find(&self, typed: &str, searched: usize) -> Option<Found> {
+        let wanted = key(typed);
+        if wanted.is_empty() || self.is_empty() {
+            return None;
+        }
+        let popularity = |i: usize| self.titles[i].popularity;
+        let most_popular = |of: &[usize]| of.iter().copied().max_by_key(|&i| (popularity(i), std::cmp::Reverse(i)));
+        let all = |fits: &dyn Fn(&Name) -> bool| -> Vec<usize> { (0..self.len()).filter(|&i| self.names[i].0.iter().any(fits)).collect() };
+        let exact = all(&|n| n.is(&wanted));
+        let headed = all(&|n| n.heads.contains(&wanted));
+        let like = all(&|n| n.has_words(&wanted));
+        // "Evangelion" heads the 2007 film's title and is one of its nicknames,
+        // but the series is better known: then it's worth asking.
+        let better_known = |than: usize| most_popular(&like).filter(|&l| popularity(l) > popularity(than));
+        let by_title = |i: usize| self.names[i].0[..self.names[i].1].iter().any(|n| n.is(&wanted));
+        let (best, sure) = match (most_popular(&exact), most_popular(&headed)) {
+            // An obscure short can have a famous title's nickname: "Demon Slayer"
+            // is also what a 2012 short is called.
+            (Some(e), Some(h)) if popularity(h) > popularity(e) * 10 => better_known(h).map_or((h, true), |l| (l, false)),
+            (Some(e), _) if !by_title(e) && better_known(e).is_some() => (better_known(e)?, false),
+            // Two of one name, such as a remake: say so.
+            (Some(e), _) => (e, !exact.iter().any(|&i| i != e && popularity(i) * 20 >= popularity(e))),
+            (None, Some(h)) => better_known(h).map_or((h, true), |l| (l, false)),
+            (None, None) if searched == 0 => return None,
+            (None, None) => {
+                let start = words(typed);
+                let begins = all(&|n| n.words.starts_with(&start));
+                (most_popular(&begins).or(most_popular(&like)).unwrap_or(0), false)
+            }
+        };
+        let mut others: Vec<usize> = Vec::new();
+        for i in exact.into_iter().chain(headed).chain(like).chain(0..searched) {
+            if i != best && !others.contains(&i) && others.len() < MAX_OTHERS {
+                others.push(i);
+            }
+        }
+        Some(Found { best, sure, others })
+    }
+}
+
+/// The names of a list as titles are compared with them.
+pub struct Typed(HashSet<String>);
+
+impl Typed {
+    pub fn new(names: &[String]) -> Typed {
+        Typed(names.iter().map(|n| key(n)).filter(|k| !k.is_empty()).collect())
+    }
+
+    /// Whether one of them is what `title` is called, and not just a nickname
+    /// of it. A remake often has the very name of the first series.
+    pub fn has(&self, title: &CatalogTitle) -> bool {
+        title.titles().any(|n| self.0.contains(&key(n)) || self.0.contains(&key(without_year(n))))
+    }
 }
 
 /// A name as it's sent to AniList's search, which finds nothing for "s2".
@@ -223,13 +292,23 @@ mod tests {
         ]
     }
 
+    fn among(titles: &[CatalogTitle]) -> Catalog {
+        let mut catalog = Catalog::default();
+        for (id, t) in titles.iter().enumerate() {
+            let mut t = t.clone();
+            t.fields.anilist_id = id as i64;
+            catalog.add(t);
+        }
+        catalog
+    }
+
     fn pick(typed: &str) -> Option<(String, bool)> {
         pick_from(typed, 0)
     }
 
     fn pick_from(typed: &str, searched: usize) -> Option<(String, bool)> {
         let all = catalog();
-        find(typed, &all, searched).map(|f| (all[f.best].fields.title.clone().unwrap(), f.sure))
+        among(&all).find(typed, searched).map(|f| (all[f.best].fields.title.clone().unwrap(), f.sure))
     }
 
     #[test]
@@ -261,7 +340,7 @@ mod tests {
         let mut all = catalog();
         all.push(title("Petit Eva", "", &["Evangelion"], 9_000));
         all[10].synonyms.clear();
-        let found = find("evangelion", &all, 0).unwrap();
+        let found = among(&all).find("evangelion", 0).unwrap();
         assert_eq!((found.best, found.sure), (9, false));
         assert_eq!(pick("bleach"), None);
         assert_eq!(pick("?!"), None);
@@ -270,9 +349,9 @@ mod tests {
     #[test]
     fn a_search_always_offers_an_answer_but_not_as_sure() {
         let all = catalog();
-        let found = find("oni giri slayer", &all, all.len()).unwrap();
+        let found = among(&all).find("oni giri slayer", all.len()).unwrap();
         assert_eq!((found.best, found.sure, found.others.len()), (0, false, MAX_OTHERS));
-        assert_eq!(find("anything", &[], 0), None);
+        assert_eq!(Catalog::default().find("anything", 0), None);
     }
 
     #[test]
