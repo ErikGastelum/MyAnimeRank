@@ -19,6 +19,7 @@ pub mod db;
 pub mod duel;
 pub mod export;
 pub mod franchise;
+pub mod friend_codes;
 pub mod group;
 pub mod guess;
 pub mod reorder;
@@ -30,9 +31,12 @@ pub mod review;
 pub mod scoring;
 pub mod season;
 pub mod sync;
+pub mod taste;
+pub mod together;
 pub mod tray;
 pub mod upcoming;
 pub mod updater;
+pub mod widget;
 pub mod wrap;
 
 use std::collections::HashMap;
@@ -250,6 +254,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updater::PendingUpdate::default())
         .manage(tray::Tray::default())
+        .manage(widget::Widget::default())
         .on_window_event(tray::on_window_event)
         .setup(|app| {
             if let Ok(dir) = app.path().app_log_dir() {
@@ -275,9 +280,10 @@ pub fn run() {
             tauri::async_runtime::spawn(sync::retry_loop(state.clone()));
             tauri::async_runtime::spawn(sync::friend_queue_loop(state, sync::FRIEND_QUEUE_SPACING));
             tray::setup(app);
+            widget::setup(app.handle());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, save_share_image, updater::check_update, updater::install_update, tray::tray_info, tray::set_close_to_tray, tray::set_theme, tray::hide_mini_player, tray::open_main, tray::take_open_title])
+        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, save_share_image, updater::check_update, updater::install_update, tray::tray_info, tray::set_close_to_tray, tray::set_theme, tray::hide_mini_player, tray::open_main, tray::take_open_title, widget::set_widget, widget::set_widget_pinned, widget::widget_grabbed, widget::refresh_behind_widget])
         .build(tauri::generate_context!())
         .expect("error while running MyAnimeRank")
         .run(|_app, _event| {

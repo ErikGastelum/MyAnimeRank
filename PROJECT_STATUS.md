@@ -64,11 +64,13 @@ src-tauri/src/review.rs   Year in Review: the yearly recap built from stored rat
 src-tauri/src/season.rs   Seasonal tracker (idea 15, PRD 4.34): a season ranked week by week from score history
 src-tauri/src/upcoming.rs Sequel radar and airing calendar (ideas 28, 29, PRD 4.43): what's due a check, what's news
 src-tauri/src/insights.rs Insights batch (ideas 19-23): taste profile, studios, tags, drops, bias trends
-src-tauri/src/group.rs    Group consensus (idea 31, PRD 4.20): group ranking, harmony, watch together
+src-tauri/src/group.rs    Group consensus (idea 31, PRD 4.20): group ranking, harmony, what's new to all of you
+src-tauri/src/together.rs Watch together (idea 85, PRD 4.56): titles on both your and a friend's Planning list
 src-tauri/src/calibration.rs  Calibration health and cross-genre anchors (ideas 11, 12, PRD 4.21)
 src-tauri/src/predict.rs  Predicted score (idea 24): the blended guess and how close kept guesses got
 src-tauri/src/franchise.rs  Franchise view and adaptation face-off (ideas 16, 10, PRD 4.24, 4.25)
 src-tauri/src/duel.rs     This or That? (PRD 4.15): pair picking and suggested 0.5-step fixes
+src-tauri/src/friend_codes.rs  Friend duels and recommendations as codes to paste (ideas 86, 87, PRD 4.57, 4.58)
 src-tauri/src/daily.rs    Daily duel streaks and achievements (ideas 42, 45, PRD 4.28)
 src-tauri/src/guess.rs    Guess the community score: picking a round's titles (idea 43, PRD 4.33)
 src-tauri/src/anilist.rs  all GraphQL through one graphql() (errors/404/429 handling)
@@ -80,6 +82,7 @@ src-tauri/src/cache.rs    TTL cache: Discover 10 min, Feed 60 s, pick lists 24 h
 src-tauri/src/config.rs   built-in AniList client ID + optional overrides
 src-tauri/tests/backend.rs  integration tests: in-memory DB, fake AniList server
 frontend/themes.css       every color, one block per theme (idea 40, PRD 4.45)
+frontend/themes.js        your own themes: all their colors, from the ones picked (idea 88, PRD 4.49)
 ui-tests/                 the app's pages in a real browser, against a fake AniList
 frontend/index.html       entire UI; talks to the API via Tauri, or fetch under --serve
 ```

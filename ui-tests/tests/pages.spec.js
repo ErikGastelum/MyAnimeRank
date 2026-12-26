@@ -6,16 +6,21 @@ const { isSound } = require('../lib/looks');
 
 // name, how to get there from the Anime tab, what it must show.
 const PAGES = [
+  ['Home', (ui) => ui.nav('home'), ['Continue watching and reading', 'Nine Lives of Mio', 'Airing this week', 'Which has the better', 'Next in your backlog', 'Rate 1 unrated', 'Harbor of Glass III', 'Your top titles', 'in Review']],
+  ['Home, customizing', async (ui) => { await ui.nav('home'); await ui.act('homeCustomize').click(); }, ['Drag a section by its dots', 'Your stats and year']],
   ['Anime', async () => {}, ['Your Anime', 'Paper Comets', '3 / 12 eps', 'Completed']],
   ['Manga', (ui) => ui.nav('manga'), ['Your Manga', 'The Long Corridor', '60 / 100 ch']],
   ['Discover', (ui) => ui.nav('discover'), ['Currently Trending', 'Current Season', 'Tin Whale', 'Upcoming Season', 'Marigold Protocol']],
   ['Activity', (ui) => ui.nav('social'), ['Tester watched episode 3 of Paper Comets']],
   ['Friends', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'friends').click(); }, ['2 friends', 'Aiko', 'Ben', '2 following']],
   ['Recommended', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'taste').click(); }, ["Your friends' favorites"]],
+  ['Watch together', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'together').click(); }, ['both plan to watch']],
   ['Group ranking', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'group').click(); }, ['Pick at least one friend']],
+  ['Duels & recs', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'swap').click(); }, ['Paste a message from a friend', 'Start a friend duel', 'Aiko', 'None yet', 'Nothing yet']],
   ['Achievements', (ui) => ui.nav('achievements'), ['1 of 12 earned', 'Getting started']],
   ['Profile', (ui) => ui.nav('profile'), ['Tester', '5 days watched', 'Favorites', 'Nagi Asakura']],
   ['Stats', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); }, ['Genres', 'Mystery', 'Studio Heron']],
+  ['Stats, taste map', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); await ui.act('setStatsTab', 'map').click(); }, ['Taste map', 'Not scored', 'on average']],
   ['Stats, scoring', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); await ui.act('setStatsTab', 'scoring').click(); }, ['Score distribution', 'Two Left Shoes']],
   ['Stats, habits', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); await ui.act('setStatsTab', 'habits').click(); }, ['You usually drop at episode 4']],
   ['Year in review', async (ui) => { await ui.nav('profile'); await ui.act('openReview').click(); await ui.act('reviewYear', YEAR - 1).click(); }, [`${YEAR - 1} in Review`, 'Top Titles', 'Harbor of Glass']],

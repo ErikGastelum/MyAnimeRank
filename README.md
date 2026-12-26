@@ -46,10 +46,22 @@ The tray icon opens a mini-player with +1 for everything you're watching or
 reading. Closing the window quits the app; to keep it in the tray instead, turn
 on **Keep running in the tray when closed** in Settings.
 
-Settings also has six themes: four dark, two light.
+**Desktop widget** in Settings or the tray menu puts a small window on your
+desktop with the next episode to air and what you're watching. It stays there
+when you close the app, which keeps running until you hide the widget.
+
+Settings also has six themes, four dark and two light, and **Make your own theme**
+to choose the colors yourself.
+
+The app opens on **Home**. **Customize** there moves its sections up and down and
+hides the ones you don't want.
 
 **Select** on the Anime and Manga tabs changes the status of many titles at once.
 It says how many before it does, and names any title AniList didn't take.
+
+**Duels & recs** on the Social tab is for friends who use the app too: answer the
+same This or That questions and compare, or recommend a title with a note. Each
+is a message to copy into any chat, which your friend pastes into their app.
 
 Everything works from the keyboard too: Tab to move, Enter or Space to press,
 the arrows within a list or menu, Escape to close. Ctrl+K (Cmd+K on a Mac)

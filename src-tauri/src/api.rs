@@ -24,9 +24,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickKind, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
-use crate::db::{self, AnchorError, Auth, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
+use crate::db::{self, AnchorError, Auth, Friend, FriendDuel, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
 use crate::backlog;
 use crate::duel::{self, Answer, Margin, Outcome};
+use crate::friend_codes::{self, Code, CodeError, Pick, Question, Title};
 use crate::group;
 use crate::guess;
 use crate::reorder;
@@ -41,6 +42,8 @@ const FRONTEND_HTML: &str = include_str!("../../frontend/index.html");
 const MINI_HTML: &str = include_str!("../../frontend/mini.html");
 /// Every theme's colors, loaded by both pages.
 const THEMES_CSS: &str = include_str!("../../frontend/themes.css");
+/// The themes you make yourself, loaded by both pages.
+const THEMES_JS: &str = include_str!("../../frontend/themes.js");
 /// FR-50: Discover shelves change slowly, so switching Anime/Manga or
 /// coming back to the tab refetches nothing for 10 minutes; Feed moves faster.
 pub const DISCOVER_TTL: Duration = Duration::from_secs(10 * 60);
@@ -269,6 +272,7 @@ pub fn router(st: Shared) -> Router {
         .route("/library", get(get_library))
         .route("/library/status", put(put_statuses))
         .route("/insights", get(get_insights))
+        .route("/taste-map", get(get_taste_map))
         .route("/year-review", get(get_year_review))
         .route("/season", get(get_season))
         .route("/upcoming", get(get_upcoming))
@@ -285,7 +289,16 @@ pub fn router(st: Shared) -> Router {
         .route("/friends/settings", put(friends_settings))
         .route("/friends/group", get(friends_group))
         .route("/friends/taste", get(friends_taste))
+        .route("/friends/together", get(friends_together))
         .route("/friends/{id}", delete(friends_delete))
+        .route("/friends/{id}/duel-round", get(friend_duel_round))
+        .route("/friend-codes", get(friend_codes_get))
+        .route("/friend-codes/open", post(friend_codes_open))
+        .route("/friend-duels", post(friend_duel_create))
+        .route("/friend-duels/{id}/answers", post(friend_duel_answer))
+        .route("/friend-duels/{id}", delete(friend_duel_delete))
+        .route("/recommendations", post(recommendation_create))
+        .route("/recommendations/{id}", delete(recommendation_delete))
         .route("/friends/{id}/refresh", post(friends_refresh))
         .route("/friends/{id}/unhide", post(friends_unhide))
         .route("/friends/{id}/compare", get(friends_compare))
@@ -303,6 +316,7 @@ pub fn router(st: Shared) -> Router {
         .route("/", get(|| async { Html(FRONTEND_HTML) }))
         .route("/mini.html", get(|| async { Html(MINI_HTML) }))
         .route("/themes.css", get(|| async { ([(header::CONTENT_TYPE, "text/css")], THEMES_CSS) }))
+        .route("/themes.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], THEMES_JS) }))
         .route("/auth/anilist/login", get(auth_login))
         .route("/auth/status", get(auth_status))
         .route("/auth/logout", post(auth_logout))
@@ -669,6 +683,19 @@ async fn duel_answers(State(st): State<Shared>, Body(body): Body<DuelAnswersIn>)
     ok(score_duel_answers(&st, &body.media_type, &body.answers, || Ok(()))?)
 }
 
+/// FR-89/FR-95: an answer as sent, with "slightly" when no margin came.
+fn parse_pick(result: &str, margin: Option<&str>) -> Result<(Outcome, Margin), ApiError> {
+    let outcome = Outcome::parse(result).ok_or_else(|| ApiError::new(422, "result must be 'a', 'b', 'tie' or 'skip'"))?;
+    let margin = match (margin, outcome) {
+        (None, _) => Margin::default(),
+        (Some(m), Outcome::A | Outcome::B) => {
+            Margin::parse(m).ok_or_else(|| ApiError::new(422, "margin must be 'slightly', 'clearly' or 'way'"))?
+        }
+        (Some(_), _) => return Err(ApiError::new(422, "margin only goes with a pick of 'a' or 'b'")),
+    };
+    Ok((outcome, margin))
+}
+
 /// FR-90/FR-91, shared by a round and the daily duel (FR-177): checks the
 /// answers, runs `before_store` (which may refuse), stores them, and
 /// returns the suggestions with how many picks agreed.
@@ -684,7 +711,7 @@ fn score_duel_answers(
     let mut answers = Vec::new();
     let mut rows = Vec::new();
     for a in body_answers {
-        let outcome = Outcome::parse(&a.result).ok_or_else(|| ApiError::new(422, "result must be 'a', 'b', 'tie' or 'skip'"))?;
+        let (outcome, margin) = parse_pick(&a.result, a.margin.as_deref())?;
         if !criteria.contains(&a.criterion.as_str()) {
             return Err(ApiError::new(422, format!("invalid criterion for {}: '{}'", media_type, a.criterion)));
         }
@@ -697,13 +724,6 @@ fn score_duel_answers(
         if a.a_id == a.b_id {
             return Err(ApiError::new(422, "a title can't be compared with itself"));
         }
-        let margin = match (&a.margin, outcome) {
-            (None, _) => Margin::default(),
-            (Some(m), Outcome::A | Outcome::B) => {
-                Margin::parse(m).ok_or_else(|| ApiError::new(422, "margin must be 'slightly', 'clearly' or 'way'"))?
-            }
-            (Some(_), _) => return Err(ApiError::new(422, "margin only goes with a pick of 'a' or 'b'")),
-        };
         let ans = Answer { a: a.a_id, b: a.b_id, criterion: a.criterion.clone(), outcome, margin };
         rows.push((ans.clone(), sa, sb));
         answers.push(ans);
@@ -1643,6 +1663,15 @@ async fn get_insights(State(st): State<Shared>) -> ApiResult {
     ok(st.db.get_insights()?)
 }
 
+/// PRD 4.52: your titles of one media type, grouped by similarity.
+async fn get_taste_map(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    if !["anime", "manga"].contains(&media_type) {
+        return Err(ApiError::new(422, "media_type must be 'anime' or 'manga'"));
+    }
+    ok(st.db.taste_map(media_type)?)
+}
+
 /// Year in Review: `year` defaults to the current local year.
 async fn get_year_review(State(st): State<Shared>, q: Params) -> ApiResult {
     let current = chrono::Datelike::year(&chrono::Local::now());
@@ -1874,17 +1903,22 @@ async fn friends_delete(State(st): State<Shared>, Id(id): Id) -> ApiResult {
     ok(json!({"deleted": true, "hidden": hidden}))
 }
 
-/// FR-81: a missing or stale list is fetched first, ahead of the queue; if
-/// that fails, the stored copy is used, and without one the fetch's error
-/// is the answer.
 async fn friends_compare(State(st): State<Shared>, Id(id): Id, q: Params) -> ApiResult {
     let media_type = required(&q, "media_type")?;
     check_media_type(Some(media_type), "media_type")?;
+    friend_with_list(&st, id).await?;
+    found(st.db.compare_with_friend(id, media_type)?, "friend")
+}
+
+/// FR-81: a missing or stale list is fetched first, ahead of the queue; if
+/// that fails, the stored copy is used, and without one the fetch's error
+/// is the answer.
+async fn friend_with_list(st: &Shared, id: i64) -> Result<Friend, ApiError> {
     let friend = st.db.get_friend(id)?.ok_or_else(|| ApiError::new(404, "friend not found"))?;
     let refused = if friend.list_status == "private" {
         Some(private_list(&friend.name))
     } else if db::friend_list_is_stale(friend.fetched_at.as_deref()) {
-        match sync::fetch_friend(&st, &friend.name, Some(id), Priority::Interactive).await {
+        match sync::fetch_friend(st, &friend.name, Some(id), Priority::Interactive).await {
             Ok(FriendLookup::Found(_)) => None,
             Ok(FriendLookup::Private(name)) => Some(private_list(&name)),
             Ok(FriendLookup::NoSuchUser) => Some(ApiError::new(404, format!("No AniList user named {}", friend.name))),
@@ -1893,10 +1927,10 @@ async fn friends_compare(State(st): State<Shared>, Id(id): Id, q: Params) -> Api
     } else {
         None
     };
-    if let Some(e) = refused.filter(|_| friend.fetched_at.is_none()) {
-        return Err(e);
+    match refused.filter(|_| friend.fetched_at.is_none()) {
+        Some(e) => Err(e),
+        None => Ok(friend),
     }
-    found(st.db.compare_with_friend(id, media_type)?, "friend")
 }
 
 /// PRD 4.20: you and 1 to 8 friends (`ids`, comma-separated, in the order
@@ -1952,9 +1986,387 @@ async fn friends_group(State(st): State<Shared>, q: Params) -> ApiResult {
     found(st.db.group_consensus(&ids, media_type)?, "friend")
 }
 
+/// PRD 4.56: your Planning titles that friends plan too. Reads the stored
+/// lists: no friend's list is fetched for it.
+async fn friends_together(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    ok(st.db.watch_together(media_type)?)
+}
+
 /// FR-78: works whether or not the title is in the library.
 async fn media_friend_scores(State(st): State<Shared>, Id(anilist_id): Id) -> ApiResult {
     ok(json!({"scores": st.db.friend_scores(anilist_id)?}))
+}
+
+// ------------------------------------------------------------ friend codes ----
+// PRD 4.57 and 4.58: friend duels and recommendations, passed between two
+// apps as codes (friend_codes.rs). Nothing here writes to AniList, and nothing
+// here changes a score or the library.
+
+/// Where a message sends whoever gets it.
+const WHERE_TO_PASTE: &str = "in MyAnimeRank under Social, Duels & recs";
+
+fn my_name(auth: &Auth) -> String {
+    let name: String = auth.anilist_username.iter().flat_map(|n| n.trim().chars()).take(friend_codes::NAME_MAX).collect();
+    if name.is_empty() { "A friend".into() } else { name }
+}
+
+/// The friend behind a name in a code, as far as the friends list knows them:
+/// anyone can put any name in a code.
+fn code_friend(friends: &[Friend], name: &str) -> Value {
+    let known = friends.iter().find(|f| f.name.eq_ignore_ascii_case(name));
+    json!({"name": name, "anilist_user_id": known.map(|f| f.anilist_user_id), "avatar_url": known.and_then(|f| f.avatar_url.clone())})
+}
+
+/// FR-319: a friend's picks stay out of it until you've answered.
+fn friend_duel_json(d: &FriendDuel, me: &str, friends: &[Friend]) -> Value {
+    let state = match (d.answered_at.is_some(), d.mine) {
+        (true, _) => "done",
+        (false, true) => "waiting",
+        (false, false) => "to_answer",
+    };
+    let theirs = d.their_picks.as_ref().filter(|_| state != "to_answer");
+    let pairs: Vec<Value> = d
+        .questions
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let (mine, theirs) = (d.my_picks.as_ref().and_then(|p| p.get(i)), theirs.and_then(|p| p.get(i)));
+            let same = mine.zip(theirs).and_then(|(m, t)| m.agrees(*t));
+            json!({"criterion": q.criterion, "a": q.a, "b": q.b, "mine": mine, "theirs": theirs, "same": same})
+        })
+        .collect();
+    let both: Vec<bool> = pairs.iter().filter_map(|p| p["same"].as_bool()).collect();
+    let code = match (state, &d.my_picks) {
+        ("waiting", Some(picks)) => Some((
+            format!(
+                "{me} challenges you to a friend duel: {} {} questions, which is better? Paste this whole message {WHERE_TO_PASTE}.",
+                d.questions.len(),
+                d.media_type
+            ),
+            Code::Duel {
+                id: d.duel_id.clone(),
+                from: me.into(),
+                media_type: d.media_type.clone(),
+                questions: d.questions.iter().map(|q| Question { criterion: q.criterion.clone(), a: q.a.anilist_id, b: q.b.anilist_id }).collect(),
+                picks: picks.clone(),
+            },
+        )),
+        ("done", Some(picks)) if !d.mine => Some((
+            format!("{me} answered your friend duel. To compare, paste this whole message {WHERE_TO_PASTE}."),
+            Code::Answers { id: d.duel_id.clone(), from: me.into(), picks: picks.clone() },
+        )),
+        _ => None,
+    };
+    json!({
+        "id": d.id, "state": state, "mine": d.mine, "friend": code_friend(friends, &d.friend_name), "media_type": d.media_type,
+        "pairs": pairs, "agreed": both.iter().filter(|same| **same).count(), "total": both.len(),
+        "created_at": d.created_at, "answered_at": d.answered_at,
+        "message": code.map(|(words, code)| message(&words, &code)),
+    })
+}
+
+fn message(words: &str, code: &Code) -> String {
+    format!("{words}\n\n{}", friend_codes::encode(code))
+}
+
+fn recommendation_json(r: &db::Recommendation, friends: &[Friend]) -> Value {
+    let mut v = to_json(r);
+    v["friend"] = code_friend(friends, &r.friend_name);
+    v
+}
+
+/// GET /friend-codes: every duel and recommendation kept here. No AniList call.
+async fn friend_codes_get(State(st): State<Shared>, Extension(auth): Extension<Auth>) -> ApiResult {
+    let (friends, me) = (st.db.get_friends()?, my_name(&auth));
+    ok(json!({
+        "duels": st.db.friend_duels()?.iter().map(|d| friend_duel_json(d, &me, &friends)).collect::<Vec<_>>(),
+        "recommendations": st.db.recommendations()?.iter().map(|r| recommendation_json(r, &friends)).collect::<Vec<_>>(),
+    }))
+}
+
+/// FR-318: GET /friends/{id}/duel-round?media_type=: This or That pairs (FR-87,
+/// your close calls first) among titles you rated here and the friend has
+/// seen. Pairs from earlier duels with them are left out.
+async fn friend_duel_round(State(st): State<Shared>, Id(id): Id, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    let friend = friend_with_list(&st, id).await?;
+    let seen: HashSet<i64> = st
+        .db
+        .friend_entries(id, media_type)?
+        .iter()
+        .filter(|e| e.score.is_some() || db::FINISHED.contains(&e.status.as_str()))
+        .map(|e| e.anilist_id)
+        .collect();
+    let mut titles = st.db.duel_titles(media_type)?;
+    titles.retain(|m| seen.contains(&m.fields.anilist_id));
+    let here: HashMap<i64, i64> = titles.iter().map(|m| (m.fields.anilist_id, m.id)).collect();
+    let asked: HashSet<(i64, i64, String)> = st
+        .db
+        .friend_duels()?
+        .iter()
+        .filter(|d| d.friend_name.eq_ignore_ascii_case(&friend.name))
+        .flat_map(|d| &d.questions)
+        .filter_map(|q| Some(duel::pair_key(*here.get(&q.a.anilist_id)?, *here.get(&q.b.anilist_id)?, &q.criterion)))
+        .collect();
+    let mut pairs = duel::pick_pairs(&titles, "genre", &asked, friend_codes::DUEL_PAIRS);
+    if pairs.len() < friend_codes::DUEL_PAIRS {
+        let any = duel::pick_pairs(&titles, "all", &asked, friend_codes::DUEL_PAIRS);
+        if any.len() > pairs.len() {
+            pairs = any;
+        }
+    }
+    let by_id: HashMap<i64, &Media> = titles.iter().map(|m| (m.id, m)).collect();
+    let pairs: Vec<Value> = pairs
+        .iter()
+        .map(|p| json!({"criterion": p.criterion, "a": Title::from(&by_id[&p.a].fields), "b": Title::from(&by_id[&p.b].fields)}))
+        .collect();
+    ok(json!({"friend": code_friend(std::slice::from_ref(&friend), &friend.name), "media_type": media_type, "shared": titles.len(), "pairs": pairs}))
+}
+
+#[derive(Deserialize)]
+struct FriendPickIn {
+    result: String,
+    #[serde(default)]
+    margin: Option<String>,
+}
+
+impl FriendPickIn {
+    fn pick(&self) -> Result<Pick, ApiError> {
+        let (result, margin) = parse_pick(&self.result, self.margin.as_deref())?;
+        Ok(Pick { result, margin: matches!(result, Outcome::A | Outcome::B).then_some(margin) })
+    }
+}
+
+#[derive(Deserialize)]
+struct FriendDuelIn {
+    friend_id: i64,
+    media_type: String,
+    answers: Vec<FriendDuelAnswerIn>,
+}
+
+#[derive(Deserialize)]
+struct FriendDuelAnswerIn {
+    /// AniList ids, as the round gave them.
+    a: i64,
+    b: i64,
+    criterion: String,
+    #[serde(flatten)]
+    pick: FriendPickIn,
+}
+
+/// FR-318: POST /friend-duels. Your answers, as a duel to send. Pairs you
+/// skipped are left out: there would be nothing to compare.
+async fn friend_duel_create(State(st): State<Shared>, Extension(auth): Extension<Auth>, Body(body): Body<FriendDuelIn>) -> ApiResult {
+    check_media_type(Some(&body.media_type), "media_type")?;
+    let friend = st.db.get_friend(body.friend_id)?.ok_or_else(|| ApiError::new(404, "friend not found"))?;
+    if body.answers.is_empty() || body.answers.len() > friend_codes::MAX_PAIRS {
+        return Err(ApiError::new(422, format!("answers must hold 1 to {} entries", friend_codes::MAX_PAIRS)));
+    }
+    let title = |id: i64| -> Result<Title, ApiError> {
+        let m = st.db.get_media_by_anilist_id(id)?.filter(|m| m.fields.media_type == body.media_type);
+        m.map(|m| Title::from(&m.fields)).ok_or_else(|| ApiError::new(422, format!("both titles must be {} in your library", body.media_type)))
+    };
+    let (mut questions, mut picks) = (Vec::new(), Vec::new());
+    for a in &body.answers {
+        if !db::criteria_for(&body.media_type).contains(&a.criterion.as_str()) {
+            return Err(ApiError::new(422, format!("invalid criterion for {}: '{}'", body.media_type, a.criterion)));
+        }
+        if a.a == a.b {
+            return Err(ApiError::new(422, "a title can't be compared with itself"));
+        }
+        let (pick, question) = (a.pick.pick()?, Question { criterion: a.criterion.clone(), a: title(a.a)?, b: title(a.b)? });
+        if pick.result != Outcome::Skip {
+            questions.push(question);
+            picks.push(pick);
+        }
+    }
+    if picks.is_empty() {
+        return Err(ApiError::new(422, "You skipped every pair, so there's nothing to send."));
+    }
+    let duel = st.db.add_friend_duel(&FriendDuel {
+        id: 0,
+        duel_id: st.db.new_duel_id()?,
+        mine: true,
+        friend_name: friend.name.clone(),
+        media_type: body.media_type.clone(),
+        questions,
+        my_picks: Some(picks),
+        their_picks: None,
+        created_at: db::now_iso(),
+        answered_at: None,
+    })?;
+    ok(friend_duel_json(&duel, &my_name(&auth), &[friend]))
+}
+
+#[derive(Deserialize)]
+struct FriendDuelAnswersIn {
+    answers: Vec<FriendPickIn>,
+}
+
+/// FR-319: POST /friend-duels/{id}/answers. Yours to a friend's duel, one per
+/// pair in its order. They stand once given: the friend's picks show now.
+async fn friend_duel_answer(State(st): State<Shared>, Extension(auth): Extension<Auth>, Id(id): Id, Body(body): Body<FriendDuelAnswersIn>) -> ApiResult {
+    let duel = st.db.friend_duel(id)?.ok_or_else(|| ApiError::new(404, "duel not found"))?;
+    if duel.mine {
+        return Err(ApiError::new(409, "This is your own duel. Your friend answers it."));
+    }
+    if body.answers.len() != duel.questions.len() {
+        return Err(ApiError::new(422, format!("answers must hold {} entries", duel.questions.len())));
+    }
+    let picks = body.answers.iter().map(FriendPickIn::pick).collect::<Result<Vec<_>, _>>()?;
+    if !st.db.answer_friend_duel(id, &picks)? {
+        return Err(ApiError::new(409, "You've already answered this duel."));
+    }
+    let duel = st.db.friend_duel(id)?.ok_or_else(|| ApiError::new(404, "duel not found"))?;
+    ok(friend_duel_json(&duel, &my_name(&auth), &st.db.get_friends()?))
+}
+
+async fn friend_duel_delete(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    if !st.db.delete_friend_duel(id)? {
+        return Err(ApiError::new(404, "duel not found"));
+    }
+    ok(json!({"deleted": true}))
+}
+
+#[derive(Deserialize)]
+struct FriendCodeIn {
+    text: String,
+}
+
+/// FR-320/FR-324: POST /friend-codes/open. Reads whatever was pasted. The
+/// answer says what it was: a duel to answer, answers to one of yours, or a
+/// recommendation. It is kept here and changes nothing else.
+async fn friend_codes_open(State(st): State<Shared>, Extension(auth): Extension<Auth>, Body(body): Body<FriendCodeIn>) -> ApiResult {
+    if body.text.len() > friend_codes::MAX_TEXT {
+        return Err(ApiError::new(422, "That's too long. Paste only the message with the code in it."));
+    }
+    let code = friend_codes::decode(&body.text).map_err(|e| {
+        ApiError::new(422, match e {
+            CodeError::Missing => "There's no code in that. Paste the whole message your friend sent, including the part that starts with MAR-.",
+            CodeError::Damaged => "That code is incomplete or got changed on the way. Copy the whole message again, or ask your friend to send it again.",
+            CodeError::Newer => "That code comes from a newer version of MyAnimeRank. Update the app, then paste it again.",
+        })
+    })?;
+    let me = my_name(&auth);
+    let own = |from: &str| from.eq_ignore_ascii_case(&me);
+    match code {
+        Code::Duel { id, from, media_type, questions, picks } => {
+            if own(&from) {
+                return Err(ApiError::new(409, "That's a duel you made. Send it to your friend, who pastes it into their app."));
+            }
+            let known = st.db.friend_duels()?.into_iter().find(|d| !d.mine && d.duel_id == id && d.friend_name.eq_ignore_ascii_case(&from));
+            let duel = match known {
+                Some(d) => d,
+                None => st.db.add_friend_duel(&FriendDuel {
+                    id: 0,
+                    duel_id: id,
+                    mine: false,
+                    friend_name: from,
+                    questions: with_titles(&st, &media_type, questions).await?,
+                    media_type,
+                    my_picks: None,
+                    their_picks: Some(picks),
+                    created_at: db::now_iso(),
+                    answered_at: None,
+                })?,
+            };
+            ok(json!({"kind": "duel", "duel": friend_duel_json(&duel, &me, &st.db.get_friends()?)}))
+        }
+        Code::Answers { id, from, picks } => {
+            if own(&from) {
+                return Err(ApiError::new(409, "Those are your own answers. Send them to your friend, who pastes them into their app."));
+            }
+            let duel = take_answers(&st, &id, &from, &picks)?;
+            ok(json!({"kind": "answers", "duel": friend_duel_json(&duel, &me, &st.db.get_friends()?)}))
+        }
+        Code::Recommendation { from, anilist_id, note } => {
+            if own(&from) {
+                return Err(ApiError::new(409, "That's a recommendation you made. Send it to your friend, who pastes it into their app."));
+            }
+            let fields = match st.db.get_media_by_anilist_id(anilist_id)? {
+                Some(m) => m.fields,
+                None => st.anilist.get_by_id(anilist_id).await?.ok_or_else(|| ApiError::new(404, "AniList doesn't have that title any more."))?,
+            };
+            let rec = st.db.add_recommendation(&from, &fields.media_type, &Title::from(&fields), &note)?;
+            ok(json!({"kind": "recommendation", "recommendation": recommendation_json(&rec, &st.db.get_friends()?)}))
+        }
+    }
+}
+
+/// FR-321: a friend's answers to a duel of yours. The first ones from each
+/// friend stand. Someone else you sent the same duel to gets a row of their own.
+fn take_answers(st: &Shared, duel_id: &str, from: &str, picks: &[Pick]) -> Result<FriendDuel, ApiError> {
+    let sent: Vec<FriendDuel> = st.db.friend_duels()?.into_iter().filter(|d| d.mine && d.duel_id == duel_id).collect();
+    let theirs = sent.iter().find(|d| d.friend_name.eq_ignore_ascii_case(from));
+    let duel = theirs.or(sent.last()).ok_or_else(|| ApiError::new(404, "Those are answers to a duel that isn't in this library. It was removed here, or started on another computer."))?;
+    if picks.len() != duel.questions.len() {
+        return Err(ApiError::new(422, "Those answers don't fit the duel you sent. Ask your friend to send them again."));
+    }
+    let id = match theirs {
+        Some(d) => d.id,
+        None => st.db.add_friend_duel(&FriendDuel { friend_name: from.into(), their_picks: None, answered_at: None, ..duel.clone() })?.id,
+    };
+    st.db.answer_friend_duel(id, picks)?;
+    st.db.friend_duel(id)?.ok_or_else(|| ApiError::new(404, "duel not found"))
+}
+
+/// The titles behind a duel's AniList ids: from your library, and the rest
+/// from AniList in one request.
+async fn with_titles(st: &Shared, media_type: &str, questions: Vec<Question<i64>>) -> Result<Vec<Question<Title>>, ApiError> {
+    let mut titles: HashMap<i64, MediaFields> = HashMap::new();
+    let mut missing = Vec::new();
+    for id in questions.iter().flat_map(|q| [q.a, q.b]).collect::<HashSet<_>>() {
+        match st.db.get_media_by_anilist_id(id)? {
+            Some(m) => _ = titles.insert(id, m.fields),
+            None => missing.push(id),
+        }
+    }
+    if !missing.is_empty() {
+        titles.extend(st.anilist.get_by_ids(&missing).await?.into_iter().map(|f| (f.anilist_id, f)));
+    }
+    let title = |id: i64| {
+        let f = titles.get(&id).filter(|f| f.media_type == media_type);
+        f.map(Title::from).ok_or_else(|| ApiError::new(404, "AniList doesn't have every title in that duel any more. Ask your friend for a new one."))
+    };
+    questions.into_iter().map(|q| Ok(Question { a: title(q.a)?, b: title(q.b)?, criterion: q.criterion })).collect()
+}
+
+#[derive(Deserialize)]
+struct RecommendIn {
+    anilist_id: i64,
+    #[serde(default)]
+    note: String,
+}
+
+/// FR-322/FR-323: POST /recommendations. Only makes the message to send;
+/// nothing is stored, or posted anywhere.
+async fn recommendation_create(State(st): State<Shared>, Extension(auth): Extension<Auth>, Body(body): Body<RecommendIn>) -> ApiResult {
+    let note = friend_codes::clean_note(&body.note);
+    if note.chars().count() > friend_codes::NOTE_MAX {
+        return Err(ApiError::new(422, format!("A note can be up to {} characters.", friend_codes::NOTE_MAX)));
+    }
+    if !(1..=i64::from(i32::MAX)).contains(&body.anilist_id) {
+        return Err(ApiError::new(422, "anilist_id must be a positive 32-bit integer"));
+    }
+    let fields = match st.db.get_media_by_anilist_id(body.anilist_id)? {
+        Some(m) => m.fields,
+        None => st.anilist.get_by_id(body.anilist_id).await?.ok_or_else(|| ApiError::new(404, "anilist_id not found"))?,
+    };
+    let me = my_name(&auth);
+    let title = fields.title_english.or(fields.title).unwrap_or_else(|| format!("a {}", fields.media_type));
+    let why = if note.is_empty() { "To add it, paste" } else { "To read why, paste" };
+    let words = format!("{me} recommends the {} {title}. {why} this whole message {WHERE_TO_PASTE}.", fields.media_type);
+    ok(json!({"message": message(&words, &Code::Recommendation { from: me, anilist_id: body.anilist_id, note })}))
+}
+
+async fn recommendation_delete(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    if !st.db.delete_recommendation(id)? {
+        return Err(ApiError::new(404, "recommendation not found"));
+    }
+    ok(json!({"deleted": true}))
 }
 
 // ------------------------------------------------------------ pick (FR-84) ----

@@ -14,10 +14,8 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Overpass:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800&family=Overpass+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="themes.css">
-<script>
-// Before anything is drawn, so the app never opens in the wrong colors.
-try{document.documentElement.dataset.theme=localStorage.getItem('mar_theme')||'midnight';}catch(e){}
-</script>
+<!-- Before anything is drawn, so the app never opens in the wrong colors. -->
+<script src="themes.js"></script>
 <style>
   :root{
     /* Every text size in the app, except the wrap's poster cards. */
@@ -48,10 +46,18 @@ try{document.documentElement.dataset.theme=localStorage.getItem('mar_theme')||'m
   #app{display:flex;flex-direction:column;height:100vh;width:100%;background:var(--bg1);color:var(--t1);font-size:14px;overflow:hidden;transform:translateZ(0);will-change:transform}
   #titlebar{flex:0 0 auto}
   .theme-switch *{transition:none!important}
-  .theme-tile{text-align:left;padding:10px 12px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg1);color:var(--t1);cursor:pointer}
+  .theme-tile{display:block;width:100%;text-align:left;padding:10px 12px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg1);color:var(--t1);cursor:pointer}
   .theme-tile:hover{border-color:var(--accent)}
   .theme-tile[aria-checked="true"]{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
   .theme-tile:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  .theme-edit{position:absolute;top:4px;right:4px;width:26px;height:26px;border:0;border-radius:7px;background:none;color:var(--t3);cursor:pointer;display:flex;align-items:center;justify-content:center}
+  .theme-edit:hover{background:var(--s3);color:var(--t1)}
+  .theme-color{flex:0 0 44px;width:44px;height:32px;padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--s2);cursor:pointer}
+  .theme-color::-webkit-color-swatch-wrapper{padding:0}
+  .theme-color::-webkit-color-swatch{border:0;border-radius:5px}
+  .theme-hex{flex:0 0 88px;width:88px;height:32px;padding:0 8px;border:1px solid var(--line);border-radius:8px;background:var(--s2);font-family:'Overpass Mono',monospace;font-variant-ligatures:none;font-size:var(--fs-small);color:var(--t1)}
+  .theme-hex[aria-invalid="true"]{border-color:var(--bad)}
+  .theme-reset{flex:0 0 auto;padding:6px 4px;border:0;background:none;color:var(--accent);font-size:var(--fs-small);font-weight:600;cursor:pointer}
   /* The outline on whatever the keyboard is on, from the first Tab to the next
      click (see "keyboard" in the script). Accent on a page-colored gap shows up
      on any fill, in every theme. Where the control's surroundings would cut the
@@ -245,6 +251,7 @@ const api={
   pickOptions:()=>apiFetch('/pick/options'),
   pick:(body)=>apiFetch('/pick',{method:'POST',body:JSON.stringify(body)}),
   getInsights:()=>apiFetch('/insights'),
+  getTasteMap:(mt)=>apiFetch(`/taste-map?media_type=${mt}`),
   getYearReview:(year)=>apiFetch(year?`/year-review?year=${year}`:'/year-review'),
   getSeason:(s)=>apiFetch(s?`/season?season=${s.season}&year=${s.year}`:'/season'),
   getUpcoming:()=>apiFetch('/upcoming'),
@@ -264,7 +271,16 @@ const api={
   compareFriend:(id,mediaType)=>apiFetch(`/friends/${id}/compare?media_type=${mediaType}`),
   getFriendScores:(anilistId)=>apiFetch(`/media/by-anilist/${anilistId}/friend-scores`),
   groupConsensus:(ids,mediaType)=>apiFetch(`/friends/group?ids=${ids.join(',')}&media_type=${mediaType}`),
+  friendsTogether:(mediaType)=>apiFetch(`/friends/together?media_type=${mediaType}`),
   friendTaste:(mediaType,recs)=>apiFetch(`/friends/taste?media_type=${mediaType}${recs?'&recs=true':''}`),
+  friendCodes:()=>apiFetch('/friend-codes'),
+  openFriendCode:(text)=>apiFetch('/friend-codes/open',{method:'POST',body:JSON.stringify({text})}),
+  friendDuelRound:(id,mediaType)=>apiFetch(`/friends/${id}/duel-round?media_type=${mediaType}`),
+  createFriendDuel:(body)=>apiFetch('/friend-duels',{method:'POST',body:JSON.stringify(body)}),
+  answerFriendDuel:(id,answers)=>apiFetch(`/friend-duels/${id}/answers`,{method:'POST',body:JSON.stringify({answers})}),
+  deleteFriendDuel:(id)=>apiFetch(`/friend-duels/${id}`,{method:'DELETE'}),
+  recommend:(anilistId,note)=>apiFetch('/recommendations',{method:'POST',body:JSON.stringify({anilist_id:anilistId,note})}),
+  deleteRecommendation:(id)=>apiFetch(`/recommendations/${id}`,{method:'DELETE'}),
   duelRound:(mediaType,scope)=>apiFetch(`/duel/round?media_type=${mediaType}&scope=${scope}`),
   duelAnswers:(body)=>apiFetch('/duel/answers',{method:'POST',body:JSON.stringify(body)}),
   duelApply:(changes)=>apiFetch('/duel/apply',{method:'POST',body:JSON.stringify({changes})}),
@@ -316,7 +332,25 @@ let _insights=null;
 async function loadInsights(){
   try{ _insights=await api.getInsights(); }
   catch(e){ console.error('insights fetch failed:',e); _insights=false; }
-  render();
+  renderSoon(keepStatsScroll); // each +1 on Home asks again, and must not cost the next click
+}
+// The taste map (PRD 4.52), by media type: {gen, data}, data undefined while
+// the first load runs and false when it failed. A change to the library makes
+// it stale: it loads again when next shown, with the old one there until then.
+let _tasteMaps={},_tasteMapGen=0;
+function tasteMapData(mt){
+  const e=_tasteMaps[mt];
+  if(!e||e.gen!==_tasteMapGen)loadTasteMap(mt,{gen:_tasteMapGen,data:e&&e.data||undefined});
+  return _tasteMaps[mt].data;
+}
+async function loadTasteMap(mt,entry){
+  _tasteMaps[mt]=entry;
+  let data;
+  try{ data=await api.getTasteMap(mt); }
+  catch(e){ console.error('taste map fetch failed:',e); data=entry.data||false; }
+  if(_tasteMaps[mt]!==entry)return; // a newer load took over
+  entry.data=data;
+  if(state.view==='insights'&&state.statsTab==='map')renderSoon(keepStatsScroll);
 }
 // Achievements tab (PRD 4.30): null = loading, false = last fetch failed
 // (opening the tab again retries). The backend lists a badge as new only on
@@ -357,7 +391,7 @@ async function askAgain(cache,key,ask){
   cache[key]=got;
   if(state.view==='detail')render();
 }
-function invalidateInsights(){ _insights=null; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); }
+function invalidateInsights(){ _insights=null; _tasteMapGen++; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); if(state.view==='home')loadHome(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -366,7 +400,7 @@ async function loadReview(year){
   delete _review[key];
   try{ const r=await api.getYearReview(year); _review[key]=r; _review[r.year]=r; }
   catch(e){ console.error('year review fetch failed:',e); _review[key]=false; }
-  render();
+  renderSoon();
 }
 function invalidateReview(){ _review={}; if(state.view==='review')loadReview(state.reviewYear); else if(state.view==='profile')loadReview(null); }
 function timeAgo(iso){
@@ -416,7 +450,8 @@ async function loadFriends(){
 function pollFriends(){
   clearTimeout(_friendsPoll);_friendsPoll=null;
   const waiting=Array.isArray(_friends)&&_friends.some(f=>f.list_status==='pending'||f.list_status==='fetching');
-  if(state.view==='friends'&&waiting)_friendsPoll=setTimeout(()=>{_friendsPoll=null;if(state.view==='friends')loadFriends();},10000);
+  const shown=()=>state.view==='friends'||state.view==='together';
+  if(shown()&&waiting)_friendsPoll=setTimeout(()=>{_friendsPoll=null;if(shown())loadFriends();},10000);
 }
 // _friendScores[anilist_id]: undefined = not asked yet, null = in flight or
 // failed (shown as nothing), array = friends who scored that title.
@@ -918,9 +953,9 @@ function savePickPrefs(){ try{ localStorage.setItem(pickPrefsKey(state.pickType)
 const state = {
   connected:false,
   booting:true,              // boot(): /auth/status, then the first Pull + library load
-  view:'library',            // library|discover|feed|achievements|profile|search|rating|detail|insights|person|studio|user|compare
+  view:'home',               // home|library|discover|feed|achievements|profile|search|rating|detail|insights|person|studio|user|compare
   mediaType:'anime',
-  navTab:'anime',            // the bottom-nav tab lit now; each Back target keeps its own (PRD §8)
+  navTab:'home',             // the bottom-nav tab lit now; each Back target keeps its own (PRD §8)
   libSearch:'', libSort:'score', libSortMenuOpen:false,
   libGenre:null, libYear:null, libFilterMenuOpen:false, libRankMenuOpen:false,
   dailyOpen:{},              // media type -> the day whose daily duel is open on its tab
@@ -939,6 +974,7 @@ const state = {
   pickOpen:false, pickJustOpened:false, pickBusy:false, pickError:null, pickResult:null, pickTagQuery:'',
   pickType:'anime',           // PRD 4.28: which media type the picker is for
   pick:loadPickPrefs('anime'),
+  homeEdit:false,            // Home (PRD 4.50) shows its sections as a list to arrange
   bulk:null,                 // bulk edit (PRD 4.48): {mt, ids: a Set, ask: the status being confirmed, busy, error}
   bulkJob:null,              // the last bulk edit on its way to AniList, see followBulk
   palette:null,              // Ctrl+K (PRD 4.47): {q, sel, items}, sel the picked item's id
@@ -948,6 +984,7 @@ const state = {
   backupsOpen:false, backups:null, backupBusy:null, backupConfirm:null, backupError:null, backupNotice:null,
   // Export (backlog 39) and app logs (backlog 41), also from Settings.
   exportOpen:false, exportFormat:'csv', exportMedia:'all', exportBusy:false, exportNotice:null, exportError:null,
+  themeMaker:null, // see openThemeMaker
   logsOpen:false, logs:null, logsLevel:'info', logsBusy:false, logsNotice:null, logsError:null,
   // auto-update (desktop only): checked once at launch and from Settings
   appVersion:null, update:null, updateHidden:false, updateBusy:false, updateError:null,
@@ -956,6 +993,9 @@ const state = {
   // detail
   current:null,             // {source:'lib'|'catalog', item}
   statsTab:'taste', statsType:null, statsAllGenres:false,
+  tasteOpen:null,            // FR-272: the one row open on the Taste tab, "genre:Drama" and the like
+  tasteGroup:null, tasteGroupAll:false, // FR-275: a title of the group picked on the taste map, and whether all of it shows
+  statsScroll:0,             // where Stats was scrolled when a title was opened from it
   detailTab:'rating', synopsisOpen:false, historyOpen:false, // reset whenever a title opens
   detailMenuOpen:false, editStatus:false, editProgress:false, rewatchConfirm:null, rerateOffer:null,
   // rating
@@ -972,7 +1012,7 @@ const state = {
   // friends: friendBusy is what's fetching from AniList ('add', 'user' or a
   // friend's id), friendError {id, message} is shown next to whatever failed.
   friendInput:'', friendBusy:null, friendError:null, groupError:null,
-  socialTab:'feed',          // the Social sub-tab last open: feed, friends, taste or group
+  socialTab:'feed',          // the Social sub-tab last open: feed, friends, taste, together, group or swap
   friendsManage:false, friendAddOpen:false,  // Friends: the Manage panel and the add-by-username field
   favTab:null,               // Profile's favorites: null (All), anime, manga, characters, staff or studios
   favShowAll:false,          // All: every cover, not only the first of each category
@@ -982,6 +1022,11 @@ const state = {
   groupShowAll:false,
   taste:null,                // PRD 4.26: {mediaType}
   tasteShowAll:false,
+  together:null,             // PRD 4.56: {mediaType, ids}, ids the friends picked
+  togetherShowAll:false,
+  swap:{mediaType:'anime',text:'',busy:false,error:null,note:null,adding:null}, // PRD 4.57: Social's Duels & recs page
+  fduel:null,                // PRD 4.57 friend duel, see openFriendDuel
+  recommend:null,            // PRD 4.58: the Recommend dialog, {anilistId, title, note, busy, error, message}
   seasonTab:'ranking',       // the season page's tab: ranking, airing or sequels (PRD 4.43)
   season:null,               // PRD 4.34 seasonal tracker: {pick: null (the current season) | {season,year}, col: null (latest) | column index, back, backTab}
   compareTab:'overview', compareSort:{key:'your_score',dir:-1}, compareReturn:null,
@@ -1019,20 +1064,27 @@ H.winClose = ()=>{ if(TAURI)appWindow().close(); };
 function go(view){
   state.view=view;closeLibMenus();state.detailMenuOpen=false;
   if((view==='friends'||view==='taste')&&!state.taste)state.taste={mediaType:state.mediaType==='manga'?'manga':'anime'};
+  if(view==='home'){_homeNow=null;state.homeEdit=false;}
+  if(view==='together'&&!state.together)state.together={mediaType:state.mediaType==='manga'?'manga':'anime',ids:[]};
   render();enterView(view);
 }
 // What a page needs each time it's opened, from its tab or by Back: a rating or
 // a friend's list can have changed since. What's on screen stays until the
 // answer is in.
 function enterView(view){
+  if(view==='home')loadHome();
   if(view==='profile'){
     if(!_profileStats)loadProfileData();
     if(!_insights)loadInsights();
     if(!_review.now)loadReview(null);
   }
+  // A rating or status changed on a title opened from Stats drops them.
+  if(view==='insights'&&!_insights)loadInsights();
   if(view==='feed'&&!_feedCache[state.feedType])loadFeed(state.feedType);
   if(view==='friends'){loadFriends();if(!_profileStats)loadProfileData();}
   if(view==='friends'||view==='taste')loadTaste(!!_taste);
+  if(view==='together'){loadFriends();loadTogether(!!_together);}
+  if(view==='swap'){loadFriends();loadSwap();}
 }
 // Fast path for the 4 open/close-only dropdowns below: mutating opacity/pointer-events
 // directly (instead of calling render()) avoids destroying+recreating their box-shadow
@@ -1140,12 +1192,21 @@ H.toggleCloseToTray = async ()=>{
   catch(e){console.error('saving the tray setting failed:',e);}
   loadTrayInfo();
 };
+// The desktop widget (Rust: widget.rs) is mini.html too. The backend answers a
+// switch with 'tray-changed', wherever it was made.
+H.toggleWidget = ()=>TAURI.core.invoke('set_widget',{on:!state.tray.widget.on}).catch(e=>console.error('switching the widget failed:',e));
 function traySettingsRow(){
   if(!state.tray||!state.tray.available)return '';
-  const on=state.tray.close_to_tray;
-  return settingsRow('Keep running in the tray when closed','The tray icon stays, ready to add episodes',
+  return switchRow('Keep running in the tray when closed','The tray icon stays, ready to add episodes','toggleCloseToTray',state.tray.close_to_tray);
+}
+function widgetSettingsRow(){
+  if(!state.tray)return '';
+  return switchRow('Desktop widget','Stays on your desktop when you close the app','toggleWidget',state.tray.widget.on);
+}
+function switchRow(title,sub,act,on){
+  return settingsRow(title,sub,
     `<div style="width:34px;height:20px;border-radius:10px;padding:3px;background:${on?'var(--accent)':'var(--s3)'};"><div style="width:14px;height:14px;border-radius:50%;background:${on?'var(--on)':'var(--t3)'};margin-left:${on?14:0}px;"></div></div>`,
-    `data-act="toggleCloseToTray" role="switch" aria-checked="${on}"`);
+    `data-act="${act}" role="switch" aria-checked="${on}"`);
 }
 
 /* ---- auto-update ----
@@ -1612,7 +1673,7 @@ H.pickAdd = ()=>pickToLibrary('planning');
 H.pickWatch = ()=>pickToLibrary(PICK_NOUN[state.pickType].active);
 H.pickDetails = ()=>{const r=state.pickResult&&state.pickResult.item;if(!r)return;state.pickOpen=false;openTitleByAnilistId(r.anilist_id);};
 
-/* social (PRD 4.36): Activity, Friends, Recommended and Group ranking */
+/* social (PRD 4.36): Activity, Friends, Recommended, Watch together, Group ranking and Duels & recs */
 function openSocial(tab){
   state.socialTab=tab;
   if(tab==='group')openGroup();else go(tab);
@@ -1634,10 +1695,11 @@ H.disconnect = async ()=>{
   try{await api.authLogout();}catch(e){}
   state.connected=false;state.profileSettingsOpen=false;state.loginExpiresAt=null;state.loginWaiting=false;state.loginError=null;
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
-  _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;clearTimeout(_friendsPoll);
-  state.compare=null;state.group=null;state.taste=null;state.friendError=null;state.friendInput='';
+  _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;_together=undefined;clearTimeout(_friendsPoll);
+  state.compare=null;state.group=null;state.taste=null;state.together=null;state.friendError=null;state.friendInput='';
+  _swap=undefined;state.fduel=null;state.recommend=null;Object.assign(state.swap,{text:'',error:null,note:null});
   state.bulk=null;dropBulkJob();
-  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_review={};
+  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_tasteMaps={};_review={};_homeStats='';
   render();
 };
 H.pull = async ()=>{
@@ -1649,6 +1711,7 @@ H.pull = async ()=>{
     state.pendingConflicts=resp.conflicts||[];
     state.criteriaConflicts=resp.criteria_conflicts||[];
     state.conflictLoadFailed=null;
+    if(state.view==='together')loadTogether(true);
   }catch(e){ console.error('pull failed:',e); }
   state.pulling=false;render();
 };
@@ -1688,21 +1751,45 @@ H.resolveConflict = async (el)=>{
   state.conflictIdx=state.pendingConflicts.length?Math.min(idx,state.pendingConflicts.length-1):null;
   render();
 };
-H.openInsights = ()=>{
+H.openInsights = ()=>openStats('taste');
+function openStats(tab){
   state.profileSettingsOpen=false;
-  state.statsTab='taste';state.statsType=mostRatedType();state.statsAllGenres=false;
-  if(!_insights)loadInsights();
-  go('insights');
+  state.statsType=mostRatedType();state.statsScroll=0;
+  closeTaste();setStatsTab(tab);
+  statsOpenedFrom();go('insights');
+}
+function closeTaste(){state.statsAllGenres=false;state.tasteOpen=null;state.tasteGroup=null;state.tasteGroupAll=false;}
+function setStatsTab(tab){
+  state.statsTab=tab;
+  // Opening it again retries a map that didn't load.
+  for(const mt in _tasteMaps)if(_tasteMaps[mt].data===false)delete _tasteMaps[mt];
+}
+H.setStatsTab = (el)=>{setStatsTab(el.dataset.arg);render();};
+H.setStatsType = (el)=>{state.statsType=el.dataset.arg;closeTaste();render();};
+H.toggleTasteRow = (el)=>{state.tasteOpen=state.tasteOpen===el.dataset.arg?null:el.dataset.arg;render();};
+H.pickTasteGroup = (el)=>{
+  state.tasteGroup=+el.dataset.arg;state.tasteGroupAll=false;render();
+  // Its titles are below the map: bring the first row of them into view.
+  const first=document.querySelector('#taste-group>*');if(first)first.scrollIntoView({block:'nearest'});
 };
-H.setStatsTab = (el)=>{state.statsTab=el.dataset.arg;render();};
-H.setStatsType = (el)=>{state.statsType=el.dataset.arg;state.statsAllGenres=false;render();};
+H.toggleTasteGroup = ()=>{state.tasteGroupAll=!state.tasteGroupAll;render();};
+// Back to Stats finds it scrolled as it was left, once there's a page to scroll.
+function keepStatsScroll(){
+  const sc=document.getElementById('main-scroll');
+  if(!state.statsScroll||state.view!=='insights'||!sc)return;
+  sc.scrollTop=state.statsScroll;
+  if(sc.scrollTop>=state.statsScroll-1)state.statsScroll=0;
+}
 H.toggleStatsGenres = ()=>{state.statsAllGenres=!state.statsAllGenres;render();};
-H.backInsights = ()=>go('profile');
+// Stats and Year in Review open from Profile or Home, and lead back there.
+let _statsFrom=null;
+const statsOpenedFrom=()=>{_statsFrom={view:state.view,tab:navTab()};};
+H.backInsights = ()=>backTo(_statsFrom.view,_statsFrom.tab);
 H.openReview = ()=>{
   state.profileSettingsOpen=false;
   state.reviewYear=null;
   if(_review.now===undefined||_review.now===false)loadReview(null);
-  go('review');
+  statsOpenedFrom();go('review');
 };
 H.reviewYear = (el)=>{
   const y=+el.dataset.arg;
@@ -1715,7 +1802,7 @@ H.reviewYear = (el)=>{
 // There is one of each of these pages at a time, so opening a second franchise,
 // comparison, person and so on takes the place of the first. This keeps the ones
 // there are now, with where each leads back to, and restorePages() puts them back.
-const PAGE_STATE=['franchise','season','seasonTab',
+const PAGE_STATE=['franchise','season','seasonTab','fduel',
   'compare','compareReturn','compareReturnTab','compareReturnDetail','compareTab','compareSort','compareShowAll','compareScroll','compareOpen',
   'person','personStack','personReturn','personReturnTab','personFrom','studio','studioReturn','studioReturnTab','studioFrom','user','userReturn','userReturnTab','userFrom'];
 function keepPages(){return {...Object.fromEntries(PAGE_STATE.map(k=>[k,state[k]])),personStack:[...state.personStack]};}
@@ -1752,6 +1839,7 @@ H.backView = ()=>{
   if(state.detailReturn==='compare'&&state.compare){backToCompare();return;}
   if(state.detailReturn==='franchise'&&state.franchise)loadFranchise(true);
   backTo(state.detailReturn||'library',state.detailReturnTab);
+  keepStatsScroll();
 };
 function backToCompare(){
   loadCompare(true);go('compare');
@@ -2494,10 +2582,34 @@ async function loadTaste(keep){
 }
 // Friends' lists or who counts as a friend changed: the matches and picks on
 // screen follow. Off screen they're read again on the next visit (enterView).
-function refreshTaste(){if(state.view==='friends'||state.view==='taste')loadTaste(!!_taste);}
+function refreshTaste(){
+  if(state.view==='friends'||state.view==='taste')loadTaste(!!_taste);
+  if(state.view==='together')loadTogether(!!_together);
+}
 H.setTasteType = (el)=>{state.taste={mediaType:el.dataset.arg};state.tasteShowAll=false;loadTaste();render();};
 H.toggleTasteAll = ()=>{state.tasteShowAll=!state.tasteShowAll;render();};
 H.retryTaste = ()=>{loadTaste();render();};
+
+/* watch together (PRD 4.56) */
+// _together: undefined = loading, false = failed, object = the answer for
+// state.together. Reads stored lists only. Picking friends narrows what's
+// already here, so it asks for nothing.
+let _together,_togetherSeq=0;
+async function loadTogether(keep){
+  const t=state.together,seq=++_togetherSeq;
+  if(!t){_together=undefined;return;}
+  if(!keep)_together=undefined;
+  try{ const r=await api.friendsTogether(t.mediaType); if(seq===_togetherSeq)_together=r; }
+  catch(e){ if(seq===_togetherSeq){console.error('watch together failed:',e);_together=false;} }
+  if(seq===_togetherSeq)render();
+}
+H.setTogetherType = (el)=>{state.together={...state.together,mediaType:el.dataset.arg};state.togetherShowAll=false;loadTogether();render();};
+H.toggleTogetherFriend = (el)=>{
+  const id=+el.dataset.arg,t=state.together;if(!t)return;
+  state.together={...t,ids:t.ids.includes(id)?t.ids.filter(x=>x!==id):[...t.ids,id]};state.togetherShowAll=false;render();
+};
+H.toggleTogetherAll = ()=>{state.togetherShowAll=!state.togetherShowAll;render();};
+H.retryTogether = ()=>{loadTogether();render();};
 
 /* ============================================================= data ops */
 function byId(id){return library.find(x=>x.id===id);}
@@ -2560,6 +2672,7 @@ async function ensureFavoritesLoaded(){
 }
 function openDetail(cur){
   if(state.view==='compare'){const sc=document.getElementById('main-scroll');state.compareScroll=sc?sc.scrollTop:0;}
+  if(state.view==='insights'){const sc=document.getElementById('main-scroll');state.statsScroll=sc?sc.scrollTop:0;}
   if(state.view&&state.view!=='detail'){state.detailReturn=state.view;state.detailReturnTab=navTab();}
   state.current=cur;state.detailMenuOpen=false;state.editStatus=false;state.editProgress=false;state.rewatchConfirm=null;state.chainError=null;
   state.detailTab='rating';state.synopsisOpen=false;state.historyOpen=false;
@@ -2869,14 +2982,16 @@ function wireHover(container){
 let _screenKey=null;
 function screenKey(){
   const v=state.view;
-  const sub={library:state.mediaType,detail:state.current&&state.current.item.anilist_id,
+  const sub={library:state.mediaType,home:state.homeEdit,detail:state.current&&state.current.item.anilist_id,
     person:state.person&&state.person.favType+state.person.anilist_id,studio:state.studio&&state.studio.anilist_id,
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
     season:state.season&&state.season.pick&&state.season.pick.season+state.season.pick.year,
     compare:state.compare&&state.compare.friendId+state.compare.mediaType,
     group:state.group&&state.group.mediaType,franchise:state.franchise&&state.franchise.mediaId,
+    together:state.together&&state.together.mediaType,
     taste:state.taste&&state.taste.mediaType,friends:state.taste&&state.taste.mediaType,
     guess:state.guess&&state.guess.idx+(state.guess.phase==='done'?'done':''),
+    fduel:state.fduel&&state.fduel.key+state.fduel.phase+state.fduel.idx,
     duel:state.duel&&state.duel.phase+state.duel.idx,backlog:state.backlog&&state.backlog.phase+state.backlog.idx,reorder:state.reorder&&state.reorder.phase}[v];
   return `${state.connected}:${v}:${sub}`;
 }
@@ -2885,6 +3000,9 @@ function screenKey(){
 // on the same page it waits for that to end.
 let _heldRender=false;
 const isMidMove=()=>!!_keyMove&&_keyMove.isConnected&&screenKey()===_screenKey;
+// Nor may one shut the browser's own color window (the theme maker).
+const isPickingColor=()=>!!state.themeMaker&&!!document.activeElement&&document.activeElement.type==='color';
+root.addEventListener('focusout',(e)=>{if(e.target.type==='color'&&_heldRender)renderSoon();}); // not under the click that took the focus
 // A date or number field can't be redrawn while it has the focus: what's typed
 // so far, and which part of the date you're on, can't be put back into a new
 // one. So the page is redrawn around it. False when the field isn't on the new
@@ -2915,10 +3033,11 @@ function redrawAround(field,html){
 // the window by its title bar never reports the release, so it doesn't count.
 let _pressed=false;
 for(const [type,down] of [['pointerdown',true],['pointerup',false],['pointercancel',false],['dragend',false]])document.addEventListener(type,(e)=>{_pressed=down&&!(e.target.closest&&e.target.closest('[data-tauri-drag-region]'));},true);
-function renderSoon(){setTimeout(()=>{if(_pressed)document.addEventListener('pointerup',renderSoon,{once:true});else render();});}
+function renderSoon(then){setTimeout(()=>{if(_pressed)document.addEventListener('pointerup',()=>renderSoon(then),{once:true});else{render();if(then)then();}});}
 
 function render(){
-  if(isMidMove()){_heldRender=true;return;}
+  if(isMidMove()||isPickingColor()){_heldRender=true;return;}
+  if(_drag&&_drag.home&&_drag.row.isConnected&&screenKey()===_screenKey)return; // endDrag draws it
   _heldRender=false;
   // Another page, such as a title that was slow to open, takes the field being
   // typed in away. That counts as leaving it, so what was typed is saved first.
@@ -2959,7 +3078,7 @@ function view(){
   if(state.booting)return bootView();
   // The warnings come first so the CSS that makes room for them can see the
   // page after them.
-  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + profileSettingsModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + bulkDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
+  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + recommendModal() + profileSettingsModal() + themeMakerModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + bulkDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -3124,6 +3243,7 @@ function backendDownView(){
 function shell(){
   let body='';
   switch(state.view){
+    case 'home': body=homeView(); break;
     case 'library': body=libraryView(); break;
     case 'discover': body=discoverView(); break;
     case 'feed': body=feedView(); break;
@@ -3143,6 +3263,9 @@ function shell(){
     case 'group': body=groupView(); break;
     case 'franchise': body=franchiseView(); break;
     case 'taste': body=tasteView(); break;
+    case 'together': body=togetherView(); break;
+    case 'swap': body=swapView(); break;
+    case 'fduel': body=friendDuelView(); break;
     case 'duel': body=duelView(); break;
     case 'guess': body=guessView(); break;
     case 'backlog': body=backlogView(); break;
@@ -3165,13 +3288,14 @@ function shell(){
 function navTab(){
   const v=state.view;
   if(v==='library')return state.navTab=state.mediaType;
-  if(v==='discover'||v==='achievements'||v==='profile')return state.navTab=v;
-  if(v==='feed'||v==='friends'||v==='compare'||v==='group'||v==='taste')return state.navTab='social';
+  if(v==='home'||v==='discover'||v==='achievements'||v==='profile')return state.navTab=v;
+  if(v==='feed'||v==='friends'||v==='compare'||v==='group'||v==='taste'||v==='together'||v==='swap'||v==='fduel')return state.navTab='social';
   return state.navTab;
 }
 function backTo(view,tab){if(tab)state.navTab=tab;go(view);}
 function bottomNav(){
   const items=[
+    {key:'home',label:'Home',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg>'},
     {key:'anime',label:'Anime',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8"/></svg>'},
     {key:'manga',label:'Manga',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h7v16H4zM13 4h7v16h-7z"/></svg>'},
     {key:'discover',label:'Discover',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg>'},
@@ -3187,6 +3311,211 @@ function bottomNav(){
     </div>`;}).join('')}
   </div>`;
 }
+
+/* ---- home (PRD 4.50) ----
+   The page the app opens on: a stack of sections. Customize turns the stack
+   into a list to put in order and to hide sections from, and this computer
+   remembers both.
+
+   To add a section, add an entry here, where it should stand by default.
+   Whoever has arranged Home already gets it after the same neighbor.
+     id     never changes: it's what the saved layout knows the section by
+     name   its heading
+     about  one line for Customize
+     body   its HTML, or '' to leave it out while there's nothing to show
+     load   optional: fetches what body needs, when Home opens and after every
+            edit, so it should do nothing when that's there already
+     link   optional: [action, argument, text] beside the heading */
+const HOME_SECTIONS=[
+  {id:'now',name:'Continue watching and reading',about:"Everything you're in the middle of, with +1.",body:homeNow},
+  {id:'airing',name:'Airing this week',about:"The next episodes of what you're watching.",body:homeAiring,link:['openSeason','airing','See all']},
+  {id:'daily',name:'Daily duel',about:'One pair a day to compare, for anime and for manga.',body:homeDaily},
+  {id:'backlog',name:'Next in your backlog',about:'The top of your Planning lists, in the order you ranked them.',body:homeBacklog},
+  {id:'rate',name:'Rate and rank',about:'Unrated titles, This or That? and the other ways to rank.',body:homeRate},
+  {id:'sequels',name:'Sequels to what you rated',about:'Announced or just out.',body:homeSequels,link:['openSeason','sequels','See all']},
+  {id:'top',name:'Your top titles',about:'Your five highest scores in anime and in manga.',body:homeTop},
+  {id:'stats',name:'Your stats and year',about:'A look at Stats and at this year in review.',body:homeStats,load:loadHomeStats},
+];
+const HOME_ROWS=5;
+const homeSection=id=>HOME_SECTIONS.find(s=>s.id===id);
+// {order, hidden}: every section's id, and those not shown.
+function homeLayout(){
+  let v=null;
+  try{v=JSON.parse(localStorage.getItem('mar_home'));}catch(e){}
+  const ids=k=>[...new Set(v&&Array.isArray(v[k])?v[k]:[])].filter(homeSection),order=ids('order');
+  HOME_SECTIONS.forEach((s,i)=>{
+    if(order.includes(s.id))return;
+    order.splice(i?order.indexOf(HOME_SECTIONS[i-1].id)+1:0,0,s.id);
+  });
+  return {order,hidden:ids('hidden')};
+}
+function saveHomeLayout(layout){try{localStorage.setItem('mar_home',JSON.stringify(layout));}catch(e){console.error('saving the Home layout failed:',e);}}
+function homeShown(){const {order,hidden}=homeLayout();return order.filter(id=>!hidden.includes(id)).map(homeSection);}
+function loadHome(){homeShown().forEach(s=>{if(s.load)s.load();});}
+
+function homeView(){
+  const page=(tools,body)=>`<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;margin-bottom:22px;"><h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Home</h1>${tools}</div>
+    ${body}
+  </div>`;
+  if(state.homeEdit)return page(actBtn('Done','homeCustomize','',true),homeCustomizer());
+  if(!library.length)return page('',state.pulling?`<div style="padding:46px 0;">${syncingBlock('Syncing with AniList…')}</div>`
+    :upcomingNote(`Your library is empty. Add something you're watching or reading and this page fills up.<div style="display:flex;gap:10px;margin-top:16px;">${actBtn('Search AniList','openSearch','',true)}${actBtn('Browse Discover','homeGo','discover')}</div>`));
+  const customize=actBtn('Customize','homeCustomize','',false,false,'Move or hide the sections of this page');
+  const shown=homeShown(),sections=shown.map(s=>[s,s.body()]).filter(([,body])=>body);
+  if(!sections.length)return page(customize,upcomingNote(shown.length?'None of the sections on this page has anything to show right now.':'Every section is hidden. Press Customize to bring some back.'));
+  return page(customize,sections.map(([s,body])=>`<section data-home="${s.id}" aria-labelledby="home-${s.id}" style="margin-bottom:30px;">
+    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:12px;"><h2 id="home-${s.id}" style="font-size:var(--fs-head);font-weight:700;">${s.name}</h2>${s.link?homeLink(...s.link):''}</div>
+    ${body}
+  </section>`).join(''));
+}
+const homeLink=(act,arg,text,tip)=>`<span data-act="${act}" data-arg="${arg}"${tip?` title="${tip}"`:''} data-hover="filter:brightness(1.15)" style="flex:0 0 auto;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--accent);">${text}</span>`;
+
+/* the sections */
+// In the order they had when the page opened: +1 updates a title, and moving
+// it to the front would put another one under the next click.
+let _homeNow=null;
+function homeNow(){
+  const items=library.filter(x=>/^(re)?(watching|reading)$/.test(x.status)).sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at)));
+  if(!_homeNow)_homeNow=items.map(x=>x.id);
+  const at=x=>_homeNow.indexOf(x.id); // -1, first, for one started since
+  items.sort((a,b)=>at(a)-at(b));
+  if(!items.length)return '';
+  return `<div data-shelf="home-now" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:10px;">${items.map(it=>{
+    const total=totalCount(it),name=displayTitle(it);
+    return `<div style="flex:0 0 120px;width:120px;min-width:0;">
+      ${realCover(it,`data-act="openDetail" data-arg="${it.id}" title="${esc(name)}"`,'')}
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;min-height:28px;"><span style="font-size:var(--fs-small);color:var(--t3);">${esc(progressLabel(it))}</span>
+        ${total!=null&&it.progress>=total?'':`<span data-act="incProgress" data-arg="${it.id}" title="+1 progress" aria-label="+1 for ${esc(name)}" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 auto;padding:4px 7px;border-radius:7px;background:var(--s3);border:1px solid var(--line);cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t2);">+1</span>`}</div>
+    </div>`;}).join('')}</div>`;
+}
+function homeAiring(){
+  const list=((_upcoming||{}).airing||[]).filter(a=>a.airing_at&&daysAway(a.airing_at*1000)<7).slice(0,HOME_ROWS);
+  return list.length?upcomingCard(list.map((a,i)=>airingRow(a,!i,true)).join('')):'';
+}
+function homeDaily(){
+  const cards=dailyCard('anime','Anime')+dailyCard('manga','Manga');
+  return cards&&`<div style="display:flow-root;margin-top:-10px;">${cards}</div>`;
+}
+// Anime beside manga, each a card of rows; one alone gets the full width.
+function homePair(rows,link){
+  const cards=MEDIA_SEG.map(([mt,label])=>[mt,label,rows(mt)]).filter(c=>c[2].length);
+  return cards.length?`<div style="display:grid;grid-template-columns:repeat(${cards.length},minmax(0,1fr));gap:16px;align-items:start;">${cards.map(([mt,label,list])=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:14px 10px 10px;">
+    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:0 8px 8px;"><h3 style="font-size:var(--fs-body);font-weight:700;color:var(--t3);">${label}</h3>${link?link(mt):''}</div>
+    ${list.join('')}</div>`).join('')}</div>`:'';
+}
+const homeRow=(act,arg,inner)=>`<div data-act="${act}" data-arg="${arg}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:6px 8px;border-radius:9px;cursor:pointer;">${inner}</div>`;
+// rank null: no list here is ranked, so there's no column for it.
+function homeTitleRow(it,rank,sub,end=''){
+  return homeRow('openDetail',it.id,`${rank==null?'':`<span style="flex:0 0 18px;text-align:right;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);">${rank}</span>`}${titleThumb(it,28,40)}
+    <div style="flex:1;min-width:0;">${upcomingTitle(it)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(sub)}</div></div>${end}`);
+}
+function homeBacklog(){
+  return homePair(mt=>{
+    if(backlogOrder[mt]===null)loadBacklogOrder(mt);
+    const ranks=backlogRanks(mt),at=x=>ranks[x.id]??Infinity;
+    return library.filter(x=>x.media_type===mt&&x.status==='planning')
+      .sort((a,b)=>at(a)===at(b)?String(b.updated_at).localeCompare(String(a.updated_at)):at(a)-at(b)).slice(0,HOME_ROWS)
+      .map(it=>homeTitleRow(it,Object.keys(ranks).length?ranks[it.id]||'':null,joinMeta([it.year,it.format?enumLabel(it.format):null,totalCount(it)!=null?countLabel(it):null])));
+  },mt=>homeLink('openPick',mt,'Pick for me',`Pick a random ${mt} to ${backlogVerb(mt)} next`));
+}
+function homeTop(){
+  return homePair(mt=>library.filter(x=>x.media_type===mt&&x.rating).sort((a,b)=>b.rating.overall-a.rating.overall).slice(0,HOME_ROWS)
+    .map((it,i)=>homeTitleRow(it,i+1,joinMeta([it.year,(it.genres||[]).slice(0,2).join(', ')]),`<span style="flex:0 0 auto;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--accent);">${fmtScore(it.rating.overall)}</span>`)),
+  mt=>homeLink('homeGo',mt,'See all',`All your ${mt}`));
+}
+function homeRate(){
+  return homePair(mt=>rankActions(mt).map(a=>homeRow('homeRank',`${mt}:${a.act}`,`<div style="min-width:0;"><div style="display:flex;align-items:center;gap:8px;font-size:var(--fs-body);font-weight:600;">${a.title}${a.dot?'<span style="width:8px;height:8px;border-radius:50%;background:var(--accent);"></span>':''}</div>
+    <div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;line-height:1.4;">${a.sub}</div></div>`)));
+}
+H.homeGo = (el)=>H.nav(el); // apart from the tabs' own action, so the focus never mixes the two up
+// As from that tab's own Rank menu, which is also where these end.
+H.homeRank = (el)=>{
+  const [mt,act]=el.dataset.arg.split(':');
+  state.view='library';state.mediaType=mt;navTab();
+  H[act]({dataset:{arg:mt}});
+};
+function homeSequels(){
+  const list=((_upcoming||{}).sequels||[]).filter(s=>!s.hidden).sort((a,b)=>!!b.news-!!a.news).slice(0,3);
+  return list.length?upcomingCard(list.map((s,i)=>sequelRow(s,!i)).join('')):'';
+}
+function loadHomeStats(){if(!_insights)loadInsights();if(!_review.now)loadReview(null);}
+// Every edit has both worked out again; the last ones stay up until then.
+let _homeStats='';
+function homeStats(){
+  const html=`<div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;">
+    ${profileCard('openInsights','Stats','See all',statsPreview())}
+    ${profileCard('openReview',`${new Date().getFullYear()} in Review`,'Open',reviewPreview())}
+  </div>`;
+  if(_insights&&_review.now)_homeStats=html;
+  return _insights===false||_review.now===false?html:_homeStats||html;
+}
+
+/* Customize */
+function homeCustomizer(){
+  const {order,hidden}=homeLayout();
+  const small='width:32px;height:32px;border-radius:8px;border:1px solid var(--line);background:var(--s2);display:flex;align-items:center;justify-content:center;flex:0 0 auto;';
+  const row=(id,i)=>{
+    const s=homeSection(id),off=hidden.includes(id),place=`${i+1} of ${order.length}`;
+    const move=(dir,word,path)=>{
+      const end=!order[i+dir];
+      return `<div data-act="homeMove" data-arg="${id}:${dir}" title="Move ${word}" aria-label="Move ${s.name} ${word}, now ${place}"${end?' aria-disabled="true"':' data-hover="border-color:var(--accent);color:var(--t1)"'} style="${small}color:${end?'var(--line)':'var(--t2)'};cursor:${end?'default':'pointer'};"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg></div>`;
+    };
+    return `<div data-home-row="${id}" draggable="true" style="display:flex;align-items:center;gap:10px;padding:12px 14px 12px 8px;background:var(--s1);border:1px solid var(--line);border-radius:12px;">
+      <div title="Drag to move it" style="flex:0 0 22px;height:32px;display:flex;align-items:center;justify-content:center;color:var(--t4);cursor:grab;"><svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor" aria-hidden="true"><circle cx="2.5" cy="3" r="1.4"/><circle cx="7.5" cy="3" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13" r="1.4"/><circle cx="7.5" cy="13" r="1.4"/></svg></div>
+      <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:700;color:${off?'var(--t4)':'var(--t1)'};">${s.name}</div>
+        <div style="font-size:var(--fs-small);color:${off?'var(--t4)':'var(--t3)'};margin-top:3px;line-height:1.4;">${off?'Hidden. ':''}${s.about}${off||s.body()?'':' Nothing to show right now.'}</div></div>
+      ${move(-1,'up','M6 15l6-6 6 6')}${move(1,'down','M6 9l6 6 6-6')}
+      <div data-act="homeToggle" data-arg="${id}" aria-label="${off?'Show':'Hide'} ${s.name}" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 64px;height:32px;border-radius:8px;border:1px solid var(--line);background:var(--s2);display:flex;align-items:center;justify-content:center;font-size:var(--fs-small);font-weight:700;color:${off?'var(--accent)':'var(--t2)'};cursor:pointer;">${off?'Show':'Hide'}</div>
+    </div>`;
+  };
+  const changed=hidden.length||order.some((id,i)=>id!==HOME_SECTIONS[i].id);
+  return `<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;margin-bottom:16px;">Drag a section by its dots or use the arrows. Changes are saved as you make them.</div>
+    <div data-home-list style="display:flex;flex-direction:column;gap:8px;">${order.map(row).join('')}</div>
+    ${changed?`<div style="display:flex;margin-top:16px;">${actBtn('Reset to the original layout','homeReset','')}</div>`:''}`;
+}
+H.homeCustomize = ()=>{state.homeEdit=!state.homeEdit;render();if(!state.homeEdit)loadHome();};
+H.homeToggle = (el)=>{
+  const l=homeLayout(),id=el.dataset.arg;
+  l.hidden=l.hidden.includes(id)?l.hidden.filter(x=>x!==id):[...l.hidden,id];
+  saveHomeLayout(l);render();
+};
+H.homeMove = (el)=>{
+  const [id,dir]=el.dataset.arg.split(':'),l=homeLayout(),i=l.order.indexOf(id),to=i+ +dir;
+  if(!l.order[to])return;
+  l.order.splice(to,0,...l.order.splice(i,1));
+  saveHomeLayout(l);render();
+};
+H.homeReset = ()=>{try{localStorage.removeItem('mar_home');}catch(e){}render();};
+// Dragging a section. It shares _drag, and the marks, with dragging a title
+// (PRD 4.18), whose own handlers leave a drag from another list alone.
+function homeDrop(e){
+  const list=_drag&&_drag.home&&e.target.closest&&e.target.closest('[data-home-list]');if(!list)return null;
+  e.preventDefault();
+  const rows=[...list.children].filter(n=>n.dataset.homeRow!==_drag.home);
+  const idx=rows.findIndex(n=>{const b=n.getBoundingClientRect();return e.clientY<b.top+b.height/2;});
+  return {rows,idx:idx<0?rows.length:idx};
+}
+root.addEventListener('dragstart',(e)=>{
+  const row=e.target.closest&&e.target.closest('[data-home-row]');if(!row)return;
+  _drag={home:row.dataset.homeRow,group:row.parentElement,row};
+  try{e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',_drag.home);}catch(err){}
+  requestAnimationFrame(()=>{if(_drag&&_drag.row===row)row.style.opacity='.4';});
+});
+root.addEventListener('dragover',(e)=>{
+  const to=homeDrop(e);if(!to)return;
+  try{e.dataTransfer.dropEffect='move';}catch(err){}
+  clearDropMarks();
+  const mark=to.rows[to.idx]||to.rows[to.rows.length-1];
+  mark.setAttribute('data-drop-mark','');
+  mark.style.boxShadow=to.rows[to.idx]?'0 -3px 0 var(--accent)':'0 3px 0 var(--accent)';
+});
+root.addEventListener('drop',(e)=>{
+  const to=homeDrop(e);if(!to)return;
+  const order=to.rows.map(n=>n.dataset.homeRow);order.splice(to.idx,0,_drag.home);
+  saveHomeLayout({...homeLayout(),order});
+  endDrag();
+});
 
 /* ---- library (Anime/Manga tab) ---- */
 // Every way to rate or rank a tab, each with a line saying what it does, for
@@ -3902,14 +4231,14 @@ function feedSkeleton(){
     <div style="flex:0 0 46px;height:64px;border-radius:6px;background:var(--line);animation:rk-pulse 1.2s ease-in-out infinite;"></div>
   </div>`).join('');
 }
-// The four Social pages share one header, so moving between them only changes
+// The Social pages share one header, so moving between them only changes
 // what's under the tabs. `tools` sits at the right end of the tab row.
-const SOCIAL_TABS=[['feed','Activity'],['friends','Friends'],['taste','Recommended'],['group','Group ranking']];
+const SOCIAL_TABS=[['feed','Activity'],['friends','Friends'],['taste','Recommended'],['together','Watch together'],['group','Group ranking'],['swap','Duels & recs']];
 function socialPage(tab,tools,body){
   return `<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
     <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Social</h1>
     <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:12px 0 20px;">
-      <div role="tablist" style="display:flex;gap:26px;">${SOCIAL_TABS.map(([k,lbl])=>{const on=k===tab;return `<div data-act="openSocial" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${lbl}</div>`;}).join('')}</div>
+      <div role="tablist" style="display:flex;gap:26px;">${SOCIAL_TABS.map(([k,lbl])=>{const on=k===tab;return `<div data-act="openSocial" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${esc(lbl)}</div>`;}).join('')}</div>
       <div style="padding-bottom:8px;">${tools}</div>
     </div>
     ${body}
@@ -4197,15 +4526,16 @@ function settingsGroup(title,rows){
    paint; the backend is told so it can color the windows behind the pages
    and pass a change on to the mini-player. */
 const THEMES=[['midnight','Midnight'],['twilight','Twilight'],['sakura','Sakura'],['lantern','Lantern'],['daylight','Daylight'],['manga','Manga page']];
-const currentTheme=()=>{const t=document.documentElement.dataset.theme;return THEMES.some(([id])=>id===t)?t:'midnight';};
+// Yours come after the six (themes.js).
+const allThemes=()=>[...THEMES,...MyThemes.all().map(t=>[t.id,t.name])];
+const currentTheme=()=>{const t=document.documentElement.dataset.theme;return allThemes().some(([id])=>id===t)?t:'midnight';};
 function tellTheme(){
   if(!TAURI)return;
   const hex=getComputedStyle(document.documentElement).getPropertyValue('--bg1').trim();
   TAURI.core.invoke('set_theme',{theme:currentTheme(),background:wrapHexToRgb(hex)}).catch(e=>console.error('coloring the windows failed:',e));
 }
-H.setTheme = (el)=>{
-  const theme=el.dataset.arg;
-  if(theme===currentTheme())return;
+H.setTheme = (el)=>{ if(el.dataset.arg!==currentTheme())wearTheme(el.dataset.arg); };
+function wearTheme(theme){
   // Buttons fade between colors; a new theme should land everywhere at once.
   const root=document.documentElement;
   root.classList.add('theme-switch');root.dataset.theme=theme;void root.offsetWidth;
@@ -4213,15 +4543,190 @@ H.setTheme = (el)=>{
   try{localStorage.setItem('mar_theme',theme);}catch(e){}
   tellTheme();
   document.querySelectorAll('[data-act="setTheme"]').forEach(b=>{b.setAttribute('aria-checked',b.dataset.arg===theme);});
-};
+}
 // Each tile wears its own theme.
 function themePicker(){
   const now=currentTheme();
   return `<h3 id="theme-label" style="font-size:var(--fs-small);font-weight:600;color:var(--t3);margin:16px 0 7px;">Theme</h3>
-    <div role="radiogroup" aria-labelledby="theme-label" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">${THEMES.map(([id,name])=>`<button type="button" class="theme-tile" role="radio" aria-checked="${id===now}" data-act="setTheme" data-arg="${id}" data-theme="${id}">
-      <span style="display:block;font-size:var(--fs-small);font-weight:600;">${name}</span>
+    <div role="radiogroup" aria-labelledby="theme-label" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">${allThemes().map(([id,name],i)=>`<div data-theme="${id}" style="position:relative;min-width:0;"><button type="button" class="theme-tile" role="radio" aria-checked="${id===now}" data-act="setTheme" data-arg="${id}" title="${esc(name)}">
+      <span style="display:block;font-size:var(--fs-small);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${i<THEMES.length?'':'padding-right:24px;'}">${esc(name)}</span>
       <span style="display:block;height:5px;border-radius:3px;margin-top:8px;background:linear-gradient(90deg,var(--accent) 62%,var(--s3) 62%);"></span>
-    </button>`).join('')}</div>`;
+    </button>${i<THEMES.length?'':`<button type="button" class="theme-edit" data-act="editTheme" data-arg="${id}" title="Edit ${esc(name)}" aria-label="Edit ${esc(name)}"><svg width="13" height="13" viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19z" stroke="currentColor" stroke-width="2" fill="none" stroke-linejoin="round"/></svg></button>`}</div>`).join('')}</div>
+    <div style="margin-top:8px;background:var(--s2);border:1px solid var(--line2);border-radius:12px;overflow:hidden;">${settingsRow('Make your own theme','Choose the colors yourself','<svg width="14" height="14" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>','data-act="newTheme"')}</div>`;
+}
+
+/* ---- the theme maker (PRD 4.49) ----
+   state.themeMaker is the theme being made: {id (null for a new one), name,
+   base, picks, before, typed, ask, error}. A pick only touches what shows it
+   (paintThemeMaker): redrawing the dialog would shut the browser's own color
+   window halfway through a choice. */
+const THEME_PICKS=[
+  ['page','Page','Behind everything'],
+  ['cards','Cards','Cards, lists and dialogs'],
+  ['text','Text','Titles; quieter text follows'],
+  ['accent','You','Your scores, buttons and links'],
+  ['friend','Friends',"A friend's side in Compare"],
+  ['good','Higher','Went up, or in sync'],
+  ['bad','Lower','Went down, or removes something'],
+  ['warn','Warnings','Something to look at'],
+  ['streak','Streaks','Daily streaks'],
+  ['fav','Favorites','The heart on a title'],
+];
+const THEME_NAME_MAX=24;
+const themeDraft=m=>JSON.stringify([m.name.trim(),m.base,Object.entries(m.picks).sort()]);
+function openThemeMaker(from){
+  state.profileSettingsOpen=false;setMenuOpen('modal-profileSettings',false);
+  const m=state.themeMaker={id:null,typed:null,ask:null,error:null,...from,picks:{...from.picks}};
+  m.before=themeDraft(m);
+  MyThemes.preview(m);refreshThemeMaker();
+}
+// A new one starts from the theme you're looking at.
+H.newTheme = ()=>{
+  const now=currentTheme(),mine=MyThemes.all().find(t=>t.id===now),names=allThemes().map(([,n])=>n);
+  let name='My theme';for(let n=2;names.includes(name);n++)name=`My theme ${n}`;
+  openThemeMaker({name,base:mine?mine.base:now,picks:mine?mine.picks:{}});
+};
+H.editTheme = (el)=>{ const t=MyThemes.all().find(x=>x.id===el.dataset.arg);if(t)openThemeMaker(t); };
+function shutThemeMaker(){
+  state.themeMaker=null;MyThemes.preview(null);refreshThemeMaker();
+  refreshModal('modal-profileSettings',profileSettingsModal); // its tiles
+  if(_heldRender)render();
+}
+// Clicking beside it or Escape never loses colors you picked.
+H.closeThemeMaker = ()=>{
+  const m=state.themeMaker;if(!m)return;
+  if(m.ask)m.ask=null;
+  else if(themeDraft(m)!==m.before)m.ask='discard';
+  else return shutThemeMaker();
+  refreshThemeMaker();
+};
+H.themeAsk = (el)=>{ state.themeMaker.ask=el.dataset.arg||null;refreshThemeMaker(); };
+H.themeDiscard = shutThemeMaker;
+function keepThemes(list){
+  try{MyThemes.save(list);return true;}
+  catch(e){console.error('saving a theme failed:',e);state.themeMaker.error="Couldn't save this on your computer. Try again.";state.themeMaker.ask=null;refreshThemeMaker();return false;}
+}
+H.themeSave = ()=>{
+  const m=state.themeMaker,mine=MyThemes.all();
+  const t={id:m.id||'my-'+Date.now().toString(36),name:m.name.trim()||'My theme',base:m.base,picks:m.picks};
+  if(!keepThemes(m.id?mine.map(x=>x.id===m.id?t:x):[...mine,t]))return;
+  shutThemeMaker();wearTheme(t.id);
+};
+H.themeDelete = ()=>{
+  const m=state.themeMaker,worn=currentTheme()===m.id;
+  if(!keepThemes(MyThemes.all().filter(x=>x.id!==m.id)))return;
+  shutThemeMaker();if(worn)wearTheme(m.base);
+};
+H.themeName = (el)=>{ state.themeMaker.name=el.value; };
+H.themeBase = (el)=>{ const m=state.themeMaker;m.base=el.dataset.arg;MyThemes.preview(m);refreshThemeMaker(); };
+H.themePick = (el)=>{ const m=state.themeMaker;m.typed=null;m.picks[el.dataset.key]=el.value;paintThemeMaker(); };
+// A code counts as soon as it's a whole color, of three digits or six; until
+// then the last one stays.
+H.themeType = (el)=>{
+  const m=state.themeMaker,hex=MyThemes.readHex(el.value);
+  m.typed={key:el.dataset.key,text:el.value};
+  if(hex)m.picks[el.dataset.key]=hex;
+  paintThemeMaker();
+};
+H.themeTyped = ()=>{ state.themeMaker.typed=null;paintThemeMaker(); };
+H.themeReset = (el)=>{ const m=state.themeMaker;m.typed=null;delete m.picks[el.dataset.arg];paintThemeMaker();document.getElementById('in-theme-'+el.dataset.arg).focus(); };
+// What each row shows: the color picked, or the one that follows from the others.
+function themeRow(m,key){
+  const {dark,colors}=MyThemes.colorsOf(m),shown=colors[MyThemes.PICKS[key]],picked=m.picks[key];
+  const typed=m.typed&&m.typed.key===key?m.typed.text:null,hex=picked||shown;
+  return {hex,text:typed==null?hex:typed,wrong:typed!=null&&!MyThemes.readHex(typed),picked:!!picked,
+    note:picked&&picked!==shown?`Shown ${(key==='page'||key==='cards')===dark?'darker':'lighter'}, as ${shown}, ${key==='page'||key==='cards'?'so text on it can be read':'so it can be read'}`:''};
+}
+// Two colors that mean different things and look the same.
+function themeAlike(m){
+  const {colors:c}=MyThemes.colorsOf(m),alike=(a,b)=>MyThemes.distance(c[a],c[b])<.1;
+  return [alike('accent','friend')?'You and your friends look almost the same, so Compare will be hard to follow.':'',
+    alike('good','bad')?'Higher and lower look almost the same.':''].filter(Boolean).join(' ');
+}
+function paintThemeMaker(){
+  const m=state.themeMaker;m.error=null;MyThemes.preview(m);
+  for(const [key] of THEME_PICKS){
+    const r=themeRow(m,key),color=document.getElementById('in-theme-'+key),text=document.getElementById('in-theme-hex-'+key);
+    if(color.value!==r.hex)color.value=r.hex;
+    if(text.value!==r.text)text.value=r.text;
+    text.setAttribute('aria-invalid',r.wrong);
+    document.getElementById('theme-note-'+key).textContent=r.note;
+    document.getElementById('theme-reset-'+key).style.visibility=r.picked?'visible':'hidden';
+  }
+  document.getElementById('theme-alike').textContent=themeAlike(m);
+}
+// The app in small, wearing the theme being made.
+function themePreview(){
+  const mono="font-family:'Overpass Mono',monospace;font-weight:700;";
+  const bar=(who,score,fill)=>`<div style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:var(--fs-small);"><span style="flex:0 0 44px;color:var(--t3);">${who}</span><span style="flex:1;height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><span style="display:block;height:100%;width:${score*10}%;border-radius:5px;background:var(${fill});"></span></span><span style="${mono}color:var(${fill});">${score}</span></div>`;
+  return `<div data-theme="draft" role="img" aria-label="Preview of your theme" style="border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--bg1);color:var(--t1);">
+    <div style="padding:14px;background:radial-gradient(120% 80% at 50% -10%, var(--glow) 0%, var(--bg1) 60%);">
+      <div style="font-size:var(--fs-head);font-weight:700;">Your anime</div>
+      <div style="font-size:var(--fs-small);color:var(--t4);margin-top:2px;">24 titles, 18 rated</div>
+      <div style="margin-top:12px;padding:10px;background:var(--s1);border:1px solid var(--line);border-radius:10px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:600;">A title you like</div><div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">7 / 12 eps</div></div>
+          <span style="${mono}font-size:var(--fs-body);color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:7px;padding:4px 8px;">8.5</span>
+          <span style="font-size:var(--fs-small);font-weight:700;background:var(--accent);color:var(--on);border-radius:8px;padding:6px 9px;">+1</span>
+        </div>
+        ${bar('You',8.5,'--accent')}${bar('Friend',7,'--friend')}
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:12px;font-size:var(--fs-small);font-weight:600;">
+        <span style="color:var(--good);">▲ 0.5 higher</span><span style="color:var(--bad);">▼ 0.5 lower</span><span style="color:var(--streak);">5 day streak</span><span style="color:var(--warn);">Needs a look</span>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:12px;font-size:var(--fs-small);font-weight:600;">
+        <span style="padding:6px 10px;border-radius:8px;color:var(--fav);background:color-mix(in srgb,var(--fav) 18%,transparent);">♥ Favorited</span>
+        <span style="padding:6px 10px;border-radius:8px;background:var(--s2);border:1px solid var(--line);color:var(--t2);">Edit</span>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:space-around;padding:10px;background:var(--bg0);border-top:1px solid var(--line2);font-size:var(--fs-small);font-weight:600;"><span style="color:var(--accent);">Anime</span><span style="color:var(--t3);">Manga</span><span style="color:var(--t3);">Discover</span></div>
+  </div>`;
+}
+function refreshThemeMaker(){
+  const at=()=>document.getElementById('theme-colors')||{},top=at().scrollTop;
+  refreshModal('modal-themeMaker',themeMakerModal);at().scrollTop=top||0;
+}
+function themeMakerModal(){
+  // Always there, like the other dialogs, but empty until it's opened.
+  const m=state.themeMaker;
+  const frame=inner=>`<div id="modal-themeMaker" data-act="closeThemeMaker" style="position:fixed;inset:0;z-index:72;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--scrim);backdrop-filter:blur(4px);opacity:${m?'1':'0'};pointer-events:${m?'auto':'none'};">
+    <div data-act="stop" style="width:780px;max-width:100%;max-height:100%;display:flex;flex-direction:column;background:var(--s1);border:1px solid var(--line);border-radius:18px;box-shadow:0 30px 80px var(--shadow);overflow:hidden;">${inner}</div></div>`;
+  if(!m)return frame('');
+  const head=t=>`<h3 style="font-size:var(--fs-small);font-weight:600;color:var(--t3);margin:16px 0 7px;">${t}</h3>`;
+  const row=([key,name,what])=>{
+    const r=themeRow(m,key);
+    return `<div style="display:flex;align-items:center;gap:10px;padding:7px 0;border-top:1px solid var(--line2);">
+      <input id="in-theme-${key}" type="color" class="theme-color" data-input="themePick" data-key="${key}" value="${r.hex}" aria-label="${name}: choose a color">
+      <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:600;color:var(--t1);">${name}</div>
+        <div style="font-size:var(--fs-small);color:var(--t3);margin-top:1px;">${esc(what)}</div>
+        <div id="theme-note-${key}" style="font-size:var(--fs-small);color:var(--warn);">${r.note}</div></div>
+      <button type="button" id="theme-reset-${key}" class="theme-reset" data-act="themeReset" data-arg="${key}" aria-label="Reset ${name}" style="visibility:${r.picked?'visible':'hidden'};">Reset</button>
+      <input id="in-theme-hex-${key}" class="theme-hex" data-input="themeType" data-change="themeTyped" data-key="${key}" value="${esc(r.text)}" maxlength="7" spellcheck="false" autocomplete="off" aria-label="${name}: color code" aria-invalid="${r.wrong}">
+    </div>`;
+  };
+  const btn=(act,arg,label,look)=>`<div data-act="${act}" data-arg="${arg}" style="padding:10px 18px;border-radius:10px;cursor:pointer;font-weight:700;font-size:var(--fs-body);white-space:nowrap;${look}">${label}</div>`;
+  const quiet='background:var(--s3);color:var(--t2);',loud='background:var(--accent);color:var(--on);',red='color:var(--bad);border:1px solid var(--line);';
+  const foot=m.ask?`<span role="alert" style="flex:1;font-size:var(--fs-body);font-weight:600;">${m.ask==='delete'?'Delete this theme?':'Leave without saving?'}</span>
+      ${btn('themeAsk','',m.ask==='delete'?'Keep it':'Keep editing',quiet)}${m.ask==='delete'?btn('themeDelete','','Delete',red):btn('themeDiscard','','Leave',red)}`
+    :`${m.id?btn('themeAsk','delete','Delete',red):''}<span role="alert" style="flex:1;font-size:var(--fs-small);color:var(--bad);">${m.error||''}</span>
+      ${btn('closeThemeMaker','','Cancel',quiet)}${btn('themeSave','','Save and use',loud)}`;
+  return frame(`<div style="padding:18px 22px 14px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line2);">
+      <h2 style="font-size:var(--fs-head);font-weight:700;color:var(--t1);">${m.id?'Edit theme':'Make a theme'}</h2>
+      <div data-act="closeThemeMaker" title="Close" data-hover="background:var(--s3);color:var(--t1)" style="width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
+    </div>
+    <div style="flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 298px;">
+      <div id="theme-colors" data-keep-scroll style="overflow-y:auto;padding:0 22px 18px;">
+        ${head('<label for="in-theme-name">Name</label>')}
+        <input id="in-theme-name" data-input="themeName" data-enter="themeSave" value="${esc(m.name)}" maxlength="${THEME_NAME_MAX}" autocomplete="off" style="width:100%;height:38px;background:var(--s2);border:1px solid var(--line);border-radius:9px;padding:0 12px;font-size:var(--fs-body);color:var(--t1);">
+        <h3 id="theme-base" style="font-size:var(--fs-small);font-weight:600;color:var(--t3);margin:16px 0 7px;">Start from</h3>
+        <div role="radiogroup" aria-labelledby="theme-base" style="display:flex;flex-wrap:wrap;gap:6px;">${THEMES.map(([id,name])=>`<button type="button" class="theme-tile" role="radio" aria-checked="${id===m.base}" data-act="themeBase" data-arg="${id}" data-theme="${id}" style="width:auto;padding:7px 11px;font-size:var(--fs-small);font-weight:600;"><span aria-hidden="true" style="display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;background:var(--accent);"></span>${name}</button>`).join('')}</div>
+        <p style="font-size:var(--fs-small);color:var(--t3);line-height:1.5;margin-top:8px;">Colors you haven't changed come from here.</p>
+        ${head('Colors')}${THEME_PICKS.map(row).join('')}
+      </div>
+      <div style="overflow-y:auto;padding:16px 22px 18px 8px;">${themePreview()}
+        <p id="theme-alike" role="status" style="font-size:var(--fs-small);color:var(--warn);line-height:1.5;margin-top:10px;">${themeAlike(m)}</p></div>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;padding:14px 22px;border-top:1px solid var(--line2);">${foot}</div>`);
 }
 function profileSettingsModal(){
   // Always rendered (never conditionally excluded), same convention as
@@ -4253,6 +4758,7 @@ function profileSettingsModal(){
       ])}
       ${settingsGroup('App',[
         traySettingsRow(),
+        widgetSettingsRow(),
         updateSettingsRow(),
         link('App logs','See what the app logged, or save a bug report','openLogs'),
       ])}
@@ -4819,6 +5325,7 @@ function detailView(){
           <div style="display:flex;align-items:center;gap:8px;position:relative;">
             ${inLib?`${hasFranchise?`<div data-act="openFranchise" title="Rank every entry of this franchise, and see it beside its adaptation" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h10M4 12h16M4 18h7"/></svg>Franchise</div>`:''}
             ${hasSeries?`<div data-act="startRatingChain" title="Rate every entry in this series, in order" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:${state.chainLoading?'default':'pointer'};color:var(--t2);font-size:var(--fs-small);font-weight:600;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4v16l13-8z"/><path d="M18 4v16" stroke-linecap="round"/></svg>${state.chainLoading?'Loading series…':'Rate Series'}</div>`:''}`:''}
+            <div data-act="openRecommend" title="Recommend this to a friend, with a note" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;">Recommend</div>
             ${heart}
             ${inLib?`<div data-detailmenu="detail" style="position:relative;"><div data-act="toggleDetailMenu" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:7px;height:36px;padding:0 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);cursor:pointer;color:var(--t2);font-size:var(--fs-small);font-weight:600;">More${caret}</div>
             <div id="menu-detail" style="position:absolute;top:100%;right:0;margin-top:6px;z-index:20;background:var(--s1);border:1px solid var(--line);border-radius:11px;padding:6px;box-shadow:0 16px 40px var(--shadow);min-width:190px;opacity:${state.detailMenuOpen?'1':'0'};pointer-events:${state.detailMenuOpen?'auto':'none'};"><div data-act="deleteCurrent" data-hover="background:var(--s3)" style="padding:9px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--bad);">Remove from library</div></div></div>`:''}
@@ -4879,8 +5386,8 @@ function detailView(){
 }
 
 /* ---- stats (the Insights page until it was renamed; code and API keep that name) ---- */
-const STATS_TABS=[['taste','Taste'],['scoring','Scoring'],['habits','Habits']];
-// Stats for one media type at a time, in three tabs. A section without enough
+const STATS_TABS=[['taste','Taste'],['map','Taste map'],['scoring','Scoring'],['habits','Habits']];
+// Stats for one media type at a time, in four tabs. A section without enough
 // data isn't drawn: it is named, with what it needs, in one note at the end.
 function insightsView(){
   // _insights: null = loading, false = last fetch failed (H.openInsights retries).
@@ -4899,7 +5406,7 @@ function insightsView(){
   // A label + count + avg row with a bar centred on your own average.
   const deltaRow=(label,count,avg,delta,span)=>{
     const w=Math.min(50,Math.abs(delta)/(span||2)*50);
-    return `<div style="display:grid;grid-template-columns:minmax(0,1fr) 120px 92px;align-items:center;gap:12px;padding:5px 0;"><span style="font-size:var(--fs-body);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(label)}">${esc(label)}</span><div style="position:relative;height:8px;border-radius:5px;background:var(--s3);"><div style="position:absolute;top:0;bottom:0;left:50%;width:1px;background:var(--line);"></div><div style="position:absolute;top:0;bottom:0;${delta>=0?'left:50%':'right:50%'};width:${w}%;background:${deltaColor(delta)};border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);text-align:right;white-space:nowrap;">${count} &middot; ${fmtScore(avg)} <span style="color:${deltaColor(delta)};">${signed(delta)}</span></span></div>`;
+    return `<div style="display:grid;grid-template-columns:minmax(0,1fr) 110px 106px;align-items:center;gap:10px;"><span style="font-size:var(--fs-body);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(label)}">${esc(label)}</span><div style="position:relative;height:8px;border-radius:5px;background:var(--s3);"><div style="position:absolute;top:0;bottom:0;left:50%;width:1px;background:var(--line);"></div><div style="position:absolute;top:0;bottom:0;${delta>=0?'left:50%':'right:50%'};width:${w}%;background:${deltaColor(delta)};border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);text-align:right;white-space:nowrap;">${count} &middot; ${fmtScore(avg)} <span style="color:${deltaColor(delta)};">${signed(delta)}</span></span></div>`;
   };
   // Best rows on top, worst at the bottom, never the same row twice.
   const splitRows=(rows,top,bottom)=>{
@@ -4920,45 +5427,97 @@ function insightsView(){
   const need=(name,what)=>{missing.push([name,what]);return '';};
 
   /* Taste */
+  const D=(I.taste_detail||{})[mt]||{},mono="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);";
+  const rated=library.filter(x=>x.media_type===mt&&x.rating);
+  // FR-272: a row that opens in place to the titles behind it, one at a time.
+  const openRow=(key,label,row,mine,by)=>{
+    const open=state.tasteOpen===key;
+    return `<div><div data-act="toggleTasteRow" data-arg="${esc(key)}" aria-expanded="${open}" data-hover="background:var(--s2)" style="margin:0 -8px;padding:5px 8px;border-radius:8px;cursor:pointer;${open?'background:var(--s2);':''}">${row}</div>${open?behindRow(label,mine(),by):''}</div>`;
+  };
+  // What a row opens to: how its titles do in each category against your usual,
+  // and the titles. by: the category to sort and show, instead of the overall.
+  const behindRow=(label,items,by)=>{
+    const value=(x)=>by?x.rating[by]:x.rating.overall;
+    const sorted=items.slice().sort((a,b)=>value(b)-value(a)||displayTitle(a).localeCompare(displayTitle(b)));
+    const list=(xs)=>xs.map(x=>`<div data-act="openDetail" data-arg="${x.id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:10px;padding:4px 6px;border-radius:6px;cursor:pointer;">${titleThumb(x,22,31)}<span style="flex:1;min-width:0;font-size:var(--fs-body);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(x))}</span><span style="${mono}font-weight:700;color:var(--t1);">${fmtScore(value(x))}</span></div>`).join('');
+    const own=(xs)=>xs.filter(x=>x.rating.source==='app'),all=own(rated),here=own(items);
+    const avg=(xs,k)=>xs.reduce((n,x)=>n+x.rating[k],0)/xs.length;
+    const against=!by&&here.length>=3&&here.length<all.length?`<div style="display:flex;flex-wrap:wrap;gap:4px 14px;font-size:var(--fs-small);color:var(--t3);padding:0 6px 8px;"><span style="color:var(--t4);">Against your usual</span>${crits(mt).map(c=>{const d=avg(here,c.key)-avg(all,c.key);return `<span>${esc(c.label)} <span style="${mono}color:${Math.abs(d)<0.05?'var(--t4)':deltaColor(d)};">${Math.abs(d)<0.05?'0.0':signed(d)}</span></span>`;}).join('')}</div>`:'';
+    const titles=sorted.length<=8?list(sorted):`${list(sorted.slice(0,5))}<div style="font-size:var(--fs-small);color:var(--t4);padding:6px 6px 2px;">Lowest of ${sorted.length}</div>${list(sorted.slice(-3))}`;
+    return `<div role="group" aria-label="${esc(label)}" style="margin:6px 0 10px;padding-left:10px;border-left:2px solid var(--line);">${against}${titles}</div>`;
+  };
+  const withLabel=(field,label)=>()=>rated.filter(x=>(x[field]||[]).includes(label));
   const genres=()=>{
     const rows=I.by_genre.filter(g=>g.media_type===mt).sort((a,b)=>b.avg_overall-a.avg_overall);
     if(!rows.length)return need('Genres',`rate a few ${mt}`);
     const shown=state.statsAllGenres?rows:rows.slice(0,8);
-    return card('Genres','How many you rated, and your average',`<div style="display:flex;flex-direction:column;gap:13px;">${shown.map(g=>`<div style="display:grid;grid-template-columns:104px minmax(0,1fr) 70px;align-items:center;gap:12px;"><span style="font-size:var(--fs-body);color:var(--t2);">${esc(g.genre)}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${(g.avg_overall/10*100).toFixed(0)}%;background:var(--accent);border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);text-align:right;white-space:nowrap;">${g.count} &middot; ${fmtScore(g.avg_overall)}</span></div>`).join('')}</div>
+    return card('Genres','How many you rated, and your average',`<div style="display:flex;flex-direction:column;gap:3px;">${shown.map(g=>openRow('genre:'+g.genre,g.genre,`<div style="display:grid;grid-template-columns:104px minmax(0,1fr) 70px;align-items:center;gap:12px;"><span style="font-size:var(--fs-body);color:var(--t2);">${esc(g.genre)}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${(g.avg_overall/10*100).toFixed(0)}%;background:var(--accent);border-radius:5px;"></div></div><span style="${mono}color:var(--t3);text-align:right;white-space:nowrap;">${g.count} &middot; ${fmtScore(g.avg_overall)}</span></div>`,withLabel('genres',g.genre))).join('')}</div>
       ${rows.length>8?`<div data-act="toggleStatsGenres" data-hover="color:var(--t1)" style="display:inline-block;margin-top:14px;font-size:var(--fs-small);font-weight:600;color:var(--accent);cursor:pointer;">${state.statsAllGenres?'Show fewer':`Show all ${rows.length}`}</div>`:''}`);
   };
-  // FR-116, and the category you score highest on average.
+  // FR-116 with what else your scores say (FR-270). Each line is left out when
+  // there's too little to go on.
   const tasteProfile=()=>{
-    const t=(I.taste_profile||{})[mt],best=I.top_criterion[mt];
-    const highest=best?`<div style="display:flex;justify-content:space-between;gap:12px;font-size:var(--fs-body);color:var(--t2);"><span>Highest-scored category</span><span style="font-weight:600;color:var(--t1);">${esc(duelCritLabel(mt,best.criterion))}, ${fmtScore(best.avg_score)} average</span></div>`:'';
-    if(!t||!t.top){
-      need('Taste profile',`rate at least 5 ${mt} with the stepper${t&&t.count?`, ${t.count} so far`:''}`);
-      return highest?card('Your categories','',highest):'';
-    }
+    const t=(I.taste_profile||{})[mt],best=I.top_criterion[mt],known=t&&t.top;
+    if(!known)need('What moves your scores',`rate at least 5 ${mt} with the stepper${t&&t.count?`, ${t.count} so far`:''}`);
+    const num=(x)=>`<span style="${mono}color:var(--t3);">${x}</span>`;
+    const leanings=(xs)=>xs.map(l=>`${esc(l.label)}&nbsp;<span style="${mono}color:${deltaColor(l.delta)};">${signed(l.delta)}</span>`).join(', ');
+    const byAvg=known?t.criteria.slice().sort((a,b)=>b.avg_score-a.avg_score):[];
+    const kind=byAvg[0],strict=byAvg[byAvg.length-1];
+    const crit=(c)=>`${esc(duelCritLabel(mt,c.criterion))} ${num(fmtScore(c.avg_score))}`;
+    const c=D.crowd;
+    const facts=[
+      (D.likes||[]).length?['Drawn to',leanings(D.likes)]:null,
+      (D.dislikes||[]).length?['Not so much',leanings(D.dislikes)]:null,
+      D.mix?['Best together',`${D.mix.genres.map(esc).join(' with ')} ${num(`${fmtScore(D.mix.avg_overall)} over ${D.mix.count}`)}, against ${num(fmtScore(D.mix.apart[0]))} and ${num(fmtScore(D.mix.apart[1]))} apart`]:null,
+      known&&kind.avg_score-strict.avg_score>=0.05?['Kindest and strictest',`${crit(kind)}, down to ${crit(strict)}`]:best?['Highest-scored category',`${esc(duelCritLabel(mt,best.criterion))} ${num(fmtScore(best.avg_score))}`]:null,
+      D.range?['Your usual range',`8 in 10 of your scores are from ${num(fmtScore(D.range.low))} to ${num(fmtScore(D.range.high))}`]:null,
+      c!=null?['Next to the crowd',c>=0.6?"You mostly agree with AniList on what's good":c>=0.3?"You partly agree with AniList on what's good":"What you score high has little to do with what AniList does"]:null,
+    ].filter(Boolean);
+    if(!facts.length)return '';
+    const list=`<dl style="display:flex;flex-direction:column;gap:12px;">${facts.map(([k,v])=>`<div><dt style="font-size:var(--fs-small);color:var(--t4);margin-bottom:2px;">${k}</dt><dd style="font-size:var(--fs-body);color:var(--t1);line-height:1.5;">${v}</dd></div>`).join('')}</dl>`;
+    if(!known)return card('Your taste so far','',list);
     const top=duelCritLabel(mt,t.top);
     const bars=t.criteria.map(c=>{
-      const r=c.correlation;
-      const w=r==null?0:Math.max(0,r)*100;
-      return `<div style="display:grid;grid-template-columns:90px minmax(0,1fr) 44px;align-items:center;gap:10px;"><span style="font-size:var(--fs-small);color:${c.criterion===t.top?'var(--t1)':'var(--t3)'};">${esc(duelCritLabel(mt,c.criterion))}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${w.toFixed(0)}%;background:${c.criterion===t.top?'var(--accent)':'color-mix(in srgb,var(--accent) 45%,var(--s3))'};border-radius:5px;"></div></div><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);text-align:right;">${r==null?'—':r.toFixed(2)}</span></div>`;
+      const r=c.correlation,w=r==null?0:Math.max(0,r)*100;
+      return openRow('category:'+c.criterion,duelCritLabel(mt,c.criterion),`<div style="display:grid;grid-template-columns:84px minmax(0,1fr) 40px;align-items:center;gap:10px;"><span style="font-size:var(--fs-body);color:${c.criterion===t.top?'var(--t1)':'var(--t3)'};">${esc(duelCritLabel(mt,c.criterion))}</span><div style="height:7px;border-radius:5px;background:var(--s3);overflow:hidden;"><div style="height:100%;width:${w.toFixed(0)}%;background:${c.criterion===t.top?'var(--accent)':'color-mix(in srgb,var(--accent) 45%,var(--s3))'};border-radius:5px;"></div></div><span style="${mono}color:var(--t4);text-align:right;">${r==null?'—':r.toFixed(2)}</span></div>`,()=>rated.filter(x=>x.rating.source==='app'),c.criterion);
     }).join('');
-    return card(`You're ${/^[aeiou]/i.test(top)?'an':'a'} ${esc(top)} person`,`How closely each category moves with the rest of your scores, across ${t.count} titles you rated here.`,`<div style="display:flex;flex-direction:column;gap:9px;">${bars}</div>${highest?`<div style="border-top:1px solid var(--line2);margin-top:16px;padding-top:14px;">${highest}</div>`:''}`);
+    return card(`You're ${/^[aeiou]/i.test(top)?'an':'a'} ${esc(top)} person`,`From ${t.count} titles you rated here. Open any row on this page for the titles behind it.`,
+      halves(list,`<div>${listHead('What moves your scores')}<div style="font-size:var(--fs-small);color:var(--t4);line-height:1.5;margin-bottom:8px;">How closely each category follows the rest of your scores</div><div style="display:flex;flex-direction:column;gap:2px;">${bars}</div></div>`));
+  };
+  // FR-271
+  const kinds=()=>{
+    const f=D.formats||[],l=D.lengths||[],unit=anime?'episodes':'chapters';
+    // One row of either compares nothing.
+    const part=(title,rows,key,label,mine)=>rows.length<2?'':`<div>${listHead(title)}${rows.map(r=>openRow(`${key}:${r.label}`,label(r),deltaRow(label(r),r.count,r.avg_overall,r.delta),()=>rated.filter(mine(r)))).join('')}</div>`;
+    const inner=part('Format',f,'format',r=>enumLabel(r.label),r=>x=>x.format===r.label)
+      +part(`Length in ${unit}`,l,'length',r=>r.label,r=>x=>x[unit]>=r.from&&(r.to==null||x[unit]<=r.to));
+    return inner?card('Formats and lengths','Your average for each, against your overall average',`<div style="display:flex;flex-direction:column;gap:18px;">${inner}</div>`)
+      :need('Formats and lengths',`rate at least two ${mt} each of two formats or lengths`);
   };
   // FR-117, FR-118: what you rate above and below your own average.
-  const highLow=(title,sub,rows,key,top,bottom)=>{
+  const highLow=(title,sub,rows,key,field,top,bottom)=>{
     const {hi,lo}=splitRows(rows,top,bottom);
-    const list=(rs)=>rs.map(r=>deltaRow(r[key],r.count,r.avg_overall,r.delta)).join('');
+    const list=(rs)=>rs.map(r=>openRow(`${key}:${r[key]}`,r[key],deltaRow(r[key],r.count,r.avg_overall,r.delta),withLabel(field,r[key]))).join('');
     return card(title,sub,halves(`<div>${listHead('You rate higher')}${hi.length?list(hi):empty('None above your average.')}</div>`,`<div>${listHead('You rate lower')}${lo.length?list(lo):empty('None below your average.')}</div>`));
   };
   const studios=()=>{
     if(!anime)return ''; // AniList lists studios for anime only
     const sa=I.studio_affinity||{rows:[]};
-    return sa.rows.length?highLow('Studios',`Your anime average is ${fmtScore(sa.baseline)}. Studios with at least two rated titles.`,sa.rows,'studio',6,4)
+    return sa.rows.length?highLow('Studios',`Your anime average is ${fmtScore(sa.baseline)}. Studios with at least two rated titles.`,sa.rows,'studio','producers',6,4)
       :need('Studios','rate at least two anime from the same studio');
   };
   const tags=()=>{
     const t=(I.tag_insights||{})[mt]||{rows:[]};
-    return t.rows.length?highLow('Tags','Your average by AniList tag, against your overall average. Tags with at least three rated titles.',t.rows,'tag',8,5)
+    return t.rows.length?highLow('Tags','Your average by AniList tag, against your overall average. Tags with at least three rated titles.',t.rows,'tag','tags',8,5)
       :need('Tags','rate at least three titles with the same tag');
+  };
+
+  /* Taste map */
+  const tasteMap=()=>{
+    const M=tasteMapData(mt);
+    if(!M)return empty(M===false?"Couldn't load your taste map. Open this tab again to retry.":'Loading your taste map…');
+    if(!M.groups.length)return need('Taste map',`have at least ${M.min_titles} ${mt} on your list besides planned ones, ${M.count} so far`);
+    return tasteMapCards(M,mt,card);
   };
 
   /* Scoring */
@@ -5053,7 +5612,8 @@ function insightsView(){
 
   const sections=(tab==='scoring'?[distribution(),community(),bias(),predictions()]
     :tab==='habits'?[pair(health(),consistency()),drops()]
-    :[pair(genres(),tasteProfile()),studios(),tags()]).filter(Boolean);
+    :tab==='map'?[tasteMap()]
+    :[tasteProfile(),pair(genres(),kinds()),studios(),tags()]).filter(Boolean);
   const note=missing.length?`<div id="stats-missing" style="font-size:var(--fs-small);color:var(--t4);line-height:1.6;">Not enough data yet: ${missing.map(([n,w])=>`<span style="color:var(--t3);font-weight:600;">${n}</span> (${w})`).join(', ')}.</div>`:'';
   return page(`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:12px 0 20px;">
       <div role="tablist" style="display:flex;gap:26px;">${STATS_TABS.map(([k,lbl])=>{const on=k===tab;return `<div data-act="setStatsTab" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${lbl}</div>`;}).join('')}</div>
@@ -5061,6 +5621,70 @@ function insightsView(){
     </div>
     <div style="display:flex;flex-direction:column;gap:18px;">${sections.join('')}${note}</div>`);
 }
+
+/* ---- taste map (PRD 4.52) ---- */
+// The backend groups the titles and says where each goes (GET /taste-map), in a
+// space M.width wide that is stretched to the page. Here a dot is colored by
+// your score, in five steps from your low scores to your high ones.
+const MAP_LABEL=60,MAP_SHADES=[0,25,50,75,100].map(p=>`color-mix(in srgb,var(--accent) ${p}%,var(--bar2))`);
+function tasteMapPick(M){
+  const rated=M.groups.filter(g=>g.rated>=3).sort((a,b)=>b.avg_overall-a.avg_overall);
+  return M.groups.find(g=>g.titles.some(t=>t.media_id===state.tasteGroup))||rated[0]||M.groups[0];
+}
+function tasteMapCards(M,mt,card){
+  const picked=tasteMapPick(M),mono="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);";
+  const scores=M.groups.flatMap(g=>g.titles).map(t=>byId(t.media_id)).filter(x=>x&&x.rating).map(x=>x.rating.overall).sort((a,b)=>a-b);
+  const low=scores[Math.round((scores.length-1)*.1)],high=scores[Math.round((scores.length-1)*.9)];
+  const shade=(x)=>MAP_SHADES[high>low?Math.max(0,Math.min(4,Math.floor((x.rating.overall-low)/(high-low)*5))):2];
+  const pct=(x,of)=>`${(x/of*100).toFixed(3)}%`;
+  const against=(g)=>g.avg_overall==null?'':` &middot; ${fmtScore(g.avg_overall)} <span style="color:${Math.abs(g.delta)<0.05?'var(--t3)':deltaColor(g.delta)};">${Math.abs(g.delta)<0.05?'0.0':fmtDelta(g.delta)}</span>`;
+  // A group is one button: its name over a circle. The dots are drawn on top.
+  const groups=M.groups.map(g=>{
+    const w=Math.max(g.radius*2,190),h=g.radius*2+MAP_LABEL,on=g===picked;
+    return `<div data-act="pickTasteGroup" data-arg="${g.id}" role="button" aria-pressed="${on}" data-map-group style="position:absolute;left:${pct(g.x-w/2,M.width)};top:${pct(g.y-g.radius-MAP_LABEL,M.height)};width:${pct(w,M.width)};height:${pct(h,M.height)};cursor:pointer;border-radius:14px;">
+      <div style="position:absolute;left:0;right:0;bottom:${pct(g.radius*2+4,h)};text-align:center;line-height:1.25;"><div style="font-size:var(--fs-small);font-weight:700;color:var(--t1);">${esc(g.name)}</div><div style="${mono}color:var(--t3);">${g.count}${against(g)}</div></div>
+      <div data-map-ring style="position:absolute;left:50%;bottom:0;width:${pct(g.radius*2,w)};height:${pct(g.radius*2,h)};transform:translateX(-50%);border-radius:50%;background:var(--s2);border:2px solid ${on?'var(--accent)':'var(--line)'};"></div>
+    </div>`;
+  }).join('');
+  const dots=M.groups.map(g=>g.titles.map(t=>{
+    const x=byId(t.media_id);if(!x)return '';
+    const scored=!!x.rating;
+    return `<circle data-map-id="${x.id}" data-map-in="${g.id}" cx="${t.x}" cy="${t.y}" r="${scored?M.dot/2:M.dot/2-1}" fill="${scored?shade(x):'var(--s2)'}"${scored?'':' stroke="var(--t4)" stroke-width="2"'} style="pointer-events:auto;cursor:pointer;"/>`;
+  }).join('')).join('');
+  const legend=`<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 20px;font-size:var(--fs-small);color:var(--t3);margin-top:16px;">
+    <span style="display:inline-flex;align-items:center;gap:8px;">You score it low<span style="display:inline-flex;gap:3px;">${MAP_SHADES.map(c=>`<span style="width:12px;height:12px;border-radius:50%;background:${c};"></span>`).join('')}</span>high</span>
+    ${M.groups.some(g=>g.rated<g.count)?`<span style="display:inline-flex;align-items:center;gap:8px;"><span style="width:12px;height:12px;border-radius:50%;border:2px solid var(--t4);"></span>Not scored</span>`:''}
+    <span>${M.unplaced?`${M.unplaced} ${M.unplaced===1?"title isn't":"titles aren't"} here: AniList has no genres or tags for ${M.unplaced===1?'it':'them'}.`:''}</span></div>`;
+  const items=picked.titles.map(t=>byId(t.media_id)).filter(Boolean).sort((a,b)=>(b.rating?b.rating.overall:0)-(a.rating?a.rating.overall:0));
+  const shown=state.tasteGroupAll?items:items.slice(0,14);
+  const chips=picked.shared.map(l=>`<span style="padding:5px 11px;border-radius:999px;background:var(--s2);font-size:var(--fs-small);color:var(--t2);">${esc(l.label)} <span style="${mono}color:var(--t3);">${Math.round(l.share*100)}%</span></span>`).join('');
+  const sub=`${picked.count} ${mt}${picked.avg_overall==null?'':`, ${fmtScore(picked.avg_overall)} on average. Your ${mt} average is ${fmtScore(M.baseline)}.`}`;
+  return card('Taste map',`Your ${mt} grouped by genre, tags and studio, planned ones left out. Groups that are alike sit near each other. Pick one to see its titles.`,
+      `<div id="taste-map" style="position:relative;width:100%;aspect-ratio:${M.width}/${M.height};">${groups}<svg viewBox="0 0 ${M.width} ${M.height}" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">${dots}</svg><div id="map-tip" style="position:absolute;z-index:5;pointer-events:none;opacity:0;max-width:280px;background:var(--s3);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:var(--fs-small);color:var(--t1);box-shadow:0 8px 24px var(--shadow);"></div></div>${legend}`)
+    +card(esc(picked.name),sub,`${chips?`<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px;">${chips}</div>`:''}
+      <div id="taste-group" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:16px 14px;">${shown.map(x=>realCover(x,`data-act="openDetail" data-arg="${x.id}"`,'',x.rating?fmtScore(x.rating.overall):'Not scored')).join('')}</div>
+      ${items.length>14?`<div data-act="toggleTasteGroup" data-hover="color:var(--t1)" style="display:inline-block;margin-top:16px;font-size:var(--fs-small);font-weight:600;color:var(--accent);cursor:pointer;">${state.tasteGroupAll?'Show fewer':`Show all ${items.length}`}</div>`:''}`);
+}
+// Pointing at a dot names its title. Clicking one picks its group, or opens the
+// title when that group is picked already.
+function mapHover(dot){
+  const tip=document.getElementById('map-tip');if(!tip)return;
+  const x=dot&&byId(+dot.dataset.mapId);
+  if(!x){tip.style.opacity='0';return;}
+  tip.innerHTML=`<div style="font-weight:700;">${esc(displayTitle(x))}</div><div style="color:var(--t2);margin-top:2px;">${x.rating?`Your score ${fmtScore(x.rating.overall)}`:'Not scored'}</div>`;
+  const box=tip.parentElement.getBoundingClientRect(),at=dot.getBoundingClientRect(),left=at.left-box.left+at.width/2,top=at.top-box.top;
+  tip.style.left=Math.max(0,Math.min(left-tip.offsetWidth/2,box.width-tip.offsetWidth))+'px';
+  tip.style.top=(top>tip.offsetHeight+6?top-tip.offsetHeight-6:top+at.height+6)+'px';
+  tip.style.opacity='1';
+}
+screenEl.addEventListener('mouseover',(e)=>{if(state.view==='insights')mapHover(e.target.closest('[data-map-id]'));});
+screenEl.addEventListener('mouseleave',()=>mapHover(null));
+screenEl.addEventListener('click',(e)=>{
+  const dot=e.target.closest('[data-map-id]');if(!dot)return;
+  const group=document.querySelector(`[data-map-group][data-arg="${dot.dataset.mapIn}"]`);
+  if(group.getAttribute('aria-pressed')==='true')openDetail({source:'lib',item:byId(+dot.dataset.mapId)});
+  else H.pickTasteGroup(group);
+});
 
 /* ---- year in review (backlog idea 13) ---- */
 // A recap of one calendar year from the titles rated in this app that year.
@@ -5338,7 +5962,7 @@ function setUpcoming(r,seq){
   if(!same)renderUpcoming();
   return true;
 }
-function renderUpcoming(){if(!_drag&&(state.view==='season'||state.view==='library'))render();}
+function renderUpcoming(){if(!_drag&&['home','season','library'].includes(state.view))renderSoon();}
 // Any edit can change both lists (a show started, a title rated), so they're
 // read again; that never asks AniList.
 async function loadUpcoming(){
@@ -5346,10 +5970,15 @@ async function loadUpcoming(){
   try{setUpcoming(await api.getUpcoming(),seq);}
   catch(e){console.error('upcoming fetch failed:',e);}
   // A show just started has no date yet.
-  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&state.view==='season'&&state.seasonTab==='airing')runCheck('airing');
+  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&(state.view==='home'||(state.view==='season'&&state.seasonTab==='airing')))runCheck('airing');
 }
+// Either answer has both lists, and with two checks at once the later one can
+// have been put together before the other check was done. So then they're read
+// once more after both.
+let _checksOverlap=false;
 async function runCheck(kind){
   if(_checking[kind]||!state.connected)return;
+  if(_checking.airing||_checking.sequels)_checksOverlap=true;
   _checking[kind]=true;_checkFailed[kind]=false;
   try{
     // Sequels come 50 rated titles at a time.
@@ -5361,6 +5990,7 @@ async function runCheck(kind){
     }
   }catch(e){console.error(`${kind} check failed:`,e);_checkFailed[kind]=true;}
   _checking[kind]=false;
+  if(_checksOverlap&&!_checking.airing&&!_checking.sequels){_checksOverlap=false;if(state.connected)loadUpcoming();}
   if(state.view==='season'&&state.seasonTab===kind)renderUpcoming();
 }
 function checkUpcoming(){runCheck('airing');runCheck('sequels');}
@@ -5368,9 +5998,9 @@ setInterval(checkUpcoming,UPCOMING_EVERY_MS);
 // Times left tick on their own, without a render; an episode that has aired
 // is looked up again.
 setInterval(()=>{
-  if(state.view!=='season')return;
+  if(state.view!=='season'&&state.view!=='home')return;
   screenEl.querySelectorAll('[data-airs]').forEach(n=>{n.textContent=airsIn(+n.dataset.airs);});
-  if(state.seasonTab==='airing'&&((_upcoming||{}).airing||[]).some(a=>a.airing_at&&a.airing_at*1000<=Date.now()&&!a._aired)){
+  if((state.view==='home'||state.seasonTab==='airing')&&((_upcoming||{}).airing||[]).some(a=>a.airing_at&&a.airing_at*1000<=Date.now()&&!a._aired)){
     _upcoming.airing.forEach(a=>{a._aired=a.airing_at&&a.airing_at*1000<=Date.now();});
     render();runCheck('airing');
   }
@@ -5408,20 +6038,21 @@ const checkFailedLine=(kind)=>_checkFailed[kind]?`<div style="font-size:var(--fs
 H.retryUpcoming = (el)=>{const p=runCheck(el.dataset.arg);render();return p;};
 
 /* ---- airing next ---- */
+// `first` has no line above it; `day` puts the day beside the time.
+function airingRow(a,first,day){
+  const aired=a.airing_at&&a.airing_at*1000<=Date.now();
+  // Episodes out that you haven't watched; a rewatch counts from its own start.
+  const out=a.next_episode?a.next_episode-(aired?0:1):0,behind=a.status==='watching'?Math.max(0,out-a.progress):0;
+  const sub=[a.next_episode?`Episode ${a.next_episode}${a.episodes?` of ${a.episodes}`:''}`:`${a.progress}${a.episodes?` / ${a.episodes}`:''} watched`,behind?`<span style="color:var(--t2);">${behind} to catch up on</span>`:''].filter(Boolean).join(' &middot; ');
+  return `<div data-act="openDetail" data-arg="${a.media_id}" class="airing-row" style="display:flex;align-items:center;gap:14px;padding:10px 0;${first?'':'border-top:1px solid var(--line2);'}cursor:pointer;">${upcomingThumb(a)}
+    <div style="flex:1;min-width:0;">${upcomingTitle(a)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${sub}</div></div>
+    ${a.airing_at?`<div style="flex:0 0 auto;text-align:right;"><div style="font-size:var(--fs-body);font-weight:700;color:var(--t1);">${day?`${dayName(a.airing_at*1000)[0]}, `:''}${airTime(a.airing_at)}</div><div data-airs="${a.airing_at}" style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${airsIn(a.airing_at)}</div></div>`:''}
+  </div>`;
+}
 function airingBody(){
   const intro=`<div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:18px;">When the next episode of everything you're watching airs, in your time zone.</div>${checkFailedLine('airing')}`;
   const list=(_upcoming||{}).airing||[];
   if(!list.length)return intro+upcomingNote(!_upcoming||_checking.airing?'Checking AniList…':_checkFailed.airing?'No air dates yet.':"Nothing you're watching has episodes left to air. Shows appear here once you set them to Watching.");
-  const row=(a)=>{
-    const aired=a.airing_at&&a.airing_at*1000<=Date.now();
-    // Episodes out that you haven't watched; a rewatch counts from its own start.
-    const out=a.next_episode?a.next_episode-(aired?0:1):0,behind=a.status==='watching'?Math.max(0,out-a.progress):0;
-    const sub=[a.next_episode?`Episode ${a.next_episode}${a.episodes?` of ${a.episodes}`:''}`:`${a.progress}${a.episodes?` / ${a.episodes}`:''} watched`,behind?`<span style="color:var(--t2);">${behind} to catch up on</span>`:''].filter(Boolean).join(' &middot; ');
-    return `<div data-act="openDetail" data-arg="${a.media_id}" class="airing-row" style="display:flex;align-items:center;gap:14px;padding:10px 0;border-top:1px solid var(--line2);cursor:pointer;">${upcomingThumb(a)}
-      <div style="flex:1;min-width:0;">${upcomingTitle(a)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${sub}</div></div>
-      ${a.airing_at?`<div style="flex:0 0 auto;text-align:right;"><div style="font-size:var(--fs-body);font-weight:700;color:var(--t1);">${airTime(a.airing_at)}</div><div data-airs="${a.airing_at}" style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${airsIn(a.airing_at)}</div></div>`:''}
-    </div>`;
-  };
   const days=[];
   list.forEach(a=>{
     const key=a.airing_at?new Date(a.airing_at*1000).toDateString():'';
@@ -5431,7 +6062,7 @@ function airingBody(){
   });
   return `${intro}${upcomingCard(days.map((d,i)=>`<div style="display:flex;gap:20px;${i?'border-top:1px solid var(--line);':''}padding:8px 0;">
     <div style="flex:0 0 120px;padding-top:12px;"><div style="font-size:var(--fs-body);font-weight:700;color:${d.name[0]==='Today'?'var(--accent)':'var(--t1)'};">${d.name[0]}</div><div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${d.name[1]}</div></div>
-    <div class="airing-day" style="flex:1;min-width:0;">${d.rows.map((a,j)=>j?row(a):row(a).replace('border-top:1px solid var(--line2);','')).join('')}</div>
+    <div class="airing-day" style="flex:1;min-width:0;">${d.rows.map((a,j)=>airingRow(a,!j)).join('')}</div>
   </div>`).join(''))}`;
 }
 
@@ -5453,11 +6084,11 @@ function sequelWhen(s){
 }
 // "You gave Season 2 an 8.5"
 function sequelSource(s){const n=fmtScore(s.source.score);return `You gave ${esc(displayTitle(s.source))} a${n[0]==='8'?'n':''} ${n}`;}
-function sequelRow(s){
+function sequelRow(s,first){
   const news=_sequelsNew.get(s.anilist_id)||s.news;
   const small=(act,text,title)=>`<div data-act="${act}" data-arg="${s.anilist_id}" title="${title}" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:6px 12px;border-radius:8px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t2);cursor:pointer;white-space:nowrap;">${text}</div>`;
   const meta=[s.format?enumLabel(s.format):'',sequelWhen(s)].filter(Boolean).map(esc).join(' &middot; ');
-  return `<div class="sequel-row" data-anilist-id="${s.anilist_id}" style="display:flex;align-items:center;gap:14px;padding:10px 0;border-top:1px solid var(--line2);">
+  return `<div class="sequel-row" data-anilist-id="${s.anilist_id}" style="display:flex;align-items:center;gap:14px;padding:10px 0;${first?'':'border-top:1px solid var(--line2);'}">
     <div data-act="openRelation" data-arg="${s.anilist_id}" style="display:flex;align-items:center;gap:14px;flex:1;min-width:0;cursor:pointer;">${upcomingThumb(s)}
       <div style="flex:1;min-width:0;"><div style="display:flex;align-items:center;gap:8px;min-width:0;">${upcomingTitle(s)}${news&&!s.hidden?`<span style="flex:0 0 auto;padding:2px 7px;border-radius:999px;background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent);font-size:var(--fs-small);font-weight:700;">${news==='announced'?'New':'Now out'}</span>`:''}</div>
         <div style="font-size:var(--fs-small);color:var(--t2);margin-top:3px;">${meta}</div>
@@ -5475,10 +6106,10 @@ function sequelsBody(){
   const byDate=(a,b)=>(at(a)+'~').localeCompare(at(b)+'~');
   const out=shown.filter(s=>s.airing_status!=='NOT_YET_RELEASED').sort((a,b)=>b.source.score-a.source.score);
   const coming=shown.filter(s=>s.airing_status==='NOT_YET_RELEASED');
-  const group=(name,list)=>list.length?`<div style="margin-bottom:22px;"><h2 style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">${name}</h2>${upcomingCard(list.map((s,i)=>i?sequelRow(s):sequelRow(s).replace('border-top:1px solid var(--line2);','')).join(''))}</div>`:'';
+  const group=(name,list)=>list.length?`<div style="margin-bottom:22px;"><h2 style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">${name}</h2>${upcomingCard(list.map((s,i)=>sequelRow(s,!i)).join(''))}</div>`:'';
   const none=shown.length?'':upcomingNote(!_upcoming||checking?'Looking for sequels to the titles you rated…':_checkFailed.sequels?'No sequels found yet.':hidden.length?'Every sequel found so far is hidden.':'No new sequels to anything you rated right now. New ones show up here, and on your Anime or Manga tab.')+'<div style="height:22px;"></div>';
   return `${intro}${none}${group('Out now',out)}${group('Coming up',coming.filter(at).sort(byDate))}${group('Announced, no date yet',coming.filter(s=>!at(s)).sort((a,b)=>b.source.score-a.source.score))}
-    ${hidden.length?`<div data-act="toggleHiddenSequels" data-hover="color:var(--t1)" style="display:inline-block;font-size:var(--fs-small);font-weight:600;color:var(--t3);cursor:pointer;margin-bottom:12px;">${_sequelHiddenOpen?'Hide':'Show'} ${hidden.length} hidden</div>${_sequelHiddenOpen?upcomingCard(hidden.map(sequelRow).join('')):''}`:''}`;
+    ${hidden.length?`<div data-act="toggleHiddenSequels" data-hover="color:var(--t1)" style="display:inline-block;font-size:var(--fs-small);font-weight:600;color:var(--t3);cursor:pointer;margin-bottom:12px;">${_sequelHiddenOpen?'Hide':'Show'} ${hidden.length} hidden</div>${_sequelHiddenOpen?upcomingCard(hidden.map((s,i)=>sequelRow(s,!i)).join('')):''}`:''}`;
 }
 let _sequelAdding=null,_sequelHiddenOpen=false;
 H.toggleHiddenSequels = ()=>{_sequelHiddenOpen=!_sequelHiddenOpen;render();};
@@ -6241,7 +6872,7 @@ function reorderKey(){
 // FR-121: AniList-only ratings copy one number into every criterion, so
 // they can be passed but never picked up.
 function reorderable(it){return !!(it&&it.rating&&it.rating.source==='app');}
-let _drag=null; // {id, group, row}
+let _drag=null; // {id, group, row}, or {home, group, row} for a section of Home
 function clearDropMarks(){screenEl.querySelectorAll('[data-drop-mark]').forEach(n=>{n.style.boxShadow='';n.removeAttribute('data-drop-mark');});}
 // Where in the group's rated rows the pointer is: the index to insert at
 // (among rated rows other than the dragged one), and the row to mark.
@@ -6285,7 +6916,7 @@ root.addEventListener('drop',(e)=>{
   if(ids.join()===before.join())return; // dropped where it was
   startReorder(state.mediaType,reorderKey(),ids,d.id);
 });
-function endDrag(){if(_drag&&_drag.row)_drag.row.style.opacity='';_drag=null;clearDropMarks();}
+function endDrag(){const home=_drag&&_drag.home;if(_drag&&_drag.row)_drag.row.style.opacity='';_drag=null;clearDropMarks();if(home)renderSoon();}
 root.addEventListener('dragend',endDrag);
 
 async function startReorder(mt,sort,order,movedId){
@@ -6419,11 +7050,12 @@ H.openDuel=()=>startDuel(state.mediaType,(state.duel&&state.duel.mt===state.medi
 H.duelScope=(el)=>{const d=state.duel;if(d&&d.idx===0&&el.dataset.arg!==d.scope)startDuel(d.mt,el.dataset.arg);};
 H.duelRetry=()=>{const d=state.duel;startDuel(d.mt,d.scope);};
 H.duelExit=()=>{state.duel=null;backTo('library');};
+// 'left' or 'right' as the pair's own a or b; 'tie' and 'skip' stay.
+const pickedSide=(side,flip)=>side==='left'?(flip?'b':'a'):side==='right'?(flip?'a':'b'):side;
 // margin (FR-95): 'slightly' (a plain pick), 'clearly' or 'way'; only for a side.
 function duelPick(side,margin){
   const d=state.duel;if(!d||d.phase!=='pick')return;
-  const p=d.pairs[d.idx],flip=d.flips[d.idx];
-  const result=side==='left'?(flip?'b':'a'):side==='right'?(flip?'a':'b'):side;
+  const p=d.pairs[d.idx],result=pickedSide(side,d.flips[d.idx]);
   const ans={a_id:p.a.id,b_id:p.b.id,criterion:p.criterion,result};
   if(result==='a'||result==='b')ans.margin=margin||'slightly';
   d.answers.push(ans);
@@ -6489,31 +7121,46 @@ H.duelApply=async()=>{
   }
   render();
 };
-document.addEventListener('keydown',(e)=>{
-  const d=state.duel;
-  // Alt+Left/Right is the webview's Back/Forward (WebView2 on Windows): never
-  // let it through on this screen, in any phase, or a "way" pick navigates.
-  if(state.view==='duel'&&e.altKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight'))e.preventDefault();
-  if(state.view!=='duel'||!d||d.phase!=='pick'||e.isComposing||e.ctrlKey||e.metaKey)return;
-  if(e.target&&/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
-  // FR-95: an arrow alone is "slightly", Shift+arrow "clearly", Alt+arrow "way".
-  const side={ArrowLeft:'left',ArrowRight:'right'}[e.key];
-  if(side){e.preventDefault();duelPick(side,e.altKey?'way':e.shiftKey?'clearly':'slightly');return;}
-  if(e.altKey)return;
-  const map={ArrowDown:'tie',s:'skip',S:'skip'};
-  if(map[e.key]){e.preventDefault();duelPick(map[e.key]);}
-  else if(e.key==='Backspace'||e.key==='z'||e.key==='Z'){e.preventDefault();H.duelUndo();}
-});
+// The keys of a page that asks which of two is better: This or That?, and a
+// friend duel (4.57). `round` is what's on it, `pick` and `undo` its actions.
+function duelKeys(view,round,pick,undo){
+  document.addEventListener('keydown',(e)=>{
+    if(state.view!==view)return;
+    // Alt+Left/Right is the webview's Back/Forward (WebView2 on Windows): never
+    // let it through on this screen, in any phase, or a "way" pick navigates.
+    if(e.altKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight'))e.preventDefault();
+    const d=round();
+    if(!d||d.phase!=='pick'||e.isComposing||e.ctrlKey||e.metaKey)return;
+    if(e.target&&/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
+    // FR-95: an arrow alone is "slightly", Shift+arrow "clearly", Alt+arrow "way".
+    const side={ArrowLeft:'left',ArrowRight:'right'}[e.key];
+    if(side){e.preventDefault();pick(side,e.altKey?'way':e.shiftKey?'clearly':'slightly');return;}
+    if(e.altKey)return;
+    const map={ArrowDown:'tie',s:'skip',S:'skip'};
+    if(map[e.key]){e.preventDefault();pick(map[e.key]);}
+    else if(e.key==='Backspace'||e.key==='z'||e.key==='Z'){e.preventDefault();undo();}
+  });
+}
+duelKeys('duel',()=>state.duel,duelPick,H.duelUndo);
+const DUEL_KEYS_LINE=`<div style="text-align:center;margin-top:14px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">&larr; / &rarr; pick (Shift clearly, Alt way) &middot; &darr; about equal &middot; S skip &middot; Backspace undo</div>`;
+function duelQuestion(mt,criterion){
+  return `<div style="text-align:center;margin-bottom:18px;">
+        <div style="font-size:var(--fs-small);color:var(--t4);">Which has the better</div>
+        <div style="font-size:var(--fs-hero);font-weight:800;letter-spacing:-.5px;color:var(--accent);margin-top:4px;">${esc(duelCritLabel(mt,criterion))}</div>
+        <div style="font-size:var(--fs-small);color:var(--t3);margin-top:4px;">${esc(duelCritDesc(mt,criterion))}</div>
+      </div>`;
+}
 
-function duelCard(t,side){
+// `act` handles a pick, and `act`Margin one with a margin.
+function duelCard(t,side,act='duelPick'){
   const meta=joinMeta([t.year,t.format?enumLabel(t.format):null]);
-  return `<div data-act="duelPick" data-arg="${side}" data-hover="border-color:var(--accent);transform:translateY(-2px)" style="flex:1;min-width:0;max-width:220px;background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:14px;cursor:pointer;transition:transform .12s,border-color .12s;">
+  return `<div data-act="${act}" data-arg="${side}" data-hover="border-color:var(--accent);transform:translateY(-2px)" style="flex:1;min-width:0;max-width:220px;background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:14px;cursor:pointer;transition:transform .12s,border-color .12s;">
     <div style="position:relative;width:100%;aspect-ratio:2/3;border-radius:10px;overflow:hidden;background:${cover(t.title)};display:flex;align-items:center;justify-content:center;"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.8);">${esc(initials(displayTitle(t)))}</span>${povr(t.cover_url,displayTitle(t))}</div>
     <div style="margin-top:12px;font-size:var(--fs-body);font-weight:700;line-height:1.3;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(displayTitle(t))}</div>
     <div style="margin-top:4px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">${esc(meta)}</div>
     <div style="margin-top:10px;display:flex;align-items:center;gap:6px;">
       <span style="flex:1;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);letter-spacing:.5px;">${side==='left'?'&larr; LEFT':'RIGHT &rarr;'}</span>
-      ${[['clearly','Clearly'],['way','Way']].map(([m,label])=>`<span data-act="duelPickMargin" data-arg="${side}:${m}" title="${label} better (${m==='way'?'Alt':'Shift'}+${side==='left'?'&larr;':'&rarr;'})" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:4px 9px;border-radius:7px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t3);">${label}</span>`).join('')}
+      ${[['clearly','Clearly'],['way','Way']].map(([m,label])=>`<span data-act="${act}Margin" data-arg="${side}:${m}" title="${label} better (${m==='way'?'Alt':'Shift'}+${side==='left'?'&larr;':'&rarr;'})" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:4px 9px;border-radius:7px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t3);">${label}</span>`).join('')}
     </div>
   </div>`;
 }
@@ -6537,7 +7184,7 @@ async function loadDaily(mt){
   _daily[mt]=null;
   try{ _daily[mt]=await api.daily(mt); }
   catch(e){ console.error('daily duel fetch failed:',e); _daily[mt]=false; }
-  if(state.view==='library')render();
+  if(state.view==='library'||state.view==='home')renderSoon();
 }
 function dailyHiddenKey(mt){return 'mar_daily_hidden_'+mt;}
 function dailyHidden(mt,day){try{return localStorage.getItem(dailyHiddenKey(mt))===day;}catch(e){return false;}}
@@ -6546,7 +7193,7 @@ function streakText(s){
   return s.today_done?`${s.current}-day streak`:`Answer today to keep your ${s.current}-day streak`;
 }
 const FLAME=`<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" style="flex:0 0 auto;"><path d="M12 2c1 3.5 5 5.5 5 10.5A5 5 0 0 1 7 12.5c0-2 1-3.5 2-4.5.2 2 1.2 3 2.3 3.2C11 8.5 11 5 12 2z"/></svg>`;
-function dailyCard(mt){
+function dailyCard(mt,name='Daily duel'){
   const d=_daily[mt];
   if(d===undefined||(d&&d.day!==localDay())){loadDaily(mt);return '';}
   if(!d)return '';
@@ -6558,7 +7205,7 @@ function dailyCard(mt){
   const open=state.dailyOpen[mt]===d.day;
   const toggle=(text)=>`<span data-act="dailyToggle" data-arg="${mt}" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--accent);">${text}</span>`;
   const head=(right,line)=>`<div style="display:flex;align-items:center;gap:10px;">
-      <span style="font-size:var(--fs-body);color:var(--t1);font-weight:700;white-space:nowrap;">Daily duel</span>${line?`<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-body);color:var(--t3);">${line}</span>`:''}
+      <span style="font-size:var(--fs-body);color:var(--t1);font-weight:700;white-space:nowrap;">${name}</span>${line?`<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-body);color:var(--t3);">${line}</span>`:''}
       ${st?`<span class="daily-streak" style="display:inline-flex;align-items:center;gap:4px;font-size:var(--fs-small);color:${streak.today_done?'var(--streak)':'var(--t3)'};">${FLAME}${esc(st)}</span>`:''}
       <span style="flex:1;"></span>${right||''}
       <span data-act="dailyHide" data-arg="${mt}" title="Hide until tomorrow" data-hover="color:var(--t1)" style="cursor:pointer;color:var(--t3);font-size:var(--fs-head);line-height:1;padding:0 2px;">&times;</span>
@@ -6840,11 +7487,7 @@ function duelView(){
         <div style="font-size:var(--fs-small);color:var(--t4);">Pick the better one: click it, or Clearly / Way if the gap is big. Scores stay hidden until the round ends.</div>
         <div title="${d.idx===0?'Which titles to pair':'Scope is fixed once the round starts'}" style="display:flex;gap:2px;background:var(--s1);border:1px solid var(--line);border-radius:9px;padding:3px;opacity:${d.idx===0?1:.55};">${scopePill('genre','Shared genre')}${scopePill('all','All '+mtLabel)}</div>
       </div>
-      <div style="text-align:center;margin-bottom:18px;">
-        <div style="font-size:var(--fs-small);color:var(--t4);">Which has the better</div>
-        <div style="font-size:var(--fs-hero);font-weight:800;letter-spacing:-.5px;color:var(--accent);margin-top:4px;">${esc(duelCritLabel(d.mt,p.criterion))}</div>
-        <div style="font-size:var(--fs-small);color:var(--t3);margin-top:4px;">${esc(duelCritDesc(d.mt,p.criterion))}</div>
-      </div>
+      ${duelQuestion(d.mt,p.criterion)}
       <div style="display:flex;gap:18px;justify-content:center;align-items:stretch;">${duelCard(left,'left')}<div style="align-self:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">vs</div>${duelCard(right,'right')}</div>
       <div style="display:flex;gap:10px;justify-content:center;margin-top:20px;flex-wrap:wrap;">
         ${btn('duelPick','About equal &darr;',false,'tie')}
@@ -6852,7 +7495,7 @@ function duelView(){
         ${d.idx>0?btn('duelUndo','Undo last',false):''}
         ${d.answers.length?btn('duelFinish','Finish round now',false):''}
       </div>
-      <div style="text-align:center;margin-top:14px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">&larr; / &rarr; pick (Shift clearly, Alt way) &middot; &darr; about equal &middot; S skip &middot; Backspace undo</div>`);
+      ${DUEL_KEYS_LINE}`);
   }
   if(d.phase==='review'){
     const r=d.result,sug=r.suggestions;
@@ -6906,6 +7549,291 @@ function duelView(){
     </div><div style="display:flex;gap:10px;margin-top:16px;">${btn('duelRetry','Another round',true)}${btn('duelExit','Done',false)}</div>`);
   }
   return shell('');
+}
+
+/* ============================================================= duels and recommendations between friends (PRD 4.57, 4.58) */
+// Backlog ideas 86 and 87. The app has no server and AniList has no place for
+// these, so they travel as a code in a message you send yourself. _swap is
+// GET /friend-codes: undefined = not loaded, false = failed. What a friend's
+// code holds is only ever shown; nothing here touches a score or the library
+// but the Add button on a recommendation.
+let _swap;
+const NOTE_LIMIT=280;      // as friend_codes.rs NOTE_MAX
+const DUEL_ID='fduel:';    // the friend duel page's key for a saved duel
+async function loadSwap(){
+  try{ _swap=await api.friendCodes(); }
+  catch(e){ console.error('friend codes failed:',e); if(!_swap)_swap=false; }
+  if(state.view==='swap')render();
+}
+// A detail meant for people (these routes write theirs so), or AniList being away.
+const swapError=e=>[403,404,409,422].includes(e.status)&&e.detail?e.detail:'Could not reach AniList, try again shortly.';
+function keepDuel(duel){
+  if(!_swap)return;
+  const i=_swap.duels.findIndex(d=>d.id===duel.id);
+  if(i<0)_swap.duels.unshift(duel);else _swap.duels[i]=duel;
+}
+H.codeInput=(el)=>{state.swap.text=el.value;};
+H.retrySwap=()=>{_swap=undefined;loadSwap();render();};
+H.openCode=async()=>{
+  const s=state.swap;if(s.busy||!s.text.trim())return;
+  Object.assign(s,{busy:true,error:null,note:null});render();
+  try{
+    const r=await api.openFriendCode(s.text);
+    s.text='';
+    if(r.duel)keepDuel(r.duel);
+    if(r.recommendation){
+      const rec=r.recommendation;
+      if(_swap)_swap.recommendations=[rec,..._swap.recommendations.filter(x=>x.id!==rec.id)];
+      s.note=`${rec.friend.name} recommends ${displayTitle(rec)}. It's under Recommended to you.`;
+    }else if(state.view==='swap')openSavedDuel(r.duel);
+  }catch(e){ console.error('open friend code failed:',e); s.error=swapError(e); }
+  s.busy=false;render();
+};
+H.setSwapType=(el)=>{state.swap.mediaType=el.dataset.arg;render();};
+H.removeDuel=async(el)=>{
+  const id=+el.dataset.arg;
+  try{ await api.deleteFriendDuel(id); }catch(e){ if(e.status!==404){console.error('remove duel failed:',e);state.swap.error="Couldn't remove that duel.";render();return;} }
+  if(_swap)_swap.duels=_swap.duels.filter(d=>d.id!==id);
+  render();
+};
+H.removeRec=async(el)=>{
+  const id=+el.dataset.arg;
+  try{ await api.deleteRecommendation(id); }catch(e){ if(e.status!==404){console.error('remove recommendation failed:',e);state.swap.error="Couldn't remove that recommendation.";render();return;} }
+  if(_swap)_swap.recommendations=_swap.recommendations.filter(r=>r.id!==id);
+  render();
+};
+H.addRec=async(el)=>{
+  const s=state.swap,id=+el.dataset.arg;if(s.adding)return;
+  s.adding=id;s.error=null;render();
+  try{ const {in_library,...fields}=await api.getMediaByAnilist(id); if(!in_library)await importToLibrary(fields,'planning'); }
+  catch(e){ console.error('add recommendation failed:',e); s.error="Couldn't add it to Planning. Try again."; }
+  s.adding=null;render();
+};
+
+// ---- a message to send ----
+// Read-only, so the whole of it can also be selected and copied by hand.
+function codeBox(text){
+  return `<div>
+    <textarea id="in-code" readonly rows="5" aria-label="Message to send" style="display:block;width:100%;box-sizing:border-box;resize:none;background:var(--bg1);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);line-height:1.5;color:var(--t2);overflow-wrap:anywhere;outline-color:var(--accent);">
+${esc(text)}</textarea>
+    <div style="display:flex;align-items:center;gap:12px;margin-top:10px;">${actBtn('Copy message','copyCode','',true)}<span id="code-copied" role="status" style="font-size:var(--fs-small);color:var(--t3);"></span></div>
+  </div>`;
+}
+// Copied from the box itself: that works in every webview, and the clipboard
+// API doesn't. When neither does, the text is left selected.
+H.copyCode=async()=>{
+  const box=document.getElementById('in-code');if(!box)return;
+  box.focus();box.select();
+  let ok=false;
+  try{ ok=document.execCommand('copy'); }catch(e){}
+  if(!ok)try{ await navigator.clipboard.writeText(box.value); ok=true; }catch(e){}
+  const say=document.getElementById('code-copied');
+  if(say)say.textContent=ok?'Copied. Paste it in a chat with your friend.':`Press ${/Mac/.test(navigator.platform)?'Cmd':'Ctrl'}+C to copy it.`;
+};
+
+// ---- recommend a title ----
+// Notes not sent yet, by AniList id: a click beside the dialog closes it.
+const _recNotes={};
+H.openRecommend=()=>{const it=state.current&&state.current.item;if(!it)return;state.recommend={anilistId:it.anilist_id,title:displayTitle(it),note:_recNotes[it.anilist_id]||'',busy:false,error:null,message:null};render();};
+H.closeRecommend=()=>{state.recommend=null;render();};
+const noteRoom=r=>NOTE_LIMIT-[...r.note.trim()].length;
+function recommendCount(){
+  const left=noteRoom(state.recommend);
+  return `<span id="rec-count" style="font-size:var(--fs-small);color:${left<0?'var(--bad)':'var(--t3)'};">${left<0?`${-left} too many`:`${left} left`}</span>`;
+}
+H.recommendNote=(el)=>{
+  const r=state.recommend;r.note=_recNotes[r.anilistId]=el.value;
+  document.getElementById('rec-count').outerHTML=recommendCount();
+};
+H.makeRecommend=async()=>{
+  const r=state.recommend;if(!r||r.busy||noteRoom(r)<0)return;
+  r.busy=true;r.error=null;render();
+  try{ r.message=(await api.recommend(r.anilistId,r.note)).message; }
+  catch(e){ console.error('recommend failed:',e); r.error=swapError(e); }
+  r.busy=false;if(state.recommend===r)render();
+};
+H.editRecommend=()=>{state.recommend.message=null;render();};
+function recommendModal(){
+  const r=state.recommend;if(!r)return '';
+  const body=r.message?`<p style="font-size:var(--fs-body);color:var(--t2);line-height:1.5;margin-bottom:12px;">Send this message to your friend in any chat. They paste it into their own MyAnimeRank.</p>
+      ${codeBox(r.message)}
+      <div style="margin-top:14px;display:flex;">${actBtn('Change the note','editRecommend','',false)}</div>`
+    :`<label for="in-recnote" style="display:block;font-size:var(--fs-body);color:var(--t2);line-height:1.5;margin-bottom:10px;">Why should they try it? A note is optional.</label>
+      <textarea id="in-recnote" data-input="recommendNote" rows="4" ${r.busy?'readonly':''} placeholder="Give it three episodes&hellip;" style="display:block;width:100%;box-sizing:border-box;resize:vertical;min-height:90px;max-height:260px;background:var(--s2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-family:inherit;font-size:var(--fs-body);line-height:1.5;color:var(--t1);outline-color:var(--accent);">
+${esc(r.note)}</textarea>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;">${recommendCount()}${actBtn(r.busy?'Making it…':'Make the message','makeRecommend','',true,r.busy)}</div>
+      ${r.error?`<div role="alert" style="font-size:var(--fs-small);color:var(--bad);margin-top:10px;">${esc(r.error)}</div>`:''}`;
+  return `<div id="modal-recommend" data-act="closeRecommend" style="position:fixed;inset:0;z-index:72;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--scrim);backdrop-filter:blur(4px);">
+    <div data-act="stop" aria-label="Recommend to a friend" style="width:480px;max-width:100%;max-height:100%;overflow-y:auto;box-sizing:border-box;background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 30px 80px var(--shadow);">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px;">
+        <span style="font-size:var(--fs-head);font-weight:700;color:var(--t1);line-height:1.35;overflow-wrap:anywhere;">Recommend ${esc(r.title)}</span>
+        <div data-act="closeRecommend" title="Close" data-hover="background:var(--s3);color:var(--t1)" style="flex:0 0 28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
+      </div>
+      ${body}
+    </div>
+  </div>`;
+}
+
+// ---- the duel itself ----
+// state.fduel: {key, back, mt, friend, phase: loading|pick|saving|done|empty|error, pairs, flips, idx, picks, duel, error}.
+// Yours to send has a friendId and no duel until it's saved; one to answer
+// starts with its duel. Once answered, `duel` is what the page shows.
+function openFriendDuel(d){
+  const from=state.view==='fduel'&&state.fduel?state.fduel.back:state.view==='compare'?'compare':'swap';
+  const f=state.fduel={back:from,idx:0,picks:[],flips:[],pairs:[],duel:null,error:null,...d};
+  go('fduel');
+  return f;
+}
+function askPairs(f,pairs){
+  // Which side each title shows on is random, so "left" never means anything.
+  Object.assign(f,{pairs,flips:pairs.map(()=>Math.random()<.5),idx:0,picks:[],phase:pairs.length?'pick':'empty'});
+}
+async function startFriendDuel(friendId,mt){
+  const known=Array.isArray(_friends)&&_friends.find(x=>x.anilist_user_id===friendId);
+  const f=openFriendDuel({key:`new:${friendId}:${mt}`,friendId,mt,friend:known||{name:'your friend'},phase:'loading'});
+  try{
+    const r=await api.friendDuelRound(friendId,mt);
+    if(state.fduel!==f)return;
+    f.friend=r.friend;f.shared=r.shared;askPairs(f,r.pairs);
+  }catch(e){
+    if(state.fduel!==f)return;
+    console.error('friend duel failed:',e);f.phase='error';f.error=swapError(e);
+  }
+  render();
+}
+function openSavedDuel(duel){
+  const f=openFriendDuel({key:DUEL_ID+duel.id,mt:duel.media_type,friend:duel.friend,duel,phase:'done'});
+  if(duel.state==='to_answer')askPairs(f,duel.pairs);
+  render();
+}
+H.startFriendDuel=(el)=>startFriendDuel(+el.dataset.arg,state.view==='compare'?state.compare.mediaType:state.swap.mediaType);
+H.openDuelRow=(el)=>{const d=_swap&&_swap.duels.find(x=>x.id===+el.dataset.arg);if(d)openSavedDuel(d);};
+H.fduelExit=()=>{
+  const f=state.fduel;state.fduel=null;
+  if(f&&f.back==='compare'&&state.compare)backToCompare();else openSocial('swap');
+};
+H.fduelRetry=()=>{const f=state.fduel;if(f.picks.length===f.pairs.length&&f.pairs.length)finishFriendDuel();else startFriendDuel(f.friendId,f.mt);};
+H.fduelAgain=()=>{const f=state.fduel,id=f.friendId||f.duel.friend.anilist_user_id;startFriendDuel(id,f.mt);};
+function fduelPick(side,margin){
+  const f=state.fduel;if(!f||f.phase!=='pick')return;
+  const result=pickedSide(side,f.flips[f.idx]),pick={result};
+  if(result==='a'||result==='b')pick.margin=margin||'slightly';
+  f.picks.push(pick);f.idx++;
+  if(f.idx>=f.pairs.length)finishFriendDuel();else render();
+}
+H.fduelPick=(el)=>fduelPick(el.dataset.arg);
+H.fduelPickMargin=(el)=>fduelPick(...el.dataset.arg.split(':'));
+H.fduelUndo=()=>{const f=state.fduel;if(f&&f.phase==='pick'&&f.idx>0){f.picks.pop();f.idx--;render();}};
+duelKeys('fduel',()=>state.fduel,fduelPick,H.fduelUndo);
+async function finishFriendDuel(){
+  const f=state.fduel;f.phase='saving';f.error=null;render();
+  try{
+    const duel=f.duel?await api.answerFriendDuel(f.duel.id,f.picks)
+      :await api.createFriendDuel({friend_id:f.friendId,media_type:f.mt,answers:f.pairs.map((p,i)=>({a:p.a.anilist_id,b:p.b.anilist_id,criterion:p.criterion,...f.picks[i]}))});
+    keepDuel(duel);
+    if(state.fduel!==f)return;
+    f.duel=duel;f.phase='done';
+  }catch(e){
+    if(state.fduel!==f)return;
+    console.error('friend duel not saved:',e);f.phase='error';f.error=e.status===409||e.status===422?e.detail:"Couldn't save your answers. Try again.";
+    if(e.status===422)f.picks=[]; // nothing worth sending again: Try again asks anew
+  }
+  render();
+}
+// "7 of 10" in words, and what's worth saying when there's nothing to count.
+function duelScoreText(d){
+  if(!d.total)return 'No pair you both answered';
+  return `You agreed on ${d.agreed} of ${d.total}`;
+}
+function friendDuelView(){
+  const f=state.fduel;if(!f)return swapView();
+  const name=esc(f.friend.name),d=f.duel;
+  const page=(inner)=>`<div style="padding:24px 24px 60px;max-width:1000px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;">
+      <div data-act="fduelExit" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:var(--fs-body);color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>${f.phase==='pick'&&f.picks.length?"Leave (your answers won't be kept)":'Back'}</div>
+      ${f.phase==='pick'?`<div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);">${f.idx+1} / ${f.pairs.length}</div>`:''}
+    </div>
+    <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;margin-bottom:4px;overflow-wrap:anywhere;">Friend duel with ${name}</h1>
+    ${inner}</div>`;
+  const text=(msg,color)=>`<div style="margin-top:14px;font-size:var(--fs-body);color:${color||'var(--t3)'};line-height:1.6;">${msg}</div>`;
+  if(f.phase==='loading')return page(`<div style="padding:40px 0;">${syncingBlock('Finding titles you both know…')}</div>`);
+  if(f.phase==='saving')return page(`<div style="padding:40px 0;">${syncingBlock('Saving your answers…')}</div>`);
+  if(f.phase==='error')return page(`<div role="alert">${text(esc(f.error),'var(--bad)')}</div><div style="display:flex;gap:10px;margin-top:16px;">${actBtn('Try again','fduelRetry','',true)}</div>`);
+  if(f.phase==='empty')return page(text(f.shared<2
+    ?`This needs at least two ${f.mt} that you rated in this app and ${name} has finished or scored. You share ${f.shared} so far.`
+    :`No new close calls among the ${f.shared} ${f.mt} you share. Rate more titles, or try the other media type.`));
+  if(f.phase==='pick'){
+    const p=f.pairs[f.idx],flip=f.flips[f.idx];
+    return page(`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;margin-bottom:20px;">${d?`${name} already answered these. You'll see their picks after yours.`:`Answer these, then send them to ${name}, who answers the same ones.`} Your scores stay as they are.</div>
+      ${duelQuestion(f.mt,p.criterion)}
+      <div style="display:flex;gap:18px;justify-content:center;align-items:stretch;">${duelCard(flip?p.b:p.a,'left','fduelPick')}<div style="align-self:center;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">vs</div>${duelCard(flip?p.a:p.b,'right','fduelPick')}</div>
+      <div style="display:flex;gap:10px;justify-content:center;margin-top:20px;flex-wrap:wrap;">${actBtn('About equal ↓','fduelPick','tie',false)}${actBtn("Can't say (S)",'fduelPick','skip',false)}${f.idx?actBtn('Undo last','fduelUndo','',false):''}</div>
+      ${DUEL_KEYS_LINE}`);
+  }
+  const waiting=d.state==='waiting';
+  const send=d.message?`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:18px;margin-top:16px;">
+      <div style="font-size:var(--fs-head);font-weight:700;margin-bottom:4px;">${waiting?`Send this to ${name}`:`Send your answers back to ${name}`}</div>
+      <div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;margin-bottom:12px;">${waiting?'Copy it into any chat. They answer in their own app and send you a message back. Paste that under Duels &amp; recs to compare.':'Then they can compare too.'}</div>
+      ${codeBox(d.message)}</div>`:'';
+  const who=(label,pick,color)=>`<span style="display:inline-flex;max-width:100%;box-sizing:border-box;padding:3px 9px;border-radius:999px;font-size:var(--fs-small);font-weight:600;color:${color};background:var(--s2);border:1px solid ${color};"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${label}${{clearly:', clearly',way:', by a lot'}[pick.margin]||''}</span></span>`;
+  const picks=(p)=>[[p.mine,'You','var(--accent)'],[p.theirs,name,'var(--friend)']].filter(x=>x[0]);
+  const chips=(p,result)=>picks(p).filter(([x])=>x.result===result).map(([x,label,color])=>who(label,x,color)).join('');
+  const side=(p,k)=>`<div data-act="openRelation" data-arg="${p[k].anilist_id}" data-hover="background:var(--s2)" style="flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:8px;border-radius:10px;cursor:pointer;">${titleThumb(p[k],40,58)}<div style="min-width:0;"><div style="font-size:var(--fs-body);font-weight:600;line-height:1.35;overflow-wrap:anywhere;">${esc(displayTitle(p[k]))}</div><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">${chips(p,k)}</div></div></div>`;
+  const rows=d.pairs.map(p=>{
+    const even=[['tie','about equal'],['skip',"can't say"]].flatMap(([r,words])=>picks(p).filter(([x])=>x.result===r).map(([,label])=>`${label}: ${words}`)).join('<br>');
+    return `<div class="fduel-row" style="padding:12px 6px;border-bottom:1px solid var(--line2);">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 8px 4px;"><span style="font-size:var(--fs-small);font-weight:600;color:var(--t3);">Better ${esc(duelCritLabel(d.media_type,p.criterion).toLowerCase())}</span>${p.same==null?'':`<span style="font-size:var(--fs-small);font-weight:700;color:${p.same?'var(--good)':'var(--t3)'};">${p.same?'Agreed':'Split'}</span>`}</div>
+      <div style="display:flex;align-items:stretch;gap:12px;">${side(p,'a')}${side(p,'b')}</div>
+      ${even?`<div style="padding:4px 8px 0;font-size:var(--fs-small);color:var(--t3);line-height:1.5;">${even}</div>`:''}</div>`;
+  }).join('');
+  const again=!waiting&&d.friend.anilist_user_id!=null?`<div style="display:flex;margin-top:18px;">${actBtn('Start another duel','fduelAgain','',!d.message)}</div>`:'';
+  return page(`${waiting?text(`Waiting for ${name}'s answers.`):`<div style="font-size:var(--fs-hero);font-weight:800;letter-spacing:-.5px;margin-top:10px;color:var(--t1);">${duelScoreText(d)}</div>`}
+    ${send}
+    <h2 style="font-size:var(--fs-head);font-weight:700;margin:26px 0 6px;">${waiting?'Your answers':'Pair by pair'}</h2>
+    <div>${rows}</div>${again}`);
+}
+
+// ---- Social's Duels & recs page ----
+function swapView(){
+  const s=state.swap,S=_swap,fr=Array.isArray(_friends)?_friends:[];
+  const h2=(t,first)=>`<h2 style="font-size:var(--fs-head);font-weight:700;margin:${first?0:32}px 0 6px;">${t}</h2>`;
+  const note=(msg)=>`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.6;">${msg}</div>`;
+  const row=(inner)=>`<div style="display:flex;align-items:flex-start;gap:14px;padding:14px 8px;border-bottom:1px solid var(--line2);">${inner}</div>`;
+  const chip=(f)=>{const noList=f.list_status==='private'&&!f.fetched_at;
+    return `<div data-act="${noList?'':'startFriendDuel'}" data-arg="${f.anilist_user_id}" title="${noList?'Their list is private on AniList, so there are no shared titles to ask about.':`Start a duel with ${esc(f.name)}`}" ${noList?'':'data-hover="border-color:var(--friend)"'} style="display:flex;align-items:center;gap:7px;background:var(--s1);border:1px solid var(--line);border-radius:999px;padding:3px 12px 3px 3px;cursor:${noList?'default':'pointer'};${noList?'opacity:.5;':''}">${avatarBox(f.avatar_url,f.name,26,'50%')}<span style="font-size:var(--fs-small);font-weight:600;color:var(--t2);">${esc(f.name)}</span></div>`;};
+  const duelRow=(d)=>{
+    const n=esc(d.friend.name),what=`${d.pairs.length} ${d.media_type} pair${d.pairs.length===1?'':'s'}`;
+    const [line,label]=d.state==='to_answer'?[`${n} challenged you`,'Answer']:d.state==='waiting'?[`Waiting for ${n}`,'Show message']:[`${duelScoreText(d)} with ${n}`,'See answers'];
+    return row(`${avatarBox(d.friend.avatar_url,d.friend.name,40)}
+      <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:600;overflow-wrap:anywhere;">${line}</div><div style="font-size:var(--fs-body);color:var(--t3);margin-top:3px;">${what} · ${esc(timeAgo(d.answered_at||d.created_at))}</div></div>
+      ${actBtn(label,'openDuelRow',d.id,d.state==='to_answer')}${actBtn('Remove','removeDuel',d.id,false,false,'Removes it from this app only')}`);
+  };
+  const recRow=(r)=>{
+    const mine=library.find(x=>x.anilist_id===r.anilist_id);
+    return row(`<div data-act="openRelation" data-arg="${r.anilist_id}" title="Open ${esc(displayTitle(r))}" style="cursor:pointer;">${titleThumb(r,56,80)}</div>
+      <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:600;overflow-wrap:anywhere;">${esc(displayTitle(r))}</div>
+        <div style="font-size:var(--fs-body);color:var(--t3);margin-top:3px;overflow-wrap:anywhere;">${esc(joinMeta([`From ${r.friend.name}`,enumLabel(r.format)||(r.media_type==='manga'?'Manga':'Anime'),r.year,timeAgo(r.received_at)]))}</div>
+        ${r.note?`<div class="rec-note" style="font-size:var(--fs-body);color:var(--t2);line-height:1.55;margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere;">${esc(r.note)}</div>`:''}</div>
+      ${mine?`<div style="flex:0 0 auto;padding:9px 0;font-size:var(--fs-small);color:var(--t3);">On your list: ${esc(STATUS_LABEL[mine.status]||mine.status)}</div>`:actBtn(s.adding===r.anilist_id?'Adding…':'Add to Planning','addRec',r.anilist_id,true,!!s.adding)}${actBtn('Remove','removeRec',r.id,false,false,'Removes the recommendation, not the title')}`);
+  };
+  const kept=S===undefined?note('Loading…'):S===false?`<div style="display:flex;align-items:center;gap:12px;">${note("Couldn't load your duels and recommendations.")}${actBtn('Retry','retrySwap','',false)}</div>`:null;
+  return socialPage('swap','',`
+    ${h2('Paste a message from a friend',true)}
+    ${note('Paste all of it. It opens a duel, their answers, or a recommendation.')}
+    <div style="display:flex;align-items:stretch;gap:10px;margin-top:10px;">
+      <textarea id="in-swap" data-input="codeInput" rows="2" aria-label="Message from a friend" placeholder="Paste it here" spellcheck="false" ${s.busy?'readonly':''} style="flex:1;min-width:0;box-sizing:border-box;resize:none;height:62px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:10px 14px;font-family:inherit;font-size:var(--fs-body);line-height:1.5;color:var(--t1);outline-color:var(--accent);">
+${esc(s.text)}</textarea>
+      <div style="display:flex;align-items:center;">${actBtn(s.busy?'Opening…':'Open','openCode','',true,s.busy)}</div>
+    </div>
+    ${s.error?`<div role="alert" style="font-size:var(--fs-body);color:var(--bad);margin-top:8px;line-height:1.5;">${esc(s.error)}</div>`:''}
+    ${s.note?`<div role="status" style="font-size:var(--fs-body);color:var(--good);margin-top:8px;line-height:1.5;">${esc(s.note)}</div>`:''}
+    <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-top:32px;"><h2 style="font-size:var(--fs-head);font-weight:700;">Start a friend duel</h2>${segSwitch('setSwapType',MEDIA_SEG,s.mediaType)}</div>
+    ${note('You both answer the same This or That questions about titles you share, then see where you agree.')}
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">${fr.length?fr.map(chip).join(''):note(_friends===null?'Loading friends…':_friends===false?"Couldn't load your friends. Open this tab again to retry.":'No friends yet. Add some on the Friends tab first.')}</div>
+    ${h2('Your duels')}
+    ${kept||(S.duels.length?S.duels.map(duelRow).join(''):note('None yet. Pick a friend above to start one.'))}
+    ${h2('Recommended to you')}
+    ${kept?'':S.recommendations.length?S.recommendations.map(recRow).join(''):note('Nothing yet. To recommend something yourself, open a title and press Recommend.')}`);
 }
 
 /* ============================================================= franchise view (PRD 4.24, 4.25) */
@@ -7035,7 +7963,7 @@ async function loadBacklogOrder(mt,force){
   try{const r=await api.backlogGet(mt);backlogOrder[mt]=r.ranked.map(x=>x.title.id);}
   catch(e){console.error('backlog load failed:',e);backlogOrder[mt]=backlogOrder[mt]||[];}
   _backlogLoading[mt]=false;
-  render();
+  renderSoon();
 }
 // Rank (from 1) of each title still on Planning, by the stored order.
 function backlogRanks(mt){
@@ -7572,7 +8500,7 @@ function compareView(){
         <div style="min-width:0;"><h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">You vs ${esc(name)}</h1>
         <div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);margin-top:4px;">${friend.fetched_at?`Their list was fetched ${esc(timeAgo(friend.fetched_at))}`:'&nbsp;'}</div></div>
       </div>
-      ${actBtn(busy?'Refreshing…':'Refresh','refreshFriend',c.friendId,false,busy)}
+      <div style="display:flex;gap:10px;">${actBtn('Friend duel','startFriendDuel',c.friendId,false,false,'Answer the same This or That questions and see where you agree')}${actBtn(busy?'Refreshing…':'Refresh','refreshFriend',c.friendId,false,busy)}</div>
     </div>
     ${friendErrorNote(c.friendId)}
     <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:14px 0 20px;">
@@ -7803,7 +8731,7 @@ function groupView(){
     ${table}
     ${h2('Splits the group','The titles you disagree on most.')}
     ${split}
-    ${h2('Watch together',`None of you has seen these. The number is how well each should suit the group. Hover for how it's worked out.`)}
+    ${h2('New to all of you',`None of you has seen these, whether or not you plan to. The number is how well each should suit the group. Hover for how it's worked out.`)}
     ${watch}`);
 }
 
@@ -7837,6 +8765,51 @@ function tasteView(){
 
   return page(`<div title="${esc(FRIEND_RECS_HELP)}" style="font-size:var(--fs-body);color:var(--t3);margin-bottom:16px;line-height:1.5;cursor:help;">Your friends' favorites that you haven't seen, in genres you rate well. Hover a title for who scored it.</div>
     ${recs}`);
+}
+
+// PRD 4.56: your Planning titles that friends plan too. With friends picked,
+// only what every one of them plans.
+const TOGETHER_SHOWN=24;
+function togetherView(){
+  const t=state.together;if(!t)return friendsView();
+  const T=_together,mt=t.mediaType,verb=mt==='manga'?'read':'watch';
+  const page=(body)=>socialPage('together',segSwitch('setTogetherType',MEDIA_SEG,mt),body);
+  const note=(msg)=>`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.6;">${msg}</div>`;
+  if(T===undefined)return page(note('Looking through your Planning lists…'));
+  if(T===false)return page(`<div style="display:flex;align-items:center;gap:12px;">${note("Couldn't load your friends' lists.")}${actBtn('Retry','retryTogether','',false)}</div>`);
+
+  const intro=(more)=>`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;margin-bottom:14px;">Titles you and a friend both plan to ${verb}.${more}</div>`;
+  const waiting=T.not_fetched?`<div style="font-size:var(--fs-small);color:var(--t4);margin-top:16px;">${T.not_fetched} friend${T.not_fetched===1?"'s list hasn't":"s' lists haven't"} been fetched yet. ${T.not_fetched===1?'It joins':'They join'} in on ${T.not_fetched===1?'its':'their'} own.</div>`:'';
+  if(!T.titles.length){
+    const none=Array.isArray(_friends)&&!_friends.length;
+    return page(intro('')+note(none?'No friends yet. Add some on the Friends tab first.'
+      :!T.planned?`Your ${mt} Planning list is empty. Titles you add there show up here once a friend plans them too.`
+      :`Nothing yet. None of the ${mt} on your Planning list ${T.planned===1?'is':'are'} on a friend's Planning list too.`)+waiting);
+  }
+  // A friend picked for the other media type may have nothing in common here.
+  const friend=Object.fromEntries(T.friends.map(f=>[f.anilist_user_id,f])),picked=t.ids.filter(id=>friend[id]);
+  const chip=(f)=>{const on=picked.includes(f.anilist_user_id);
+    return `<div data-act="toggleTogetherFriend" data-arg="${f.anilist_user_id}" role="button" aria-pressed="${on}" title="${f.shared} ${mt} you both plan to ${verb}" data-hover="border-color:var(--friend)" style="display:flex;align-items:center;gap:7px;background:${on?'color-mix(in srgb,var(--friend) 16%,var(--s1))':'var(--s1)'};border:1px solid ${on?'var(--friend)':'var(--line)'};border-radius:999px;padding:3px 12px 3px 3px;cursor:pointer;">${avatarBox(f.avatar_url,f.name,24,'50%')}<span style="font-size:var(--fs-small);font-weight:600;color:${on?'var(--t1)':'var(--t2)'};">${esc(f.name)}</span><span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:${on?'var(--friend)':'var(--t4)'};">${f.shared}</span></div>`;};
+  const found=T.titles.filter(r=>picked.every(id=>r.friends.includes(id)));
+  const all=state.togetherShowAll,shown=all?found:found.slice(0,TOGETHER_SHOWN);
+  const card=(r)=>{
+    const who=r.friends.map(id=>friend[id]),names=who.map(f=>f.name);
+    const n=mt==='anime'?r.episodes:r.chapters,unit=mt==='manga'?'ch':n===1?'ep':'eps';
+    const length=[FORMAT_LABEL[r.format],n?`${n} ${unit}`:''].filter(Boolean).join(' · ');
+    return `<div data-act="openRelation" data-arg="${r.anilist_id}" title="${esc(`${displayTitle(r)}\nAlso planned by ${names.join(', ')}`)}" style="min-width:0;cursor:pointer;">
+      <div style="aspect-ratio:2/3;border-radius:12px;position:relative;overflow:hidden;background:${cover(r.title)};display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);"><span style="font-family:'Overpass Mono',monospace;font-weight:700;font-size:var(--fs-page);color:rgba(255,255,255,.78);">${esc(initials(displayTitle(r)))}</span>${povr(r.cover_url,displayTitle(r))}
+        ${r.avg_score!=null?`<div style="position:absolute;bottom:8px;right:8px;background:var(--badge);border-radius:6px;padding:3px 7px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t1);">${fmtScore(r.avg_score)}</div>`:''}
+        <div style="position:absolute;bottom:8px;left:8px;display:flex;">${who.slice(0,3).map((f,i)=>`<div style="margin-left:${i?-7:0}px;border-radius:50%;box-shadow:0 0 0 2px var(--badge);">${avatarBox(f.avatar_url,f.name,20,'50%')}</div>`).join('')}</div></div>
+      <div style="font-weight:600;font-size:var(--fs-small);margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(r))}</div>
+      <div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--friend);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(names.slice(0,2).join(', '))}${names.length>2?` +${names.length-2}`:''}</div>
+      ${length?`<div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(length)}</div>`:''}
+    </div>`;};
+  const more=found.length>TOGETHER_SHOWN?`<div data-act="toggleTogetherAll" data-hover="color:var(--t1)" style="display:inline-block;margin:14px 0 0;cursor:pointer;font-size:var(--fs-small);font-weight:600;color:var(--accent);">${all?'Show less':`Show all (${found.length})`}</div>`:'';
+  return page(`${intro(" Pick friends to see only what all of them plan too. The number is AniList's average score.")}
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:20px;">${T.friends.map(chip).join('')}</div>
+    ${found.length?`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:16px 14px;">${shown.map(card).join('')}</div>${more}`
+      :note(`No ${mt} on your Planning list is planned by all ${picked.length} of them. Group ranking has more ideas under New to all of you.`)}
+    ${waiting}`);
 }
 
 /* ============================================================= keyboard */
@@ -8053,13 +9026,15 @@ function paletteTitleActions(){
   const it=cur.item,sub=displayTitle(it),event={stopPropagation(){}};
   const act=(id,label,words,run)=>({id:`${id}:${it.anilist_id}`,group:'This title',label,sub,words,run});
   const fav=act('fav',it._fav?'Remove from favorites':'Add to favorites','favourite heart',()=>H.toggleFav(null,event));
-  if(cur.source!=='lib')return [...STATUS[it.media_type].map(s=>act('add-'+s,`Add as ${STATUS_LABEL[s]}`,'library status',()=>H.addStatus({dataset:{arg:s}}))),fav];
+  const tell=act('recommend','Recommend to a friend','send share note message',H.openRecommend);
+  if(cur.source!=='lib')return [...STATUS[it.media_type].map(s=>act('add-'+s,`Add as ${STATUS_LABEL[s]}`,'library status',()=>H.addStatus({dataset:{arg:s}}))),fav,tell];
   const total=totalCount(it),links=seriesLinks(it);
   return [
     act('rate',it.rating?'Edit your rating':`Rate this ${it.media_type}`,'score rate',H.editCurrent),
     total==null||it.progress<total?act('plus',it.media_type==='manga'?'+1 chapter':'+1 episode','progress next one plus',H.dIncProgress):null,
     ...STATUS[it.media_type].filter(s=>s!==it.status).map(s=>act('mark-'+s,`Mark as ${STATUS_LABEL[s]}`,'set change status',()=>H.setStatus({dataset:{arg:s}}))),
     fav,
+    tell,
     links.franchise?act('franchise','Open its franchise','series sequel adaptation',H.openFranchise):null,
     links.series?act('series','Rate its series','rate series chain',H.startRatingChain):null,
   ].filter(Boolean);
@@ -8077,13 +9052,15 @@ function paletteCommands(){
   return [
     ...paletteTitleActions(),
     ...paletteBulkActions(),
+    page('home','Home','start dashboard overview',nav('home')),
     page('anime','Anime','library list tab',nav('anime')),
     page('manga','Manga','library list tab',nav('manga')),
     page('discover','Discover','trending popular browse',nav('discover')),
-    ...SOCIAL_TABS.map(([k,label])=>page('social-'+k,label,'social '+({feed:'feed',friends:'compare taste match',taste:'recommendations',group:'consensus'}[k]||''),()=>H.openSocial({dataset:{arg:k}}),'Social')),
+    ...SOCIAL_TABS.map(([k,label])=>page('social-'+k,label,'social '+({feed:'feed',friends:'compare taste match',taste:'recommendations',together:'both planning friends shared',group:'consensus',swap:'friend duel recommendations code paste message'}[k]||''),()=>H.openSocial({dataset:{arg:k}}),'Social')),
     page('achievements','Achievements','badges streak',nav('achievements')),
     page('profile','Profile','favorites favourites',nav('profile')),
     page('stats','Stats','insights taste scoring habits calibration',()=>{from('profile');H.openInsights();}),
+    page('tastemap','Taste map','stats similar titles groups clusters',()=>{from('profile');openStats('map');}),
     page('review','Year in Review','recap',()=>{from('profile');H.openReview();}),
     page('wrap',`Your ${year} wrap`,'recap share',()=>H.openWrap({dataset:{arg:year}})),
     page('season','This season','seasonal ranking weekly',season('ranking')),
@@ -8095,6 +9072,7 @@ function paletteCommands(){
       library.some(x=>x.media_type===mt)?action('bulk-'+mt,`Select ${mt} to change their status`,'bulk edit many multiple several',()=>startBulk(mt)):null,
       action('pick-'+mt,`Pick ${mt==='anime'?'an anime':'a manga'}`,'random choose watch read next',()=>H.openPick({dataset:{arg:mt}})),
     ]),
+    action('customize-home','Customize Home','arrange move hide sections layout widgets',()=>{H.nav({dataset:{arg:'home'}});state.homeEdit=true;render();}),
     action('guess','Guess the score','game community average',()=>{from('discover');H.openGuess();}),
     action('search','Search AniList','add new title find character staff studio user',()=>paletteSearch('')),
     action('pull','Pull from AniList','sync refresh update',settings(H.pull),'Bring in changes made on AniList'),
@@ -8104,8 +9082,10 @@ function paletteCommands(){
     action('backups','Backups & restore','restore copy library',H.openBackups),
     action('export','Export rankings','csv json save file',H.openExport),
     action('logs','App logs','bug report',H.openLogs),
+    state.tray?action('widget',state.tray.widget.on?'Hide the desktop widget':'Show the desktop widget','next episode watching desktop',H.toggleWidget):null,
     TAURI?action('update','Check for updates','version upgrade',settings(H.checkUpdate)):null,
-    ...THEMES.map(([id,name])=>({id:'theme-'+id,group:'Theme',label:`${name} theme`,words:'color dark light look',sub:id===currentTheme()?'In use':'',run:()=>H.setTheme({dataset:{arg:id}})})),
+    action('make-theme','Make your own theme','custom color palette',settings(H.newTheme)),
+    ...allThemes().map(([id,name])=>({id:'theme-'+id,group:'Theme',label:/theme/i.test(name)?name:`${name} theme`,words:'color dark light look',sub:id===currentTheme()?'In use':'',run:()=>H.setTheme({dataset:{arg:id}})})),
   ].filter(Boolean);
 }
 // The search page, already searching when something was typed here.
@@ -8211,7 +9191,11 @@ function runPalette(id){
   const item=state.palette.items.find(x=>x.id===id);if(!item)return;
   H.closePalette();
   // Whatever dialog it was opened over closes as if clicked beside.
-  for(let i=0,under;i<5&&(under=topDialog());i++)under.click();
+  for(let i=0,under;i<5&&(under=topDialog());i++){
+    const m=state.themeMaker;if(m)m.ask=null;
+    under.click();
+    if(m&&state.themeMaker)return; // it asks about unsaved colors first
+  }
   item.run();
 }
 H.paletteRun = (el)=>runPalette(el.dataset.arg);
@@ -8331,6 +9315,8 @@ async function pullThenLoadLibrary(){
     // Heard as this window: a plain listen() would also get the mini-player's events.
     appWindow().listen('library-changed',e=>takeTrayEdit(e.payload));
     appWindow().listen('open-title',openTrayTitle);
+    appWindow().listen('tray-changed',loadTrayInfo);
+    loadTrayInfo(); // the command palette offers the widget before Settings has been open
     checkForUpdate(false); // in the background; the banner appears when it answers
   }
   let status;

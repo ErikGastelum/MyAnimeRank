@@ -92,9 +92,9 @@ test('the arrows, the mouse and Tab pick a row; Escape and Ctrl+K close it', asy
   await ui.open();
   await ui.act('nav', 'manga').focus();
   await find(page);
-  await expect(picked(page)).toHaveText(/^\s*Anime\s*$/);
+  await expect(picked(page)).toHaveText(/^\s*Home\s*$/);
   await page.keyboard.press('ArrowDown');
-  await expect(picked(page)).toHaveText(/^\s*Manga\s*$/);
+  await expect(picked(page)).toHaveText(/^\s*Anime\s*$/);
   await expect(box(page)).toHaveAttribute('aria-activedescendant', 'pal-1');
   await expect(box(page)).toBeFocused();
   // Round the top to the last one, which scrolls into view.
@@ -110,7 +110,7 @@ test('the arrows, the mouse and Tab pick a row; Escape and Ctrl+K close it', asy
   await page.keyboard.press('Tab');
   await page.keyboard.press('ArrowDown');
   await expect(rows(page).nth(1)).toBeFocused();
-  await expect(picked(page)).toHaveText(/^\s*Manga\s*$/);
+  await expect(picked(page)).toHaveText(/^\s*Anime\s*$/);
   // Typing carries on in the box.
   await page.keyboard.type('disc');
   await expect(box(page)).toHaveValue('disc');
@@ -134,7 +134,7 @@ test('every page opens, and has a way back', async ({ ui, page }) => {
   const pages = await rows(page).evaluateAll((all) => all.map((el) => el.dataset.arg));
   await page.keyboard.press('Escape');
   const shows = {
-    anime: 'Your Anime', manga: 'Your Manga', discover: 'Discover', 'social-feed': 'Activity', 'social-friends': 'Aiko', 'social-taste': 'Recommended', 'social-group': 'Group ranking',
+    anime: 'Your Anime', manga: 'Your Manga', discover: 'Discover', 'social-feed': 'Activity', 'social-friends': 'Aiko', 'social-taste': 'Recommended', 'social-together': 'Watch together', 'social-group': 'Group ranking', 'social-swap': 'Start a friend duel',
     achievements: 'Achievements', profile: 'Tester', stats: 'Stats', review: 'in Review', season: 'Ranking', airing: 'Paper Comets', sequels: 'Harbor of Glass III',
     'openDuel-anime': 'Which has the better', 'openDuel-manga': 'Which has the better', 'openBacklog-anime': 'Rank your backlog', 'openBacklog-manga': 'Rank your backlog',
     'startUnratedQueue-anime': 'Story', 'startUnratedQueue-manga': 'Story', 'startRateAll-anime': 'Story', 'startRateAll-manga': 'Story', guess: 'Guess', search: 'Find something to rate',

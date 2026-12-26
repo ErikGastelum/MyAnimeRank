@@ -23,7 +23,7 @@ pub const DISAGREEMENT_WEIGHT: f64 = 0.5;
 pub const DIVISIVE_N: usize = 5;
 /// FR-134: as FR-74, under this many shared titles a pair's match is noise.
 pub const MIN_OVERLAP_FOR_MATCH: usize = 5;
-/// FR-135: how many "watch together" picks are listed.
+/// FR-135: how many "new to all of you" picks are listed.
 pub const WATCH_N: usize = 30;
 /// FR-135: a member's genre lean needs this many rated titles in the genre.
 pub const MIN_GENRE_TITLES: usize = 2;

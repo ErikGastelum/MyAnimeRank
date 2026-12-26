@@ -100,7 +100,7 @@ The app runs entirely on your machine: a Rust backend running in-process inside 
 
 ## 4.4 Stats (nice-to-have)
 
-Opened from the Stats card on Profile, which previews it (FR-206). The page was called Personal Insights until 2026-12; the code and `GET /insights` keep the old name. The page is laid out in three tabs, one media type at a time (4.40).
+Opened from the Stats card on Profile, which previews it (FR-206). The page was called Personal Insights until 2026-12; the code and `GET /insights` keep the old name. The page is laid out in tabs, one media type at a time (4.40). The Taste tab and the taste map are described in 4.52.
 
 | **ID** | **Requirement** |
 | --- | --- |
@@ -324,7 +324,7 @@ Backlog idea 31. Pick a few friends, and the app ranks what you've all seen toge
 | FR-132 | Group consensus is the Group ranking page of the Social tab (FR-204). The group is you plus 1 to 8 friends, picked by toggling chips of your friends; a private friend with no stored list can't be picked, and a ninth can't be added. The pick is remembered on this device for next time (friends you no longer have are dropped from it). One media type at a time (Anime/Manga toggle), never mixed. As FR-81, each picked friend's list is fetched first, all at once at interactive priority, if it's never been fetched or is older than 24 hours and they aren't marked private; a failed fetch falls back to the stored copy, and a friend with nothing stored fails the page with that fetch's error. A title opened from the page comes back to it. |
 | FR-133 | Group ranking: every title of that media type scored by at least 2 of the group, or half the group rounded up when that's more. Scores are FR-72's (your local overall; friends' normalized scores). Each title's group score = the average of the scores it has minus 0.5 × their standard deviation (population), so agreement beats a split ("everyone gave it 8" outranks "10 and 6"). Ordered by group score, then more scores behind it, then the plain average, then AniList id. Each row shows rank, cover, title, average and spread (highest minus lowest), each member's score (· when they haven't scored it), and the group score; the top 25 show, with "Show all (N)". A tooltip on the Group column explains the formula. |
 | FR-134 | Splits the group: up to 5 titles scored by at least 2 members with the largest spread, ties to the higher average, then AniList id; a title everyone scored the same is never listed. Group harmony: FR-74's taste match for every pair in the group (you included) with at least 5 shared rated titles, averaged and rounded to a whole percent; "—" when no pair qualifies. Next to it, the most and least in-sync pairs (the least only when 2 or more pairs qualify; ties go to the pair listed first: you, then friends in the order picked). |
-| FR-135 | Watch together: titles nobody in the group has on their list with any status other than Planning. Candidates are the titles friends outside the group (every other visible friend) have scored, and titles on any member's Planning list. Fit = the outside friends' average score, pulled toward the group's own average score as if that were one more score; for a title no outside friend scored, AniList's community average (only known for titles in your library), and a title with neither isn't listed. Fit then moves by the group's genre lean, clamped to ±1.5: for each member, their average in a genre (with at least 2 rated titles) minus their own overall average, averaged over the members who have one, then averaged over the title's genres. Fit is clamped to 1.0–10.0. Ordered by fit, then on more members' Planning lists, then more outside scores, then AniList popularity (unknown least), then id; the top 30 show as covers with the fit, and "Planned: …" or "Rated by N friends" underneath. A tooltip explains fit. |
+| FR-135 | New to all of you (called Watch together until 4.56, which now has that name for titles you've planned; the answer's field is still `watch_together`): titles nobody in the group has on their list with any status other than Planning. Candidates are the titles friends outside the group (every other visible friend) have scored, and titles on any member's Planning list. Fit = the outside friends' average score, pulled toward the group's own average score as if that were one more score; for a title no outside friend scored, AniList's community average (only known for titles in your library), and a title with neither isn't listed. Fit then moves by the group's genre lean, clamped to ±1.5: for each member, their average in a genre (with at least 2 rated titles) minus their own overall average, averaged over the members who have one, then averaged over the title's genres. Fit is clamped to 1.0–10.0. Ordered by fit, then on more members' Planning lists, then more outside scores, then AniList popularity (unknown least), then id; the top 30 show as covers with the fit, and "Planned: …" or "Rated by N friends" underneath. A tooltip explains fit. |
 | FR-136 | `GET /friends/group?ids=&media_type=` (§7) serves the whole page in one response. Group consensus reads friends' data but stays isolated like the rest of 4.12: it never feeds rankings, anchors, Stats or sync. (Shipped in the group consensus PR, 2026-12.) |
 
 ## 4.21 Calibration Health and Cross-Genre Anchors
@@ -501,7 +501,7 @@ Profile had become a second home for everything social, with its friend rows, se
 
 | **ID** | **Requirement** |
 | --- | --- |
-| FR-204 | **Social tab.** Replaces Feed in the bottom bar. One header with four pages: Activity (4.8), Friends (FR-205), Recommended (FR-162, FR-163) and Group ranking (4.20). The first visit opens Activity, later ones the page last open, until the app closes. Friends and Recommended share the Anime/Manga toggle. Comparisons, profiles and titles opened from Social keep it highlighted, and Back returns to the page they were opened from. |
+| FR-204 | **Social tab.** Replaces Feed in the bottom bar. One header with six pages: Activity (4.8), Friends (FR-205), Recommended (FR-162, FR-163), Watch together (4.56), Group ranking (4.20) and Duels & recs (4.57, 4.58). The first visit opens Activity, later ones the page last open, until the app closes. Friends and Recommended share the Anime/Manga toggle. Comparisons, profiles and titles opened from Social keep it highlighted, and Back returns to the page they were opened from. |
 | FR-205 | **Friends page.** Rows run closest taste first (FR-161), then friends with too few shared titles, then the rest. A row is one click to the comparison; a private friend with no stored list opens their AniList profile instead, and the row says so when that can't be opened. "Add friend" opens the username field. "Manage" shows the friend sync, the everyone or mutual setting (FR-79) and the Hidden list, and gives each row View profile, Refresh and Hide or Remove (FR-70). With no friends yet, the username field and the sync are shown without a click. Your AniList following and follower counts are at the top. |
 | FR-206 | **Profile.** Banner and avatar, name, one line of totals (FR-42), a Settings button (FR-43), two preview cards and the Favorites shelf (FR-40). The Stats card shows your strongest criterion (FR-116), your average and your score distribution for the media type you've rated more of, and opens Stats. The "<year> in Review" card shows how many titles you rated this year, your top pick and up to three covers, and opens Year in Review. |
 
@@ -543,7 +543,7 @@ Stats was one page of twelve sections, most of them drawn twice, for anime and f
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-217 | **One media type at a time.** An Anime/Manga switch at the end of the tab row sets the whole page. It opens on Taste and on the type you've rated more of. Community divergence (FR-62) and predicted score accuracy (FR-131), which mixed both types, are now split: `GET /insights` adds `by_type` to each. |
-| FR-218 | **Taste:** genres (FR-60, the 8 you rate highest, then "Show all"), taste profile (FR-116) with your highest-scored category (FR-61), studios (FR-117, anime only) and tags (FR-118). **Scoring:** score distribution (FR-63), you and the community (FR-62), bias trends (FR-120) and predicted score (FR-131). **Habits:** calibration health (FR-138), This or That? consistency (FR-94) and drops (FR-119). |
+| FR-218 | (Taste was extended in 4.52, which also adds the Taste map tab.) **Taste:** genres (FR-60, the 8 you rate highest, then "Show all"), taste profile (FR-116) with your highest-scored category (FR-61), studios (FR-117, anime only) and tags (FR-118). **Scoring:** score distribution (FR-63), you and the community (FR-62), bias trends (FR-120) and predicted score (FR-131). **Habits:** calibration health (FR-138), This or That? consistency (FR-94) and drops (FR-119). |
 | FR-219 | **Nothing half-empty.** A section without enough data isn't drawn. One note at the bottom of the tab names it and says what it needs, such as "Tags (rate at least three titles with the same tag)". Most above and Most below list only titles that really are above or below the community. AniList has no release year for manga, so their bias trends show only "Are you getting harsher?". |
 
 ## 4.41 Friend Comparison Tabs
@@ -638,6 +638,87 @@ One status for many titles at once, from the Anime or Manga tab (backlog idea 37
 | FR-255 | **Sending.** All of them are on the saved push queue (FR-26) before the answer comes, and go to AniList one after another in the background (FR-86), about 9 a minute, each checked for a change made there right before its own save (FR-58). If AniList can't be reached, says to slow down or no longer accepts the sign-in, the rest wait for the retries. |
 | FR-256 | **What didn't change.** A line on both tabs follows it: how many are done, and by name every title AniList refused (with its reason), that also changed there (with Review), or that hasn't gone out yet. It stays in view over the list, so it shows wherever the change was made. When AniList no longer accepts the sign-in, it says that the rest wait for a new login and offers one. It goes away once those are settled. The line isn't kept over a restart; the queue, the conflicts and the "AniList refused" marks are. |
 | FR-257 | **Keyboard.** The rows are check boxes: the arrows move, Space or Enter ticks. The command palette (4.47) starts a selection, and sets the selected titles from anywhere in the list, asking first as the bar does. After Change, the focus is on the line that follows it. |
+
+## 4.49 Theme Maker
+
+Backlog idea 88. Themes with colors you choose yourself, next to the six (4.45). No endpoint or schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-258 | **Making one.** "Make your own theme" under Settings' themes, or in the command palette (4.47), opens a dialog with a name, the theme to start from, ten colors (page, cards, text, you, friends, higher, lower, warnings, streaks, favorites) and a small preview that follows every change. A color is picked in the system's color window or typed as a code. Colors left alone come from the starting theme and follow the page color; a light page on a dark theme takes Daylight's, and a dark page on a light one Midnight's. Each picked color has a Reset. |
+| FR-259 | **Always readable.** Whatever is picked, the contrast FR-237 asks for holds: a color that couldn't be read is lightened on a dark page or darkened on a light one just enough, a page or card color too close to mid-grey is moved away from it, and the row says which color is shown instead. The picked one is kept. The dialog also says when you and your friends, or higher and lower, look almost the same, but doesn't stop you. |
+| FR-260 | **Keeping them.** "Save and use" switches to it. Yours are tiles after the six, each with an edit button; deleting one asks first, and if it was in use the theme it started from takes over. Cancel, Escape and a click beside the dialog ask before dropping colors you changed. They are kept on this computer, like the choice of theme (FR-235), and aren't part of a library backup. |
+| FR-261 | **Everywhere a theme goes.** The wrap and its share image, the windows' background, the mini-player, the desktop widget (4.51) and the first paint at launch all follow a theme of yours as they do the six (FR-238, FR-239). `frontend/themes.js`, loaded by every page right after `themes.css`, works out all of a theme's colors from the ones picked, again at each launch. |
+
+## 4.50 Home
+
+A page of sections to put in your own order, and the one the app opens on (backlog idea 89). UI only: no endpoint or schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-262 | **Where.** Home is the first tab of the bottom bar, and the app opens on it. A title or page opened from it leads back to it. The actions under "Rate and rank" run as from that tab's Rank menu (FR-207) and end on that tab. |
+| FR-263 | **Sections.** Continue watching and reading (with +1; titles keep their places while you count), Airing this week (up to 5 episodes within 7 days, FR-225's dates), Daily duel (both media types, FR-209), Next in your backlog (the top 5 Planning titles of each type, ranked ones first, with Pick for me), Rate and rank, Sequels to what you rated (3, news first), Your top titles (5 of each type), and Your stats and year (Profile's two previews). A section with nothing to show is left out. |
+| FR-264 | **Customize.** Lists every section with its place, what it's for, and whether it has anything to show now. A section moves by dragging it or with its up and down buttons, and Hide takes it off the page. Each change is saved at once, on this computer. "Reset to the original layout" shows once something was changed. All of it works from the keyboard, and the command palette (4.47) has Home and Customize Home. |
+| FR-265 | **Adding sections.** Each section is one entry in `HOME_SECTIONS` (frontend/index.html), in the original order. In a layout already saved, a new section comes right after the section before it in that order, and one that no longer exists is ignored. |
+
+## 4.51 Desktop Widget
+
+A small window that stays on the desktop with the next episode to air and what you're watching (backlog idea 90). Desktop only; the window is `src-tauri/src/widget.rs`, its page the mini-player's (`mini.html?widget`, also under `--serve`). No endpoint or schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-266 | **What it shows.** On top, the next episode to air of the shows you're watching: cover, title, episode number, a countdown that ticks, and the day and time in your time zone. Under it everything Watching or Rewatching, as in the mini-player (FR-201): count, bar, -1 and +1, saved the same way. Beside a Watching show's count is how many episodes are out that you haven't watched, or else how long until the next. A title opens in the app. Air dates are the calendar's (FR-225, FR-228); the widget asks for a check when one is due, at most every 10 minutes, and says so when AniList couldn't be reached. |
+| FR-267 | **On the desktop.** 340 x 430, without a taskbar button, beneath every other window. On Windows it comes up when the desktop is shown (Win+D or a click on the wallpaper) and goes back beneath when another window gets the focus. The pin keeps it on top of everything instead. It's dragged by its title bar and comes back where you last dragged it, inside the screen (a move by the system isn't remembered); at first, and when that screen is gone, it's in the main screen's top right corner. |
+| FR-268 | **On and off.** Off by default. "Desktop widget" in Settings and in the tray menu, the command palette, and the widget's own close button. It comes back when the app starts. While it's on, closing the main window hides it and the app keeps running, whatever FR-202's setting; hiding the widget then quits the app, unless that setting keeps it in the tray. Kept in `settings.json`. |
+| FR-269 | **Staying current.** It hears about edits in the other windows, and they about its own, and changes theme with them. A main window that has been closed behind it for 6 hours starts over (FR-203), so changes made on AniList still come in. |
+
+## 4.52 Detailed Taste Profile and Taste Map
+
+The Taste tab said which category moves your scores and listed averages. It now says what you're drawn to and why, and every row opens to the titles behind it. A new Stats tab, Taste map, groups your titles by similarity (backlog idea 78). Both read only stored data: one new endpoint, one new field on `GET /insights`, no schema change and no AniList call. The math is in `src-tauri/src/taste.rs`.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-270 | **Profile.** One card across the top of the Taste tab, headed by your strongest category (FR-116). Beside the category bars it says: up to 3 genres or tags you're drawn to and 3 you aren't, with how far each is from your average (4+ rated titles; ordered after pulling each average towards yours as if by 3 more titles, and left out under 0.2; a label on every rated title is skipped); the two genres you score best together (3+ titles with both, at least 0.2 above the titles with only one of them); your kindest and strictest category; the range 8 in 10 of your scores fall in; and how far you agree with AniList on what's good, from the correlation of your scores with its averages (0.6 and up mostly, 0.3 and up partly). The last two need 10 titles. A line without enough data is left out. |
+| FR-271 | **Formats and lengths.** Your average per format (TV, Movie and so on) and per length (anime: 1, 2 to 13, 14 to 26, 27 to 60, 61 or more episodes; manga: 1 to 20, 21 to 60, 61 to 150, 151 or more chapters) against your overall average, for those with 2+ rated titles, and only when there are two to compare. |
+| FR-272 | **Rows that open.** A category, genre, format, length, studio or tag opens in place, one at a time, to its titles: all of them up to 8, else the 5 highest and 3 lowest. It also shows how those titles do in each category against your usual (3+ titles rated here). A title opens its page, and Back finds the row open and the page scrolled as it was. |
+| FR-273 | **Taste map: groups.** Every title of one media type except planned ones, grouped by the predicted score's similarity (FR-127: genres 50%, tags 35%, studios 15%), taken both ways round and averaged. Ward's clustering makes about √n ÷ 1.6 groups, from 2 to 12. A group is named after the two genres or tags that set it apart most, and no two share a name. It needs 8 titles; a title with neither genres nor tags on AniList is counted in a line under the map. The same library always gives the same map. |
+| FR-274 | **Taste map: drawing.** Each group is a circle of dots, one per title, with its name, size and average against yours. Similar groups are near each other, and the titles most typical of a group are in its middle. A dot is brighter the higher you scored it, in five steps, and hollow without a score. Pointing at it shows the title and your score. |
+| FR-275 | **Taste map: a group.** Picking a group shows below the map what its titles share, with the share that has each, and their covers, best first (14, then "Show all"). Your best-scored group with 3+ scores is picked at first. Clicking a dot picks its group, or opens the title if that group is picked already. Groups are buttons for the keyboard; the dots repeat what the covers below offer. |
+| FR-276 | **Command palette.** "Taste map" opens it (4.47). |
+| FR-277 | **Back to Stats.** Stats loads again when an edit on a title opened from it made it stale; before, it stayed on "Loading stats…". |
+
+## 4.56 Watch Together
+
+The titles on your Planning list that are on a friend's Planning list too (backlog idea 85), so there's something ready the next time you watch or read with someone. The math is in `src-tauri/src/together.rs`. It reads only your library and friends' stored lists (4.12): no list is fetched for it, and nothing it computes is stored or pushed. One new endpoint, no schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-314 | **Page.** "Watch together" is a page of the Social tab (FR-204), between Recommended and Group ranking, one media type at a time. It lists every title on your Planning list that at least one visible friend has on theirs. A title either of you has started, finished, paused or dropped isn't on it. Most friends first, then AniList's average score (unknown last), then the more popular title, then AniList id. |
+| FR-315 | **Titles.** Covers with AniList's average, up to 3 friends' avatars, their names ("Aiko, Ben +1"), the format, and the number of episodes or chapters when known. The tooltip names every friend. The first 24 show, with "Show all (N)". A click opens the title; Back returns to the page with the same friends picked, without a title you've started meanwhile. |
+| FR-316 | **Picking friends.** Each friend with something in common has a chip with how many titles that is, most first, then by name. Picking friends leaves only the titles all of them plan. The pick lasts until the app closes, and a picked friend with nothing in common in the other media type doesn't count there. A friend whose list turned private counts by the stored copy (FR-73); hidden friends don't. While friends' lists are still being fetched (FR-80), the page says how many and follows along. |
+| FR-317 | **Beside Group ranking.** The section there that was called Watch together is now "New to all of you" (FR-135). That one suggests what nobody in a group has seen, planned or not, by how well it should suit the group; this page only lists what you both already chose. |
+
+## 4.57 Friend Duel
+
+You and a friend answer the same This or That questions and see where you agree (backlog idea 86). The app has no server and AniList doesn't share these answers, so a duel travels as a code inside a message: you copy it into any chat, and your friend pastes it into their app. Nothing is posted on AniList. Schema version 12.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-318 | **Starting one.** From "Duels & recs" on the Social tab (FR-204) or a friend's comparison page. Up to 10 This or That pairs (FR-87) of one media type, among titles you've rated here and your friend has finished or scored, same genre first; pairs from earlier duels with them aren't asked again. The answers and keys are This or That's (FR-89, FR-95). Pairs you skip are left out. Then there's a message to copy, which stays available until the answers come. |
+| FR-319 | **Answering one.** Your friend gets the same pairs in the same order, also for titles they don't have. Your picks are hidden until they've answered all of them, and their first answers stand. They see the result right away, and get a message to send back. |
+| FR-320 | **The code.** `MAR-1-` and letters and digits only, so chat apps don't format it; a duel of 10 pairs takes under 140 characters. It holds the sender's AniList name, AniList ids and the picks. The whole message can be pasted. What's pasted is checked before use (length, checksum, every value), and text from it is shown as plain text. A cut or changed code, a code from a newer version of the app, and your own code each say so. The name in a code can't be proven: anyone could write any name. |
+| FR-321 | **Comparing.** "You agreed on 3 of 5", then each pair with both picks. Picking the same side is agreeing, whatever the margin; a pair either of you skipped isn't counted. The same duel can go to several friends, each with a result of their own. A duel never changes a score, This or That's history or a badge. |
+
+## 4.58 Recommend to a Friend
+
+Send a title to a friend with a note (backlog idea 87), as a code like a friend duel's (FR-320).
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-322 | **Recommending.** "Recommend" on a title's page, or the command palette (4.47) with a title open. It works for titles outside your library too. |
+| FR-323 | **The note.** Optional, up to 280 characters. It's inside the code; the message around it names only the title. Your private notes (4.44) are never used. |
+| FR-324 | **Getting one.** Pasted in the same box as a duel, it's listed under "Recommended to you" with the title, who sent it and the note as plain text. The same title from the same friend again replaces the note. |
+| FR-325 | **Your list stays yours.** Opening a recommendation adds nothing. "Add to Planning" does, and a title you already have shows its status instead. Remove takes the recommendation off the page only. |
 
 # 5. Data Model
 
@@ -860,9 +941,37 @@ FR-225 to FR-228. Created on open if missing; schema version 10. All keyed by An
 | sequel_link | source_id (the rated title), sequel_id; PK both |
 | sequel_check | source_id (PK), checked_at |
 
+## friend_duel
+
+FR-318 to FR-321. One row per duel and friend. Created on open if missing; schema version 12. Separate from `comparison`: these answers never reach a score.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| id | INTEGER PK | |
+| duel_id | TEXT | 12 hex digits, the same in both apps; UNIQUE with mine and friend_name |
+| mine | INTEGER | 1 when you started it |
+| friend_name | TEXT | The AniList name, case ignored; not a reference to `friend`, as a code can come from anyone |
+| media_type | TEXT | 'anime' \| 'manga', CHECK |
+| questions | TEXT (JSON) | The pairs, with what it takes to show titles you don't have |
+| my_picks / their_picks | TEXT (JSON) | In the order of `questions`; NULL until known |
+| created_at / answered_at | TEXT | ISO timestamps (UTC); answered_at is NULL until both sides are in |
+
+## recommendation
+
+FR-324. Recommendations you received. Created on open if missing; schema version 12.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| id | INTEGER PK | |
+| friend_name / anilist_id | TEXT / INTEGER | UNIQUE together; the name ignores case |
+| media_type | TEXT | 'anime' \| 'manga', CHECK |
+| title | TEXT (JSON) | What it takes to show the title without AniList |
+| note | TEXT | Up to 280 characters, '' without one |
+| received_at | TEXT | ISO timestamp (UTC) |
+
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 11: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 12: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -1123,6 +1232,9 @@ Response: {
                                   drift: { rated, rescored, moved, avg_change: number | null, stability: number | null, min_rescored,
                                            biggest: [ { media_id, title, title_english, cover_url, first, current, delta } ] } }, manga: { ... } },
   taste_profile: { anime: { count, top: string | null, criteria: [ { criterion, correlation: number | null, avg_score } ] }, manga: { ... } },
+  taste_detail: { anime: { baseline: number | null, count, likes: [ { label, kind: "genre"|"tag", count, avg_overall, delta } ], dislikes: [ ... ],
+                           mix: { genres: [ a, b ], count, avg_overall, apart: [ only_a, only_b ] } | null, range: { low, high } | null, crowd: number | null,
+                           formats: [ { label, avg_overall, count, delta } ], lengths: [ { label, avg_overall, count, delta, from, to: number | null } ] }, manga: { ... } },
   studio_affinity: { baseline: number | null, count, rows: [ { studio, avg_overall, count, delta } ] },
   tag_insights: { anime: { baseline, count, rows: [ { tag, avg_overall, count, delta } ] }, manga: { ... } },
   drop_analysis: { anime: { dropped, finished, drop_rate: number | null, median_progress: number | null, median_percent: number | null,
@@ -1132,6 +1244,7 @@ Response: {
                           by_quarter: [ { period: "2026 Q3", avg_overall, count } ], time_slope_per_year: number | null, time_count }, manga: { ... } }
 }
 // prediction_accuracy is FR-131 (titles: the 10 biggest misses; the numbers are null when count is 0).
+// taste_detail is FR-270 and FR-271.
 // taste_profile through bias_trends are FR-116 to FR-120. top is null under 5 real ratings; rows are sorted by delta, highest first.
 // calibration_health is FR-137/FR-138: score 0 to 100 blends agreement (5+ picks) and stability (3+ re-scored titles).
 // duel_consistency is FR-94: answered This or That? picks (skips excluded) that agreed with the scores at the time.
@@ -1327,6 +1440,20 @@ Pair = { a, b, match }
 // media_id is set when the title is in your library. Everything is rounded to one decimal; sorting uses the unrounded values.
 ```
 
+## GET /taste-map?media_type=anime|manga
+
+```
+Response: {
+  count, min_titles: 8, unplaced, baseline: number | null,   // unplaced: titles with neither genres nor tags
+  width: 1000, height, dot,                                  // the space the positions are in, and a dot's diameter
+  groups: [ { id, name, count, rated, avg_overall: number | null, delta: number | null,
+              shared: [ { label, share } ],                  // up to 6, what sets the group apart first
+              x, y, radius, titles: [ { media_id, x, y } ] } ]
+}
+// FR-273 to FR-275. groups is empty under min_titles, largest group first; a group's titles start at its middle.
+// Each group's name has 60 above its circle, at least 190 wide. 422 for another media_type.
+```
+
 ## GET /season?season=FALL&year=2026
 
 ```
@@ -1415,6 +1542,63 @@ Response: {
 Friend = { anilist_user_id, name, avatar_url, fetched_at, overlap, taste_match: number | null, skew: number | null, rated }
 // PRD 4.26 (FR-161 to FR-163). Stored lists only: never fetches a friend's list. With recs=true it reads the picks' relations from AniList (no token, up to 3 requests, cached for a day). Hidden friends never count.
 // 400 for a bad media_type, 422 without one. media_id is set when the title is on your Planning list. recommenders: highest weight first.
+```
+
+## GET /friends/together?media_type=anime|manga
+
+```
+Response: {
+  media_type, planned: number,                 // titles on your Planning list
+  not_fetched: number,                         // visible friends whose list was never fetched, private ones aside
+  friends: [ { anilist_user_id, name, avatar_url, fetched_at, shared: number } ],   // only those with a title in common, most first
+  titles: [ { anilist_id, media_id, media_type, title, title_english, cover_url, format, episodes, chapters,
+              avg_score: number | null, friends: [ anilist_user_id ] } ]            // in the order of friends above
+}
+// PRD 4.56 (FR-314 to FR-316). Stored lists only: never calls AniList. 400 for a bad media_type, 422 without one.
+```
+
+## GET /friends/{anilist_user_id}/duel-round?media_type=anime|manga
+
+```
+Response: { friend: { name, anilist_user_id, avatar_url }, media_type, shared: number, pairs: [ { criterion, a: Title, b: Title } ] }
+// PRD 4.57 (FR-318). Up to 10 pairs; `shared` is how many titles they could come from. Fetches the friend's list first when it's missing or stale, as FR-81.
+// 404 for an unknown friend, 400 for a bad media_type, 422 without one.
+```
+
+## GET /friend-codes
+
+```
+Response: { duels: [ Duel ], recommendations: [ Title & { id, friend_name, friend, media_type, note, received_at } ] }   // newest first
+Duel = { id, state: "to_answer" | "waiting" | "done", mine: boolean, friend: { name, anilist_user_id: number | null, avatar_url }, media_type,
+         pairs: [ { criterion, a: Title, b: Title, mine: Pick | null, theirs: Pick | null, same: boolean | null } ],
+         agreed: number, total: number, created_at, answered_at, message: string | null }
+// PRD 4.57, 4.58. Never calls AniList. `theirs` is null while state is "to_answer" (FR-319). `message` is what to send: your duel while waiting, your answers to a friend's.
+```
+
+## POST /friend-codes/open
+
+```
+Request:  { "text": string }   // the whole message, up to 20,000 bytes
+Response: { kind: "duel" | "answers", duel: Duel } | { kind: "recommendation", recommendation }
+// FR-320, FR-324. Titles you don't have are read from AniList. Changes no score and no title. Opening the same code twice keeps one row.
+// 422: no code, a damaged one, one from a newer version, or answers that don't fit. 409: your own code. 404: the duel or a title is gone.
+```
+
+## POST /friend-duels, POST /friend-duels/{id}/answers and DELETE /friend-duels/{id}
+
+```
+POST /friend-duels               { friend_id, media_type, answers: [ { a, b, criterion, result: "a"|"b"|"tie"|"skip", margin? } ] }   // a, b: AniList ids; 1 to 25
+POST /friend-duels/{id}/answers  { answers: [ { result, margin? } ] }                                                               // one per pair, in order
+Response: Duel; DELETE: { "deleted": true }
+// FR-318, FR-319. 422 for bad answers or when every pair was skipped, 409 when already answered or your own duel, 404 for an unknown one.
+```
+
+## POST /recommendations and DELETE /recommendations/{id}
+
+```
+POST:   { "anilist_id": number, "note"?: string }  ->  { "message": string }   // only makes the message: stores and posts nothing
+DELETE: { "deleted": true }
+// FR-322 to FR-325. 422 for a note over 280 characters, 404 for an unknown title or recommendation.
 ```
 
 ## GET /media/by-anilist/{anilist_id}/friend-scores
@@ -1717,15 +1901,17 @@ The existing app has an established dark visual identity — keep it, don't rede
 - Palette: six themes since 4.45, all in `frontend/themes.css`. The default, Midnight: near-black background (#0c0d10 / #060709), surfaces in #131419–#1e212a, single blue accent (#34a8f0 family), muted text scale (#eef1f6 → #868e9c, FR-211), text sizes from the `--fs-*` set (FR-210). Friend Comparison adds one more: `--friend`, a soft amber (#f2a65a, with `--friend-dim` for gradients), used only for the friend's side (FR-83).
 - Frameless custom titlebar (minimize/maximize/close), since this runs inside a Tauri window, not a browser chrome.
 
-**Bottom nav is six tabs: Anime, Manga, Discover, Social, Achievements, Profile. Search (AniList catalog, for import) and Rankings (anchored-score sort) are NOT separate tabs — they live inside the Anime/Manga tabs as described below. None of these six tabs is reachable until login (FR-47) — the Login/Connect screen is what a fresh launch actually shows first. On a page reached from a tab (a title's detail view, a user, character, staff or studio page, Stats, the rating stepper) the tab you came from stays highlighted; a friend comparison, and any page opened from it, highlights Social, where Friends lives. Back restores the tab that was highlighted on the page you return to.**
+**Bottom nav is seven tabs: Home, Anime, Manga, Discover, Social, Achievements, Profile. Search (AniList catalog, for import) and Rankings (anchored-score sort) are NOT separate tabs — they live inside the Anime/Manga tabs as described below. None of these seven tabs is reachable until login (FR-47) — the Login/Connect screen is what a fresh launch actually shows first. On a page reached from a tab (a title's detail view, a user, character, staff or studio page, Stats, the rating stepper) the tab you came from stays highlighted; a friend comparison, and any page opened from it, highlights Social, where Friends lives. Back restores the tab that was highlighted on the page you return to.**
 
 **Screens to design:**
 
 - **Login / Connect (FR-47)** — the app's actual entry point. AniList branding, a single "Connect AniList" action that opens the OAuth flow in-window (FR-22), no way to reach any tab behind it. Shown on every fresh launch until login completes, and again immediately after logout (FR-48).
 
+- **Home tab** (4.50) — the page the app opens on: a stack of sections, and Customize to move and hide them.
+
 - **Anime tab / Manga tab** — each is that media type's Library: collapsible accordion sections by status (FR-18, FR-30), with a Rank menu (FR-207), Filter and Sort buttons (by title/progress/score/updated/criterion — this is where the anchored-overall Rankings sort lives, FR-13) and a search-within-tab field (FR-31) at the top. Completed splits into format sub-sections (FR-29). Each entry shows progress ("12 / 24 eps") with a quick +1 control, and a score badge only if rated.
 - **Discover tab** — horizontal shelves per FR-32: Currently Trending, Current/Upcoming Season, Top Ranked, Top Ranked Movies, Popular — scoped to whichever of Anime/Manga is active. This is also where AniList-catalog Search lives (a search icon opens it, per FR-1/FR-2) — separate from the search-within-tab field on Anime/Manga.
-- **Social tab (FR-204)** — one header over four pages: Activity, Friends, Recommended, Group ranking. Activity: Yours/Following/Global picker (FR-34), activity list with cover thumbnails and relative timestamps (FR-35), tap-through to detail.
+- **Social tab (FR-204)** — one header over six pages: Activity, Friends, Recommended, Watch together (4.56), Group ranking, Duels & recs (4.57, 4.58). Activity: Yours/Following/Global picker (FR-34), activity list with cover thumbnails and relative timestamps (FR-35), tap-through to detail.
 - **Rating stepper** — must visibly differ by media type: 5 steps with "Animation" + "Audio" for anime, 4 steps with "Art" and no Audio step for manga. Score control snaps to 0.5 steps. Anchors panel beside each step, headed "Your calibration — how you scored [Criterion] on similar anime/manga. Place this title against them," with a genre/all pill switch (FR-8). Opened from a title's score pill, not a separate tab. Rate Series mode (FR-44–46) chains this across a title's prequel/sequel entries, with a season-level back control distinct from the per-criterion back.
 - **Profile tab** — avatar and banner (the banner across the top with the avatar overlapping its bottom edge; no banner area when the account has none), one line of totals (FR-42), Stats and Year in Review preview cards (FR-206), one Favorites section with All and a category switch (FR-40), and a Settings button (FR-43, 4.42).
 - **Detail view (anime/manga)** — cover, title, genres, two lines of synopsis, then status, progress and score, with five tabs below: Your rating, Relations, Characters, Similar titles, Tags & details (4.39). Two states: in-library shows the status/progress/score buttons; not-yet-imported (reached via Discover, FR-52) shows "Add to your library as" with a status picker instead.
@@ -1735,7 +1921,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 - **User profile (FR-66)** — avatar, banner, about, stats block, favorite shelves. Read-only (FR-67), plus a "Compare lists" button (FR-70).
 - **Friends (FR-70, FR-79, FR-205)** — a page of the Social tab: one clickable row per friend, closest taste first, with avatar, name, shared count, skew, match bar and percent; Add friend opens the username field; Manage shows "Sync from AniList" with last-synced time, the everyone / mutual-only setting with a tooltip, the collapsed "Hidden (N)" list with Unhide, and per row the source, list status, View profile, Refresh and Remove (a friend you added) or Hide (a friend from AniList).
 - **Friend comparison (FR-74–FR-83)** — Anime/Manga toggle; overlap, taste match (with a tooltip explaining it) and skew; biggest disagreements and strongest agreements side by side; a sortable shared-titles table; rows in both cards and the table expand in place to your criteria and the friend's status (FR-82); "They've completed, you haven't" and "You've completed, they haven't" as top-10 grids with Show all; side-by-side genre averages. You in `--accent`, the friend in `--friend` (FR-83). The detail view shows friends' scores for that title.
-- **Stats** — an Anime/Manga switch and three tabs: Taste, Scoring and Habits (4.40).
+- **Stats** — an Anime/Manga switch and four tabs: Taste, Taste map, Scoring and Habits (4.40, 4.52).
 - **Pick an anime (FR-84)** — a modal opened from the Anime tab's header: On Planning / Not on Planning toggle, filters, and one result card with Reroll, Add to Planning, Start Watching and Open details.
 
 *Design deliverable: a single-file HTML/React mockup (or component set) using the API contract in Section 7 as the data shape, so wiring it to the real backend afterward is a drop-in, not a rewrite.*
@@ -1789,6 +1975,13 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M43 | Keyboard access (4.46, FR-240 to FR-246): every control and the mini-player from the keyboard, a focus outline in every theme, and a rating page whose Next button stays put; no endpoint or schema change. |
 | M44 | Command palette (4.47, FR-247 to FR-251, backlog idea 34): Ctrl+K to jump to any title, page or action; no endpoint or schema change. |
 | M45 | Bulk edit (4.48, FR-252 to FR-257, backlog idea 37): one status for many titles from the Anime and Manga tabs; PUT /library/status and GET /sync/unsent, no schema change. |
+| M46 | Theme maker (4.49, FR-258 to FR-261, backlog idea 88): themes with your own colors, kept readable; no endpoint or schema change. |
+| M47 | Home (4.50, FR-262 to FR-265, backlog idea 89): a first tab of sections to move and hide, and the page the app opens on; UI only. |
+| M48 | Desktop widget (4.51, FR-266 to FR-269, backlog idea 90): the next episode and what you're watching in a small window on the desktop; no endpoint or schema change. |
+| M49 | Detailed taste profile and taste map (4.52, FR-270 to FR-277, backlog idea 78): a fuller Taste tab whose rows open to their titles, and your titles grouped by similarity; GET /taste-map and `taste_detail` on GET /insights, no schema change. |
+| M53 | Watch together (4.56, FR-314 to FR-317, backlog idea 85): a Social page of the titles on both your Planning list and a friend's; GET /friends/together, no schema change. |
+| M54 | Friend duel (4.57, FR-318 to FR-321, backlog idea 86): the same This or That pairs answered by two friends, passed between their apps as a code in a message; the `friend_duel` table (schema version 12). |
+| M55 | Recommend to a friend (4.58, FR-322 to FR-325, backlog idea 87): a title and a note as a code, listed for the friend and added only when they choose; the `recommendation` table (schema version 12). |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
@@ -1801,7 +1994,7 @@ You asked for MyAniList (a third-party AniList client) to be used as a reference
 | Discover/search series, characters, voice actors | In scope — v2 | Series browsing is Discover (4.7); catalog search stays the import Search flow. Character/staff search and detail is now 4.9. |
 | Follow friends, see their lists/favorites | In scope — v2 | Activity is on the Social tab (4.8) — live pass-through to AniList's Activity API, scoped to the connected account's own follow graph. Comparing your list against a friend's public list is 4.12. Following/unfollowing stays out of scope (FR-67). |
 | Mark series/characters/VAs as favorites | In scope — v2 | Section 4.9 — favoriting is a live toggle on the real AniList account, not local state. |
-| Custom app theme / list style / icon | Partly — 4.45 | Six built-in themes. Making your own theme, list styles and icons stay out of scope. |
+| Custom app theme / list style / icon | Partly — 4.45, 4.49 | Six built-in themes, and your own. List styles and icons stay out of scope. |
 | Live broadcast/episode-airing notifications | Partly — 4.43 | Air dates and sequel news show inside the app, checked while it's open. OS-level notifications and checking while it's closed stay out of scope. |
 
 *If any "Non-goal" row above is actually wanted for v2, say so explicitly and it goes into the data model and API contract before frontend work starts on it — that's the discipline this rebuild is meant to enforce.*

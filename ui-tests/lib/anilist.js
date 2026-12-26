@@ -244,10 +244,14 @@ class FakeAniList {
   list(owner, type) {
     let entries = [...this.entries.values()];
     if (owner !== C.ME) {
-      entries = Object.entries(owner.scores).map(([id, score]) => ({
-        id: Number(id), mediaId: Number(id), status: 'COMPLETED', progress: 1, repeat: 0, score, updatedAt: 1, startedAt: NO_DATE, completedAt: NO_DATE,
-        advanced: this.categories(Number(id)).map(() => (owner.advanced ? score : 0)),
-      }));
+      const entry = (id, status, progress, score) => ({
+        id, mediaId: id, status, progress, repeat: 0, score, updatedAt: 1, startedAt: NO_DATE, completedAt: NO_DATE,
+        advanced: this.categories(id).map(() => (owner.advanced ? score : 0)),
+      });
+      entries = [
+        ...Object.entries(owner.scores).map(([id, score]) => entry(Number(id), 'COMPLETED', 1, score)),
+        ...owner.planning.map((id) => entry(id, 'PLANNING', 0, 0)),
+      ];
     }
     entries = entries.filter((e) => this.media.get(e.mediaId).type === type);
     const lists = Object.values(Object.groupBy(entries, (e) => e.status));
