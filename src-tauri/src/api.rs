@@ -41,6 +41,8 @@ const FRONTEND_HTML: &str = include_str!("../../frontend/index.html");
 const MINI_HTML: &str = include_str!("../../frontend/mini.html");
 /// Every theme's colors, loaded by both pages.
 const THEMES_CSS: &str = include_str!("../../frontend/themes.css");
+/// The themes you make yourself, loaded by both pages.
+const THEMES_JS: &str = include_str!("../../frontend/themes.js");
 /// FR-50: Discover shelves change slowly, so switching Anime/Manga or
 /// coming back to the tab refetches nothing for 10 minutes; Feed moves faster.
 pub const DISCOVER_TTL: Duration = Duration::from_secs(10 * 60);
@@ -303,6 +305,7 @@ pub fn router(st: Shared) -> Router {
         .route("/", get(|| async { Html(FRONTEND_HTML) }))
         .route("/mini.html", get(|| async { Html(MINI_HTML) }))
         .route("/themes.css", get(|| async { ([(header::CONTENT_TYPE, "text/css")], THEMES_CSS) }))
+        .route("/themes.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], THEMES_JS) }))
         .route("/auth/anilist/login", get(auth_login))
         .route("/auth/status", get(auth_status))
         .route("/auth/logout", post(auth_logout))

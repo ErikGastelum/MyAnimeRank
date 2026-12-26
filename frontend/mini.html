@@ -6,16 +6,14 @@
 <!--
   The tray mini-player (PRD 4.35): what you're watching or reading, with +1
   and -1. src-tauri/src/tray.rs opens it; it talks to the same API as
-  index.html, and shares its themes (themes.css) and fonts.
+  index.html, and shares its themes (themes.css, themes.js) and fonts.
 -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;700&family=Overpass+Mono:wght@400;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="themes.css">
-<script>
-// Before anything is drawn, so the app never opens in the wrong colors.
-try{document.documentElement.dataset.theme=localStorage.getItem('mar_theme')||'midnight';}catch(e){}
-</script>
+<!-- Before anything is drawn, so the app never opens in the wrong colors. -->
+<script src="themes.js"></script>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   html,body{height:100%;overflow:hidden}
@@ -219,7 +217,7 @@ if(TAURI){
   // Opened again: start clean, with the last touched title on top.
   on('mini-shown',()=>{if(!saving.size){finished.clear();failed.clear();justOpened=true;listEl.scrollTop=0;}load();});
   on('library-changed',load);
-  on('theme-changed',e=>{document.documentElement.dataset.theme=e.payload;});
+  on('theme-changed',e=>{MyThemes.load();document.documentElement.dataset.theme=e.payload;});
 }
 render();load();
 </script>
