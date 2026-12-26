@@ -130,6 +130,7 @@ async function load(){
       next[mt].sort((a,b)=>(at.has(a.id)?at.get(a.id):-1)-(at.has(b.id)?at.get(b.id):-1));
     }
     justOpened=false;lists=next;phase='ready';
+    for(const id of failed)if(!Object.values(lists).flat().some(x=>x.id===id))failed.delete(id);
   }catch(e){
     if(seq!==loadSeq)return;
     console.error('mini-player load failed:',e);
@@ -252,15 +253,18 @@ async function save(id){
     const to=wanted.get(id);
     try{
       await call(`/media/${id}/progress`,'PUT',{progress:to});
-      const now=await call(`/media/${id}`);
+      // Saved: failing to read it back is not a failed save. The reload below does.
+      const now=await call(`/media/${id}`).catch(e=>{console.error('reading the title failed:',e);return null;});
       // Looked up now: a reload that ended meanwhile replaced the rows, with
       // the count from before this save.
-      const it=lists&&lists[now.media_type].find(x=>x.id===id);
-      if(it)Object.assign(it,now);
-      if(now.status==='completed')finished.set(id,now);
+      const it=lists&&Object.values(lists).flat().find(x=>x.id===id);
+      if(it)Object.assign(it,now||{progress:to});
+      if(now&&now.status==='completed')finished.set(id,now);
     }catch(e){
       console.error('saving progress failed:',e);
-      failed.add(id);wanted.delete(id);break;
+      failed.add(id);if(wanted.get(id)===to)wanted.delete(id);
+      await command('edit_lost',{id}); // the main window says so too
+      continue; // with a click made meanwhile
     }
     if(wanted.get(id)===to)wanted.delete(id);
   }
@@ -270,6 +274,7 @@ async function save(id){
   await load();
   recheck();
 }
+async function saved(){while(saving.size)await new Promise(go=>setTimeout(go,50));}
 // The push to AniList runs after the save and may be refused or find a
 // conflict, which only shows on the title a little later.
 let rechecks=[];
@@ -300,7 +305,19 @@ if(TAURI){
   const on=(name,fn)=>TAURI.event.listen(name,fn,{target:WIDGET?'widget':'mini'}).catch(e=>console.error('listen failed:',e));
   // Opened again: start clean, with the last touched title on top.
   on('mini-shown',()=>{if(!saving.size){finished.clear();failed.clear();justOpened=true;listEl.scrollTop=0;}load();});
-  on('library-changed',load);
+  on('library-changed',e=>{
+    const edit=/^\/media\/(\d+)\/(progress|status)$/.exec(e.payload); // saved from another window
+    if(edit)failed.delete(+edit[1]);
+    load();
+  });
+  // Quitting waits for the clicks still being saved (Rust: quit.rs).
+  on('quit-asked',async e=>{
+    const answer=reply=>command('quit_answer',{round:e.payload,reply});
+    answer('saving');
+    await saved();
+    answer('saved'); // one that failed was reported as it did
+  }).then(()=>command('quit_listening'));
+  if(WIDGET)on('widget-closing',async()=>{await saved();command('widget_done');});
   on('theme-changed',e=>{MyThemes.load();document.documentElement.dataset.theme=e.payload;});
 }
 if(WIDGET){

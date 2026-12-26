@@ -138,8 +138,12 @@ test('a page that redraws meanwhile leaves the maker alone', async ({ ui, page }
   expect(await page.evaluate(() => window.picker.isConnected)).toBe(true);
   await code(page, 'page').fill('#1');
   await page.evaluate('render()');
+  await page.evaluate('render()');
   await expect(code(page, 'page')).toBeFocused();
   await expect(code(page, 'page')).toHaveValue('#1');
+  // Still gone once you leave the field, though it's a new one by now.
+  await code(page, 'page').blur();
+  await expect(code(page, 'page')).not.toHaveValue('#1');
 });
 
 test('a redraw that waited for the color never takes the next click away', async ({ ui, page }) => {

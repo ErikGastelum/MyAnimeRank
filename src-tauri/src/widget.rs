@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
+use crate::quit;
 use crate::tray::{self, locked, Area, Tray};
 
 pub const WIDGET: &str = "widget";
@@ -23,6 +24,8 @@ const SIZE: (f64, f64) = (340.0, 430.0);
 const GAP: f64 = 24.0;
 /// A drag reports every step; the place is saved once it has rested this long.
 const SETTLED: Duration = Duration::from_millis(500);
+/// A closed widget whose page never says its clicks are saved goes after this.
+const LAST_SAVES: Duration = Duration::from_secs(60);
 /// A main window that stays closed behind the widget starts over this often,
 /// so changes made on AniList still come in.
 const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -52,7 +55,7 @@ pub struct Widget {
 
 /// Whether the widget is on screen, which keeps the app running.
 pub fn is_open(app: &AppHandle) -> bool {
-    app.get_webview_window(WIDGET).is_some()
+    tray::settings(app).widget.on && app.get_webview_window(WIDGET).is_some()
 }
 
 /// Opens it at launch when it was left on.
@@ -82,14 +85,44 @@ fn apply(app: &AppHandle) {
         let on = tray::settings(&app).widget.on;
         let done = match app.get_webview_window(WIDGET) {
             None if on => show(&app),
-            Some(window) if !on => window.destroy(),
-            _ => Ok(()),
+            // Turned on again while its last clicks were being saved.
+            Some(window) if on => window.show(),
+            Some(window) => close(&app, &window),
+            None => Ok(()),
         };
         if let Err(e) = done {
             log::error!("could not open or close the widget: {e}");
         }
         tray::widget_switched(&app, on);
     });
+}
+
+/// Takes it off the screen, and lets its page go once its clicks are saved.
+fn close(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
+    if !quit::is_listening(app, WIDGET) {
+        return window.destroy(); // still loading: nothing was clicked
+    }
+    window.hide()?;
+    window.emit_to(WIDGET, "widget-closing", ())?;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(LAST_SAVES);
+        finish_closing(&app);
+    });
+    Ok(())
+}
+
+fn finish_closing(app: &AppHandle) {
+    let state = app.state::<Widget>();
+    let _making = locked(&state.making);
+    if tray::settings(app).widget.on {
+        return;
+    }
+    let Some(window) = app.get_webview_window(WIDGET) else { return };
+    if let Err(e) = window.destroy() {
+        log::error!("could not close the widget: {e}");
+    }
+    quit::gone(app, WIDGET);
 }
 
 fn show(app: &AppHandle) -> tauri::Result<()> {
@@ -200,6 +233,12 @@ pub async fn set_widget_pinned(app: AppHandle, pinned: bool) -> Result<(), Strin
 #[tauri::command]
 pub fn widget_grabbed(state: tauri::State<'_, Widget>) {
     state.grabbed.store(true, Ordering::SeqCst);
+}
+
+/// The widget's page has saved its last clicks, after `widget-closing`.
+#[tauri::command]
+pub async fn widget_done(app: AppHandle) {
+    finish_closing(&app);
 }
 
 /// The widget's page calls this now and then.

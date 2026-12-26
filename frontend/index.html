@@ -213,14 +213,14 @@ const api={
   keepRerate:(id,repeatCount)=>apiFetch(`/rerate/${id}/keep`,{method:'POST',body:JSON.stringify(repeatCount==null?{}:{repeat_count:repeatCount})}),
   pushNow:(id)=>apiFetch(`/sync/push/${id}`,{method:'POST'}),
   getMedia:(id)=>apiFetch(`/media/${id}`),
-  putStatus:(id,status)=>pushes(id,()=>apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})}).then(r=>takeDates(id,r))),
+  putStatus:(id,status)=>pushes(id,()=>apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})}).then(r=>takeDates(id,r)),'list'),
   putProgress:(id,progress)=>saveProgress(id,progress,()=>apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})}).then(r=>takeDates(id,r))),
   // One edit, so a +1 made meanwhile comes after the count is back at 0.
   startAgain:(id,status)=>pushes(id,()=>apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})})
-    .then(()=>apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress:0})})).then(r=>takeDates(id,r))),
-  putRepeat:(id,repeat_count)=>pushes(id,()=>apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})}).then(r=>takeDates(id,r))),
+    .then(()=>apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress:0})})).then(r=>takeDates(id,r)),'list'),
+  putRepeat:(id,repeat_count)=>pushes(id,()=>apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})}).then(r=>takeDates(id,r)),'list'),
   putDates:(id,dates)=>pushes(id,()=>apiFetch(`/media/${id}/dates`,{method:'PUT',body:JSON.stringify(dates)})),
-  putStatuses:(ids,status)=>apiFetch('/library/status',{method:'PUT',body:JSON.stringify({ids,status})}),
+  putStatuses:(ids,status)=>apiFetch('/library/status',{method:'PUT',body:JSON.stringify({ids,status})}).then(r=>{ids.forEach(id=>editSaved(id,'list'));return r;}),
   getUnsent:()=>apiFetch('/sync/unsent'),
   putNotes:(id,notes,expected)=>pushes(id,()=>apiFetch(`/media/${id}/notes`,{method:'PUT',body:JSON.stringify({notes,expected})})),
   getRewatches:(id)=>apiFetch(`/media/${id}/rewatches`),
@@ -234,7 +234,7 @@ const api={
   getStudio:(anilistId)=>apiFetch(`/studios/${anilistId}`),
   getUser:(anilistId)=>apiFetch(`/users/${anilistId}`),
   importMedia:(body)=>apiFetch('/media',{method:'POST',body:JSON.stringify(body)}).then(r=>{watchPush(r.id);invalidateInsights();return r;}),
-  putRating:(id,scores)=>pushes(id,()=>apiFetch(`/media/${id}/rating`,{method:'PUT',body:JSON.stringify(scores)})),
+  putRating:(id,scores)=>pushes(id,()=>apiFetch(`/media/${id}/rating`,{method:'PUT',body:JSON.stringify(scores)}),'scores'),
   getDiscover:(section,mediaType)=>apiFetch(`/discover?section=${section}&media_type=${mediaType}`),
   getMediaByAnilist:(anilistId)=>apiFetch(`/media/by-anilist/${anilistId}`),
   getProfileStats:()=>apiFetch('/profile/stats'),
@@ -299,11 +299,11 @@ const api={
   backlogClear:(mediaType)=>apiFetch(`/backlog?media_type=${mediaType}`,{method:'DELETE'}),
   getRatingHistory:(id)=>apiFetch(`/media/${id}/rating/history`),
   getPrediction:(it,inLib)=>apiFetch(inLib?`/media/${it.id}/prediction`:`/media/by-anilist/${it.anilist_id}/prediction`),
-  undoRating:(id)=>pushes(id,()=>apiFetch(`/media/${id}/rating/undo`,{method:'POST'})),
-  restoreRating:(id,historyId)=>pushes(id,()=>apiFetch(`/media/${id}/rating/restore`,{method:'POST',body:JSON.stringify({history_id:historyId})})),
+  undoRating:(id)=>pushes(id,()=>apiFetch(`/media/${id}/rating/undo`,{method:'POST'}),'scores'),
+  restoreRating:(id,historyId)=>pushes(id,()=>apiFetch(`/media/${id}/rating/restore`,{method:'POST',body:JSON.stringify({history_id:historyId})}),'scores'),
   getBackups:()=>apiFetch('/backups'),
   createBackup:()=>apiFetch('/backups',{method:'POST'}),
-  restoreBackup:(name)=>apiFetch(`/backups/${encodeURIComponent(name)}/restore`,{method:'POST'}),
+  restoreBackup:(name)=>apiFetch(`/backups/${encodeURIComponent(name)}/restore`,{method:'POST'}).then(r=>{_notSaved.clear();return r;}),
   getLogs:(level)=>apiFetch(`/logs?level=${level||'info'}`),
 };
 let _communityCache={};
@@ -825,12 +825,72 @@ function triggerCategorySearch(){
 // Fire-and-forget background sync to the real backend, mirroring the
 // backend's own "local is authoritative, push happens async" design (FR-24) --
 // the local mutation + render() already happened by the time this is called,
-// so a slow/failed backend call never blocks the UI. Errors are logged, not
-// surfaced -- the backend's own retry queue (FR-26) is what actually recovers
-// a failed push; this is just the frontend's side of telling it what changed.
-function backgroundSync(fn){
-  fn().catch(e=>console.error('backend sync failed:',e));
+// so a slow backend call never blocks the UI. A push that fails is recovered by the
+// backend's own retry queue (FR-26); an edit that couldn't be saved here at all
+// is taken back on the page, which says so (FR-326).
+function backgroundSync(id,fn){
+  fn().catch(e=>saveFailed(id,'list',e));
 }
+// What was lost, per title: 'list' (status, count, rewatch) or 'scores'. A
+// later save of the same kind clears it (editSaved), from any window. 'unread'
+// while what was saved can't be read back.
+const _notSaved=new Map(); // id -> {list, scores, unread}
+let _losses=0; // how often an edit was lost, for noticing a new one
+const _takingBack=new Map(); // id -> {kinds, done}: the reading back under way
+const READ_AGAIN_MS=5000;
+const lostEdits=()=>[..._notSaved.keys()].filter(byId);
+function saveFailed(id,kind,e){
+  console.error('saving failed:',e);
+  if(_takingBack.has(id)){_takingBack.get(id).kinds.add(kind);return;}
+  startTakingBack(id,new Set([kind]));
+}
+function startTakingBack(id,kinds,again){
+  _takingBack.set(id,{kinds,done:takeBack(id,kinds,again).finally(()=>_takingBack.delete(id))});
+}
+function editSaved(id,kind){
+  const u=_notSaved.get(id);if(!u||!u[kind])return;
+  u[kind]=false;
+  if(!u.list&&!u.scores)_notSaved.delete(id);
+  refreshModal('sync-warning',syncWarning);
+}
+const listOf=it=>[it.status,it.progress,it.repeat_count||0].join();
+const scoresOf=it=>it.rating?['story','characters','animation','audio','enjoyment','overall'].map(k=>it.rating[k]||0).join():'';
+async function takeBack(id,kinds,again){
+  let row;
+  do{
+    while(_edits.has(id))await _edits.get(id).catch(()=>{}); // one made since may have been saved
+    try{row=await api.getMedia(id);}
+    catch(e){
+      console.error('reading what was saved failed:',e);
+      if(!byId(id)||e.status===404){_notSaved.delete(id);return;}
+      if(!again){
+        const u=_notSaved.get(id)||{};
+        for(const k of kinds)u[k]=true;
+        u.unread=true;_notSaved.set(id,u);_losses++;showNotSaved();
+      }
+      setTimeout(()=>{if(state.connected&&byId(id)&&!_takingBack.has(id))startTakingBack(id,new Set(),true);},READ_AGAIN_MS);
+      return;
+    }
+  }while(_edits.has(id));
+  const it=byId(id);if(!it){_notSaved.delete(id);return;}
+  const list=listOf(it)!==listOf(row),scores=scoresOf(it)!==scoresOf(row),before=_notSaved.get(id)||{};
+  Object.assign(it,row);
+  if(state.current&&state.current.item.id===id)Object.assign(state.current.item,row);
+  if(state.rerateOffer===id&&!rerateDue(it))closeRerateOffer();
+  // Neither when it was saved after all, and only the answer went missing.
+  if(list||scores)_losses++;
+  if(list||scores||before.list||before.scores)_notSaved.set(id,{list:list||!!before.list,scores:scores||!!before.scores});
+  outdate(_rewatches,id);invalidateInsights();
+  showNotSaved();
+}
+// The mini-player or the widget couldn't save a count (Rust: quit.rs). They can
+// be gone by the time you look, so it's said here too.
+function lostElsewhere(id){
+  if(!state.connected||!byId(id))return;
+  _notSaved.set(id,{..._notSaved.get(id),list:true});_losses++;showNotSaved();
+}
+// The bar at once, over any screen; the page under it when no click is under way.
+function showNotSaved(){refreshModal('sync-warning',syncWarning);renderSoon();}
 
 // Anime/Manga badge (matches design's dangerouslySetInnerHTML pills)
 function pill(mt){
@@ -1063,12 +1123,16 @@ const H = {};
 const appWindow=()=>TAURI?TAURI.window.getCurrentWindow():null;
 H.winMinimize = ()=>{ if(TAURI)appWindow().minimize(); };
 H.winMaximize = ()=>{ if(TAURI)appWindow().toggleMaximize(); };
-// Closing can end the app, so edits still waiting their turn go first.
-H.winClose = async ()=>{
-  if(!TAURI)return;
-  await Promise.race([editsSaved(),new Promise(done=>setTimeout(done,3000))]);
-  appWindow().close();
-};
+H.winClose = ()=>{ if(TAURI)appWindow().close(); };
+// Every way of quitting asks this first (Rust: quit.rs), and waits for the
+// edits still on their way.
+async function quitAsked(round){
+  const answer=reply=>TAURI.core.invoke('quit_answer',{round,reply}).catch(e=>console.error('answering failed:',e));
+  answer('saving');
+  if(document.activeElement)document.activeElement.blur(); // a count typed but not entered counts too
+  await editsSaved();
+  answer(lostEdits().length||[..._unsavedDates.values()].some(u=>!u.hidden&&!u.dropped)?'failed':'saved');
+}
 function go(view){
   state.view=view;closeLibMenus();state.detailMenuOpen=false;
   if((view==='friends'||view==='taste')&&!state.taste)state.taste={mediaType:state.mediaType==='manga'?'manga':'anime'};
@@ -1118,7 +1182,7 @@ const PUSH_CHECKS_MS=[1500,4000,10000,30000];
 const _pushChecks=new Map();
 // Status and progress feed Insights' drop analysis (idea 22), so an edit
 // marks the cached copy stale too.
-function pushes(id,send){_lastCount.delete(id);return inTurn(id,send).then(r=>{watchPush(id);invalidateInsights();return r;});}
+function pushes(id,send,kind){_lastCount.delete(id);return inTurn(id,send).then(r=>{editSaved(id,kind);watchPush(id);invalidateInsights();return r;});}
 // A title's edits are sent one at a time, in the order they were made: two on
 // their way at once can swap places, and the older count would stay.
 const _edits=new Map(); // id -> the last one
@@ -1128,7 +1192,13 @@ function inTurn(id,send){
   _edits.set(id,now);now.then(done,done);
   return now;
 }
-const editsSaved=()=>Promise.allSettled([..._edits.values()]);
+// Done once each is saved, or taken back.
+async function editsSaved(){
+  do{
+    await Promise.allSettled([..._edits.values(),...[..._takingBack.values()].map(t=>t.done),_dateSaves]);
+    await new Promise(go=>setTimeout(go)); // a failed one starts being taken back
+  }while(_edits.size||_takingBack.size);
+}
 // A count still waiting its turn when the next one comes is left out, so fast
 // clicks don't line up. Not the last episode or chapter: reaching it completes
 // the title, even when a -1 follows.
@@ -1140,7 +1210,7 @@ function saveProgress(id,progress,send){
   return inTurn(id,async()=>{
     if(mine.newer)return false;
     await send();return true;
-  }).then(sent=>{if(sent){watchPush(id);invalidateInsights();}})
+  }).then(sent=>{if(sent){editSaved(id,'list');watchPush(id);invalidateInsights();}})
     .finally(()=>{if(_lastCount.get(id)===mine)_lastCount.delete(id);});
 }
 function watchPush(id){
@@ -1189,6 +1259,12 @@ H.retryRefusedPush = async (el)=>{
   }
   state.pushRetrying=null;render();checkBulk();
 };
+H.openNotSaved = ()=>{
+  const id=lostEdits()[0],it=byId(id);
+  _notSaved.delete(id);
+  if(it&&state.view!=='rating')openDetail({source:'lib',item:it});else refreshModal('sync-warning',syncWarning);
+};
+H.hideNotSaved = ()=>{_notSaved.clear();refreshModal('sync-warning',syncWarning);};
 H.hideSyncWarning = ()=>{state.syncWarningHidden=true;refreshModal('sync-warning',syncWarning);};
 
 /* ---- tray mini-player ----
@@ -1199,6 +1275,7 @@ H.hideSyncWarning = ()=>{state.syncWarningHidden=true;refreshModal('sync-warning
 async function takeTrayEdit(path){
   const id=+(/^\/media\/(\d+)\//.exec(path)||[])[1];
   if(!byId(id))return; // still loading: the library comes with the edit in it
+  if(/\/(progress|status)$/.test(path))editSaved(id,'list');
   try{
     while(_edits.has(id))await _edits.get(id).catch(()=>{}); // or its count would go back until ours is in
     const row=await api.getMedia(id),it=byId(id);
@@ -1309,6 +1386,12 @@ function syncWarning(){
   const list=state.pendingConflicts||[];
   const failed=state.conflictLoadFailed;
   const dates=state.connected&&unsavedDatesElsewhere();
+  const lost=state.connected?lostEdits():[];
+  if(lost.length){
+    const it=byId(lost[0]),u=_notSaved.get(it.id),name=esc(displayTitle(it));
+    const what=u.unread?`Your last change to ${name}`:u.list?`${name} is still ${STATUS_LABEL[it.status]}, ${progressLabel(it)}`:`${name} still has ${it.rating?'a score of '+fmtScore(it.rating.overall):'no score'}`;
+    return syncBar('Not saved',lost.length>1?`Your last changes to ${lost.length} titles`:what,state.view==='rating'?null:'openNotSaved','Open','hideNotSaved');
+  }
   if(!dates&&(!state.connected||state.syncWarningHidden||!(list.length||failed)))return `<div id="sync-warning" style="display:none;"></div>`;
   if(dates)return syncBar('Date not saved',`${esc(displayTitle(byId(dates[1].id)))}${dates[1].refused?": the start can't be after the finish":''}`,'openUnsavedDates','Review','hideUnsavedDates');
   const what=list.length===1?displayTitle(list[0]):list.length?`${list.length} titles`:failed;
@@ -1319,7 +1402,7 @@ function syncBar(title,text,act,label,hide){
   return `<div id="sync-warning" role="alert" style="position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:12px;width:max-content;max-width:calc(100vw - 32px);padding:10px 12px 10px 14px;border-radius:11px;background:var(--s1);border:1px solid color-mix(in srgb,var(--warn) 55%,transparent);box-shadow:0 12px 40px var(--shadow);font-size:var(--fs-small);color:var(--t2);">
     <span style="color:var(--warn);font-weight:700;flex:0 0 auto;">${title}</span>
     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${text}</span>
-    <span data-act="${act}" style="flex:0 0 auto;color:var(--warn);font-weight:700;cursor:pointer;">${label}</span>
+    ${act?`<span data-act="${act}" style="flex:0 0 auto;color:var(--warn);font-weight:700;cursor:pointer;">${label}</span>`:''}
     <span data-act="${hide}" aria-label="Hide" style="flex:0 0 auto;color:var(--t4);cursor:pointer;padding:0 2px;">&times;</span>
   </div>`;
 }
@@ -1462,7 +1545,7 @@ H.setLibYear = (el)=>setLibFilter({libYear:el.dataset.arg?+el.dataset.arg:null})
 H.clearLibFilter = ()=>setLibFilter({libGenre:null,libYear:null});
 H.clearLibSearch = ()=>setLibFilter({libGenre:null,libYear:null,libSearch:''});
 H.toggleSec = (el)=>{const [mt,status]=el.dataset.arg.split(':');const cur=secExpanded(mt,status);state.expanded[mt+':'+status]=!cur;persistExpanded();render();};
-H.incProgress = (el,e)=>{e.stopPropagation();const it=byId(+el.dataset.arg);if(it){applyProgress(it,it.progress+1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();}};
+H.incProgress = (el,e)=>{e.stopPropagation();const it=byId(+el.dataset.arg);if(it){applyProgress(it,it.progress+1);backgroundSync(it.id,()=>api.putProgress(it.id,it.progress));render();}};
 H.openDetail = (el)=>{const it=byId(+el.dataset.arg);openDetail({source:'lib',item:it});};
 
 /* search + catalog */
@@ -1727,7 +1810,10 @@ H.openProfileSettings = ()=>{
 };
 H.closeProfileSettings = ()=>{state.profileSettingsOpen=false;setMenuOpen('modal-profileSettings',false);};
 H.disconnect = async ()=>{
+  const before=_losses;
   await editsSaved();
+  if(_losses>before){H.closeProfileSettings();return;} // stay, so the bar can say so
+  _notSaved.clear();
   try{await api.authLogout();}catch(e){}
   state.connected=false;state.profileSettingsOpen=false;state.loginExpiresAt=null;state.loginWaiting=false;state.loginError=null;
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
@@ -1942,13 +2028,13 @@ H.setStatus = (el)=>{const it=state.current.item;const s=el.dataset.arg;
     refreshModal('modal-rewatch',rewatchDialog);
     return;
   }
-  it.status=s;state.editStatus=false;backgroundSync(()=>api.putStatus(it.id,it.status));render();};
-H.rewatchConfirm = ()=>{const it=state.current.item;it.status=state.rewatchConfirm;applyProgress(it,0);state.rewatchConfirm=null;backgroundSync(()=>api.startAgain(it.id,it.status));render();};
+  it.status=s;state.editStatus=false;backgroundSync(it.id,()=>api.putStatus(it.id,it.status));render();};
+H.rewatchConfirm = ()=>{const it=state.current.item;it.status=state.rewatchConfirm;applyProgress(it,0);state.rewatchConfirm=null;backgroundSync(it.id,()=>api.startAgain(it.id,it.status));render();};
 H.rewatchCancel = ()=>{state.rewatchConfirm=null;setMenuOpen('modal-rewatch',false);};
-H.dIncProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress+1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
-H.dDecProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress-1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
+H.dIncProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress+1);backgroundSync(it.id,()=>api.putProgress(it.id,it.progress));render();};
+H.dDecProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress-1);backgroundSync(it.id,()=>api.putProgress(it.id,it.progress));render();};
 // The field names its title, as a date field does.
-H.setProgressManual = (el)=>{const it=byId(+el.dataset.title);if(!it)return;const n=parseInt(el.value,10);if(!isNaN(n)&&n!==it.progress){applyProgress(it,n);backgroundSync(()=>api.putProgress(it.id,it.progress));}el.defaultValue=el.value;render();};
+H.setProgressManual = (el)=>{const it=byId(+el.dataset.title);if(!it)return;const n=parseInt(el.value,10);if(!isNaN(n)&&n!==it.progress){applyProgress(it,n);backgroundSync(it.id,()=>api.putProgress(it.id,it.progress));}el.defaultValue=el.value;render();};
 // FR-52: import the currently-viewed (unimported) title with a chosen status,
 // then switch the detail view into its normal in-library state.
 // Slow to add, it mustn't take the place of a title opened since.
@@ -2684,7 +2770,7 @@ async function importToLibrary(c,status){
   let ex=library.find(x=>x.anilist_id===c.anilist_id);
   if(ex){
     ex.status=status;
-    backgroundSync(()=>api.putStatus(ex.id,status));
+    backgroundSync(ex.id,()=>api.putStatus(ex.id,status));
     return ex;
   }
   const resp=await api.importMedia({...c,status:status});
@@ -2801,7 +2887,7 @@ async function commitRating(){
     const resp=await api.putRating(it.id,rating);
     rating.overall=resp.overall; // FR-9: server-computed value is authoritative
     settleRerate(it,wasDue);
-  }catch(e){ console.error('rating submit failed:',e); }
+  }catch(e){ saveFailed(it.id,'scores',e); }
   invalidateInsights();
 }
 const ANCHOR_SIDE=3,ANCHOR_NEAR=1.5,ANCHOR_SPARSE=3;
@@ -3034,7 +3120,7 @@ function screenKey(){
 
 // A redraw would lose the place a title is being moved to with the keyboard, so
 // on the same page it waits for that to end.
-let _heldRender=false;
+let _heldRender=false,_redrawing=false;
 const isMidMove=()=>!!_keyMove&&_keyMove.isConnected&&screenKey()===_screenKey;
 // Nor may one shut the browser's own color window (the theme maker).
 const isPickingColor=()=>!!state.themeMaker&&!!document.activeElement&&document.activeElement.type==='color';
@@ -3097,7 +3183,8 @@ function render(){
   if(!around){
     // The same when only the field goes, such as a rewatch's.
     if(_typedDate&&screenEl.contains(_typedDate.el))finishDate(true);
-    screenEl.innerHTML=html;
+    _redrawing=true;
+    try{screenEl.innerHTML=html;}finally{_redrawing=false;}
   }
 
   if(focusId&&!around){const n=document.getElementById(focusId);if(n){n.focus();try{n.setSelectionRange(selStart,selEnd);}catch(e){}}}
@@ -4664,7 +4751,10 @@ H.themeType = (el)=>{
   if(hex)m.picks[el.dataset.key]=hex;
   paintThemeMaker();
 };
-H.themeTyped = ()=>{ state.themeMaker.typed=null;paintThemeMaker(); };
+// Leaving the field, not a redraw putting a new one in its place: the browser
+// reports a change for that too, and half a code would be gone.
+H.themeTyped = ()=>{ if(_redrawing||!state.themeMaker)return;state.themeMaker.typed=null;paintThemeMaker(); };
+root.addEventListener('focusout',(e)=>{if(e.target.dataset.change==='themeTyped'&&state.themeMaker&&state.themeMaker.typed)H.themeTyped();}); // a new field reports no change
 H.themeReset = (el)=>{ const m=state.themeMaker;m.typed=null;delete m.picks[el.dataset.arg];paintThemeMaker();document.getElementById('in-theme-'+el.dataset.arg).focus(); };
 // What each row shows: the color picked, or the one that follows from the others.
 function themeRow(m,key){
@@ -6981,6 +7071,7 @@ H.reorderToggle=(el)=>{const r=state.reorder;const i=+el.dataset.arg;r.accept[i]
 // before checking that.
 function takeScores(applied){
   applied.forEach(a=>{const it=byId(a.media_id);if(it&&a.rating){it.rating=a.rating;it.updated_at=a.rating.updated_at;}});
+  applied.forEach(a=>editSaved(a.media_id,'scores'));
   invalidateInsights();
 }
 H.reorderApply=async()=>{
@@ -9355,6 +9446,8 @@ async function pullThenLoadLibrary(){
     appWindow().listen('library-changed',e=>takeTrayEdit(e.payload));
     appWindow().listen('open-title',openTrayTitle);
     appWindow().listen('tray-changed',loadTrayInfo);
+    appWindow().listen('edit-lost',e=>lostElsewhere(e.payload));
+    appWindow().listen('quit-asked',e=>quitAsked(e.payload)).then(()=>TAURI.core.invoke('quit_listening'));
     loadTrayInfo(); // the command palette offers the widget before Settings has been open
     checkForUpdate(false); // in the background; the banner appears when it answers
   }
