@@ -8,6 +8,9 @@ OUT=os.environ.get('OUT','out'); os.makedirs(OUT,exist_ok=True)
 CFG=os.path.join(os.environ['APPDATA'],'com.erikgastelum.myanimerank'); SET=os.path.join(CFG,'settings.json')
 LOGS=os.path.join(os.environ['LOCALAPPDATA'],'com.erikgastelum.myanimerank')
 HERE=os.path.dirname(os.path.abspath(__file__))
+sys.stdout.reconfigure(encoding='utf-8',errors='replace')
+def inner(h):
+    r=W.RECT(); u.GetClientRect(h,C.byref(r)); q=W.POINT(0,0); u.ClientToScreen(h,C.byref(q)); return q.x,q.y,q.x+r.right,q.y+r.bottom
 def say(*a): print(*a,flush=True)
 def shot(name,box=None):
     im=ImageGrab.grab(box,all_screens=False); im.save(f'{OUT}/{name}.png'); return im
