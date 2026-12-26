@@ -731,8 +731,8 @@ For someone who arrives without an AniList history, or with a long list somewher
 | FR-328 | **The page.** "Add many at once", for anime or manga, opened from Search, an empty Home, an empty library tab or the command palette (4.47). Two tabs, "Tick titles" and "Paste a list", fill one selection. Anime and manga each keep their own until it's added or the app closes. |
 | FR-329 | **Tick titles.** AniList's most popular titles as covers, 50 more with each "Show more", and a search in the same place. Ticks stay while you search or change tabs. Titles you already have say so and can't be ticked. |
 | FR-330 | **Paste a list.** One title a line (or one line with commas), with or without numbers and bullets. Each name shows the title it was matched to. A certain match is ticked. One worth a look, such as a name two titles share, is listed first and left unticked, with other titles to swap in. A name that isn't found can be searched for by hand. |
-| FR-331 | **Matching.** Names are looked for among the most popular titles first (up to 500, kept 24 hours), then the rest are searched one request each, through the shared limiter (FR-86). A lookup that fails can be tried again without starting over. |
-| FR-332 | **Adding.** One status for the whole selection, Completed by default, and up to 500 titles at a time. All are added or none. Completed sets progress to the last episode or chapter; no start or finish date is made up. A title already in the library is left as it is. |
+| FR-331 | **Matching.** Names are looked for among the most popular titles first (up to 500, kept 24 hours), then the rest are searched one request each, through the shared limiter (FR-86). For the certain ones, titles of the same name are looked for among what AniList relates to them, 50 in one request, so a remake (Hunter x Hunter, Fruits Basket, Berserk) is left for you to choose. A lookup that fails can be tried again without starting over. |
+| FR-332 | **Adding.** One status for the whole selection, Completed by default, and up to 500 titles at a time. All are added or none. Completed sets progress to the last episode or chapter; no start or finish date is made up. A title already in the library is left as it is. If another AniList account signs in while titles are being added, none are. |
 | FR-333 | **AniList.** Titles are in the library right away and saved to AniList in the background through the saved queue, about 6 a minute, also after a restart. An entry AniList already has is never overwritten (FR-24). |
 | FR-334 | **Rating.** After adding, "Rate them now" goes through the new titles one by one (not offered for Planning). |
 
@@ -1626,7 +1626,7 @@ POST /catalog/match  { media_type, names: [string], search: boolean }
      // search false: up to 500 names, among the most popular titles only. search true: one name, searched on AniList.
 POST /library/add    { media_type, ids: [anilist_id], status }
      ->  { added: [ full media rows ], missing: [anilist_id] }                                     // missing: AniList doesn't have them
-// PRD 4.59. 422 for more than 500, an unknown status, or rewatching/rereading. 502 when AniList can't be reached: nothing was added.
+// PRD 4.59. 422 for more than 500, an unknown status, or rewatching/rereading. 502 when AniList can't be reached, 409 when another account signed in meanwhile: nothing was added.
 ```
 
 ## GET /media/by-anilist/{anilist_id}/friend-scores

@@ -37,9 +37,14 @@ test('ticks titles from the popular ones and a search, and adds them in one go',
   await expect(page.getByRole('checkbox')).toHaveCount(2);
 
   expect(anilist.saved).toEqual([]);
+  // The list's own tab says how the sending goes. It hears of it only once it's open.
+  let open;
+  const opened = new Promise((ok) => { open = ok; });
+  await page.route('**/sync/unsent', async (route) => { await opened; await route.continue(); });
   await ui.act('addAll').click();
   await expect(page.getByText('Added 2 anime as Completed')).toBeVisible();
   await ui.act('nav', 'anime').last().click();
+  open();
   await expect(page.locator('#bulk-line')).toContainText('All 2 done.');
   await ui.unfold('anime:completed');
   await expect(ui.row('Lantern Keepers')).toContainText('12 / 12 eps');
@@ -70,6 +75,33 @@ test('a pasted list is matched, shown and added, and only what is certain is tic
   await expect(page.getByText('Added 2 anime as Planning')).toBeVisible();
   await expect(ui.act('addRate')).toHaveCount(0);
   await expect.poll(() => anilist.saved.map((s) => [s.mediaId, s.status, s.progress]).sort()).toEqual([[1022, 'PLANNING', 0], [1023, 'PLANNING', 0]]);
+});
+
+test('correcting one name leaves what the others ask for ticked', async ({ ui }) => {
+  await openAddMany(ui);
+  // Numbered without a space, and with a spreadsheet's other columns.
+  await paste(ui, '1.lantern\n2\tLantern Keepers\t12\tTV');
+  await expect(section(ui, 'Found (1)')).toContainText('you wrote “Lantern Keepers”');
+  await ui.act('addOthers').first().click();
+  await ui.act('addSwap').filter({ hasText: 'The Movie' }).click();
+  await expect(bar(ui)).toContainText('2 ticked');
+  await expect(box(ui, 'Lantern Keepers')).toBeChecked();
+  await expect(box(ui, 'Lantern Keepers: The Movie')).toBeChecked();
+});
+
+test('a title ticked while others are being added stays ticked', async ({ ui, page }) => {
+  await openAddMany(ui);
+  await box(ui, 'Tin Whale').click();
+  let go;
+  const held = new Promise((ok) => { go = ok; });
+  await page.route('**/library/add', async (route) => { await held; await route.continue(); });
+  await ui.act('addAll').click();
+  await box(ui, 'Lantern Keepers').click();
+  go();
+  await expect(page.getByText('Added 1 anime as Completed')).toBeVisible();
+  await ui.act('addAgain').click();
+  await expect(bar(ui)).toContainText('1 ticked');
+  await expect(box(ui, 'Lantern Keepers')).toBeChecked();
 });
 
 test('a name that was not found can be searched for by hand', async ({ ui, page }) => {

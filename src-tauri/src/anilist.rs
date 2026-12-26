@@ -336,6 +336,24 @@ impl AniList {
         map_catalog(&data["Page"]["media"])
     }
 
+    /// The titles related to any of `ids` (up to 50), and the ones related to
+    /// those: the 1997 and 2016 Berserk have only their manga in common.
+    /// Both media types, and some more than once.
+    pub async fn related_catalog(&self, ids: &[i64]) -> AlResult<Vec<CatalogTitle>> {
+        let q = format!(
+            "query ($idIn: [Int]) {{ Page(page: 1, perPage: 50) {{ media(id_in: $idIn) {{
+               relations {{ nodes {{ {CATALOG_FIELDS} isAdult relations {{ nodes {{ {CATALOG_FIELDS} isAdult }} }} }} }} }} }} }}"
+        );
+        let data = self.graphql(&q, Some(json!({"idIn": ids})), None, 15).await?;
+        let near = arr(&data["Page"]["media"]).into_iter().flat_map(|m| arr(&m["relations"]["nodes"]));
+        let all = near.flat_map(|n| {
+            let further = arr(&n["relations"]["nodes"]);
+            std::iter::once(n).chain(further)
+        });
+        let kept: Vec<Value> = all.filter(|n| n["isAdult"] != true && n["format"] != "MUSIC").collect();
+        map_catalog(&json!(kept))
+    }
+
     /// `search`, for finding the title a typed name means.
     pub async fn search_catalog(&self, query: &str, media_type: &str) -> AlResult<Vec<CatalogTitle>> {
         let q = format!(

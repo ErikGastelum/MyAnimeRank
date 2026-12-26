@@ -11571,6 +11571,62 @@ async fn adding_many_adds_all_or_nothing() {
     assert_eq!(st.db.queued_pushes().unwrap(), Vec::<i64>::new());
 }
 
+/// Another account signs in while the titles are being read from AniList:
+/// they aren't put on its queue. Logged out and in again as the same one, they
+/// are added and sent.
+#[tokio::test]
+async fn adding_many_never_reaches_an_account_that_signs_in_meanwhile() {
+    for (user, code) in [(2, 409), (1, 200)] {
+        let slot: Arc<Mutex<Option<Shared>>> = Default::default();
+        let s = slot.clone();
+        let answer = catalog_by_ids(vec![(1, "ANIME")]);
+        let fake = fake_anilist(move |q, v| {
+            if q.contains("id_in: $idIn") {
+                let st = s.lock().unwrap().clone().unwrap();
+                st.db.clear_auth().unwrap();
+                sign_in(&st, user);
+            }
+            answer(q, v)
+        })
+        .await;
+        let st = state_with(&fake);
+        *slot.lock().unwrap() = Some(st.clone());
+        sign_in(&st, 1);
+        let (got, b) = call(&st, "POST", "/library/add", Some(json!({"media_type": "anime", "ids": [1], "status": "completed"}))).await;
+        assert_eq!(got, code, "{b}");
+        if code == 409 {
+            assert!(st.db.get_media_by_anilist_id(1).unwrap().is_none());
+            assert_eq!(st.db.queued_pushes().unwrap(), Vec::<i64>::new());
+            assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+        } else {
+            wait_for(|| !fake.calls_containing("SaveMediaListEntry").is_empty()).await;
+        }
+        slot.lock().unwrap().take();
+    }
+}
+
+/// Many titles on their way when another account signs in: what's left is
+/// dropped with the queue, stays in the library, and is never sent as them.
+#[tokio::test]
+async fn titles_still_waiting_are_never_sent_to_the_next_account() {
+    let window = Duration::from_millis(1000);
+    let ids: Vec<i64> = (1..=30).collect();
+    let fake = fake_anilist(catalog_by_ids(ids.iter().map(|&i| (i, "ANIME")).collect())).await;
+    let st = AppState::new(Db::open_in_memory().unwrap(), AniList::with_window(&fake.url, window), Config { client_id: "1".into() });
+    st.db.save_auth("token-a", None, 1, "a", Some("POINT_10_DECIMAL")).unwrap();
+    let (code, _) = call(&st, "POST", "/library/add", Some(json!({"media_type": "anime", "ids": ids, "status": "completed"}))).await;
+    assert_eq!(code, 200);
+    wait_for(|| saves_as(&fake, "token-a") > 0).await;
+    st.db.clear_auth().unwrap();
+    st.db.save_auth("token-b", None, 2, "b", Some("POINT_10_DECIMAL")).unwrap();
+    assert!(saves_as(&fake, "token-a") < 30, "some were still waiting");
+    tokio::time::sleep(window * 3).await;
+    sync::retry_pushes(&st, Duration::ZERO).await;
+    assert_eq!(saves_as(&fake, "token-b"), 0);
+    assert_eq!(st.db.queued_pushes().unwrap(), Vec::<i64>::new());
+    assert_eq!(st.db.get_library(None, None, "title").unwrap().len(), 30);
+}
+
 /// Added on AniList's site since the last Pull: that entry isn't written over.
 #[tokio::test]
 async fn adding_many_never_overwrites_an_entry_anilist_has() {
@@ -11595,6 +11651,22 @@ async fn names_are_matched_among_popular_titles_first_and_then_searched() {
             m["popularity"] = json!(1_000_000 - id);
             m
         };
+        if q.contains("relations") {
+            // Too little known for the popular pages: "Show 1 9" again, in
+            // common only through a manga, and two that don't matter.
+            let near = |mut m: Value, further: Vec<Value>| {
+                m["relations"] = json!({"nodes": further});
+                m
+            };
+            let mut manga = named(800, "Show 1 9");
+            manga["type"] = json!("MANGA");
+            let mut adult = named(803, "Show 1 9");
+            adult["isAdult"] = json!(true);
+            let around = vec![near(manga, vec![named(109, "Show 1 9"), named(801, "Show 1 9 (2016)")]), near(named(802, "Show 1 9 Specials"), vec![]), near(adult, vec![])];
+            let asked = v["idIn"].as_array().unwrap().iter();
+            let media: Vec<Value> = asked.map(|id| json!({"relations": {"nodes": if id == 109 { around.clone() } else { vec![] }}})).collect();
+            return (200, json!({"data": {"Page": {"media": media}}}), None);
+        }
         let media = match (v["q"].as_str(), v["page"].as_i64()) {
             (Some("rare season 2"), _) => vec![named(900, "Rare Season 2")],
             (Some(_), _) => vec![],
@@ -11616,15 +11688,23 @@ async fn names_are_matched_among_popular_titles_first_and_then_searched() {
     let (_, b) = call(&st, "POST", "/catalog/match", Some(look_up(json!(["show 2 7", "alias 101", "Rare s2"]), false))).await;
     let ids: Vec<&Value> = b["results"].as_array().unwrap().iter().map(|r| &r["match"]["anilist_id"]).collect();
     assert_eq!(ids, [&json!(207), &json!(101), &Value::Null], "{b}");
-    // Three names never cost more than three requests, and the pages are kept.
-    assert_eq!(fake.calls().len(), 3);
+    // Three names cost three requests at most and one for titles of the same
+    // name, and the pages are kept.
+    assert_eq!(fake.calls().len(), 4);
     // Kept with how popular each is: the series is better known than the film.
     let (_, b) = call(&st, "POST", "/catalog/match", Some(look_up(json!(["comet", "", ""]), false))).await;
     assert_eq!((&b["results"][0]["match"]["anilist_id"], &b["results"][0]["sure"]), (&json!(105), &json!(false)), "{b}");
-    assert_eq!(fake.calls().len(), 3);
+    assert_eq!(fake.calls().len(), 4);
+    // Another title has this one's name, so it's yours to choose.
+    let (_, b) = call(&st, "POST", "/catalog/match", Some(look_up(json!(["show 1 9", "show 1 9 (2016)", ""]), false))).await;
+    let r = &b["results"];
+    let others: Vec<&Value> = r[0]["others"].as_array().unwrap().iter().map(|o| &o["anilist_id"]).collect();
+    assert_eq!((&r[0]["match"]["anilist_id"], &r[0]["sure"], others), (&json!(109), &json!(false), vec![&json!(801)]), "{b}");
+    assert_eq!((&r[1]["match"]["anilist_id"], &r[1]["sure"]), (&json!(801), &json!(true)), "{b}");
+    assert_eq!(fake.calls().len(), 5);
     let (_, page) = call(&st, "GET", "/catalog/popular?media_type=anime&page=2", None).await;
     assert_eq!((page["results"].as_array().unwrap().len(), &page["has_more"]), (50, &json!(true)));
-    assert_eq!(fake.calls().len(), 3);
+    assert_eq!(fake.calls().len(), 5);
 
     let (_, b) = call(&st, "POST", "/catalog/match", Some(look_up(json!(["Rare s2"]), true))).await;
     assert_eq!((&b["results"][0]["match"]["anilist_id"], &b["results"][0]["sure"]), (&json!(900), &json!(true)));

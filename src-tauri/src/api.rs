@@ -1374,6 +1374,7 @@ async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> A
                 break;
             }
         }
+        add_namesakes(&st, &body, &mut titles).await?;
     }
     let results: Vec<Value> = body
         .names
@@ -1387,6 +1388,29 @@ async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> A
         })
         .collect();
     ok(json!({"results": results}))
+}
+
+/// A popular title can share its name with one that isn't popular enough to be
+/// among `titles`: Hunter x Hunter of 1999 and of 2011. Those are looked for
+/// around the titles that would pass as certain, 50 in one request, and put
+/// with the rest, so the name is no longer certain.
+async fn add_namesakes(st: &Shared, body: &MatchIn, titles: &mut Vec<CatalogTitle>) -> Result<(), ApiError> {
+    let mut certain: Vec<i64> = Vec::new();
+    for f in body.names.iter().filter_map(|name| bulk_add::find(name, titles, 0)).filter(|f| f.sure) {
+        let id = titles[f.best].fields.anilist_id;
+        if !certain.contains(&id) {
+            certain.push(id);
+        }
+    }
+    for ids in certain.chunks(bulk_add::PER_PAGE) {
+        for t in st.anilist.at(Priority::Normal).related_catalog(ids).await? {
+            let new = titles.iter().all(|has| has.fields.anilist_id != t.fields.anilist_id);
+            if new && t.fields.media_type == body.media_type && bulk_add::goes_by(&t, &body.names) {
+                titles.push(t);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1406,6 +1430,7 @@ async fn add_titles(State(st): State<Shared>, Body(body): Body<AddIn>) -> ApiRes
     if matches!(body.status.as_str(), "rewatching" | "rereading") {
         return Err(ApiError::new(422, "a title is added before it is rewatched or reread"));
     }
+    let account = st.db.sync_account()?;
     let mut wanted = Vec::new();
     for id in body.ids {
         if !wanted.contains(&id) && st.db.get_media_by_anilist_id(id)?.is_none() {
@@ -1423,7 +1448,9 @@ async fn add_titles(State(st): State<Shared>, Body(body): Body<AddIn>) -> ApiRes
     let missing: Vec<i64> = wanted.iter().copied().filter(|id| !found.contains_key(id)).collect();
     // In the order they were picked, which is the order they're sent in.
     let titles: Vec<MediaFields> = wanted.iter().filter_map(|id| found.remove(id)).collect();
-    let ids = st.db.add_titles(&titles, &body.status)?;
+    let Some(ids) = st.db.add_titles(&titles, &body.status, account)? else {
+        return Err(ApiError::new(409, "another AniList account signed in meanwhile, so nothing was added"));
+    };
     let mut added = Vec::new();
     for &id in &ids {
         if predict::STARTED.contains(&body.status.as_str()) {

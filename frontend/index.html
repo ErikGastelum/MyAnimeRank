@@ -4040,7 +4040,7 @@ H.openAddMany = (el)=>{
   const mt=el.dataset.arg==='manga'?'manga':'anime';
   if(!state.add)state.add={mt,tab:'popular',anime:newAdd(),manga:newAdd()};
   state.add.mt=mt;state.searchCategoryMenuOpen=false;
-  if(addNow().done)state.add[mt]=newAdd();
+  addNow().done=null;
   go('add');loadPopular();
 };
 H.setAddType = (el)=>{state.add.mt=el.dataset.arg;render();loadPopular();};
@@ -4099,8 +4099,10 @@ function addNames(text){
   let lines=text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
   if(lines.length===1&&lines[0].split(',').length>2)lines=lines[0].split(',');
   const names=new Map();
-  for(const line of lines){
-    const name=line.replace(/^\s*(?:[-*•·–—]|\[[ xX]?\]|\d{1,4}[.)])\s+/,'').trim().slice(0,200);
+  for(const row of lines){
+    // Of a spreadsheet's columns, the first with a word in it.
+    const cells=row.split('\t'),line=cells.find(c=>/\p{L}/u.test(c))||cells[0];
+    const name=line.replace(/^\s*(?:(?:[-*•·–—]|\[[ xX]?\]|\d{1,4}[.)])\s+|\d{1,3}[.)](?=[^\d\s]))/,'').trim().slice(0,200);
     if(name&&!names.has(name.toLowerCase()))names.set(name.toLowerCase(),name);
   }
   return [...names.values()];
@@ -4147,7 +4149,8 @@ H.addOthers = (el)=>{const r=addNow().rows[+el.dataset.arg];r.open=!r.open;rende
 // Another title for the same name: it takes the place of the first, ticked.
 H.addSwap = (el)=>{
   const a=addNow(),[i,id]=el.dataset.arg.split(':').map(Number),r=a.rows[i],to=r.others.find(t=>t.anilist_id===id);
-  a.ticked.delete(r.match.anilist_id);
+  // Another name on the list can mean the first one.
+  if(!a.rows.some(o=>o!==r&&o.match&&o.match.anilist_id===r.match.anilist_id))a.ticked.delete(r.match.anilist_id);
   r.others=[r.match,...r.others.filter(t=>t!==to)];r.match=to;r.sure=true;r.open=false;
   if(!inLibrary().has(id))a.ticked.set(id,to);
   render();
@@ -4167,7 +4170,9 @@ H.addAll = async ()=>{
   r.added.forEach(x=>{if(!have.has(x.anilist_id))library.push(x);});
   _uid=library.reduce((m,x)=>Math.max(m,x.id||0),_uid);
   invalidateInsights();followBulk(r.added.map(x=>x.id));
-  if(state.add&&state.add[mt]===a)state.add[mt]={...newAdd(),list:a.list,page:a.page,more:a.more,status,
+  // One ticked while these were on their way is still to be added.
+  const later=new Map([...a.ticked].filter(([id])=>!ids.includes(id)));
+  if(state.add&&state.add[mt]===a)state.add[mt]={...newAdd(),ticked:later,list:a.list,page:a.page,more:a.more,status,
     done:{ids:r.added.map(x=>x.id),status,missing:r.missing.map(id=>displayTitle(a.ticked.get(id)))}};
   if(state.view==='add')render();
 };
@@ -4260,7 +4265,7 @@ function addDone(a,mt){
   const {ids,status,missing}=a.done,n=ids.length;
   return `<div style="background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:30px;max-width:640px;">
     <h2 role="status" style="font-size:var(--fs-head);font-weight:700;margin-bottom:10px;">${n?`Added ${n} ${mt} as ${STATUS_LABEL[status]}`:'Nothing new to add'}</h2>
-    <div style="font-size:var(--fs-body);color:var(--t2);line-height:1.6;margin-bottom:20px;">${n?`They're in your library now. ${n>ADD_PER_MINUTE?`AniList gets them in the background, which takes about ${Math.ceil(n/ADD_PER_MINUTE)} minutes. You can keep using the app, or close it and the rest go out next time.`:'AniList gets them in a moment.'}`:'You have all of these already.'}
+    <div style="font-size:var(--fs-body);color:var(--t2);line-height:1.6;margin-bottom:20px;">${n?`They're in your library now. ${n>ADD_PER_MINUTE?`AniList gets them in the background, which takes about ${Math.ceil(n/ADD_PER_MINUTE)} minutes. You can keep using the app, or close it and the rest go out next time.`:'AniList gets them in a moment.'}`:missing.length?'':'You have all of these already.'}
       ${missing.length?`<div style="margin-top:8px;">AniList no longer has ${missing.map(esc).join(', ')}.</div>`:''}</div>
     <div style="display:flex;flex-wrap:wrap;gap:10px;">${n&&status!=='planning'?actBtn('Rate them now','addRate','',true):''}${actBtn(`Go to your ${mt}`,'nav',mt,!n||status==='planning')}${actBtn('Add more','addAgain','')}</div>
   </div>`;

@@ -32,9 +32,13 @@ pub struct CatalogTitle {
 }
 
 impl CatalogTitle {
-    fn names(&self) -> impl Iterator<Item = &str> {
+    fn titles(&self) -> impl Iterator<Item = &str> {
         let f = &self.fields;
-        [&f.title, &f.title_english, &f.title_native].into_iter().flatten().chain(&self.synonyms).map(String::as_str)
+        [&f.title, &f.title_english, &f.title_native].into_iter().flatten().map(String::as_str)
+    }
+
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.titles().chain(self.synonyms.iter().map(String::as_str))
     }
 
     /// What the page shows of it.
@@ -129,6 +133,13 @@ fn has_words(name: &str, wanted: &str) -> bool {
     (0..words.len()).any(|from| (from + 1..=words.len()).any(|to| words[from..to].concat() == wanted))
 }
 
+/// Whether `title` itself, and not just a nickname of it, is one of `typed`.
+/// A remake often has the very name of the first series.
+pub fn goes_by(title: &CatalogTitle, typed: &[String]) -> bool {
+    let wanted: Vec<String> = typed.iter().map(|t| key(t)).collect();
+    title.titles().any(|n| wanted.contains(&key(n)) || wanted.contains(&key(without_year(n))))
+}
+
 /// Which of `titles` was meant by `typed`. The first `searched` of them are
 /// AniList's own answer to that name, best first. Without one (0), only a
 /// title that's really called that will do; with it there's always an offer.
@@ -145,10 +156,7 @@ pub fn find(typed: &str, titles: &[CatalogTitle], searched: usize) -> Option<Fou
     // "Evangelion" heads the 2007 film's title and is one of its nicknames,
     // but the series is better known: then it's worth asking.
     let better_known = |than: usize| most_popular(&like).filter(|&l| titles[l].popularity > titles[than].popularity);
-    let by_title = |i: usize| {
-        let f = &titles[i].fields;
-        [&f.title, &f.title_english, &f.title_native].into_iter().flatten().any(|n| key(without_year(n)) == wanted || key(n) == wanted)
-    };
+    let by_title = |i: usize| titles[i].titles().any(|n| key(without_year(n)) == wanted || key(n) == wanted);
     let (best, sure) = match (most_popular(&exact), most_popular(&headed)) {
         // An obscure short can have a famous title's nickname: "Demon Slayer"
         // is also what a 2012 short is called.

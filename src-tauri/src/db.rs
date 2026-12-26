@@ -1043,9 +1043,14 @@ impl Db {
     /// every episode or chapter counted. No dates are stamped: these are
     /// mostly titles from years ago, not from today. Every added title is on
     /// the push queue when this returns. Returns the new ids.
-    pub fn add_titles(&self, titles: &[MediaFields], status: &str) -> DbResult<Vec<i64>> {
+    /// None, with nothing added, when the library is no longer `account`'s:
+    /// the queue would send them to whoever signed in since.
+    pub fn add_titles(&self, titles: &[MediaFields], status: &str, account: Option<i64>) -> DbResult<Option<Vec<i64>>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        if sync_account(&tx)? != account {
+            return Ok(None);
+        }
         let now = now_iso();
         let mut added = Vec::new();
         for f in titles {
@@ -1060,7 +1065,7 @@ impl Db {
             added.push(id);
         }
         tx.commit()?;
-        Ok(added)
+        Ok(Some(added))
     }
 
     fn upsert_media(conn: &Connection, f: &MediaFields, status: Option<&str>) -> DbResult<i64> {
