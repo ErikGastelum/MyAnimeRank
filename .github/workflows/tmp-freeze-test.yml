@@ -13,9 +13,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { v: after, run: "regress.py EXE after first" }
-          - { v: after, run: "regress.py EXE after second" }
-          - { v: before, run: "regress.py EXE before second" }
+          - { v: after, run: "regress.py EXE after mini" }
+          - { v: after, run: "regress.py EXE after themes" }
+          - { v: after, run: "regress.py EXE after fresh" }
+          - { v: before, run: "regress.py EXE before fresh" }
+          - { v: before, run: "regress.py EXE before fresh " }
     steps:
       - uses: actions/checkout@v4
       - if: matrix.v == 'after'

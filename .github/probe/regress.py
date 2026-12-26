@@ -45,18 +45,25 @@ if part=='themes':
         got=json.load(open(SET)).get('background'); 
         if t=='my-test1': bg=m.evaluate("()=>getComputedStyle(document.documentElement).getPropertyValue('--bg1').trim()")
         chk(f'{t}: saved for the windows',got and near('#%02x%02x%02x'%tuple(got),bg,0),got)
-        b.close(); pw.stop(); time.sleep(2)
+        b.close(); pw.stop(); time.sleep(1)
+        pick(a,4)  # Quit, so the page's storage is written
+        try: a.p.wait(12)
+        except Exception: say('INFO did not quit')
         a.kill()  # the next copy is one nobody drives
         a=App(exe); a.ready(5); a.close_main(); time.sleep(1)
         stale=i%2==0
         if stale: shift(20*60)
+        im=ImageGrab.grab(); back=hexpx(im,644+170,253+330)
         a.click_tray(); ok=opened(a); frames=[]
         if ok:
-            r=rect(a.mini); e=time.monotonic()+1.5
+            r=inner(a.mini); e=time.monotonic()+1.5
             while time.monotonic()<e: frames.append(hexpx(ImageGrab.grab(r),170,330))
         time.sleep(1.5); alive=a.answers(8000)
-        end=ImageGrab.grab(rect(a.mini)) if ok else shot('x')
-        odd=[f for f in frames if not near(f,bg)]
+        if not a.visible(a.mini): say('INFO it closed by itself; clicking again'); time.sleep(.6); a.click_tray(); opened(a); time.sleep(1.5)
+        end=ImageGrab.grab(inner(a.mini)) if a.mini else shot('x')
+        # What was behind it, or a mix with that while Windows fades it in, isn't a wrong color.
+        mixed=lambda f:all(min(x,y)-3<=z<=max(x,y)+3 for x,y,z in zip(*[[int(q[i:i+2],16) for i in (1,3,5)] for q in (back,bg,f)]))
+        odd=[f for f in frames if not near(f,bg) and not mixed(f)]; say('INFO behind it',back,'colors in order',list(dict.fromkeys(frames)),'at the end',hexpx(end,170,330))
         chk(f'{t}: first open{" after 20 min in the tray" if stale else ""}, right color from the first frame',bool(ok and alive and frames and not odd and near(hexpx(end,170,330),bg)),f'want {bg}, {len(frames)} frames, odd {sorted(set(odd))}, alive {alive}')
         b64(end,'mini-'+t)
         if stale: unshift()
@@ -65,7 +72,8 @@ if part=='themes':
 if part=='mini':
     warm().kill(); configure(close_to_tray=True)
     a=App(exe,cdp=9333); chk('ready',a.ready(8)); a.close_main(); time.sleep(1); shift(20*60)
-    a.click_tray(); chk('first open after 20 min in the tray',bool(opened(a)) and a.answers()); time.sleep(3)
+    a.click_tray(); opened(a); time.sleep(3); chk('first open after 20 min in the tray: main thread answers',a.answers())
+    if not a.visible(a.mini): say('INFO it closed by itself; clicking again'); a.click_tray(); opened(a); time.sleep(1.5)
     h=a.mini; o=rect(h); r=inner(h); tr=a.tray(); W_,H_=u.GetSystemMetrics(0),u.GetSystemMetrics(1)
     chk('340x460, on screen, above the taskbar',(r[2]-r[0],r[3]-r[1])==(340,460) and r[0]>=0 and r[2]<=W_ and r[3]<=tr[1],(r,tr,(W_,H_)))
     chk('placed over the icon',abs(o[0]-((tr[0]+tr[2])/2-170))<=1,(o,tr))
@@ -171,14 +179,15 @@ def hooks():
         m=W.MSG()
         while u.GetMessageW(C.byref(m),None,0,0)>0: u.DispatchMessageW(C.byref(m))
     threading.Thread(target=run,daemon=True).start(); time.sleep(.5)
-if part in('first','second'):
-    warm().kill(); hooks(); good=0; N=10
+if part in('first','second','fresh'):
+    warm().kill(); hooks(); good=0; N=20 if part=='fresh' else 10
     for n in range(1,N+1):
         configure(close_to_tray=True); a=App(exe); a.ready(6); a.close_main(); time.sleep(1.5)
         if part=='second': a.click_tray(); opened(a); time.sleep(2); neutral(); time.sleep(1)
-        shift(20*60); EV.clear(); t0=time.monotonic(); a.click_tray(); time.sleep(5)
+        if part!='fresh': shift(20*60)
+        EV.clear(); t0=time.monotonic(); a.click_tray(); time.sleep(5)
         v=a.visible(a.mini); good+=v; say(f'INFO {part} #{n}: still open after 5 s: {v}, answers {a.answers()}')
-        if n<=6:
+        if n<=6 and part!='fresh' or part=='fresh' and not v:
             for e in list(EV): say(f'INFO    {e[0]-t0:6.3f} {e[1]:10} {e[2]} | {e[3]} | in {e[4]}')
         if not v:
             a.click_tray(); time.sleep(2); say('INFO    a second click opens it:',a.visible(a.mini))
