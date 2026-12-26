@@ -24,6 +24,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::window::Color;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
 
+use crate::quit;
 use crate::widget::{self, WidgetSettings, WIDGET};
 
 pub const MAIN: &str = "main";
@@ -179,7 +180,7 @@ fn build_icon(app: &tauri::App) -> tauri::Result<()> {
                 let _ = widget::set_on(app, on);
             }
             "open" => show_main(app),
-            "quit" => app.exit(0),
+            "quit" => quit::request(app),
             _ => {}
         })
         .on_tray_icon_event(|icon, event| on_icon_event(icon.app_handle(), event));
@@ -314,8 +315,13 @@ fn hide_mini(app: &AppHandle) {
 
 /// Brings the main window up from the tray, from behind, or from minimized.
 pub fn show_main(app: &AppHandle) {
-    let Some(window) = app.get_webview_window(MAIN) else { return };
     refresh_if_stale(app);
+    uncover_main(app);
+}
+
+/// The same without starting the page over, which would drop its edits.
+pub fn uncover_main(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(MAIN) else { return };
     *locked(&app.state::<Tray>().main_hidden_at) = None;
     let _ = window.show();
     let _ = window.unminimize();
@@ -361,8 +367,10 @@ pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
                 api.prevent_close();
                 hide_main(app);
             } else {
-                // A hidden mini-player would otherwise keep the app alive.
-                app.exit(0);
+                // Quitting, rather than letting the window go: a hidden
+                // mini-player would otherwise keep the app alive.
+                api.prevent_close();
+                quit::request(app);
             }
         }
         (MINI, WindowEvent::CloseRequested { api, .. }) => {
@@ -399,7 +407,7 @@ pub fn widget_switched(app: &AppHandle, on: bool) {
     }
     let in_tray = locked(&tray.settings).close_to_tray && tray.available.load(Ordering::Relaxed);
     if !on && !in_tray && locked(&tray.main_hidden_at).is_some() {
-        app.exit(0);
+        quit::request(app);
         return;
     }
     widget::tell_main(app);

@@ -301,6 +301,13 @@ if(TAURI){
   // Opened again: start clean, with the last touched title on top.
   on('mini-shown',()=>{if(!saving.size){finished.clear();failed.clear();justOpened=true;listEl.scrollTop=0;}load();});
   on('library-changed',load);
+  // Quitting waits for the clicks still being saved (Rust: quit.rs).
+  on('quit-asked',async e=>{
+    const answer=reply=>command('quit_answer',{round:e.payload,reply}),before=new Set(failed);
+    answer('saving');
+    while(saving.size)await new Promise(go=>setTimeout(go,50));
+    answer([...failed].some(id=>!before.has(id))?'failed':'saved');
+  }).then(()=>command('quit_listening'));
   on('theme-changed',e=>{MyThemes.load();document.documentElement.dataset.theme=e.payload;});
 }
 if(WIDGET){

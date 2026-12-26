@@ -22,6 +22,7 @@ pub mod franchise;
 pub mod friend_codes;
 pub mod group;
 pub mod guess;
+pub mod quit;
 pub mod reorder;
 pub mod insights;
 pub mod limiter;
@@ -255,6 +256,7 @@ pub fn run() {
         .manage(updater::PendingUpdate::default())
         .manage(tray::Tray::default())
         .manage(widget::Widget::default())
+        .manage(quit::Quit::default())
         .on_window_event(tray::on_window_event)
         .setup(|app| {
             if let Ok(dir) = app.path().app_log_dir() {
@@ -283,7 +285,7 @@ pub fn run() {
             widget::setup(app.handle());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, save_share_image, updater::check_update, updater::install_update, tray::tray_info, tray::set_close_to_tray, tray::set_theme, tray::hide_mini_player, tray::open_main, tray::take_open_title, widget::set_widget, widget::set_widget_pinned, widget::widget_grabbed, widget::refresh_behind_widget])
+        .invoke_handler(tauri::generate_handler![api, start_login, export_rankings, save_bug_report, save_share_image, updater::check_update, updater::install_update, tray::tray_info, tray::set_close_to_tray, tray::set_theme, tray::hide_mini_player, tray::open_main, tray::take_open_title, quit::quit_listening, quit::quit_answer, widget::set_widget, widget::set_widget_pinned, widget::widget_grabbed, widget::refresh_behind_widget])
         .build(tauri::generate_context!())
         .expect("error while running MyAnimeRank")
         .run(|_app, _event| {
