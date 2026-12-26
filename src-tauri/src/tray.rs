@@ -94,7 +94,7 @@ pub struct Tray {
     /// Not by the computer's clock: set back, it would make every click on
     /// the icon look like one that closes the mini-player.
     mini_hidden_at: Mutex<Option<Instant>>,
-    /// The mini-player is coming up and may not have the focus yet.
+    /// The mini-player is coming up and may not be in front yet.
     mini_opening: AtomicBool,
     /// The mini-player was open when the mouse button went down on the icon.
     open_at_press: AtomicBool,
@@ -315,7 +315,9 @@ fn paint(window: &WebviewWindow, color: Color) {
 }
 
 /// The focus may have gone to another window. Like any tray flyout, the
-/// mini-player goes away then.
+/// mini-player goes away then. Only for the main thread, which also shows it:
+/// on another, it could come up between the look at what's in front and the
+/// hiding, and be closed for what was in front before it.
 pub fn mini_lost_focus(app: &AppHandle) {
     if !mini_in_front(app) {
         hide_mini(app);
