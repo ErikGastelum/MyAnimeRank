@@ -94,6 +94,11 @@ test('logging out waits when an edit was just lost', async ({ ui, page }) => {
   await page.evaluate((i) => { H.incProgress({ dataset: { arg: i } }, new Event('x')); H.disconnect(); }, id);
   await expect(bar(page)).toContainText('Not saved');
   expect(await page.evaluate(() => state.connected)).toBe(true);
+  // The same title again, with the bar still up.
+  await page.evaluate((i) => { H.incProgress({ dataset: { arg: i } }, new Event('x')); H.disconnect(); }, id);
+  await page.evaluate(() => editsSaved());
+  await page.waitForTimeout(100);
+  expect(await page.evaluate(() => state.connected)).toBe(true);
   await page.evaluate(() => H.disconnect());
   await expect.poll(() => page.evaluate(() => state.connected)).toBe(false);
 });
@@ -106,7 +111,7 @@ async function inTheDesktopApp(page) {
     const listen = async (name, fn) => { window.heard[name] = fn; };
     window.__TAURI__ = {
       core: { invoke: async (name, args) => {
-        if (name === 'quit_answer' || name === 'quit_listening') window.answers.push(args ? args.reply : name);
+        if (['quit_answer', 'quit_listening', 'edit_lost', 'widget_done'].includes(name)) window.answers.push(args?.reply ?? name);
         if (name === 'tray_info') return { available: false, close_to_tray: false, widget: { on: false, pinned: true } };
         if (name !== 'api') return null;
         const r = await fetch(args.path, { method: args.method, headers: { 'Content-Type': 'application/json' }, body: args.body ?? undefined });
@@ -147,11 +152,106 @@ for (const [where, open, click] of [
     works = false;
     await click(page);
     await page.evaluate(() => { window.heard['quit-asked']({ payload: 2 }); });
-    await expect.poll(async () => (await answers(page)).slice(3)).toEqual(['saving', 'failed']);
-
-    // Also when it had failed before quitting was asked.
-    await expect(page.getByText(/Not saved|Couldn't save/)).toBeVisible();
-    await page.evaluate(() => { window.heard['quit-asked']({ payload: 3 }); });
-    await expect.poll(async () => (await answers(page)).slice(5)).toEqual(['saving', 'failed']);
+    // The widget's failures are told by the main window, which outlives it.
+    const failed = where === 'the widget' ? ['edit_lost', 'saved', 'saving'] : ['failed', 'saving'];
+    await expect.poll(async () => (await answers(page)).slice(3).sort()).toEqual(failed);
   });
 }
+
+test('the main window tells what the widget could not save, until it is saved', async ({ ui, page }) => {
+  await inTheDesktopApp(page);
+  await ui.openHome();
+  const id = await idOf(page, 'Paper Comets');
+  await page.evaluate((i) => window.heard['edit-lost']({ payload: i }), id);
+  await expect(bar(page)).toContainText('Paper Comets is still Watching, 3 / 12 eps');
+  await page.evaluate(() => { window.heard['quit-asked']({ payload: 1 }); });
+  await expect.poll(async () => (await answers(page)).slice(1)).toEqual(['saving', 'failed']);
+
+  await page.request.put(`${ui.url}/media/${id}/progress`, { data: { progress: 4 } });
+  await page.evaluate((i) => window.heard['library-changed']({ payload: `/media/${i}/progress` }), id);
+  await expect(bar(page)).toBeHidden();
+  await page.evaluate(() => { window.heard['quit-asked']({ payload: 2 }); });
+  await expect.poll(async () => (await answers(page)).slice(3)).toEqual(['saving', 'saved']);
+});
+
+test('the widget stops saying so once it is saved from another window', async ({ ui, page }) => {
+  await inTheDesktopApp(page);
+  await ui.open();
+  const id = await idOf(page, 'Paper Comets');
+  await page.goto(`${ui.url}/mini.html?widget`);
+  const allow = await refuse(ui, page, `**/media/${id}/progress`);
+  ui.expectError(/saving progress failed/);
+  await page.getByRole('button', { name: 'One more on Paper Comets' }).click();
+  await expect(page.getByText("Couldn't save. Try again.")).toBeVisible();
+  allow();
+  await page.request.put(`${ui.url}/media/${id}/progress`, { data: { progress: 4 } });
+  await page.evaluate((i) => window.heard['library-changed']({ payload: `/media/${i}/progress` }), id);
+  await expect(page.getByText("Couldn't save. Try again.")).toBeHidden();
+});
+
+test('a widget being closed saves its last clicks first', async ({ ui, page }) => {
+  await inTheDesktopApp(page);
+  await ui.open();
+  await page.goto(`${ui.url}/mini.html?widget`);
+  let save;
+  const held = new Promise((ok) => { save = ok; });
+  await page.route('**/media/*/progress', async (route) => { await held; await route.continue(); });
+  const plus = page.getByRole('button', { name: 'One more on Paper Comets' });
+  for (let n = 0; n < 3; n++) await plus.click();
+  await page.evaluate(() => { window.heard['widget-closing']({}); });
+  await page.waitForTimeout(200);
+  expect(await answers(page)).toEqual(['quit_listening']);
+  save();
+  await expect.poll(() => answers(page)).toEqual(['quit_listening', 'widget_done']);
+  const rows = await (await page.request.get(`${ui.url}/library?media_type=anime&status=watching`)).json();
+  expect(rows.results.find((x) => x.title === 'Paper Comets').progress).toBe(6);
+});
+
+test('rating again after a score was lost clears it, and a count does not', async ({ ui, page }) => {
+  await ui.open();
+  await ui.openTitle('Moth Parade');
+  const id = await page.evaluate(() => state.current.item.id);
+  const allow = await refuse(ui, page, `**/media/${id}/rating`);
+  const rate = async (value) => {
+    await ui.act('editCurrent').click();
+    for (let i = 0; i < 5; i++) await ui.score(value);
+  };
+  await rate(9);
+  await expect(bar(page)).toContainText('Moth Parade still has a score of 5.8');
+  allow();
+  await page.evaluate(() => api.putProgress(state.current.item.id, state.current.item.progress));
+  await expect(bar(page)).toContainText('Moth Parade still has a score of 5.8');
+  await rate(8);
+  await expect(ui.act('editCurrent')).toHaveText('Your score 8.0');
+  await expect(bar(page)).toBeHidden();
+  expect(await page.evaluate(() => lostEdits().length)).toBe(0);
+});
+
+test('a change to many titles clears it too', async ({ ui, page }) => {
+  await ui.openHome();
+  const id = await idOf(page, 'Paper Comets');
+  await refuse(ui, page, `**/media/${id}/progress`);
+  await page.locator('[data-home="now"]').getByRole('button', { name: '+1 for Paper Comets' }).click();
+  await expect(bar(page)).toContainText('Not saved');
+  await page.evaluate((i) => api.putStatuses([i], 'paused'), id);
+  await expect(bar(page)).toBeHidden();
+});
+
+test('redone while what was saved could not be read, it is not reported', async ({ ui, page }) => {
+  await ui.openHome();
+  const id = await idOf(page, 'Paper Comets');
+  const allow = await refuse(ui, page, `**/media/${id}/progress`);
+  const readable = await refuse(ui, page, `**/media/${id}`, 'GET');
+  const plus = page.locator('[data-home="now"]').getByRole('button', { name: '+1 for Paper Comets' });
+  await plus.click();
+  await expect(bar(page)).toContainText('Your last change to Paper Comets');
+  allow();
+  await plus.click();
+  await expect(bar(page)).toBeHidden();
+  const read = page.waitForResponse((r) => r.url().endsWith(`/media/${id}`) && r.ok());
+  readable();
+  await read;
+  await ui.settle();
+  await expect(bar(page)).toBeHidden();
+  expect(await count(page, id)).toBe(5);
+});

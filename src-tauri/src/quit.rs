@@ -28,7 +28,7 @@ enum Reply {
     None,
     Saving,
     Saved,
-    /// One was refused, and the page went back to what was saved.
+    /// One couldn't be saved, and the page still says so.
     Failed,
 }
 
@@ -43,7 +43,12 @@ enum Next {
 enum Phase {
     #[default]
     Idle,
-    Waiting { round: u32, replies: Vec<(String, Reply)> },
+    Waiting {
+        round: u32,
+        replies: Vec<(String, Reply)>,
+        /// The mini-player or the widget lost an edit meanwhile.
+        lost: bool,
+    },
     Asking { since: Instant },
 }
 
@@ -55,7 +60,7 @@ pub struct Quit {
     listening: Mutex<Vec<String>>,
 }
 
-fn next(replies: &[(String, Reply)], time_is_up: bool) -> Next {
+fn next(replies: &[(String, Reply)], lost: bool, time_is_up: bool) -> Next {
     let any = |reply| replies.iter().any(|(_, r)| *r == reply);
     if !time_is_up && (any(Reply::None) || any(Reply::Saving)) {
         return Next::Wait;
@@ -63,8 +68,9 @@ fn next(replies: &[(String, Reply)], time_is_up: bool) -> Next {
     // Only the main window's silence counts: a hidden mini-player may be
     // asleep, and one with a save under way has said so.
     let silent = replies.iter().any(|(label, r)| label == MAIN && *r == Reply::None);
-    if any(Reply::Failed) || any(Reply::Saving) || silent {
-        return Next::Ask { failed: any(Reply::Failed) };
+    let failed = lost || any(Reply::Failed);
+    if failed || any(Reply::Saving) || silent {
+        return Next::Ask { failed };
     }
     Next::Exit
 }
@@ -91,7 +97,7 @@ pub fn request(app: &AppHandle) {
         }
         let mut rounds = locked(&quit.rounds);
         *rounds += 1;
-        *phase = Phase::Waiting { round: *rounds, replies: windows.iter().map(|l| (l.clone(), Reply::None)).collect() };
+        *phase = Phase::Waiting { round: *rounds, replies: windows.iter().map(|l| (l.clone(), Reply::None)).collect(), lost: false };
         *rounds
     };
     for label in &windows {
@@ -102,17 +108,18 @@ pub fn request(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(PATIENCE);
-        go_on(&app, round, None, true);
+        go_on(&app, Some(round), None, true);
     });
 }
 
 /// Takes in one reply, or that time is up, and does what follows from it.
-fn go_on(app: &AppHandle, round: u32, reply: Option<(&str, Reply)>, time_is_up: bool) {
+/// Without a `round` it's about whichever is under way.
+fn go_on(app: &AppHandle, round: Option<u32>, reply: Option<(&str, Reply)>, time_is_up: bool) {
     let quit = app.state::<Quit>();
     let next = {
         let mut phase = locked(&quit.phase);
-        let Phase::Waiting { round: now, replies } = &mut *phase else { return };
-        if *now != round {
+        let Phase::Waiting { round: now, replies, lost } = &mut *phase else { return };
+        if round.is_some_and(|r| r != *now) {
             return;
         }
         if let Some((from, reply)) = reply {
@@ -121,7 +128,7 @@ fn go_on(app: &AppHandle, round: u32, reply: Option<(&str, Reply)>, time_is_up: 
                 *r = reply;
             }
         }
-        let next = next(replies, time_is_up);
+        let next = next(replies, *lost, time_is_up);
         if let Next::Ask { .. } = next {
             *phase = Phase::Asking { since: Instant::now() };
         }
@@ -171,6 +178,29 @@ pub fn quit_listening(window: WebviewWindow, quit: tauri::State<'_, Quit>) {
     }
 }
 
+/// Whether this window's page listens.
+pub fn is_listening(app: &AppHandle, label: &str) -> bool {
+    locked(&app.state::<Quit>().listening).iter().any(|l| l == label)
+}
+
+/// A window goes away for good, with its edits done.
+pub fn gone(app: &AppHandle, label: &str) {
+    locked(&app.state::<Quit>().listening).retain(|l| l != label);
+    go_on(app, None, Some((label, Reply::Saved)), false);
+}
+
+/// The mini-player or the widget couldn't save an edit of this title. The main
+/// window says so, as the other two can be gone from the screen by then.
+#[tauri::command]
+pub fn edit_lost(app: AppHandle, id: i64) {
+    if let Phase::Waiting { lost, .. } = &mut *locked(&app.state::<Quit>().phase) {
+        *lost = true;
+    }
+    if let Err(e) = app.emit_to(MAIN, "edit-lost", id) {
+        log::warn!("could not tell the main window about a lost edit: {e}");
+    }
+}
+
 /// A page's answer to `quit-asked`: "saving" right away, then "saved" or
 /// "failed".
 #[tauri::command]
@@ -180,7 +210,7 @@ pub fn quit_answer(window: WebviewWindow, round: u32, reply: String) {
         "saved" => Reply::Saved,
         _ => Reply::Failed,
     };
-    go_on(window.app_handle(), round, Some((window.label(), reply)), false);
+    go_on(window.app_handle(), Some(round), Some((window.label(), reply)), false);
 }
 
 #[cfg(test)]
@@ -189,7 +219,7 @@ mod tests {
     use crate::tray::MINI;
 
     fn at(main: Reply, mini: Reply, time_is_up: bool) -> Next {
-        next(&[(MAIN.into(), main), (MINI.into(), mini)], time_is_up)
+        next(&[(MAIN.into(), main), (MINI.into(), mini)], false, time_is_up)
     }
 
     #[test]
@@ -210,6 +240,13 @@ mod tests {
         // The rest may still be saved, so it isn't cut short.
         assert_eq!(at(Reply::Failed, Reply::Saving, false), Next::Wait);
         assert_eq!(at(Reply::Failed, Reply::Saving, true), Next::Ask { failed: true });
+    }
+
+    #[test]
+    fn an_edit_lost_meanwhile_asks_once_the_rest_is_done() {
+        let done = [(MAIN.to_string(), Reply::Saved)];
+        assert_eq!(next(&done, true, false), Next::Ask { failed: true });
+        assert_eq!(next(&[(MAIN.to_string(), Reply::Saving)], true, false), Next::Wait);
     }
 
     #[test]
