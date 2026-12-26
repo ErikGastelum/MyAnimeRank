@@ -19,10 +19,12 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::Color;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
+
+use crate::widget::{self, WidgetSettings, WIDGET};
 
 pub const MAIN: &str = "main";
 pub const MINI: &str = "mini";
@@ -40,18 +42,20 @@ const STALE_AFTER: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-struct Settings {
+pub struct Settings {
     /// Closing the main window hides it instead of quitting.
     close_to_tray: bool,
     /// The theme's page color, seen behind a page that's still loading.
     background: Option<[u8; 3]>,
+    /// The desktop widget (`widget.rs`).
+    pub widget: WidgetSettings,
 }
 
 /// Midnight's page color, for before a theme has been picked.
 const DEFAULT_BACKGROUND: [u8; 3] = [12, 13, 16];
 
 impl Settings {
-    fn background(&self) -> Color {
+    pub fn background(&self) -> Color {
         let [r, g, b] = self.background.unwrap_or(DEFAULT_BACKGROUND);
         Color(r, g, b, 255)
     }
@@ -92,9 +96,11 @@ pub struct Tray {
     /// The title the mini-player asked the main window to show, kept until
     /// the page takes it: it may still be loading.
     open_title: Mutex<Option<i64>>,
+    /// The menu's tick for the desktop widget.
+    widget_item: Mutex<Option<CheckMenuItem<Wry>>>,
 }
 
-fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -103,9 +109,9 @@ fn older_than(at: Option<SystemTime>, age: Duration, now: SystemTime) -> bool {
     at.is_some_and(|at| now.duration_since(at).unwrap_or_default() >= age)
 }
 
-/// Hidden for `STALE_AFTER`, and not started over since then either.
-fn is_stale(hidden_at: Option<SystemTime>, refreshed_at: Option<SystemTime>, now: SystemTime) -> bool {
-    older_than(hidden_at, STALE_AFTER, now) && (refreshed_at.is_none() || older_than(refreshed_at, STALE_AFTER, now))
+/// Hidden for `age`, and not started over since then either.
+fn is_stale(hidden_at: Option<SystemTime>, refreshed_at: Option<SystemTime>, age: Duration, now: SystemTime) -> bool {
+    older_than(hidden_at, age, now) && (refreshed_at.is_none() || older_than(refreshed_at, age, now))
 }
 
 // ---------------------------------------------------------------- setup ----
@@ -149,8 +155,12 @@ fn tray_library_present() -> bool {
 }
 
 fn build_icon(app: &tauri::App) -> tauri::Result<()> {
+    let tray = app.state::<Tray>();
+    let widget_on = locked(&tray.settings).widget.on;
+    let widget_item = CheckMenuItemBuilder::with_id("widget", "Desktop widget").checked(widget_on).build(app)?;
     let menu = MenuBuilder::new(app)
         .item(&MenuItemBuilder::with_id("mini", "Mini-player").build(app)?)
+        .item(&widget_item)
         .item(&MenuItemBuilder::with_id("open", "Open MyAnimeRank").build(app)?)
         .separator()
         .item(&MenuItemBuilder::with_id("quit", "Quit").build(app)?)
@@ -163,6 +173,11 @@ fn build_icon(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "mini" => open_mini(app, None),
+            "widget" => {
+                let on = !settings(app).widget.on;
+                // A failed save is logged there; the widget still comes or goes.
+                let _ = widget::set_on(app, on);
+            }
             "open" => show_main(app),
             "quit" => app.exit(0),
             _ => {}
@@ -172,6 +187,7 @@ fn build_icon(app: &tauri::App) -> tauri::Result<()> {
         icon = icon.icon(image.clone());
     }
     icon.build(app)?;
+    *locked(&tray.widget_item) = Some(widget_item);
     Ok(())
 }
 
@@ -201,11 +217,11 @@ fn on_icon_event(app: &AppHandle, event: TrayIconEvent) {
 
 /// A rectangle in physical screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Area {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
+pub struct Area {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
 }
 
 /// Where the mini-player's top left corner goes: centered on the icon, on
@@ -310,11 +326,15 @@ pub fn show_main(app: &AppHandle) {
 /// reloads the library and looks for an update. The daily backup, which a
 /// launch also makes, comes first.
 fn refresh_if_stale(app: &AppHandle) {
+    refresh_if_hidden_for(app, STALE_AFTER);
+}
+
+pub fn refresh_if_hidden_for(app: &AppHandle, age: Duration) {
     let tray = app.state::<Tray>();
     let now = SystemTime::now();
     {
         let mut refreshed = locked(&tray.refreshed_at);
-        if !is_stale(*locked(&tray.main_hidden_at), *refreshed, now) {
+        if !is_stale(*locked(&tray.main_hidden_at), *refreshed, age, now) {
             return;
         }
         *refreshed = Some(now);
@@ -336,7 +356,8 @@ pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
         (MAIN, WindowEvent::CloseRequested { api, .. }) => {
             let tray = app.state::<Tray>();
             let keep = locked(&tray.settings).close_to_tray;
-            if keep && tray.available.load(Ordering::Relaxed) {
+            // The widget stays on the desktop, and needs the app to run.
+            if keep && tray.available.load(Ordering::Relaxed) || widget::is_open(app) {
                 api.prevent_close();
                 hide_main(app);
             } else {
@@ -348,6 +369,11 @@ pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
             api.prevent_close();
             hide_mini(app);
         }
+        (WIDGET, WindowEvent::CloseRequested { api, .. }) => {
+            api.prevent_close();
+            let _ = widget::set_on(app, false);
+        }
+        (WIDGET, WindowEvent::Moved(to)) => widget::moved(app, *to),
         // Like any tray flyout, it goes away when you click elsewhere.
         (MINI, WindowEvent::Focused(false)) => hide_mini(app),
         _ => {}
@@ -361,10 +387,30 @@ fn hide_main(app: &AppHandle) {
     }
 }
 
-/// Tells the other window that `from` changed the library through `path`.
+/// The widget came or went. When it goes, so does an app that only kept
+/// running for it.
+pub fn widget_switched(app: &AppHandle, on: bool) {
+    let tray = app.state::<Tray>();
+    // Taken out of the lock: the call waits for the main thread, which may
+    // be waiting for the lock.
+    let item = locked(&tray.widget_item).clone();
+    if let Some(item) = item {
+        let _ = item.set_checked(on);
+    }
+    let in_tray = locked(&tray.settings).close_to_tray && tray.available.load(Ordering::Relaxed);
+    if !on && !in_tray && locked(&tray.main_hidden_at).is_some() {
+        app.exit(0);
+        return;
+    }
+    widget::tell_main(app);
+}
+
+/// Tells the other windows that `from` changed the library through `path`.
 pub fn library_changed(from: &WebviewWindow, path: &str) {
-    let to = if from.label() == MINI { MAIN } else { MINI };
-    if from.get_webview_window(to).is_some() {
+    for to in [MAIN, MINI, WIDGET] {
+        if to == from.label() || from.get_webview_window(to).is_none() {
+            continue;
+        }
         if let Err(e) = from.emit_to(to, "library-changed", path) {
             log::warn!("could not tell the {to} window about a change: {e}");
         }
@@ -377,11 +423,13 @@ pub fn library_changed(from: &WebviewWindow, path: &str) {
 pub struct TrayInfo {
     available: bool,
     close_to_tray: bool,
+    widget: WidgetSettings,
 }
 
 #[tauri::command]
 pub fn tray_info(tray: tauri::State<'_, Tray>) -> TrayInfo {
-    TrayInfo { available: tray.available.load(Ordering::Relaxed), close_to_tray: locked(&tray.settings).close_to_tray }
+    let settings = *locked(&tray.settings);
+    TrayInfo { available: tray.available.load(Ordering::Relaxed), close_to_tray: settings.close_to_tray, widget: settings.widget }
 }
 
 #[tauri::command]
@@ -390,19 +438,21 @@ pub fn set_close_to_tray(tray: tauri::State<'_, Tray>, keep: bool) -> Result<(),
 }
 
 /// Colors the windows behind the pages like the theme, and has an open
-/// mini-player change with the main window. The page calls this at every
+/// mini-player and widget change with the main window. The page calls this at every
 /// launch and when a theme is picked.
 #[tauri::command]
 pub fn set_theme(app: AppHandle, tray: tauri::State<'_, Tray>, theme: String, background: [u8; 3]) -> Result<(), String> {
     let changed = locked(&tray.settings).background != Some(background);
-    for label in [MAIN, MINI] {
+    for label in [MAIN, MINI, WIDGET] {
         if let Some(window) = app.get_webview_window(label) {
             paint(&window, Color(background[0], background[1], background[2], 255));
         }
     }
-    if app.get_webview_window(MINI).is_some() {
-        if let Err(e) = app.emit_to(MINI, "theme-changed", theme) {
-            log::warn!("could not tell the mini-player about the theme: {e}");
+    for label in [MINI, WIDGET] {
+        if app.get_webview_window(label).is_some() {
+            if let Err(e) = app.emit_to(label, "theme-changed", &theme) {
+                log::warn!("could not tell the {label} window about the theme: {e}");
+            }
         }
     }
     if changed {
@@ -411,14 +461,21 @@ pub fn set_theme(app: AppHandle, tray: tauri::State<'_, Tray>, theme: String, ba
     Ok(())
 }
 
-fn change_settings(tray: &Tray, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
+/// The settings as they are now.
+pub fn settings(app: &AppHandle) -> Settings {
+    *locked(&app.state::<Tray>().settings)
+}
+
+pub fn change_settings(tray: &Tray, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
+    // Held until it's written, so the newest settings are the last on disk.
+    let path = locked(&tray.settings_path);
     let settings = {
         let mut s = locked(&tray.settings);
         change(&mut s);
         *s
     };
-    let path = locked(&tray.settings_path).clone().ok_or("no config folder")?;
-    settings.save(&path).map_err(|e| {
+    let path = path.as_deref().ok_or("no config folder")?;
+    settings.save(path).map_err(|e| {
         log::error!("could not save {}: {e}", path.display());
         e.to_string()
     })
@@ -429,7 +486,7 @@ pub fn hide_mini_player(app: AppHandle) {
     hide_mini(&app);
 }
 
-/// The mini-player's way to the main window, on title `id` when given.
+/// The mini-player's and the widget's way to the main window, on title `id` when given.
 #[tauri::command]
 pub async fn open_main(app: AppHandle, id: Option<i64>) {
     *locked(&app.state::<Tray>().open_title) = id;
@@ -482,12 +539,12 @@ mod tests {
     fn stale_only_after_a_long_hide() {
         let now = SystemTime::now();
         let ago = |mins: u64| Some(now - Duration::from_secs(mins * 60));
-        assert!(!is_stale(None, None, now), "shown");
-        assert!(!is_stale(ago(14), None, now));
-        assert!(is_stale(ago(15), None, now));
-        assert!(!is_stale(ago(60), ago(5), now), "started over 5 minutes ago");
-        assert!(is_stale(ago(60), ago(20), now));
-        assert!(!is_stale(Some(now + Duration::from_secs(60)), None, now), "clock set back");
+        assert!(!is_stale(None, None, STALE_AFTER, now), "shown");
+        assert!(!is_stale(ago(14), None, STALE_AFTER, now));
+        assert!(is_stale(ago(15), None, STALE_AFTER, now));
+        assert!(!is_stale(ago(60), ago(5), STALE_AFTER, now), "started over 5 minutes ago");
+        assert!(is_stale(ago(60), ago(20), STALE_AFTER, now));
+        assert!(!is_stale(Some(now + Duration::from_secs(60)), None, STALE_AFTER, now), "clock set back");
     }
 
     #[test]
@@ -496,7 +553,7 @@ mod tests {
         let path = dir.path().join("config").join("settings.json");
         assert!(!Settings::load(&path).close_to_tray);
         for keep in [true, false] {
-            let saved = Settings { close_to_tray: keep, background: Some([244, 240, 230]) };
+            let saved = Settings { close_to_tray: keep, background: Some([244, 240, 230]), widget: WidgetSettings { on: keep, ..Default::default() } };
             saved.save(&path).unwrap();
             assert_eq!(Settings::load(&path), saved);
         }
@@ -504,9 +561,9 @@ mod tests {
         assert!(!Settings::load(&path).close_to_tray);
         std::fs::write(&path, "{}").unwrap();
         assert!(!Settings::load(&path).close_to_tray);
-        // Written by a version without themes.
+        // Written by a version without themes or the widget.
         std::fs::write(&path, r#"{"close_to_tray":true}"#).unwrap();
-        assert_eq!(Settings::load(&path), Settings { close_to_tray: true, background: None });
+        assert_eq!(Settings::load(&path), Settings { close_to_tray: true, ..Default::default() });
         assert_eq!(Settings::load(&path).background(), Color(12, 13, 16, 255));
     }
 }

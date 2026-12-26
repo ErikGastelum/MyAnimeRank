@@ -661,6 +661,17 @@ A page of sections to put in your own order, and the one the app opens on (backl
 | FR-264 | **Customize.** Lists every section with its place, what it's for, and whether it has anything to show now. A section moves by dragging it or with its up and down buttons, and Hide takes it off the page. Each change is saved at once, on this computer. "Reset to the original layout" shows once something was changed. All of it works from the keyboard, and the command palette (4.47) has Home and Customize Home. |
 | FR-265 | **Adding sections.** Each section is one entry in `HOME_SECTIONS` (frontend/index.html), in the original order. In a layout already saved, a new section comes right after the section before it in that order, and one that no longer exists is ignored. |
 
+## 4.51 Desktop Widget
+
+A small window that stays on the desktop with the next episode to air and what you're watching (backlog idea 90). Desktop only; the window is `src-tauri/src/widget.rs`, its page the mini-player's (`mini.html?widget`, also under `--serve`). No endpoint or schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-266 | **What it shows.** On top, the next episode to air of the shows you're watching: cover, title, episode number, a countdown that ticks, and the day and time in your time zone. Under it everything Watching or Rewatching, as in the mini-player (FR-201): count, bar, -1 and +1, saved the same way. Beside a Watching show's count is how many episodes are out that you haven't watched, or else how long until the next. A title opens in the app. Air dates are the calendar's (FR-225, FR-228); the widget asks for a check when one is due, at most every 10 minutes, and says so when AniList couldn't be reached. |
+| FR-267 | **On the desktop.** 340 x 430, without a taskbar button, beneath every other window. On Windows it comes up when the desktop is shown (Win+D or a click on the wallpaper) and goes back beneath when another window gets the focus. The pin keeps it on top of everything instead. It's dragged by its title bar and comes back where you last dragged it, inside the screen (a move by the system isn't remembered); at first, and when that screen is gone, it's in the main screen's top right corner. |
+| FR-268 | **On and off.** Off by default. "Desktop widget" in Settings and in the tray menu, the command palette, and the widget's own close button. It comes back when the app starts. While it's on, closing the main window hides it and the app keeps running, whatever FR-202's setting; hiding the widget then quits the app, unless that setting keeps it in the tray. Kept in `settings.json`. |
+| FR-269 | **Staying current.** It hears about edits in the other windows, and they about its own, and changes theme with them. A main window that has been closed behind it for 6 hours starts over (FR-203), so changes made on AniList still come in. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1815,6 +1826,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M45 | Bulk edit (4.48, FR-252 to FR-257, backlog idea 37): one status for many titles from the Anime and Manga tabs; PUT /library/status and GET /sync/unsent, no schema change. |
 | M46 | Theme maker (4.49, FR-258 to FR-261, backlog idea 88): themes with your own colors, kept readable; no endpoint or schema change. |
 | M47 | Home (4.50, FR-262 to FR-265, backlog idea 89): a first tab of sections to move and hide, and the page the app opens on; UI only. |
+| M48 | Desktop widget (4.51, FR-266 to FR-269, backlog idea 90): the next episode and what you're watching in a small window on the desktop; no endpoint or schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

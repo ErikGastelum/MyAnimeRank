@@ -7,6 +7,9 @@
   The tray mini-player (PRD 4.35): what you're watching or reading, with +1
   and -1. src-tauri/src/tray.rs opens it; it talks to the same API as
   index.html, and shares its themes (themes.css, themes.js) and fonts.
+
+  mini.html?widget is the desktop widget (PRD 4.51, src-tauri/src/widget.rs):
+  what you're watching only, beneath the next episode to air.
 -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -46,6 +49,18 @@
   .link{flex:0 0 auto;padding:7px 10px;border-radius:8px;background:var(--s3);color:var(--accent);font-weight:600;font-size:12px}
   .empty{padding:56px 28px;text-align:center;color:var(--t3);line-height:1.6}
   .empty .link{margin-top:14px}
+  .widget header{align-items:center;padding:6px 6px 6px 12px}
+  .widget header strong{flex:1;color:var(--t2)}
+  .widget header button{flex:0 0 30px;height:28px;padding:0;display:flex;align-items:center;justify-content:center}
+  .widget header button:hover{background:var(--s3)}
+  .widget header button[aria-pressed=true]{color:var(--accent)}
+  .next{display:flex;gap:12px;padding:12px;border-bottom:1px solid var(--line2);background:var(--s1)}
+  .next .cover{flex-basis:50px;height:71px}
+  .next .title{margin-bottom:3px}
+  .next div div{font-size:12px;color:var(--t3);line-height:1.5}
+  .next .in{font-size:20px;font-weight:700;color:var(--accent);line-height:1.3}
+  .widget .count{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .stale{padding:7px 12px;font-size:12px;color:var(--warn);border-bottom:1px solid var(--line2)}
   footer{padding:9px 12px;border-top:1px solid var(--line2);text-align:center}
   footer button{color:var(--t2);font-weight:600;font-size:12px;padding:4px 10px}
   footer button:hover{color:var(--t1)}
@@ -53,6 +68,7 @@
 </head>
 <body>
 <header role="tablist"></header>
+<section></section>
 <main></main>
 <footer><button data-act="open">Open MyAnimeRank</button></footer>
 <script>
@@ -60,8 +76,10 @@
 const TAURI=window.__TAURI__||null;
 const TABS={anime:{label:'Watching',statuses:['watching','rewatching'],unit:'eps'},
   manga:{label:'Reading',statuses:['reading','rereading'],unit:'ch'}};
+const WIDGET=new URLSearchParams(location.search).has('widget');
+if(WIDGET){delete TABS.manga;document.title='MyAnimeRank widget';document.body.className='widget';document.querySelector('footer').remove();}
 const listEl=document.querySelector('main'),tabsEl=document.querySelector('header');
-let tab='anime';try{if(localStorage.getItem('mar_mini_tab')==='manga')tab='manga';}catch(e){}
+let tab='anime';try{if(!WIDGET&&localStorage.getItem('mar_mini_tab')==='manga')tab='manga';}catch(e){}
 // null = not loaded yet; phase says what to show instead of the lists.
 let lists=null,phase='loading';
 // Titles finished here stay in their place, with a way to rate them, until
@@ -101,7 +119,9 @@ async function load(){
       // Last touched first: the one you're in the middle of is on top.
       next[mt]=got.flatMap(r=>r.results).sort((a,b)=>String(b.updated_at||'').localeCompare(String(a.updated_at||'')));
     }
+    const airs=WIDGET?await call('/upcoming').catch(e=>{console.error('air dates failed:',e);return upcoming;}):null;
     if(seq!==loadSeq)return;
+    upcoming=airs;
     // Rows keep their places while it's open, so +1 twice hits the same title.
     if(lists&&!justOpened)for(const mt in next){
       for(const it of next[mt])finished.delete(it.id);
@@ -116,7 +136,68 @@ async function load(){
     if(!lists)phase='failed';
   }
   render();
+  if(upcoming&&upcoming.airing_due)checkAiring();
 }
+
+/* ---- the widget's next episode ----
+   GET /upcoming has the air dates as last checked, and says when they're due
+   for another look; the main window asks as well while it's open. */
+const ATTEMPT_EVERY_MS=10*60*1000;
+let upcoming=null,attemptedAt=0,checkFailed=false,pinned=false;
+async function checkAiring(){
+  if(Date.now()-attemptedAt<ATTEMPT_EVERY_MS)return;
+  attemptedAt=Date.now();
+  try{await call('/upcoming/airing','POST');checkFailed=false;}
+  catch(e){console.error('checking air dates failed:',e);checkFailed=true;}
+  load();
+}
+const hasAired=a=>a.airing_at*1000<=Date.now();
+const airingOf=id=>((upcoming||{}).airing||[]).find(a=>a.media_id===id);
+// Calendar days from now, by this computer's clock.
+function daysAway(ms){const a=new Date(),b=new Date(ms);a.setHours(12,0,0,0);b.setHours(12,0,0,0);return Math.round((b-a)/864e5);}
+function airsIn(at){
+  const min=Math.round((at*1000-Date.now())/60000);
+  if(min<=0)return 'Out now';
+  if(min<60)return `in ${min} min`;
+  const h=Math.floor(min/60),d=daysAway(at*1000);
+  return h<24?`in ${h}h${min%60?` ${min%60}m`:''}`:`in ${d} day${d===1?'':'s'}`;
+}
+// For a row: no room for the minutes.
+const airsSoon=at=>airsIn(at).replace(/h .*/,'h');
+function airsAt(at){
+  const n=daysAway(at*1000),d=new Date(at*1000),time=d.toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'});
+  return `${n===0?'Today':n===1?'Tomorrow':n===-1?'Yesterday':d.toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'})}, ${time}`;
+}
+const TICKS={in:airsIn,soon:airsSoon,at:airsAt};
+const ticking=(what,at)=>`<span data-${what}="${at}">${TICKS[what](at)}</span>`;
+// Beside a row's count: the episodes out that you haven't watched, or else how
+// long until the next. A rewatch counts from its own start, so it has neither.
+function airNote(it,progress){
+  const a=airingOf(it.id);if(!a||!a.next_episode||it.status!=='watching')return '';
+  const out=a.next_episode-(hasAired(a)?0:1)-progress;
+  return out>0?` &middot; ${out} to watch`:a.airing_at&&!hasAired(a)?` &middot; next ${ticking('soon',a.airing_at)}`:'';
+}
+function nextEpisode(){
+  if(phase!=='ready'||!lists.anime.length)return '';
+  const a=((upcoming||{}).airing||[]).find(x=>x.airing_at);
+  const stale=checkFailed?`<div class="stale" role="status">Couldn't reach AniList, so air dates may be old.</div>`:'';
+  if(!a)return stale+(stale||!upcoming||upcoming.airing_due?'':'<div class="next"><div>No air dates right now for what you\'re watching.</div></div>');
+  const name=titleOf(a);
+  return `<div class="next">${coverOf(a,name)}<div class="info">
+    <button class="title" data-act="open" data-id="${a.media_id}" data-next title="${esc(name)}">${esc(name)}</button>
+    <div>Episode ${a.next_episode}${a.episodes?` of ${a.episodes}`:''}</div>
+    <div class="in">${ticking('in',a.airing_at)}</div>
+    <div>${ticking('at',a.airing_at)}</div></div></div>${stale}`;
+}
+const ICON=(d)=>`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+const widgetBar=()=>{
+  const button=(act,label,icon,more='')=>`<button data-act="${act}" title="${label}" aria-label="${label}"${more}>${ICON(icon)}</button>`;
+  return `<strong data-tauri-drag-region>Next episode</strong>`
+    +button('open','Open MyAnimeRank','M14 4h6v6M20 4l-9 9M18 14v6H4V6h6')
+    +button('pin','Keep on top','M9 4h6l-1 7 4 4H6l4-4zM12 15v6',` aria-pressed="${pinned}"`)
+    +button('close','Hide the widget','M6 6l12 12M18 6L6 18');
+};
+const coverOf=(it,name)=>`<div class="cover">${esc(initials(name))}${it.cover_url?`<img src="${esc(it.cover_url)}" alt="" onerror="this.remove()">`:''}</div>`;
 
 function row(it){
   const unit=TABS[it.media_type].unit,n=total(it),name=titleOf(it),done=finished.has(it.id);
@@ -128,10 +209,10 @@ function row(it){
     :`<button class="step" data-act="step" data-by="-1" data-id="${it.id}" aria-label="One less on ${esc(name)}"${p<=0?' disabled':''}>&minus;</button>
       <button class="step plus" data-act="step" data-by="1" data-id="${it.id}" aria-label="One more on ${esc(name)}"${n!=null&&p>=n?' disabled':''}>+1</button>`;
   return `<div class="row">
-    <div class="cover">${esc(initials(name))}${it.cover_url?`<img src="${esc(it.cover_url)}" alt="" onerror="this.remove()">`:''}</div>
+    ${coverOf(it,name)}
     <div class="info">
       <button class="title" data-act="open" data-id="${it.id}" title="${esc(name)}">${esc(name)}</button>
-      <div class="count">${done?'Finished &middot; ':it.status==='rewatching'?'Rewatch &middot; ':it.status==='rereading'?'Reread &middot; ':''}${p}${n!=null?` / ${n}`:''} ${unit}</div>
+      <div class="count">${done?'Finished &middot; ':it.status==='rewatching'?'Rewatch &middot; ':it.status==='rereading'?'Reread &middot; ':''}${p}${n!=null?` / ${n}`:''} ${unit}${done?'':airNote(it,p)}</div>
       ${note?`<div class="note" role="status">${note}</div>`:n?`<div class="bar"><i style="width:${Math.min(100,p/n*100)}%"></i></div>`:''}
     </div>${buttons}</div>`;
 }
@@ -139,7 +220,8 @@ function render(){
   // Redrawing drops the focused button and could move the list.
   const f=document.activeElement&&document.activeElement.closest('[data-act]'),top=listEl.scrollTop;
   const key=f&&{...f.dataset};
-  tabsEl.innerHTML=Object.entries(TABS).map(([mt,t])=>`<button role="tab" data-act="tab" data-mt="${mt}" aria-selected="${mt===tab}">${t.label}${phase==='ready'?`<span>${lists[mt].filter(x=>!finished.has(x.id)).length}</span>`:''}</button>`).join('');
+  document.querySelector('section').innerHTML=WIDGET?nextEpisode():'';
+  tabsEl.innerHTML=WIDGET?widgetBar():Object.entries(TABS).map(([mt,t])=>`<button role="tab" data-act="tab" data-mt="${mt}" aria-selected="${mt===tab}">${t.label}${phase==='ready'?`<span>${lists[mt].filter(x=>!finished.has(x.id)).length}</span>`:''}</button>`).join('');
   const say=(text,act,label)=>`<div class="empty">${text}${act?`<br><button class="link" data-act="${act}">${label}</button>`:''}</div>`;
   let html;
   if(phase==='loading')html=say('Loading…');
@@ -147,9 +229,9 @@ function render(){
   else if(phase==='signed-out')html=say('Log in to AniList in the app to see your lists here.','open','Open MyAnimeRank');
   else html=lists[tab].map(row).join('')||say(tab==='anime'?"You're not watching anything right now.":"You're not reading anything right now.");
   listEl.innerHTML=html;listEl.scrollTop=top;
-  if(key){const same=[...document.querySelectorAll('[data-act]')].find(b=>Object.keys(key).every(k=>b.dataset[k]===key[k]));
+  if(key){const same=[...document.querySelectorAll('[data-act]')].find(b=>JSON.stringify({...b.dataset})===JSON.stringify(key));
     // Gone, or nothing left to count: stay on its row.
-    const to=same&&!same.disabled?same:key.id&&listEl.querySelector(`.title[data-id="${key.id}"]`)||tabsEl.querySelector('[aria-selected=true]');
+    const to=same&&!same.disabled?same:key.id&&listEl.querySelector(`.title[data-id="${key.id}"]`)||tabsEl.querySelector(WIDGET?'button':'[aria-selected=true]');
     if(to)to.focus();}
 }
 
@@ -199,10 +281,12 @@ document.addEventListener('click',e=>{
   if(el.dataset.act==='step')step(id,+el.dataset.by);
   else if(el.dataset.act==='tab'){tab=el.dataset.mt;try{localStorage.setItem('mar_mini_tab',tab);}catch(_){}listEl.scrollTop=0;render();}
   else if(el.dataset.act==='open')command('open_main',{id});
+  else if(el.dataset.act==='pin'){pinned=!pinned;render();command('set_widget_pinned',{pinned});}
+  else if(el.dataset.act==='close')command('set_widget',{on:false});
   else if(el.dataset.act==='retry'){phase='loading';render();load();}
 });
 document.addEventListener('keydown',e=>{
-  if(e.key==='Escape')command('hide_mini_player');
+  if(e.key==='Escape'&&!WIDGET)command('hide_mini_player');
   // The arrows go down the list, or across the two tabs.
   const dir={ArrowDown:1,ArrowRight:1,ArrowUp:-1,ArrowLeft:-1}[e.key],on=document.activeElement.closest('[data-act]');
   if(!dir||!on||e.altKey||e.ctrlKey||e.metaKey)return;
@@ -213,11 +297,35 @@ document.addEventListener('keydown',e=>{
 document.addEventListener('contextmenu',e=>e.preventDefault());
 
 if(TAURI){
-  const on=(name,fn)=>TAURI.event.listen(name,fn,{target:'mini'}).catch(e=>console.error('listen failed:',e));
+  const on=(name,fn)=>TAURI.event.listen(name,fn,{target:WIDGET?'widget':'mini'}).catch(e=>console.error('listen failed:',e));
   // Opened again: start clean, with the last touched title on top.
   on('mini-shown',()=>{if(!saving.size){finished.clear();failed.clear();justOpened=true;listEl.scrollTop=0;}load();});
   on('library-changed',load);
   on('theme-changed',e=>{MyThemes.load();document.documentElement.dataset.theme=e.payload;});
+}
+if(WIDGET){
+  tabsEl.removeAttribute('role');tabsEl.dataset.tauriDragRegion='';
+  // Only a move that starts here is remembered. On window, as Tauri's own
+  // handler starts the drag and stops the event.
+  window.addEventListener('mousedown',e=>{if(e.button===0&&e.target.closest('[data-tauri-drag-region]')&&!e.target.closest('button'))command('widget_grabbed');},true);
+  if(TAURI)TAURI.core.invoke('tray_info').then(t=>{pinned=t.widget.pinned;render();}).catch(e=>console.error('tray info failed:',e));
+  // The times tick on their own, without a redraw. An episode that comes out
+  // changes the rows too, and has the next one looked up.
+  let wasOut=0;
+  setInterval(()=>{
+    for(const what in TICKS)document.querySelectorAll(`[data-${what}]`).forEach(n=>{n.textContent=TICKS[what](+n.dataset[what]);});
+    const out=((upcoming||{}).airing||[]).filter(a=>a.airing_at&&hasAired(a)).length;
+    if(out>wasOut)render();
+    wasOut=out;
+    if(out)checkAiring();
+  },30*1000);
+  // It's never opened again as the mini-player is, so now and then it starts
+  // clean by itself, but not under the mouse.
+  setInterval(()=>{
+    if(!saving.size&&!document.body.matches(':hover')){finished.clear();failed.clear();justOpened=true;}
+    command('refresh_behind_widget');
+    load();
+  },30*60*1000);
 }
 render();load();
 </script>
