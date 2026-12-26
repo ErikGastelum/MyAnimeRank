@@ -13,10 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { v: after, run: "regress.py EXE after themes" }
-          - { v: after, run: "regress.py EXE after mini" }
-          - { v: after, run: "regress.py EXE after overflow" }
-          - { v: before, run: "regress.py EXE before overflow" }
+          - { v: after, run: "regress.py EXE after stay" }
+          - { v: before, run: "regress.py EXE before stay" }
+          - { v: after, run: "regress.py EXE after widget2" }
+          - { v: before, run: "regress.py EXE before widget2" }
     steps:
       - uses: actions/checkout@v4
       - if: matrix.v == 'after'

@@ -132,4 +132,32 @@ if part=='overflow':
         a.click_tray(); ok=bool(opened(a)); time.sleep(3); alive=a.answers(8000); chk(f'#{n} clicked there after 20 min in the tray: mini-player shown, main thread answers',ok and alive,(ok,alive))
         if n==1: b64(shot('overflow2'),'overflow-open-'+label)
         unshift(); a.kill()
+def fg():
+    h=u.GetForegroundWindow(); t=C.create_unicode_buffer(80); c=C.create_unicode_buffer(80); u.InternalGetWindowText(h,t,80); u.GetClassNameW(h,c,80); return f'{c.value}|{t.value[:30]}'
+def watch(a,name,secs=6):
+    t0=time.monotonic(); last=None; seen=False
+    while time.monotonic()-t0<secs:
+        v=(a.visible(a.mini),fg())
+        if v!=last: say(f'INFO    {time.monotonic()-t0:5.2f}s mini={v[0]} focus={v[1]}'); last=v
+        seen|=v[0]; time.sleep(.01)
+    chk(f'{name}: opened, and still there after {secs} s',seen and a.visible(a.mini)); 
+if part=='stay':
+    warm().kill()
+    for widget_on in (False,True):
+        for stale in (False,True):
+            if stale and label=='before': continue
+            for n in (1,2,3):
+                configure(close_to_tray=True,widget={'on':widget_on,'pinned':False,'position':None})
+                a=App(exe); a.ready(6); a.close_main(); time.sleep(1.5)
+                if stale: shift(20*60)
+                nm=f'widget {"on" if widget_on else "off"}, {"20 min" if stale else "just"} in the tray #{n}'
+                a.click_tray(); watch(a,nm)
+                if n==1: b64(shot('stay'),f'stay-{label}-{int(widget_on)}{int(stale)}')
+                neutral(); time.sleep(1); a.click_tray(); watch(a,nm+', opened again',4)
+                unshift(); a.kill()
+if part=='widget2':
+    warm().kill(); configure(close_to_tray=True,widget={'on':True,'pinned':False,'position':None})
+    a=App(exe); a.ready(6); w=wait(lambda:a.visible(a.widget) and a.widget,8); say('INFO widget rect',rect(w)); a.close_main(); time.sleep(1); a.click_tray(); opened(a); say('INFO mini rect',rect(a.mini)); time.sleep(1); neutral()
+    pick(a,2); chk('widget off from the menu',bool(wait(lambda:not a.visible(w),6))); time.sleep(1); chk('  app keeps running in the tray',a.p.poll() is None and a.answers()); a.click_tray(); chk('  mini-player opens',bool(opened(a)) and a.answers()); time.sleep(1); neutral(); time.sleep(1)
+    shift(-20*60); a.click_tray(); say('INFO after the clock is set back 20 min, a tray click opens the mini-player:',bool(opened(a,4))); unshift(); a.kill()
 say(f'PART {part} on {label}: {fails} failed')
