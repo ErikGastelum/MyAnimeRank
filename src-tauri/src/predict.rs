@@ -78,6 +78,11 @@ pub enum NoPrediction {
     TooFewRated,
 }
 
+/// How much each facet counts towards two titles being alike.
+pub const GENRE_WEIGHT: f64 = 0.5;
+pub const TAG_WEIGHT: f64 = 0.35;
+pub const STUDIO_WEIGHT: f64 = 0.15;
+
 fn set(xs: &[String]) -> HashSet<String> {
     xs.iter().map(|s| s.to_lowercase()).collect()
 }
@@ -96,9 +101,9 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
 /// weight, so a title with no tags yet is matched on genres and studios.
 pub fn similarity(target: &MediaFields, other: &MediaFields) -> f64 {
     let facets = [
-        (0.5, set(&target.genres), set(&other.genres)),
-        (0.35, set(&target.tags), set(&other.tags)),
-        (0.15, set(&target.producers), set(&other.producers)),
+        (GENRE_WEIGHT, set(&target.genres), set(&other.genres)),
+        (TAG_WEIGHT, set(&target.tags), set(&other.tags)),
+        (STUDIO_WEIGHT, set(&target.producers), set(&other.producers)),
     ];
     let mut total = 0.0;
     let mut score = 0.0;

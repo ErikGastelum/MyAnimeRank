@@ -2962,6 +2962,11 @@ impl Db {
                 "anime": crate::insights::taste_profile(&rated, "anime"),
                 "manga": crate::insights::taste_profile(&rated, "manga"),
             },
+            // What the taste profile says beyond those averages (PRD 4.52).
+            "taste_detail": {
+                "anime": crate::taste::profile(&rated, "anime"),
+                "manga": crate::taste::profile(&rated, "manga"),
+            },
             "studio_affinity": crate::insights::studio_affinity(&rated),
             "tag_insights": {
                 "anime": crate::insights::tag_insights(&rated, "anime"),
@@ -2978,6 +2983,11 @@ impl Db {
             // Predicted score (backlog idea 24), in crate::predict.
             "prediction_accuracy": self.prediction_accuracy()?,
         }))
+    }
+
+    /// The taste map (PRD 4.52).
+    pub fn taste_map(&self, media_type: &str) -> DbResult<Value> {
+        Ok(crate::taste::map(&self.select_media("SELECT * FROM media", &[])?, media_type))
     }
 
     /// Idea 23: when each title was first rated, from its oldest score

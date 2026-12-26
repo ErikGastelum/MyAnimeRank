@@ -18,6 +18,7 @@ const PAGES = [
   ['Achievements', (ui) => ui.nav('achievements'), ['1 of 12 earned', 'Getting started']],
   ['Profile', (ui) => ui.nav('profile'), ['Tester', '5 days watched', 'Favorites', 'Nagi Asakura']],
   ['Stats', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); }, ['Genres', 'Mystery', 'Studio Heron']],
+  ['Stats, taste map', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); await ui.act('setStatsTab', 'map').click(); }, ['Taste map', 'Not scored', 'on average']],
   ['Stats, scoring', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); await ui.act('setStatsTab', 'scoring').click(); }, ['Score distribution', 'Two Left Shoes']],
   ['Stats, habits', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); await ui.act('setStatsTab', 'habits').click(); }, ['You usually drop at episode 4']],
   ['Year in review', async (ui) => { await ui.nav('profile'); await ui.act('openReview').click(); await ui.act('reviewYear', YEAR - 1).click(); }, [`${YEAR - 1} in Review`, 'Top Titles', 'Harbor of Glass']],
