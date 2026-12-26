@@ -14,6 +14,9 @@ jobs:
       matrix:
         include:
           - { v: after, run: "regress.py EXE after themes" }
+          - { v: after, run: "regress.py EXE after persist" }
+          - { v: before, run: "regress.py EXE before persist" }
+          - { v: before, run: "regress.py EXE before persistkill" }
     steps:
       - uses: actions/checkout@v4
       - if: matrix.v == 'after'

@@ -39,7 +39,8 @@ if part=='themes':
     warm().kill()
     for i,(t,bg) in enumerate(THEMES.items()):
         configure(close_to_tray=True)
-        a=App(exe,cdp=9333); a.ready(6); pw,b=pages(9333); m=page(b,'main')
+        shutil.rmtree(LOGS+'/EBWebView',ignore_errors=True)  # each theme from a clean start
+        a=App(exe,cdp=9333); a.ready(9); pw,b=pages(9333); m=page(b,'main')
         m.evaluate("()=>{localStorage.setItem('mar_themes',JSON.stringify([{id:'my-test1',name:'Test',base:'midnight',picks:{page:'#123456'}}]));MyThemes.load()}")
         m.evaluate("t=>wearTheme(t)",t); time.sleep(1.5)
         got=json.load(open(SET)).get('background'); 
@@ -69,6 +70,23 @@ if part=='themes':
         if stale: unshift()
         a.kill()
 
+def left():
+    return subprocess.run('tasklist /fi "imagename eq msedgewebview2.exe" /nh',shell=True,capture_output=True,text=True).stdout.count('msedgewebview2')
+if part in('persist','persistkill'):
+    configure(close_to_tray=True); a=App(exe); a.ready(9); promote(); time.sleep(3); pick(a,4)
+    try: a.p.wait(12)
+    except Exception: a.kill()
+    wait(lambda:not left(),15,.5); worn='midnight'
+    for t in ['twilight','sakura','lantern','daylight','manga','midnight','twilight','lantern']:
+        a=App(exe,cdp=9333); a.ready(7); pw,b=pages(9333); m=page(b,'main'); got=m.evaluate("()=>[localStorage.getItem('mar_theme'),document.documentElement.dataset.theme]")
+        chk(f'{part}: started in {worn}',got[1]==worn,got)
+        m.evaluate("t=>wearTheme(t)",t); say('INFO    set',t,'reads back',m.evaluate("()=>localStorage.getItem('mar_theme')")); b.close(); pw.stop(); time.sleep(8); worn=t
+        if part=='persist':
+            pick(a,4)
+            try: a.p.wait(12); say('INFO    quit from the menu')
+            except Exception: say('INFO    did not quit'); a.p.kill()
+            wait(lambda:not left(),15,.5); say('INFO    webview processes left',left())
+        else: a.kill()
 if part=='mini':
     warm().kill(); configure(close_to_tray=True)
     a=App(exe,cdp=9333); chk('ready',a.ready(8)); a.close_main(); time.sleep(1); shift(20*60)
