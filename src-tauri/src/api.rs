@@ -8,7 +8,7 @@
 //! No CORS layer, deliberately: several routes write to the user's real
 //! AniList account, and nothing but the app's own page should reach them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::bulk_add::{self, Catalog, CatalogTitle, Found, Typed};
 use crate::anilist::{self, AlError, FriendLookup, PickCheck, PickFilters, PickKind, PickPool, PickSize, PICK_BUDGET, PICK_DEPTH};
 use crate::db::{self, AnchorError, Auth, Friend, FriendDuel, HistoryCause, Media, MediaFields, Rating, RestoreOutcome, Scores};
 use crate::backlog;
@@ -48,6 +49,8 @@ const THEMES_JS: &str = include_str!("../../frontend/themes.js");
 /// coming back to the tab refetches nothing for 10 minutes; Feed moves faster.
 pub const DISCOVER_TTL: Duration = Duration::from_secs(10 * 60);
 const FEED_TTL: Duration = Duration::from_secs(60);
+/// PRD 4.59: what's most popular of all time moves slowly.
+const POPULAR_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// FR-84: AniList's genre and tag lists barely change.
 const PICK_OPTIONS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// FR-162: how a series is made up hardly ever changes.
@@ -271,6 +274,9 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/franchise", get(media_franchise))
         .route("/library", get(get_library))
         .route("/library/status", put(put_statuses))
+        .route("/library/add", post(add_titles))
+        .route("/catalog/popular", get(catalog_popular))
+        .route("/catalog/match", post(catalog_match))
         .route("/insights", get(get_insights))
         .route("/taste-map", get(get_taste_map))
         .route("/year-review", get(get_year_review))
@@ -1286,6 +1292,200 @@ async fn put_statuses(State(st): State<Shared>, Body(body): Body<StatusesIn>) ->
     }
     sync::spawn_pushes(&st, ids);
     ok(json!({"changed": changed}))
+}
+
+// ------------------------------------------------- add many titles (4.59) ----
+
+fn popular_key(media_type: &str, page: usize) -> String {
+    format!("popular:{media_type}:{page}")
+}
+
+async fn popular_titles(st: &Shared, media_type: &str, page: usize) -> Result<Vec<CatalogTitle>, ApiError> {
+    let key = popular_key(media_type, page);
+    let found = st
+        .cache
+        .get_or_fetch(&key, POPULAR_TTL, || async { st.anilist.at(Priority::Normal).popular_page(media_type, page).await.map(|t| to_json(&t)) })
+        .await?;
+    serde_json::from_value(found).map_err(|e| ApiError::new(500, format!("popular titles could not be read: {e}")))
+}
+
+async fn catalog_popular(State(st): State<Shared>, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    check_media_type(Some(media_type), "media_type")?;
+    let page = optional_int(&q, "page")?.unwrap_or(1);
+    // AniList has no pages past its 5000th entry.
+    let last = (anilist::PICK_DEPTH / bulk_add::PER_PAGE) as i64;
+    if !(1..=last).contains(&page) {
+        return Err(ApiError::new(422, format!("page must be between 1 and {last}")));
+    }
+    let titles = popular_titles(&st, media_type, page as usize).await?;
+    ok(json!({
+        "results": titles.iter().map(CatalogTitle::brief).collect::<Vec<_>>(),
+        "has_more": titles.len() == bulk_add::PER_PAGE && page < last,
+    }))
+}
+
+#[derive(Deserialize)]
+struct MatchIn {
+    media_type: String,
+    names: Vec<String>,
+    /// False looks among AniList's most popular titles, which is most of a
+    /// usual list for a few requests. True searches AniList for each name.
+    #[serde(default)]
+    search: bool,
+}
+
+/// POST /catalog/match: the AniList title each typed name means. `match` is
+/// null for one that wasn't found.
+async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> ApiResult {
+    check_media_type(Some(&body.media_type), "media_type")?;
+    let most = if body.search { 1 } else { bulk_add::MAX_TITLES };
+    if body.names.len() > most {
+        return Err(ApiError::new(422, format!("at most {most} names at a time")));
+    }
+    let mut catalog = Catalog::default();
+    let mut searched = 0;
+    let mut unchecked = HashSet::new();
+    if body.search {
+        for name in &body.names {
+            let titles = st.anilist.at(Priority::Normal).search_catalog(&bulk_add::search_text(name), &body.media_type).await?;
+            titles.into_iter().for_each(|t| catalog.add(t));
+        }
+        searched = catalog.len();
+        // A search for "Evangelion" can leave the series out, so the popular
+        // titles already here count too, when it found anything at all.
+        if searched > 0 {
+            let known = (1..=bulk_add::KNOWN_PAGES).filter_map(|page| st.cache.get(&popular_key(&body.media_type, page)));
+            for t in known.flat_map(|page| serde_json::from_value::<Vec<CatalogTitle>>(page).unwrap_or_default()) {
+                catalog.add(t);
+            }
+        }
+    } else {
+        // Never more requests than searching for each name would take.
+        for page in 1..=body.names.len().min(bulk_add::KNOWN_PAGES) {
+            let found = match popular_titles(&st, &body.media_type, page).await {
+                Ok(found) => found,
+                Err(e) if catalog.is_empty() => return Err(e),
+                Err(_) => break, // the names on the pages it has needn't wait
+            };
+            let more = found.len() == bulk_add::PER_PAGE;
+            found.into_iter().for_each(|t| catalog.add(t));
+            if !more {
+                break;
+            }
+        }
+        (catalog, unchecked) = add_namesakes(&st, &body, catalog).await?;
+    }
+    let (catalog, found) = find_names(catalog, body.names.clone(), searched).await?;
+    let results: Vec<Value> = body
+        .names
+        .iter()
+        .zip(found)
+        .map(|(name, found)| match found {
+            Some(f) => {
+                let best = catalog.title(f.best);
+                let unchecked = f.sure && unchecked.contains(&best.fields.anilist_id);
+                json!({
+                    "name": name, "match": best.brief(), "sure": f.sure && !unchecked, "unchecked": unchecked,
+                    "others": f.others.iter().map(|&i| catalog.title(i).brief()).collect::<Vec<_>>(),
+                })
+            }
+            None => json!({"name": name, "match": null, "sure": false, "unchecked": false, "others": []}),
+        })
+        .collect();
+    ok(json!({"results": results}))
+}
+
+/// Every name looked up in `catalog`, on a thread of its own: 500 of them
+/// take long enough to hold up other requests.
+async fn find_names(catalog: Catalog, names: Vec<String>, searched: usize) -> Result<(Catalog, Vec<Option<Found>>), ApiError> {
+    let work = move || {
+        let found = names.iter().map(|name| catalog.find(name, searched)).collect();
+        (catalog, found)
+    };
+    tokio::task::spawn_blocking(work).await.map_err(|e| ApiError::new(500, format!("matching names failed: {e}")))
+}
+
+/// A popular title can share its name with one that isn't popular enough to be
+/// in `catalog`: Hunter x Hunter of 1999 and of 2011. Those are looked for
+/// around the titles that would pass as certain, 50 in one request, and put
+/// with the rest, so the name is no longer certain. One request that fails is
+/// tried again after the others. At the second failure the rest is given up:
+/// the ids of the titles that weren't checked come back, and their matches
+/// stand, only not as certain.
+async fn add_namesakes(st: &Shared, body: &MatchIn, catalog: Catalog) -> Result<(Catalog, HashSet<i64>), ApiError> {
+    let (mut catalog, found) = find_names(catalog, body.names.clone(), 0).await?;
+    let mut certain: Vec<i64> = found.iter().flatten().filter(|f| f.sure).map(|f| catalog.title(f.best).fields.anilist_id).collect();
+    let mut seen = HashSet::new();
+    certain.retain(|id| seen.insert(*id));
+    let typed = Typed::new(&body.names);
+    let mut left: VecDeque<&[i64]> = certain.chunks(bulk_add::PER_PAGE).collect();
+    let mut failed = false;
+    while let Some(ids) = left.pop_front() {
+        match st.anilist.at(Priority::Normal).related_catalog(ids).await {
+            Ok(titles) => titles.into_iter().filter(|t| t.fields.media_type == body.media_type && typed.has(t)).for_each(|t| catalog.add(t)),
+            Err(e) => {
+                log::warn!("looking for titles of the same name failed: {e}");
+                left.push_back(ids);
+                if failed {
+                    break;
+                }
+                failed = true;
+            }
+        }
+    }
+    Ok((catalog, left.into_iter().flatten().copied().collect()))
+}
+
+#[derive(Deserialize)]
+struct AddIn {
+    media_type: String,
+    ids: Vec<i64>,
+    status: String,
+}
+
+/// POST /library/add: many AniList titles into the library with one status.
+/// Everything about them comes from AniList (FR-3). When it can't be reached,
+/// none is added. Answers with the new titles; ones AniList doesn't have as
+/// this media type are in `missing`, and ones you have already in neither.
+async fn add_titles(State(st): State<Shared>, Body(body): Body<AddIn>) -> ApiResult {
+    check_media_type(Some(&body.media_type), "media_type")?;
+    validate_status(&body.media_type, &body.status)?;
+    if matches!(body.status.as_str(), "rewatching" | "rereading") {
+        return Err(ApiError::new(422, "a title is added before it is rewatched or reread"));
+    }
+    let account = st.db.sync_account()?;
+    let mut wanted = Vec::new();
+    for id in body.ids {
+        if !wanted.contains(&id) && st.db.get_media_by_anilist_id(id)?.is_none() {
+            wanted.push(id);
+        }
+    }
+    if wanted.len() > bulk_add::MAX_TITLES {
+        return Err(ApiError::new(422, format!("at most {} titles at a time", bulk_add::MAX_TITLES)));
+    }
+    let mut found: HashMap<i64, MediaFields> = HashMap::new();
+    for ids in wanted.chunks(bulk_add::PER_PAGE) {
+        let titles = st.anilist.get_by_ids(ids).await?;
+        found.extend(titles.into_iter().filter(|t| t.media_type == body.media_type).map(|t| (t.anilist_id, t)));
+    }
+    let missing: Vec<i64> = wanted.iter().copied().filter(|id| !found.contains_key(id)).collect();
+    // In the order they were picked, which is the order they're sent in.
+    let titles: Vec<MediaFields> = wanted.iter().filter_map(|id| found.remove(id)).collect();
+    let Some(ids) = st.db.add_titles(&titles, &body.status, account)? else {
+        return Err(ApiError::new(409, "another AniList account signed in meanwhile, so nothing was added"));
+    };
+    let mut added = Vec::new();
+    for &id in &ids {
+        if predict::STARTED.contains(&body.status.as_str()) {
+            keep_prediction(&st, id);
+        }
+        if let Some(m) = st.db.get_media_by_id(id)? {
+            added.push(to_json(&m));
+        }
+    }
+    sync::spawn_pushes(&st, ids);
+    ok(json!({"added": added, "missing": missing}))
 }
 
 /// Backlog idea 36: a status or progress change can stamp a start or

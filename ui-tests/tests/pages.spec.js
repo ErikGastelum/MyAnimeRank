@@ -10,6 +10,7 @@ const PAGES = [
   ['Home, customizing', async (ui) => { await ui.nav('home'); await ui.act('homeCustomize').click(); }, ['Drag a section by its dots', 'Your stats and year']],
   ['Anime', async () => {}, ['Your Anime', 'Paper Comets', '3 / 12 eps', 'Completed']],
   ['Manga', (ui) => ui.nav('manga'), ['Your Manga', 'The Long Corridor', '60 / 100 ch']],
+  ['Add many', async (ui) => { await ui.page.keyboard.press('Control+k'); await ui.page.keyboard.type('add many anime'); await ui.page.keyboard.press('Enter'); }, ['Add many at once', 'Tick titles', 'Paste a list', 'Show more|Lantern Keepers']],
   ['Discover', (ui) => ui.nav('discover'), ['Currently Trending', 'Current Season', 'Tin Whale', 'Upcoming Season', 'Marigold Protocol']],
   ['Activity', (ui) => ui.nav('social'), ['Tester watched episode 3 of Paper Comets']],
   ['Friends', async (ui) => { await ui.nav('social'); await ui.act('openSocial', 'friends').click(); }, ['2 friends', 'Aiko', 'Ben', '2 following']],

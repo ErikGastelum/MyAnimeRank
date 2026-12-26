@@ -10,6 +10,7 @@ pub mod api;
 pub mod applog;
 pub mod backlog;
 pub mod backup;
+pub mod bulk_add;
 pub mod cache;
 pub mod calibration;
 pub mod circle;
