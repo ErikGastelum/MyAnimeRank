@@ -13,15 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { v: after, run: "freeze.py EXE after 12 jump" }
-          - { v: before, run: "freeze.py EXE before 12 jump" }
-          - { v: after, run: "freeze.py EXE after 1 real" }
-          - { v: before, run: "freeze.py EXE before 1 real" }
-          - { v: before, run: "freeze.py EXE before 3 fresh" }
           - { v: after, run: "regress.py EXE after themes" }
           - { v: after, run: "regress.py EXE after mini" }
-          - { v: after, run: "regress.py EXE after tray" }
-          - { v: after, run: "regress.py EXE after widget" }
+          - { v: after, run: "regress.py EXE after overflow" }
+          - { v: before, run: "regress.py EXE before overflow" }
     steps:
       - uses: actions/checkout@v4
       - if: matrix.v == 'after'

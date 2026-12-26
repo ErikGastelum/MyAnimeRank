@@ -122,4 +122,14 @@ if part=='widget':
         a.kill()
     # opening the widget itself right after a long stay in the tray
     configure(close_to_tray=True); a=App(exe); a.ready(6); a.close_main(); time.sleep(1); shift(20*60); pick(a,2); chk('first widget after 20 min in the tray',bool(wait(lambda:a.visible(a.widget),8))); time.sleep(2); a.click_tray(); chk('  and the first mini-player after it',bool(opened(a))); time.sleep(3); chk('  main thread answers',a.answers(8000)); unshift(); a.kill()
+if part=='overflow':
+    # As Windows 11 has it until you change it: the icon is behind the arrow.
+    configure(close_to_tray=True)
+    for n in range(1,5):
+        a=App(exe); a.ready(6); a.close_main(); time.sleep(1); shift(20*60)
+        r=a.tray(); a.click_tray(); time.sleep(1.5); q=a.tray(); chk(f'#{n} icon found in the overflow',bool(q) and q!=r,(r,q))
+        if n==1: b64(shot('overflow'),'overflow-'+label)
+        a.click_tray(); ok=bool(opened(a)); time.sleep(3); alive=a.answers(8000); chk(f'#{n} clicked there after 20 min in the tray: mini-player shown, main thread answers',ok and alive,(ok,alive))
+        if n==1: b64(shot('overflow2'),'overflow-open-'+label)
+        unshift(); a.kill()
 say(f'PART {part} on {label}: {fails} failed')

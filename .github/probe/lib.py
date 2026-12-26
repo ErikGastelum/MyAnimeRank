@@ -58,12 +58,19 @@ def wait(f,t,step=.05):
     return f()
 def configure(**kw):
     os.makedirs(CFG,exist_ok=True); json.dump(kw,open(SET,'w'))
+def policy(port):
+    # An app run as administrator, as here, only takes this from the registry.
+    with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE,r'SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments',0,winreg.KEY_ALL_ACCESS) as kk:
+        if port: winreg.SetValueEx(kk,'myanimerank.exe',0,winreg.REG_SZ,f'--remote-debugging-port={port}')
+        else:
+            try: winreg.DeleteValue(kk,'myanimerank.exe')
+            except FileNotFoundError: pass
 class App:
     def __init__(s,exe,cdp=0,db=None):
         s.db=db or os.path.abspath(f'{OUT}/lib-{time.monotonic_ns()}.db')
         if not os.path.exists(s.db): shutil.copy(f'{HERE}/seed.db',s.db)
         env=dict(os.environ,MYANIMERANK_DB=s.db)
-        if cdp: env['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']=f'--remote-debugging-port={cdp}'
+        policy(cdp)
         s.p=subprocess.Popen([exe],env=env); s.pid=s.p.pid
     def win(s,title,vis=None):
         for h,t,c,v in wins(s.pid):
@@ -91,6 +98,8 @@ class App:
     def kill(s):
         s.p.kill(); s.p.wait(); subprocess.run('taskkill /f /im msedgewebview2.exe',shell=True,capture_output=True); time.sleep(1)
 def promote():
+    return wait(_promote,20,1)
+def _promote():
     """Show every tray icon on the taskbar, as the Settings switch does."""
     n=0
     try:
