@@ -155,6 +155,35 @@ if part=='stay':
                 if n==1: b64(shot('stay'),f'stay-{label}-{int(widget_on)}{int(stale)}')
                 neutral(); time.sleep(1); a.click_tray(); watch(a,nm+', opened again',4)
                 unshift(); a.kill()
+EV=[]
+def hooks():
+    import threading
+    PROC=C.WINFUNCTYPE(None,W.HANDLE,W.DWORD,W.HWND,W.LONG,W.LONG,W.DWORD,W.DWORD)
+    names={3:'FOREGROUND',0x8002:'SHOW',0x8003:'HIDE',0x8005:'FOCUS'}
+    def cb(_,e,h,obj,ch,th,tm):
+        if e in names and (obj==0 or e==0x8005) and h:
+            t=C.create_unicode_buffer(60); c=C.create_unicode_buffer(60); u.InternalGetWindowText(h,t,60); u.GetClassNameW(h,c,60); r=u.GetAncestor(h,2); rt=C.create_unicode_buffer(60); u.InternalGetWindowText(r,rt,60)
+            if e in (3,0x8005) or t.value.startswith('MyAnimeRank'): EV.append((time.monotonic(),names[e],c.value,t.value[:30],rt.value[:30]))
+    cb=PROC(cb); hooks.keep=cb
+    def run():
+        u.SetWinEventHook.argtypes=[W.DWORD,W.DWORD,W.HANDLE,PROC,W.DWORD,W.DWORD,W.DWORD]
+        u.SetWinEventHook(3,3,None,cb,0,0,0); u.SetWinEventHook(0x8002,0x8005,None,cb,0,0,0)
+        m=W.MSG()
+        while u.GetMessageW(C.byref(m),None,0,0)>0: u.DispatchMessageW(C.byref(m))
+    threading.Thread(target=run,daemon=True).start(); time.sleep(.5)
+if part in('first','second'):
+    warm().kill(); hooks(); good=0; N=10
+    for n in range(1,N+1):
+        configure(close_to_tray=True); a=App(exe); a.ready(6); a.close_main(); time.sleep(1.5)
+        if part=='second': a.click_tray(); opened(a); time.sleep(2); neutral(); time.sleep(1)
+        shift(20*60); EV.clear(); t0=time.monotonic(); a.click_tray(); time.sleep(5)
+        v=a.visible(a.mini); good+=v; say(f'INFO {part} #{n}: still open after 5 s: {v}, answers {a.answers()}')
+        if n<=6:
+            for e in list(EV): say(f'INFO    {e[0]-t0:6.3f} {e[1]:10} {e[2]} | {e[3]} | in {e[4]}')
+        if not v:
+            a.click_tray(); time.sleep(2); say('INFO    a second click opens it:',a.visible(a.mini))
+        unshift(); a.kill()
+    say(f'RESULT {label} {part}: stayed open {good} of {N}')
 if part=='widget2':
     warm().kill(); configure(close_to_tray=True,widget={'on':True,'pinned':False,'position':None})
     a=App(exe); a.ready(6); w=wait(lambda:a.visible(a.widget) and a.widget,8); say('INFO widget rect',rect(w)); a.close_main(); time.sleep(1); a.click_tray(); opened(a); say('INFO mini rect',rect(a.mini)); time.sleep(1); neutral()
