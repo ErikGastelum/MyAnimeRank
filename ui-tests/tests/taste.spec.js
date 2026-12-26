@@ -146,7 +146,7 @@ test('a map that comes in while the mouse is down does not take the click', asyn
   await page.evaluate(() => { _tasteMapGen++; render(); }); // eslint-disable-line no-undef
   const other = page.locator('[data-map-group][aria-pressed="false"]').first();
   const name = await other.innerText();
-  const box = await other.boundingBox();
+  const box = await ui.place(other);
   await page.mouse.move(box.x + box.width / 2, box.y + 10);
   await page.mouse.down();
   const answered = page.waitForResponse('**/taste-map?*');

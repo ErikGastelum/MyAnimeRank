@@ -145,6 +145,25 @@ test('disconnecting closes the library and leaves AniList alone', async ({ ui, p
   expect(anilist.saved).toEqual([]);
 });
 
+test('logging out on a page about friends and in again starts on Home', async ({ ui, page, app }) => {
+  await ui.open();
+  for (const tab of ['friends', 'together', 'swap']) {
+    await ui.nav('social');
+    await ui.act('openSocial', tab).click();
+    await ui.settle();
+    await page.evaluate(() => H.disconnect()); // the command palette, over this page
+    const popup = page.waitForEvent('popup');
+    await ui.act('connect').click();
+    await (await popup).close();
+    app.signIn();
+    await expect(page.locator('[data-home="now"]')).toContainText('Paper Comets');
+    await ui.settle();
+    await ui.nav('social');
+    await ui.act('openSocial', 'friends').click();
+    await expect(page.locator('#main-scroll')).toContainText('Aiko');
+  }
+});
+
 test('a login about to run out is a warning you can hide', async ({ ui, page, app }) => {
   app.signIn({ daysLeft: 5.5 });
   await ui.open();

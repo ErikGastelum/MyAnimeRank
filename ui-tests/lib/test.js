@@ -85,6 +85,23 @@ class Ui {
     return within.locator(`[data-act="${name}"]${arg === undefined ? '' : `[data-arg="${arg}"]`}`);
   }
 
+  /**
+   * Where something is, for pressing the mouse there by hand. A redraw can take
+   * it away between finding and measuring it, or move it just after, so this
+   * waits until two looks agree.
+   */
+  async place(locator) {
+    let box = null;
+    await expect(async () => {
+      const before = await locator.boundingBox();
+      await this.page.waitForTimeout(50);
+      box = await locator.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box).toEqual(before);
+    }).toPass({ timeout: 10_000 });
+    return box;
+  }
+
   async nav(tab) {
     await this.act('nav', tab).click();
   }

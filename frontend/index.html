@@ -213,13 +213,16 @@ const api={
   keepRerate:(id,repeatCount)=>apiFetch(`/rerate/${id}/keep`,{method:'POST',body:JSON.stringify(repeatCount==null?{}:{repeat_count:repeatCount})}),
   pushNow:(id)=>apiFetch(`/sync/push/${id}`,{method:'POST'}),
   getMedia:(id)=>apiFetch(`/media/${id}`),
-  putStatus:(id,status)=>pushes(id,apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})}).then(r=>takeDates(id,r))),
-  putProgress:(id,progress)=>pushes(id,apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})}).then(r=>takeDates(id,r))),
-  putRepeat:(id,repeat_count)=>pushes(id,apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})}).then(r=>takeDates(id,r))),
-  putDates:(id,dates)=>pushes(id,apiFetch(`/media/${id}/dates`,{method:'PUT',body:JSON.stringify(dates)})),
+  putStatus:(id,status)=>pushes(id,()=>apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})}).then(r=>takeDates(id,r))),
+  putProgress:(id,progress)=>saveProgress(id,progress,()=>apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress})}).then(r=>takeDates(id,r))),
+  // One edit, so a +1 made meanwhile comes after the count is back at 0.
+  startAgain:(id,status)=>pushes(id,()=>apiFetch(`/media/${id}/status`,{method:'PUT',body:JSON.stringify({status})})
+    .then(()=>apiFetch(`/media/${id}/progress`,{method:'PUT',body:JSON.stringify({progress:0})})).then(r=>takeDates(id,r))),
+  putRepeat:(id,repeat_count)=>pushes(id,()=>apiFetch(`/media/${id}/repeat`,{method:'PUT',body:JSON.stringify({repeat_count})}).then(r=>takeDates(id,r))),
+  putDates:(id,dates)=>pushes(id,()=>apiFetch(`/media/${id}/dates`,{method:'PUT',body:JSON.stringify(dates)})),
   putStatuses:(ids,status)=>apiFetch('/library/status',{method:'PUT',body:JSON.stringify({ids,status})}),
   getUnsent:()=>apiFetch('/sync/unsent'),
-  putNotes:(id,notes,expected)=>pushes(id,apiFetch(`/media/${id}/notes`,{method:'PUT',body:JSON.stringify({notes,expected})})),
+  putNotes:(id,notes,expected)=>pushes(id,()=>apiFetch(`/media/${id}/notes`,{method:'PUT',body:JSON.stringify({notes,expected})})),
   getRewatches:(id)=>apiFetch(`/media/${id}/rewatches`),
   putRewatch:(id,body)=>apiFetch(`/media/${id}/rewatches`,{method:'PUT',body:JSON.stringify(body)}),
   deleteMedia:(id)=>apiFetch(`/media/${id}`,{method:'DELETE'}).then(r=>{invalidateInsights();return r;}),
@@ -231,7 +234,7 @@ const api={
   getStudio:(anilistId)=>apiFetch(`/studios/${anilistId}`),
   getUser:(anilistId)=>apiFetch(`/users/${anilistId}`),
   importMedia:(body)=>apiFetch('/media',{method:'POST',body:JSON.stringify(body)}).then(r=>{watchPush(r.id);invalidateInsights();return r;}),
-  putRating:(id,scores)=>pushes(id,apiFetch(`/media/${id}/rating`,{method:'PUT',body:JSON.stringify(scores)})),
+  putRating:(id,scores)=>pushes(id,()=>apiFetch(`/media/${id}/rating`,{method:'PUT',body:JSON.stringify(scores)})),
   getDiscover:(section,mediaType)=>apiFetch(`/discover?section=${section}&media_type=${mediaType}`),
   getMediaByAnilist:(anilistId)=>apiFetch(`/media/by-anilist/${anilistId}`),
   getProfileStats:()=>apiFetch('/profile/stats'),
@@ -296,8 +299,8 @@ const api={
   backlogClear:(mediaType)=>apiFetch(`/backlog?media_type=${mediaType}`,{method:'DELETE'}),
   getRatingHistory:(id)=>apiFetch(`/media/${id}/rating/history`),
   getPrediction:(it,inLib)=>apiFetch(inLib?`/media/${it.id}/prediction`:`/media/by-anilist/${it.anilist_id}/prediction`),
-  undoRating:(id)=>pushes(id,apiFetch(`/media/${id}/rating/undo`,{method:'POST'})),
-  restoreRating:(id,historyId)=>pushes(id,apiFetch(`/media/${id}/rating/restore`,{method:'POST',body:JSON.stringify({history_id:historyId})})),
+  undoRating:(id)=>pushes(id,()=>apiFetch(`/media/${id}/rating/undo`,{method:'POST'})),
+  restoreRating:(id,historyId)=>pushes(id,()=>apiFetch(`/media/${id}/rating/restore`,{method:'POST',body:JSON.stringify({history_id:historyId})})),
   getBackups:()=>apiFetch('/backups'),
   createBackup:()=>apiFetch('/backups',{method:'POST'}),
   restoreBackup:(name)=>apiFetch(`/backups/${encodeURIComponent(name)}/restore`,{method:'POST'}),
@@ -1060,7 +1063,12 @@ const H = {};
 const appWindow=()=>TAURI?TAURI.window.getCurrentWindow():null;
 H.winMinimize = ()=>{ if(TAURI)appWindow().minimize(); };
 H.winMaximize = ()=>{ if(TAURI)appWindow().toggleMaximize(); };
-H.winClose = ()=>{ if(TAURI)appWindow().close(); };
+// Closing can end the app, so edits still waiting their turn go first.
+H.winClose = async ()=>{
+  if(!TAURI)return;
+  await Promise.race([editsSaved(),new Promise(done=>setTimeout(done,3000))]);
+  appWindow().close();
+};
 function go(view){
   state.view=view;closeLibMenus();state.detailMenuOpen=false;
   if((view==='friends'||view==='taste')&&!state.taste)state.taste={mediaType:state.mediaType==='manga'?'manga':'anime'};
@@ -1110,7 +1118,31 @@ const PUSH_CHECKS_MS=[1500,4000,10000,30000];
 const _pushChecks=new Map();
 // Status and progress feed Insights' drop analysis (idea 22), so an edit
 // marks the cached copy stale too.
-function pushes(id,edit){return edit.then(r=>{watchPush(id);invalidateInsights();return r;});}
+function pushes(id,send){_lastCount.delete(id);return inTurn(id,send).then(r=>{watchPush(id);invalidateInsights();return r;});}
+// A title's edits are sent one at a time, in the order they were made: two on
+// their way at once can swap places, and the older count would stay.
+const _edits=new Map(); // id -> the last one
+function inTurn(id,send){
+  const before=_edits.get(id),now=before?before.then(send,send):send(); // one that failed doesn't stop the next
+  const done=()=>{if(_edits.get(id)===now)_edits.delete(id);};
+  _edits.set(id,now);now.then(done,done);
+  return now;
+}
+const editsSaved=()=>Promise.allSettled([..._edits.values()]);
+// A count still waiting its turn when the next one comes is left out, so fast
+// clicks don't line up. Not the last episode or chapter: reaching it completes
+// the title, even when a -1 follows.
+const _lastCount=new Map(); // id -> the count at the end of the line
+function saveProgress(id,progress,send){
+  const last=_lastCount.get(id),it=byId(id),mine={newer:false,finishes:!!it&&progress===totalCount(it)};
+  if(last&&!last.finishes)last.newer=true;
+  _lastCount.set(id,mine);
+  return inTurn(id,async()=>{
+    if(mine.newer)return false;
+    await send();return true;
+  }).then(sent=>{if(sent){watchPush(id);invalidateInsights();}})
+    .finally(()=>{if(_lastCount.get(id)===mine)_lastCount.delete(id);});
+}
 function watchPush(id){
   clearTimeout(_pushChecks.get(id));
   const check=async(i)=>{
@@ -1168,6 +1200,7 @@ async function takeTrayEdit(path){
   const id=+(/^\/media\/(\d+)\//.exec(path)||[])[1];
   if(!byId(id))return; // still loading: the library comes with the edit in it
   try{
+    while(_edits.has(id))await _edits.get(id).catch(()=>{}); // or its count would go back until ours is in
     const row=await api.getMedia(id),it=byId(id);
     if(!it)return;
     applyProgress(it,row.progress); // offers the re-rate when it finished a rewatch
@@ -1358,7 +1391,9 @@ function startAuthPolling(){
         _profileStats=null;_profileFavorites=null;
         // Leave the login screen now: the pull can take several seconds, and a
         // login screen that stays up just invites another Connect click.
-        state.pulling=true;render();
+        // On Home, as when the app opens: the page you logged out on may have
+        // been about the last account, and has nothing loaded.
+        state.pulling=true;go('home');
         await pullThenLoadLibrary(); // FR-23: first login imports the AniList lists
         state.pulling=false;render();
       }
@@ -1692,6 +1727,7 @@ H.openProfileSettings = ()=>{
 };
 H.closeProfileSettings = ()=>{state.profileSettingsOpen=false;setMenuOpen('modal-profileSettings',false);};
 H.disconnect = async ()=>{
+  await editsSaved();
   try{await api.authLogout();}catch(e){}
   state.connected=false;state.profileSettingsOpen=false;state.loginExpiresAt=null;state.loginWaiting=false;state.loginError=null;
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
@@ -1907,7 +1943,7 @@ H.setStatus = (el)=>{const it=state.current.item;const s=el.dataset.arg;
     return;
   }
   it.status=s;state.editStatus=false;backgroundSync(()=>api.putStatus(it.id,it.status));render();};
-H.rewatchConfirm = ()=>{const it=state.current.item;it.status=state.rewatchConfirm;applyProgress(it,0);state.rewatchConfirm=null;backgroundSync(()=>api.putStatus(it.id,it.status).then(()=>api.putProgress(it.id,0)));render();};
+H.rewatchConfirm = ()=>{const it=state.current.item;it.status=state.rewatchConfirm;applyProgress(it,0);state.rewatchConfirm=null;backgroundSync(()=>api.startAgain(it.id,it.status));render();};
 H.rewatchCancel = ()=>{state.rewatchConfirm=null;setMenuOpen('modal-rewatch',false);};
 H.dIncProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress+1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
 H.dDecProgress = ()=>{const it=state.current.item;applyProgress(it,it.progress-1);backgroundSync(()=>api.putProgress(it.id,it.progress));render();};
@@ -4650,11 +4686,14 @@ function paintThemeMaker(){
     if(color.value!==r.hex)color.value=r.hex;
     if(text.value!==r.text)text.value=r.text;
     text.setAttribute('aria-invalid',r.wrong);
-    document.getElementById('theme-note-'+key).textContent=r.note;
+    setText('theme-note-'+key,r.note);
     document.getElementById('theme-reset-'+key).style.visibility=r.picked?'visible':'hidden';
   }
-  document.getElementById('theme-alike').textContent=themeAlike(m);
+  setText('theme-alike',themeAlike(m));
 }
+// Only when it differs. Leaving a color code paints too, and any change to the
+// page then has keepKeys put the focus back, away from what was clicked.
+function setText(id,text){const n=document.getElementById(id);if(n.textContent!==text)n.textContent=text;}
 // The app in small, wearing the theme being made.
 function themePreview(){
   const mono="font-family:'Overpass Mono',monospace;font-weight:700;";
