@@ -148,5 +148,10 @@ for (const [where, open, click] of [
     await click(page);
     await page.evaluate(() => { window.heard['quit-asked']({ payload: 2 }); });
     await expect.poll(async () => (await answers(page)).slice(3)).toEqual(['saving', 'failed']);
+
+    // Also when it had failed before quitting was asked.
+    await expect(page.getByText(/Not saved|Couldn't save/)).toBeVisible();
+    await page.evaluate(() => { window.heard['quit-asked']({ payload: 3 }); });
+    await expect.poll(async () => (await answers(page)).slice(5)).toEqual(['saving', 'failed']);
   });
 }

@@ -303,10 +303,10 @@ if(TAURI){
   on('library-changed',load);
   // Quitting waits for the clicks still being saved (Rust: quit.rs).
   on('quit-asked',async e=>{
-    const answer=reply=>command('quit_answer',{round:e.payload,reply}),before=new Set(failed);
+    const answer=reply=>command('quit_answer',{round:e.payload,reply});
     answer('saving');
     while(saving.size)await new Promise(go=>setTimeout(go,50));
-    answer([...failed].some(id=>!before.has(id))?'failed':'saved');
+    answer(failed.size?'failed':'saved'); // one that failed just before counts too
   }).then(()=>command('quit_listening'));
   on('theme-changed',e=>{MyThemes.load();document.documentElement.dataset.theme=e.payload;});
 }
