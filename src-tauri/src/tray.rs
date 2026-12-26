@@ -251,6 +251,10 @@ fn open_mini(app: &AppHandle, icon: Option<Area>) {
 fn show_mini(app: &AppHandle, icon: Option<Area>) -> tauri::Result<()> {
     let tray = app.state::<Tray>();
     refresh_if_stale(app);
+    // Read before the builder: a lock taken inside it is held until build()
+    // returns. That waits for the main thread, where the reloading page's
+    // commands may be waiting for the same lock.
+    let background = settings(app).background();
     let window = {
         let _making = locked(&tray.making);
         match app.get_webview_window(MINI) {
@@ -266,7 +270,7 @@ fn show_mini(app: &AppHandle, icon: Option<Area>) -> tauri::Result<()> {
                 .skip_taskbar(true)
                 .always_on_top(true)
                 .visible(false)
-                .background_color(locked(&tray.settings).background())
+                .background_color(background)
                 .build()?,
         }
     };
