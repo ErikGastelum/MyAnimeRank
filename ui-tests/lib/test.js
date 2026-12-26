@@ -30,17 +30,43 @@ class Ui {
     page.on('framenavigated', () => this.loading.clear());
   }
 
-  /** Opens the app and waits for its first Pull to fill the library. */
+  /**
+   * Opens the app, waits for its first Pull to fill the library and goes on to
+   * the Anime tab, where most tests start.
+   */
   async open() {
-    await this.page.goto(this.url);
-    await expect(this.act('nav', 'anime')).toBeVisible();
-    await this.settle();
+    await this.openHome();
+    await this.toAnime();
   }
 
   /** Opens it again, as closing and starting it would. */
   async reload() {
+    await this.reloadHome();
+    await this.toAnime();
+  }
+
+  /** The same two, staying on Home, where the app opens. */
+  async openHome() {
+    await this.page.goto(this.url);
+    await this.started();
+  }
+
+  async reloadHome() {
     await this.page.reload();
+    await this.started();
+  }
+
+  async started() {
     await expect(this.act('nav', 'anime')).toBeVisible();
+    await this.settle();
+  }
+
+  // Without a click, which would leave the focus on the tab.
+  async toAnime() {
+    await this.page.evaluate(() => {
+      /* global H */
+      H.nav({ dataset: { arg: 'anime' } });
+    });
     await this.settle();
   }
 

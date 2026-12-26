@@ -322,7 +322,7 @@ let _insights=null;
 async function loadInsights(){
   try{ _insights=await api.getInsights(); }
   catch(e){ console.error('insights fetch failed:',e); _insights=false; }
-  render();
+  renderSoon(); // each +1 on Home asks again, and must not cost the next click
 }
 // Achievements tab (PRD 4.30): null = loading, false = last fetch failed
 // (opening the tab again retries). The backend lists a badge as new only on
@@ -363,7 +363,7 @@ async function askAgain(cache,key,ask){
   cache[key]=got;
   if(state.view==='detail')render();
 }
-function invalidateInsights(){ _insights=null; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); }
+function invalidateInsights(){ _insights=null; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); if(state.view==='home')loadHome(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -372,7 +372,7 @@ async function loadReview(year){
   delete _review[key];
   try{ const r=await api.getYearReview(year); _review[key]=r; _review[r.year]=r; }
   catch(e){ console.error('year review fetch failed:',e); _review[key]=false; }
-  render();
+  renderSoon();
 }
 function invalidateReview(){ _review={}; if(state.view==='review')loadReview(state.reviewYear); else if(state.view==='profile')loadReview(null); }
 function timeAgo(iso){
@@ -924,9 +924,9 @@ function savePickPrefs(){ try{ localStorage.setItem(pickPrefsKey(state.pickType)
 const state = {
   connected:false,
   booting:true,              // boot(): /auth/status, then the first Pull + library load
-  view:'library',            // library|discover|feed|achievements|profile|search|rating|detail|insights|person|studio|user|compare
+  view:'home',               // home|library|discover|feed|achievements|profile|search|rating|detail|insights|person|studio|user|compare
   mediaType:'anime',
-  navTab:'anime',            // the bottom-nav tab lit now; each Back target keeps its own (PRD §8)
+  navTab:'home',             // the bottom-nav tab lit now; each Back target keeps its own (PRD §8)
   libSearch:'', libSort:'score', libSortMenuOpen:false,
   libGenre:null, libYear:null, libFilterMenuOpen:false, libRankMenuOpen:false,
   dailyOpen:{},              // media type -> the day whose daily duel is open on its tab
@@ -945,6 +945,7 @@ const state = {
   pickOpen:false, pickJustOpened:false, pickBusy:false, pickError:null, pickResult:null, pickTagQuery:'',
   pickType:'anime',           // PRD 4.28: which media type the picker is for
   pick:loadPickPrefs('anime'),
+  homeEdit:false,            // Home (PRD 4.50) shows its sections as a list to arrange
   bulk:null,                 // bulk edit (PRD 4.48): {mt, ids: a Set, ask: the status being confirmed, busy, error}
   bulkJob:null,              // the last bulk edit on its way to AniList, see followBulk
   palette:null,              // Ctrl+K (PRD 4.47): {q, sel, items}, sel the picked item's id
@@ -1026,12 +1027,14 @@ H.winClose = ()=>{ if(TAURI)appWindow().close(); };
 function go(view){
   state.view=view;closeLibMenus();state.detailMenuOpen=false;
   if((view==='friends'||view==='taste')&&!state.taste)state.taste={mediaType:state.mediaType==='manga'?'manga':'anime'};
+  if(view==='home'){_homeNow=null;state.homeEdit=false;}
   render();enterView(view);
 }
 // What a page needs each time it's opened, from its tab or by Back: a rating or
 // a friend's list can have changed since. What's on screen stays until the
 // answer is in.
 function enterView(view){
+  if(view==='home')loadHome();
   if(view==='profile'){
     if(!_profileStats)loadProfileData();
     if(!_insights)loadInsights();
@@ -1644,7 +1647,7 @@ H.disconnect = async ()=>{
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.friendError=null;state.friendInput='';
   state.bulk=null;dropBulkJob();
-  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_review={};
+  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_review={};_homeStats='';
   render();
 };
 H.pull = async ()=>{
@@ -1699,17 +1702,20 @@ H.openInsights = ()=>{
   state.profileSettingsOpen=false;
   state.statsTab='taste';state.statsType=mostRatedType();state.statsAllGenres=false;
   if(!_insights)loadInsights();
-  go('insights');
+  statsOpenedFrom();go('insights');
 };
 H.setStatsTab = (el)=>{state.statsTab=el.dataset.arg;render();};
 H.setStatsType = (el)=>{state.statsType=el.dataset.arg;state.statsAllGenres=false;render();};
 H.toggleStatsGenres = ()=>{state.statsAllGenres=!state.statsAllGenres;render();};
-H.backInsights = ()=>go('profile');
+// Stats and Year in Review open from Profile or Home, and lead back there.
+let _statsFrom=null;
+const statsOpenedFrom=()=>{_statsFrom={view:state.view,tab:navTab()};};
+H.backInsights = ()=>backTo(_statsFrom.view,_statsFrom.tab);
 H.openReview = ()=>{
   state.profileSettingsOpen=false;
   state.reviewYear=null;
   if(_review.now===undefined||_review.now===false)loadReview(null);
-  go('review');
+  statsOpenedFrom();go('review');
 };
 H.reviewYear = (el)=>{
   const y=+el.dataset.arg;
@@ -2876,7 +2882,7 @@ function wireHover(container){
 let _screenKey=null;
 function screenKey(){
   const v=state.view;
-  const sub={library:state.mediaType,detail:state.current&&state.current.item.anilist_id,
+  const sub={library:state.mediaType,home:state.homeEdit,detail:state.current&&state.current.item.anilist_id,
     person:state.person&&state.person.favType+state.person.anilist_id,studio:state.studio&&state.studio.anilist_id,
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
     season:state.season&&state.season.pick&&state.season.pick.season+state.season.pick.year,
@@ -2929,6 +2935,7 @@ function renderSoon(){setTimeout(()=>{if(_pressed)document.addEventListener('poi
 
 function render(){
   if(isMidMove()||isPickingColor()){_heldRender=true;return;}
+  if(_drag&&_drag.home&&_drag.row.isConnected&&screenKey()===_screenKey)return; // endDrag draws it
   _heldRender=false;
   // Another page, such as a title that was slow to open, takes the field being
   // typed in away. That counts as leaving it, so what was typed is saved first.
@@ -3134,6 +3141,7 @@ function backendDownView(){
 function shell(){
   let body='';
   switch(state.view){
+    case 'home': body=homeView(); break;
     case 'library': body=libraryView(); break;
     case 'discover': body=discoverView(); break;
     case 'feed': body=feedView(); break;
@@ -3175,13 +3183,14 @@ function shell(){
 function navTab(){
   const v=state.view;
   if(v==='library')return state.navTab=state.mediaType;
-  if(v==='discover'||v==='achievements'||v==='profile')return state.navTab=v;
+  if(v==='home'||v==='discover'||v==='achievements'||v==='profile')return state.navTab=v;
   if(v==='feed'||v==='friends'||v==='compare'||v==='group'||v==='taste')return state.navTab='social';
   return state.navTab;
 }
 function backTo(view,tab){if(tab)state.navTab=tab;go(view);}
 function bottomNav(){
   const items=[
+    {key:'home',label:'Home',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg>'},
     {key:'anime',label:'Anime',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8"/></svg>'},
     {key:'manga',label:'Manga',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h7v16H4zM13 4h7v16h-7z"/></svg>'},
     {key:'discover',label:'Discover',icon:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg>'},
@@ -3197,6 +3206,211 @@ function bottomNav(){
     </div>`;}).join('')}
   </div>`;
 }
+
+/* ---- home (PRD 4.50) ----
+   The page the app opens on: a stack of sections. Customize turns the stack
+   into a list to put in order and to hide sections from, and this computer
+   remembers both.
+
+   To add a section, add an entry here, where it should stand by default.
+   Whoever has arranged Home already gets it after the same neighbor.
+     id     never changes: it's what the saved layout knows the section by
+     name   its heading
+     about  one line for Customize
+     body   its HTML, or '' to leave it out while there's nothing to show
+     load   optional: fetches what body needs, when Home opens and after every
+            edit, so it should do nothing when that's there already
+     link   optional: [action, argument, text] beside the heading */
+const HOME_SECTIONS=[
+  {id:'now',name:'Continue watching and reading',about:"Everything you're in the middle of, with +1.",body:homeNow},
+  {id:'airing',name:'Airing this week',about:"The next episodes of what you're watching.",body:homeAiring,link:['openSeason','airing','See all']},
+  {id:'daily',name:'Daily duel',about:'One pair a day to compare, for anime and for manga.',body:homeDaily},
+  {id:'backlog',name:'Next in your backlog',about:'The top of your Planning lists, in the order you ranked them.',body:homeBacklog},
+  {id:'rate',name:'Rate and rank',about:'Unrated titles, This or That? and the other ways to rank.',body:homeRate},
+  {id:'sequels',name:'Sequels to what you rated',about:'Announced or just out.',body:homeSequels,link:['openSeason','sequels','See all']},
+  {id:'top',name:'Your top titles',about:'Your five highest scores in anime and in manga.',body:homeTop},
+  {id:'stats',name:'Your stats and year',about:'A look at Stats and at this year in review.',body:homeStats,load:loadHomeStats},
+];
+const HOME_ROWS=5;
+const homeSection=id=>HOME_SECTIONS.find(s=>s.id===id);
+// {order, hidden}: every section's id, and those not shown.
+function homeLayout(){
+  let v=null;
+  try{v=JSON.parse(localStorage.getItem('mar_home'));}catch(e){}
+  const ids=k=>[...new Set(v&&Array.isArray(v[k])?v[k]:[])].filter(homeSection),order=ids('order');
+  HOME_SECTIONS.forEach((s,i)=>{
+    if(order.includes(s.id))return;
+    order.splice(i?order.indexOf(HOME_SECTIONS[i-1].id)+1:0,0,s.id);
+  });
+  return {order,hidden:ids('hidden')};
+}
+function saveHomeLayout(layout){try{localStorage.setItem('mar_home',JSON.stringify(layout));}catch(e){console.error('saving the Home layout failed:',e);}}
+function homeShown(){const {order,hidden}=homeLayout();return order.filter(id=>!hidden.includes(id)).map(homeSection);}
+function loadHome(){homeShown().forEach(s=>{if(s.load)s.load();});}
+
+function homeView(){
+  const page=(tools,body)=>`<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;margin-bottom:22px;"><h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Home</h1>${tools}</div>
+    ${body}
+  </div>`;
+  if(state.homeEdit)return page(actBtn('Done','homeCustomize','',true),homeCustomizer());
+  if(!library.length)return page('',state.pulling?`<div style="padding:46px 0;">${syncingBlock('Syncing with AniList…')}</div>`
+    :upcomingNote(`Your library is empty. Add something you're watching or reading and this page fills up.<div style="display:flex;gap:10px;margin-top:16px;">${actBtn('Search AniList','openSearch','',true)}${actBtn('Browse Discover','homeGo','discover')}</div>`));
+  const customize=actBtn('Customize','homeCustomize','',false,false,'Move or hide the sections of this page');
+  const shown=homeShown(),sections=shown.map(s=>[s,s.body()]).filter(([,body])=>body);
+  if(!sections.length)return page(customize,upcomingNote(shown.length?'None of the sections on this page has anything to show right now.':'Every section is hidden. Press Customize to bring some back.'));
+  return page(customize,sections.map(([s,body])=>`<section data-home="${s.id}" aria-labelledby="home-${s.id}" style="margin-bottom:30px;">
+    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:12px;"><h2 id="home-${s.id}" style="font-size:var(--fs-head);font-weight:700;">${s.name}</h2>${s.link?homeLink(...s.link):''}</div>
+    ${body}
+  </section>`).join(''));
+}
+const homeLink=(act,arg,text,tip)=>`<span data-act="${act}" data-arg="${arg}"${tip?` title="${tip}"`:''} data-hover="filter:brightness(1.15)" style="flex:0 0 auto;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--accent);">${text}</span>`;
+
+/* the sections */
+// In the order they had when the page opened: +1 updates a title, and moving
+// it to the front would put another one under the next click.
+let _homeNow=null;
+function homeNow(){
+  const items=library.filter(x=>/^(re)?(watching|reading)$/.test(x.status)).sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at)));
+  if(!_homeNow)_homeNow=items.map(x=>x.id);
+  const at=x=>_homeNow.indexOf(x.id); // -1, first, for one started since
+  items.sort((a,b)=>at(a)-at(b));
+  if(!items.length)return '';
+  return `<div data-shelf="home-now" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:10px;">${items.map(it=>{
+    const total=totalCount(it),name=displayTitle(it);
+    return `<div style="flex:0 0 120px;width:120px;min-width:0;">
+      ${realCover(it,`data-act="openDetail" data-arg="${it.id}" title="${esc(name)}"`,'')}
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;min-height:28px;"><span style="font-size:var(--fs-small);color:var(--t3);">${esc(progressLabel(it))}</span>
+        ${total!=null&&it.progress>=total?'':`<span data-act="incProgress" data-arg="${it.id}" title="+1 progress" aria-label="+1 for ${esc(name)}" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 auto;padding:4px 7px;border-radius:7px;background:var(--s3);border:1px solid var(--line);cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t2);">+1</span>`}</div>
+    </div>`;}).join('')}</div>`;
+}
+function homeAiring(){
+  const list=((_upcoming||{}).airing||[]).filter(a=>a.airing_at&&daysAway(a.airing_at*1000)<7).slice(0,HOME_ROWS);
+  return list.length?upcomingCard(list.map((a,i)=>airingRow(a,!i,true)).join('')):'';
+}
+function homeDaily(){
+  const cards=dailyCard('anime','Anime')+dailyCard('manga','Manga');
+  return cards&&`<div style="display:flow-root;margin-top:-10px;">${cards}</div>`;
+}
+// Anime beside manga, each a card of rows; one alone gets the full width.
+function homePair(rows,link){
+  const cards=MEDIA_SEG.map(([mt,label])=>[mt,label,rows(mt)]).filter(c=>c[2].length);
+  return cards.length?`<div style="display:grid;grid-template-columns:repeat(${cards.length},minmax(0,1fr));gap:16px;align-items:start;">${cards.map(([mt,label,list])=>`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:14px 10px 10px;">
+    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:0 8px 8px;"><h3 style="font-size:var(--fs-body);font-weight:700;color:var(--t3);">${label}</h3>${link?link(mt):''}</div>
+    ${list.join('')}</div>`).join('')}</div>`:'';
+}
+const homeRow=(act,arg,inner)=>`<div data-act="${act}" data-arg="${arg}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:6px 8px;border-radius:9px;cursor:pointer;">${inner}</div>`;
+// rank null: no list here is ranked, so there's no column for it.
+function homeTitleRow(it,rank,sub,end=''){
+  return homeRow('openDetail',it.id,`${rank==null?'':`<span style="flex:0 0 18px;text-align:right;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);">${rank}</span>`}${titleThumb(it,28,40)}
+    <div style="flex:1;min-width:0;">${upcomingTitle(it)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(sub)}</div></div>${end}`);
+}
+function homeBacklog(){
+  return homePair(mt=>{
+    if(backlogOrder[mt]===null)loadBacklogOrder(mt);
+    const ranks=backlogRanks(mt),at=x=>ranks[x.id]??Infinity;
+    return library.filter(x=>x.media_type===mt&&x.status==='planning')
+      .sort((a,b)=>at(a)===at(b)?String(b.updated_at).localeCompare(String(a.updated_at)):at(a)-at(b)).slice(0,HOME_ROWS)
+      .map(it=>homeTitleRow(it,Object.keys(ranks).length?ranks[it.id]||'':null,joinMeta([it.year,it.format?enumLabel(it.format):null,totalCount(it)!=null?countLabel(it):null])));
+  },mt=>homeLink('openPick',mt,'Pick for me',`Pick a random ${mt} to ${backlogVerb(mt)} next`));
+}
+function homeTop(){
+  return homePair(mt=>library.filter(x=>x.media_type===mt&&x.rating).sort((a,b)=>b.rating.overall-a.rating.overall).slice(0,HOME_ROWS)
+    .map((it,i)=>homeTitleRow(it,i+1,joinMeta([it.year,(it.genres||[]).slice(0,2).join(', ')]),`<span style="flex:0 0 auto;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--accent);">${fmtScore(it.rating.overall)}</span>`)),
+  mt=>homeLink('homeGo',mt,'See all',`All your ${mt}`));
+}
+function homeRate(){
+  return homePair(mt=>rankActions(mt).map(a=>homeRow('homeRank',`${mt}:${a.act}`,`<div style="min-width:0;"><div style="display:flex;align-items:center;gap:8px;font-size:var(--fs-body);font-weight:600;">${a.title}${a.dot?'<span style="width:8px;height:8px;border-radius:50%;background:var(--accent);"></span>':''}</div>
+    <div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;line-height:1.4;">${a.sub}</div></div>`)));
+}
+H.homeGo = (el)=>H.nav(el); // apart from the tabs' own action, so the focus never mixes the two up
+// As from that tab's own Rank menu, which is also where these end.
+H.homeRank = (el)=>{
+  const [mt,act]=el.dataset.arg.split(':');
+  state.view='library';state.mediaType=mt;navTab();
+  H[act]({dataset:{arg:mt}});
+};
+function homeSequels(){
+  const list=((_upcoming||{}).sequels||[]).filter(s=>!s.hidden).sort((a,b)=>!!b.news-!!a.news).slice(0,3);
+  return list.length?upcomingCard(list.map((s,i)=>sequelRow(s,!i)).join('')):'';
+}
+function loadHomeStats(){if(!_insights)loadInsights();if(!_review.now)loadReview(null);}
+// Every edit has both worked out again; the last ones stay up until then.
+let _homeStats='';
+function homeStats(){
+  const html=`<div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;">
+    ${profileCard('openInsights','Stats','See all',statsPreview())}
+    ${profileCard('openReview',`${new Date().getFullYear()} in Review`,'Open',reviewPreview())}
+  </div>`;
+  if(_insights&&_review.now)_homeStats=html;
+  return _insights===false||_review.now===false?html:_homeStats||html;
+}
+
+/* Customize */
+function homeCustomizer(){
+  const {order,hidden}=homeLayout();
+  const small='width:32px;height:32px;border-radius:8px;border:1px solid var(--line);background:var(--s2);display:flex;align-items:center;justify-content:center;flex:0 0 auto;';
+  const row=(id,i)=>{
+    const s=homeSection(id),off=hidden.includes(id),place=`${i+1} of ${order.length}`;
+    const move=(dir,word,path)=>{
+      const end=!order[i+dir];
+      return `<div data-act="homeMove" data-arg="${id}:${dir}" title="Move ${word}" aria-label="Move ${s.name} ${word}, now ${place}"${end?' aria-disabled="true"':' data-hover="border-color:var(--accent);color:var(--t1)"'} style="${small}color:${end?'var(--line)':'var(--t2)'};cursor:${end?'default':'pointer'};"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg></div>`;
+    };
+    return `<div data-home-row="${id}" draggable="true" style="display:flex;align-items:center;gap:10px;padding:12px 14px 12px 8px;background:var(--s1);border:1px solid var(--line);border-radius:12px;">
+      <div title="Drag to move it" style="flex:0 0 22px;height:32px;display:flex;align-items:center;justify-content:center;color:var(--t4);cursor:grab;"><svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor" aria-hidden="true"><circle cx="2.5" cy="3" r="1.4"/><circle cx="7.5" cy="3" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13" r="1.4"/><circle cx="7.5" cy="13" r="1.4"/></svg></div>
+      <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:700;color:${off?'var(--t4)':'var(--t1)'};">${s.name}</div>
+        <div style="font-size:var(--fs-small);color:${off?'var(--t4)':'var(--t3)'};margin-top:3px;line-height:1.4;">${off?'Hidden. ':''}${s.about}${off||s.body()?'':' Nothing to show right now.'}</div></div>
+      ${move(-1,'up','M6 15l6-6 6 6')}${move(1,'down','M6 9l6 6 6-6')}
+      <div data-act="homeToggle" data-arg="${id}" aria-label="${off?'Show':'Hide'} ${s.name}" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 64px;height:32px;border-radius:8px;border:1px solid var(--line);background:var(--s2);display:flex;align-items:center;justify-content:center;font-size:var(--fs-small);font-weight:700;color:${off?'var(--accent)':'var(--t2)'};cursor:pointer;">${off?'Show':'Hide'}</div>
+    </div>`;
+  };
+  const changed=hidden.length||order.some((id,i)=>id!==HOME_SECTIONS[i].id);
+  return `<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;margin-bottom:16px;">Drag a section by its dots or use the arrows. Changes are saved as you make them.</div>
+    <div data-home-list style="display:flex;flex-direction:column;gap:8px;">${order.map(row).join('')}</div>
+    ${changed?`<div style="display:flex;margin-top:16px;">${actBtn('Reset to the original layout','homeReset','')}</div>`:''}`;
+}
+H.homeCustomize = ()=>{state.homeEdit=!state.homeEdit;render();if(!state.homeEdit)loadHome();};
+H.homeToggle = (el)=>{
+  const l=homeLayout(),id=el.dataset.arg;
+  l.hidden=l.hidden.includes(id)?l.hidden.filter(x=>x!==id):[...l.hidden,id];
+  saveHomeLayout(l);render();
+};
+H.homeMove = (el)=>{
+  const [id,dir]=el.dataset.arg.split(':'),l=homeLayout(),i=l.order.indexOf(id),to=i+ +dir;
+  if(!l.order[to])return;
+  l.order.splice(to,0,...l.order.splice(i,1));
+  saveHomeLayout(l);render();
+};
+H.homeReset = ()=>{try{localStorage.removeItem('mar_home');}catch(e){}render();};
+// Dragging a section. It shares _drag, and the marks, with dragging a title
+// (PRD 4.18), whose own handlers leave a drag from another list alone.
+function homeDrop(e){
+  const list=_drag&&_drag.home&&e.target.closest&&e.target.closest('[data-home-list]');if(!list)return null;
+  e.preventDefault();
+  const rows=[...list.children].filter(n=>n.dataset.homeRow!==_drag.home);
+  const idx=rows.findIndex(n=>{const b=n.getBoundingClientRect();return e.clientY<b.top+b.height/2;});
+  return {rows,idx:idx<0?rows.length:idx};
+}
+root.addEventListener('dragstart',(e)=>{
+  const row=e.target.closest&&e.target.closest('[data-home-row]');if(!row)return;
+  _drag={home:row.dataset.homeRow,group:row.parentElement,row};
+  try{e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',_drag.home);}catch(err){}
+  requestAnimationFrame(()=>{if(_drag&&_drag.row===row)row.style.opacity='.4';});
+});
+root.addEventListener('dragover',(e)=>{
+  const to=homeDrop(e);if(!to)return;
+  try{e.dataTransfer.dropEffect='move';}catch(err){}
+  clearDropMarks();
+  const mark=to.rows[to.idx]||to.rows[to.rows.length-1];
+  mark.setAttribute('data-drop-mark','');
+  mark.style.boxShadow=to.rows[to.idx]?'0 -3px 0 var(--accent)':'0 3px 0 var(--accent)';
+});
+root.addEventListener('drop',(e)=>{
+  const to=homeDrop(e);if(!to)return;
+  const order=to.rows.map(n=>n.dataset.homeRow);order.splice(to.idx,0,_drag.home);
+  saveHomeLayout({...homeLayout(),order});
+  endDrag();
+});
 
 /* ---- library (Anime/Manga tab) ---- */
 // Every way to rate or rank a tab, each with a line saying what it does, for
@@ -5524,7 +5738,7 @@ function setUpcoming(r,seq){
   if(!same)renderUpcoming();
   return true;
 }
-function renderUpcoming(){if(!_drag&&(state.view==='season'||state.view==='library'))render();}
+function renderUpcoming(){if(!_drag&&['home','season','library'].includes(state.view))renderSoon();}
 // Any edit can change both lists (a show started, a title rated), so they're
 // read again; that never asks AniList.
 async function loadUpcoming(){
@@ -5532,10 +5746,15 @@ async function loadUpcoming(){
   try{setUpcoming(await api.getUpcoming(),seq);}
   catch(e){console.error('upcoming fetch failed:',e);}
   // A show just started has no date yet.
-  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&state.view==='season'&&state.seasonTab==='airing')runCheck('airing');
+  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&(state.view==='home'||(state.view==='season'&&state.seasonTab==='airing')))runCheck('airing');
 }
+// Either answer has both lists, and with two checks at once the later one can
+// have been put together before the other check was done. So then they're read
+// once more after both.
+let _checksOverlap=false;
 async function runCheck(kind){
   if(_checking[kind]||!state.connected)return;
+  if(_checking.airing||_checking.sequels)_checksOverlap=true;
   _checking[kind]=true;_checkFailed[kind]=false;
   try{
     // Sequels come 50 rated titles at a time.
@@ -5547,6 +5766,7 @@ async function runCheck(kind){
     }
   }catch(e){console.error(`${kind} check failed:`,e);_checkFailed[kind]=true;}
   _checking[kind]=false;
+  if(_checksOverlap&&!_checking.airing&&!_checking.sequels){_checksOverlap=false;if(state.connected)loadUpcoming();}
   if(state.view==='season'&&state.seasonTab===kind)renderUpcoming();
 }
 function checkUpcoming(){runCheck('airing');runCheck('sequels');}
@@ -5554,9 +5774,9 @@ setInterval(checkUpcoming,UPCOMING_EVERY_MS);
 // Times left tick on their own, without a render; an episode that has aired
 // is looked up again.
 setInterval(()=>{
-  if(state.view!=='season')return;
+  if(state.view!=='season'&&state.view!=='home')return;
   screenEl.querySelectorAll('[data-airs]').forEach(n=>{n.textContent=airsIn(+n.dataset.airs);});
-  if(state.seasonTab==='airing'&&((_upcoming||{}).airing||[]).some(a=>a.airing_at&&a.airing_at*1000<=Date.now()&&!a._aired)){
+  if((state.view==='home'||state.seasonTab==='airing')&&((_upcoming||{}).airing||[]).some(a=>a.airing_at&&a.airing_at*1000<=Date.now()&&!a._aired)){
     _upcoming.airing.forEach(a=>{a._aired=a.airing_at&&a.airing_at*1000<=Date.now();});
     render();runCheck('airing');
   }
@@ -5594,20 +5814,21 @@ const checkFailedLine=(kind)=>_checkFailed[kind]?`<div style="font-size:var(--fs
 H.retryUpcoming = (el)=>{const p=runCheck(el.dataset.arg);render();return p;};
 
 /* ---- airing next ---- */
+// `first` has no line above it; `day` puts the day beside the time.
+function airingRow(a,first,day){
+  const aired=a.airing_at&&a.airing_at*1000<=Date.now();
+  // Episodes out that you haven't watched; a rewatch counts from its own start.
+  const out=a.next_episode?a.next_episode-(aired?0:1):0,behind=a.status==='watching'?Math.max(0,out-a.progress):0;
+  const sub=[a.next_episode?`Episode ${a.next_episode}${a.episodes?` of ${a.episodes}`:''}`:`${a.progress}${a.episodes?` / ${a.episodes}`:''} watched`,behind?`<span style="color:var(--t2);">${behind} to catch up on</span>`:''].filter(Boolean).join(' &middot; ');
+  return `<div data-act="openDetail" data-arg="${a.media_id}" class="airing-row" style="display:flex;align-items:center;gap:14px;padding:10px 0;${first?'':'border-top:1px solid var(--line2);'}cursor:pointer;">${upcomingThumb(a)}
+    <div style="flex:1;min-width:0;">${upcomingTitle(a)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${sub}</div></div>
+    ${a.airing_at?`<div style="flex:0 0 auto;text-align:right;"><div style="font-size:var(--fs-body);font-weight:700;color:var(--t1);">${day?`${dayName(a.airing_at*1000)[0]}, `:''}${airTime(a.airing_at)}</div><div data-airs="${a.airing_at}" style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${airsIn(a.airing_at)}</div></div>`:''}
+  </div>`;
+}
 function airingBody(){
   const intro=`<div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:18px;">When the next episode of everything you're watching airs, in your time zone.</div>${checkFailedLine('airing')}`;
   const list=(_upcoming||{}).airing||[];
   if(!list.length)return intro+upcomingNote(!_upcoming||_checking.airing?'Checking AniList…':_checkFailed.airing?'No air dates yet.':"Nothing you're watching has episodes left to air. Shows appear here once you set them to Watching.");
-  const row=(a)=>{
-    const aired=a.airing_at&&a.airing_at*1000<=Date.now();
-    // Episodes out that you haven't watched; a rewatch counts from its own start.
-    const out=a.next_episode?a.next_episode-(aired?0:1):0,behind=a.status==='watching'?Math.max(0,out-a.progress):0;
-    const sub=[a.next_episode?`Episode ${a.next_episode}${a.episodes?` of ${a.episodes}`:''}`:`${a.progress}${a.episodes?` / ${a.episodes}`:''} watched`,behind?`<span style="color:var(--t2);">${behind} to catch up on</span>`:''].filter(Boolean).join(' &middot; ');
-    return `<div data-act="openDetail" data-arg="${a.media_id}" class="airing-row" style="display:flex;align-items:center;gap:14px;padding:10px 0;border-top:1px solid var(--line2);cursor:pointer;">${upcomingThumb(a)}
-      <div style="flex:1;min-width:0;">${upcomingTitle(a)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${sub}</div></div>
-      ${a.airing_at?`<div style="flex:0 0 auto;text-align:right;"><div style="font-size:var(--fs-body);font-weight:700;color:var(--t1);">${airTime(a.airing_at)}</div><div data-airs="${a.airing_at}" style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${airsIn(a.airing_at)}</div></div>`:''}
-    </div>`;
-  };
   const days=[];
   list.forEach(a=>{
     const key=a.airing_at?new Date(a.airing_at*1000).toDateString():'';
@@ -5617,7 +5838,7 @@ function airingBody(){
   });
   return `${intro}${upcomingCard(days.map((d,i)=>`<div style="display:flex;gap:20px;${i?'border-top:1px solid var(--line);':''}padding:8px 0;">
     <div style="flex:0 0 120px;padding-top:12px;"><div style="font-size:var(--fs-body);font-weight:700;color:${d.name[0]==='Today'?'var(--accent)':'var(--t1)'};">${d.name[0]}</div><div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${d.name[1]}</div></div>
-    <div class="airing-day" style="flex:1;min-width:0;">${d.rows.map((a,j)=>j?row(a):row(a).replace('border-top:1px solid var(--line2);','')).join('')}</div>
+    <div class="airing-day" style="flex:1;min-width:0;">${d.rows.map((a,j)=>airingRow(a,!j)).join('')}</div>
   </div>`).join(''))}`;
 }
 
@@ -5639,11 +5860,11 @@ function sequelWhen(s){
 }
 // "You gave Season 2 an 8.5"
 function sequelSource(s){const n=fmtScore(s.source.score);return `You gave ${esc(displayTitle(s.source))} a${n[0]==='8'?'n':''} ${n}`;}
-function sequelRow(s){
+function sequelRow(s,first){
   const news=_sequelsNew.get(s.anilist_id)||s.news;
   const small=(act,text,title)=>`<div data-act="${act}" data-arg="${s.anilist_id}" title="${title}" data-hover="border-color:var(--accent);color:var(--accent)" style="padding:6px 12px;border-radius:8px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t2);cursor:pointer;white-space:nowrap;">${text}</div>`;
   const meta=[s.format?enumLabel(s.format):'',sequelWhen(s)].filter(Boolean).map(esc).join(' &middot; ');
-  return `<div class="sequel-row" data-anilist-id="${s.anilist_id}" style="display:flex;align-items:center;gap:14px;padding:10px 0;border-top:1px solid var(--line2);">
+  return `<div class="sequel-row" data-anilist-id="${s.anilist_id}" style="display:flex;align-items:center;gap:14px;padding:10px 0;${first?'':'border-top:1px solid var(--line2);'}">
     <div data-act="openRelation" data-arg="${s.anilist_id}" style="display:flex;align-items:center;gap:14px;flex:1;min-width:0;cursor:pointer;">${upcomingThumb(s)}
       <div style="flex:1;min-width:0;"><div style="display:flex;align-items:center;gap:8px;min-width:0;">${upcomingTitle(s)}${news&&!s.hidden?`<span style="flex:0 0 auto;padding:2px 7px;border-radius:999px;background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent);font-size:var(--fs-small);font-weight:700;">${news==='announced'?'New':'Now out'}</span>`:''}</div>
         <div style="font-size:var(--fs-small);color:var(--t2);margin-top:3px;">${meta}</div>
@@ -5661,10 +5882,10 @@ function sequelsBody(){
   const byDate=(a,b)=>(at(a)+'~').localeCompare(at(b)+'~');
   const out=shown.filter(s=>s.airing_status!=='NOT_YET_RELEASED').sort((a,b)=>b.source.score-a.source.score);
   const coming=shown.filter(s=>s.airing_status==='NOT_YET_RELEASED');
-  const group=(name,list)=>list.length?`<div style="margin-bottom:22px;"><h2 style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">${name}</h2>${upcomingCard(list.map((s,i)=>i?sequelRow(s):sequelRow(s).replace('border-top:1px solid var(--line2);','')).join(''))}</div>`:'';
+  const group=(name,list)=>list.length?`<div style="margin-bottom:22px;"><h2 style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">${name}</h2>${upcomingCard(list.map((s,i)=>sequelRow(s,!i)).join(''))}</div>`:'';
   const none=shown.length?'':upcomingNote(!_upcoming||checking?'Looking for sequels to the titles you rated…':_checkFailed.sequels?'No sequels found yet.':hidden.length?'Every sequel found so far is hidden.':'No new sequels to anything you rated right now. New ones show up here, and on your Anime or Manga tab.')+'<div style="height:22px;"></div>';
   return `${intro}${none}${group('Out now',out)}${group('Coming up',coming.filter(at).sort(byDate))}${group('Announced, no date yet',coming.filter(s=>!at(s)).sort((a,b)=>b.source.score-a.source.score))}
-    ${hidden.length?`<div data-act="toggleHiddenSequels" data-hover="color:var(--t1)" style="display:inline-block;font-size:var(--fs-small);font-weight:600;color:var(--t3);cursor:pointer;margin-bottom:12px;">${_sequelHiddenOpen?'Hide':'Show'} ${hidden.length} hidden</div>${_sequelHiddenOpen?upcomingCard(hidden.map(sequelRow).join('')):''}`:''}`;
+    ${hidden.length?`<div data-act="toggleHiddenSequels" data-hover="color:var(--t1)" style="display:inline-block;font-size:var(--fs-small);font-weight:600;color:var(--t3);cursor:pointer;margin-bottom:12px;">${_sequelHiddenOpen?'Hide':'Show'} ${hidden.length} hidden</div>${_sequelHiddenOpen?upcomingCard(hidden.map((s,i)=>sequelRow(s,!i)).join('')):''}`:''}`;
 }
 let _sequelAdding=null,_sequelHiddenOpen=false;
 H.toggleHiddenSequels = ()=>{_sequelHiddenOpen=!_sequelHiddenOpen;render();};
@@ -6427,7 +6648,7 @@ function reorderKey(){
 // FR-121: AniList-only ratings copy one number into every criterion, so
 // they can be passed but never picked up.
 function reorderable(it){return !!(it&&it.rating&&it.rating.source==='app');}
-let _drag=null; // {id, group, row}
+let _drag=null; // {id, group, row}, or {home, group, row} for a section of Home
 function clearDropMarks(){screenEl.querySelectorAll('[data-drop-mark]').forEach(n=>{n.style.boxShadow='';n.removeAttribute('data-drop-mark');});}
 // Where in the group's rated rows the pointer is: the index to insert at
 // (among rated rows other than the dragged one), and the row to mark.
@@ -6471,7 +6692,7 @@ root.addEventListener('drop',(e)=>{
   if(ids.join()===before.join())return; // dropped where it was
   startReorder(state.mediaType,reorderKey(),ids,d.id);
 });
-function endDrag(){if(_drag&&_drag.row)_drag.row.style.opacity='';_drag=null;clearDropMarks();}
+function endDrag(){const home=_drag&&_drag.home;if(_drag&&_drag.row)_drag.row.style.opacity='';_drag=null;clearDropMarks();if(home)renderSoon();}
 root.addEventListener('dragend',endDrag);
 
 async function startReorder(mt,sort,order,movedId){
@@ -6723,7 +6944,7 @@ async function loadDaily(mt){
   _daily[mt]=null;
   try{ _daily[mt]=await api.daily(mt); }
   catch(e){ console.error('daily duel fetch failed:',e); _daily[mt]=false; }
-  if(state.view==='library')render();
+  if(state.view==='library'||state.view==='home')renderSoon();
 }
 function dailyHiddenKey(mt){return 'mar_daily_hidden_'+mt;}
 function dailyHidden(mt,day){try{return localStorage.getItem(dailyHiddenKey(mt))===day;}catch(e){return false;}}
@@ -6732,7 +6953,7 @@ function streakText(s){
   return s.today_done?`${s.current}-day streak`:`Answer today to keep your ${s.current}-day streak`;
 }
 const FLAME=`<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" style="flex:0 0 auto;"><path d="M12 2c1 3.5 5 5.5 5 10.5A5 5 0 0 1 7 12.5c0-2 1-3.5 2-4.5.2 2 1.2 3 2.3 3.2C11 8.5 11 5 12 2z"/></svg>`;
-function dailyCard(mt){
+function dailyCard(mt,name='Daily duel'){
   const d=_daily[mt];
   if(d===undefined||(d&&d.day!==localDay())){loadDaily(mt);return '';}
   if(!d)return '';
@@ -6744,7 +6965,7 @@ function dailyCard(mt){
   const open=state.dailyOpen[mt]===d.day;
   const toggle=(text)=>`<span data-act="dailyToggle" data-arg="${mt}" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--accent);">${text}</span>`;
   const head=(right,line)=>`<div style="display:flex;align-items:center;gap:10px;">
-      <span style="font-size:var(--fs-body);color:var(--t1);font-weight:700;white-space:nowrap;">Daily duel</span>${line?`<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-body);color:var(--t3);">${line}</span>`:''}
+      <span style="font-size:var(--fs-body);color:var(--t1);font-weight:700;white-space:nowrap;">${name}</span>${line?`<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-body);color:var(--t3);">${line}</span>`:''}
       ${st?`<span class="daily-streak" style="display:inline-flex;align-items:center;gap:4px;font-size:var(--fs-small);color:${streak.today_done?'var(--streak)':'var(--t3)'};">${FLAME}${esc(st)}</span>`:''}
       <span style="flex:1;"></span>${right||''}
       <span data-act="dailyHide" data-arg="${mt}" title="Hide until tomorrow" data-hover="color:var(--t1)" style="cursor:pointer;color:var(--t3);font-size:var(--fs-head);line-height:1;padding:0 2px;">&times;</span>
@@ -7221,7 +7442,7 @@ async function loadBacklogOrder(mt,force){
   try{const r=await api.backlogGet(mt);backlogOrder[mt]=r.ranked.map(x=>x.title.id);}
   catch(e){console.error('backlog load failed:',e);backlogOrder[mt]=backlogOrder[mt]||[];}
   _backlogLoading[mt]=false;
-  render();
+  renderSoon();
 }
 // Rank (from 1) of each title still on Planning, by the stored order.
 function backlogRanks(mt){
@@ -8263,6 +8484,7 @@ function paletteCommands(){
   return [
     ...paletteTitleActions(),
     ...paletteBulkActions(),
+    page('home','Home','start dashboard overview',nav('home')),
     page('anime','Anime','library list tab',nav('anime')),
     page('manga','Manga','library list tab',nav('manga')),
     page('discover','Discover','trending popular browse',nav('discover')),
@@ -8281,6 +8503,7 @@ function paletteCommands(){
       library.some(x=>x.media_type===mt)?action('bulk-'+mt,`Select ${mt} to change their status`,'bulk edit many multiple several',()=>startBulk(mt)):null,
       action('pick-'+mt,`Pick ${mt==='anime'?'an anime':'a manga'}`,'random choose watch read next',()=>H.openPick({dataset:{arg:mt}})),
     ]),
+    action('customize-home','Customize Home','arrange move hide sections layout widgets',()=>{H.nav({dataset:{arg:'home'}});state.homeEdit=true;render();}),
     action('guess','Guess the score','game community average',()=>{from('discover');H.openGuess();}),
     action('search','Search AniList','add new title find character staff studio user',()=>paletteSearch('')),
     action('pull','Pull from AniList','sync refresh update',settings(H.pull),'Bring in changes made on AniList'),

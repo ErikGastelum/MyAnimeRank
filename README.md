@@ -49,6 +49,9 @@ on **Keep running in the tray when closed** in Settings.
 Settings also has six themes, four dark and two light, and **Make your own theme**
 to choose the colors yourself.
 
+The app opens on **Home**. **Customize** there moves its sections up and down and
+hides the ones you don't want.
+
 **Select** on the Anime and Manga tabs changes the status of many titles at once.
 It says how many before it does, and names any title AniList didn't take.
 
