@@ -125,3 +125,34 @@ test('the palette opens the map', async ({ ui, page }) => {
   await page.keyboard.press('Enter');
   await expect(page.locator('#taste-map')).toBeVisible();
 });
+
+test('from Home to a title on the map, and all the way back', async ({ ui, page }) => {
+  await ui.openHome();
+  await ui.act('openInsights').click();
+  await ui.act('setStatsTab', 'map').click();
+  await page.locator('#taste-group [data-act="openDetail"]').first().click();
+  await ui.act('backView').first().click();
+  await expect(page.locator('#taste-map')).toBeVisible();
+  await ui.act('backInsights').click();
+  await expect(page.getByRole('heading', { name: 'Home', exact: true })).toBeVisible();
+});
+
+test('a map that comes in while the mouse is down does not take the click', async ({ ui, page }) => {
+  await openStats(ui, 'map');
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  await page.route('**/taste-map?*', async (route) => { await held; await route.continue(); });
+  // As after an edit in the widget: the old map stays up until the new one is in.
+  await page.evaluate(() => { _tasteMapGen++; render(); }); // eslint-disable-line no-undef
+  const other = page.locator('[data-map-group][aria-pressed="false"]').first();
+  const name = await other.innerText();
+  const box = await other.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + 10);
+  await page.mouse.down();
+  const answered = page.waitForResponse('**/taste-map?*');
+  answer();
+  await answered;
+  await page.waitForTimeout(100); // for a redraw that doesn't wait
+  await page.mouse.up();
+  await expect(page.locator('[data-map-group][aria-pressed="true"]')).toHaveText(name, { useInnerText: true });
+});

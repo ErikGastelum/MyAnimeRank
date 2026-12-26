@@ -278,6 +278,78 @@ for (const [name, picks] of Object.entries(HARD)) {
   });
 }
 
+for (const [name, picks] of Object.entries(HARD)) {
+  test(`Home, the taste map, friends' pages and the widget can be read in ${name}`, async ({ ui, page }) => {
+    test.slow();
+    await withThemes(page, { id: 'my-hard', name, base: 'midnight', picks });
+    await ui.openHome();
+    await isReadable(ui, 'on Home');
+    await page.locator('[data-home="stats"]').scrollIntoViewIfNeeded();
+    await isReadable(ui, 'at the end of Home');
+    await ui.act('homeCustomize').click();
+    await ui.act('homeToggle', 'daily').click();
+    await isReadable(ui, 'customizing Home');
+
+    await ui.nav('profile');
+    await ui.act('openInsights').click();
+    await ui.act('toggleTasteRow', 'category:audio').click();
+    await isReadable(ui, 'on the taste profile');
+    await ui.act('setStatsTab', 'map').click();
+    await expect(page.locator('[data-map-id]').first()).toBeVisible();
+    await isReadable(ui, 'on the taste map');
+
+    await ui.nav('social');
+    await ui.act('openSocial', 'friends').click();
+    await ui.act('toggleManageFriends').click();
+    await ui.act('refreshFriend', 9002).click();
+    await expect(page.locator('[data-friend="9002"]')).toContainText('fetched just now');
+    await ui.settle();
+    await ui.act('openSocial', 'together').click();
+    await ui.act('toggleTogetherFriend', 9002).click();
+    await isReadable(ui, 'on Watch together');
+    await ui.act('openSocial', 'swap').click();
+    await ui.settle();
+    await isReadable(ui, 'on Duels & recs');
+    await ui.act('startFriendDuel', 9002).click();
+    await expect(ui.act('fduelPick', 'left')).toBeVisible();
+    await isReadable(ui, 'in a friend duel');
+    await ui.openTitle('Harbor of Glass');
+    await ui.act('openRecommend').click();
+    await expect(page.getByRole('dialog', { name: /recommend/i })).toBeVisible();
+    await isReadable(ui, 'recommending a title');
+
+    await page.setViewportSize({ width: 340, height: 430 });
+    await page.goto(`${ui.url}/mini.html?widget`);
+    await expect(page.locator('.next')).toContainText('Paper Comets');
+    await expect(root(page)).toHaveAttribute('data-theme', 'my-hard');
+    await isReadable(ui, 'in the widget', 'body');
+  });
+}
+
+test('an open widget changes along when a theme is made and edited', async ({ ui, page }) => {
+  await ui.open();
+  const widget = await page.context().newPage();
+  // The desktop app tells the widget's window by an event; see set_theme in tray.rs.
+  await widget.addInitScript(() => {
+    window.heard = {};
+    const listen = async (name, fn) => { window.heard[name] = fn; };
+    window.__TAURI__ = { core: { invoke: async (name) => (name === 'tray_info' ? { widget: { on: true, pinned: false } } : { status: 200, body: '{}' }) }, event: { listen }, window: { getCurrentWindow: () => ({ listen }) } };
+  });
+  await widget.goto(`${ui.url}/mini.html?widget`);
+  const tell = async () => widget.evaluate((id) => window.heard['theme-changed']({ payload: id }), await root(page).getAttribute('data-theme'));
+  await openMaker(ui);
+  await code(page, 'page').fill('#102030');
+  await ui.act('themeSave').click();
+  await tell();
+  expect(await color(widget, 'bg1')).toBe('#102030');
+  await ui.openSettings();
+  await ui.act('editTheme').click();
+  await code(page, 'page').fill('#302010');
+  await ui.act('themeSave').click();
+  await tell();
+  expect(await color(widget, 'bg1')).toBe('#302010');
+});
+
 test('fits the smallest window, and works from the keyboard', async ({ ui, page }) => {
   await page.setViewportSize({ width: 900, height: 600 });
   await ui.open();

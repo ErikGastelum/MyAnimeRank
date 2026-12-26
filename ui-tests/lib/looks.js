@@ -43,9 +43,9 @@ async function isSound(ui) {
   expect(broken).toEqual([]);
 }
 
-/** Every text on screen stands out from what's behind it: 4.5 to 1, or 3 to 1 for large text. */
-async function isReadable(ui, where) {
-  const faint = await ui.page.evaluate(() => {
+/** Every text on screen stands out from what's behind it: 4.5 to 1, or 3 to 1 for large text. `within`: the widget has no #app. */
+async function isReadable(ui, where, within = '#app') {
+  const faint = await ui.page.evaluate((root) => {
     const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
     const rgba = (color) => {
       pen.clearRect(0, 0, 1, 1);
@@ -60,7 +60,7 @@ async function isReadable(ui, where) {
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
     const found = new Set();
-    for (const el of document.querySelectorAll('#app *')) {
+    for (const el of document.querySelectorAll(`${root} *`)) {
       const text = [...el.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.data.trim()).join('');
       if (!text || !el.checkVisibility()) continue;
       const box = el.getBoundingClientRect();
@@ -87,7 +87,7 @@ async function isReadable(ui, where) {
       if (contrast < (large ? 3 : 4.5) - 0.05) found.add(`"${text}" ${contrast.toFixed(1)} to 1`);
     }
     return [...found];
-  });
+  }, within);
   expect(faint, `hard to read ${where}`).toEqual([]);
 }
 
