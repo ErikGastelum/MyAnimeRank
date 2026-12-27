@@ -295,6 +295,9 @@ mod desktop {
         let app = app.clone();
         std::thread::spawn(move || {
             for (hwnd, class) in rx {
+                // The mini-player's page doesn't always say so when it loses the focus.
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || crate::tray::mini_lost_focus(&handle));
                 let Some(window) = app.get_webview_window(WIDGET) else { continue };
                 if crate::tray::settings(&app).widget.pinned {
                     continue;
