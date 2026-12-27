@@ -226,6 +226,11 @@ impl AniList {
         Ok(AniList { hold: Some(Arc::new(hold)), ..al })
     }
 
+    /// The same priority without the held turns: requests wait as usual.
+    pub fn unheld(&self) -> AniList {
+        AniList { hold: None, ..self.clone() }
+    }
+
     pub fn lane(&self) -> &Lane {
         &self.lane
     }
@@ -480,7 +485,7 @@ impl AniList {
             $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput, $notes: String) {
             SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, repeat: $repeat, score: $score, advancedScores: $advancedScores,
               startedAt: $startedAt, completedAt: $completedAt, notes: $notes) {
-              id status progress notes updatedAt } }";
+              id status progress notes updatedAt startedAt { year month day } completedAt { year month day } } }";
         let mut vars = json!({
             "mediaId": anilist_id,
             "status": local_to_al_status(local_status),
@@ -508,7 +513,24 @@ impl AniList {
             id: saved["id"].as_i64().ok_or_else(|| unexpected("SaveMediaListEntry.id missing"))?,
             updated_at: saved["updatedAt"].as_i64().filter(|t| *t != 0).map(iso_from_unix),
             notes: saved.get("notes").map(read_notes),
+            dates: ListDates { started_at: fuzzy_date(&saved["startedAt"]), completed_at: fuzzy_date(&saved["completedAt"]) },
         })
+    }
+
+    /// Clears dates of an entry already on the list, and changes nothing else
+    /// of it. Answers with its updatedAt.
+    pub async fn clear_dates(&self, token: &str, anilist_id: i64, started: bool, completed: bool) -> AlResult<Option<String>> {
+        let q = "mutation ($mediaId: Int, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
+            SaveMediaListEntry(mediaId: $mediaId, startedAt: $startedAt, completedAt: $completedAt) { id updatedAt } }";
+        let mut vars = json!({"mediaId": anilist_id});
+        if started {
+            vars["startedAt"] = fuzzy_date_input(None);
+        }
+        if completed {
+            vars["completedAt"] = fuzzy_date_input(None);
+        }
+        let data = self.graphql(q, Some(vars), Some(token), 15).await?;
+        Ok(data["SaveMediaListEntry"]["updatedAt"].as_i64().filter(|t| *t != 0).map(iso_from_unix))
     }
 
     /// Changes only the rating of an entry already on the list: AniList leaves
@@ -2080,6 +2102,8 @@ pub struct SavedEntry {
     pub updated_at: Option<String>,
     /// The note as AniList stored it; None when it didn't say.
     pub notes: Option<String>,
+    /// The entry's dates after the save, with any AniList filled in itself.
+    pub dates: ListDates,
 }
 
 /// AniList's limit for a list entry's notes, as sent (notes_input).

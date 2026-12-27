@@ -664,13 +664,14 @@ pub struct PushLookup {
 }
 
 /// Backlog idea 36: only the dates that differ from AniList's are sent, so
-/// a push never rewrites a date nobody changed. Off the list, every known
-/// date is sent.
+/// a push never rewrites a date nobody changed. Off the list, both are sent,
+/// a date that isn't known as an empty one: left out, AniList fills in the
+/// day it's saved.
 fn date_changes(local: &ListDates, remote: Option<&ListDates>) -> DateChanges {
     let change = |mine: &Option<String>, theirs: Option<&Option<String>>| match theirs {
         Some(theirs) if theirs == mine => None,
         Some(_) => Some(mine.clone()),
-        None => mine.clone().map(Some),
+        None => Some(mine.clone()),
     };
     DateChanges {
         started_at: change(&local.started_at, remote.map(|r| &r.started_at)),
@@ -855,8 +856,31 @@ async fn push_inner(
     if local.push_rejected.is_some() {
         st.db.set_push_rejected(local.id, None)?;
     }
+    // AniList can fill in a date all the same. The save is on record by now,
+    // so if this fails the next push finds just the date to clear.
+    let started = filled_in(&local.dates.started_at, &saved.dates.started_at);
+    let completed = filled_in(&local.dates.completed_at, &saved.dates.completed_at);
+    if started || completed {
+        match anilist.unheld().clear_dates(&auth.access_token, local.fields.anilist_id, started, completed).await {
+            Ok(updated_at) => {
+                same_account(st, auth)?;
+                st.db.set_synced(local.id, &now, latest(updated_at, remote_now).as_deref())?;
+            }
+            Err(e) if e.is_network() => return Err(e.into()),
+            Err(e) => log::warn!("clearing the date AniList filled in for media_id={} failed: {e}", local.id),
+        }
+    }
     dequeue(st, local.id, queued_at);
     Ok(json!({"synced_at": now, "score_format_drift": false}))
+}
+
+/// Whether AniList put the day of the save where there's no date here. It
+/// goes by its own time zone, so a day off counts. Any other date is one
+/// somebody set.
+fn filled_in(local: &Option<String>, saved: &Option<String>) -> bool {
+    let day = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok();
+    let (None, Some(saved), Some(today)) = (local, saved.as_deref().and_then(day), day(&crate::db::today())) else { return false };
+    (saved - today).num_days().abs() <= 1
 }
 
 /// The later of two optional timestamps.
