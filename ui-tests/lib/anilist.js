@@ -153,6 +153,11 @@ class FakeAniList {
     if (advancedScores) entry.advanced = advancedScores;
     if (startedAt) entry.startedAt = { ...NO_DATE, ...startedAt };
     if (completedAt) entry.completedAt = { ...NO_DATE, ...completedAt };
+    // As the real one does: finished without a word about when is today.
+    else if (fields.status === 'COMPLETED' && !entry.completedAt.year) {
+      const now = new Date();
+      entry.completedAt = { year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate() };
+    }
     return this.entryNode(entry);
   }
 

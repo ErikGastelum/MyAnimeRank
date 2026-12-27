@@ -11534,9 +11534,9 @@ async fn adding_many_counts_what_is_finished_stamps_no_date_and_sends_each_once(
     let sent: Vec<Value> = fake
         .calls_containing("SaveMediaListEntry")
         .iter()
-        .map(|v| json!([v["mediaId"], v["status"], v["progress"], v.get("completedAt").is_some()]))
+        .map(|v| json!([v["mediaId"], v["status"], v["progress"], v["completedAt"] == json!({"year": null, "month": null, "day": null})]))
         .collect();
-    assert_eq!(sent, vec![json!([3, "COMPLETED", 12, false]), json!([1, "COMPLETED", 12, false])]);
+    assert_eq!(sent, vec![json!([3, "COMPLETED", 12, true]), json!([1, "COMPLETED", 12, true])]);
 }
 
 #[tokio::test]
@@ -11605,6 +11605,147 @@ async fn names_keep_their_matches_when_the_same_name_check_fails() {
         assert_eq!(r.iter().filter(|r| r["match"].is_object()).count(), 60, "{failures}");
         assert_eq!((count("unchecked", true), count("sure", true)), (unchecked, 60 - unchecked), "{failures}");
         assert_eq!(fake.calls().iter().filter(|(q, _)| q.contains("relations")).count(), asked, "{failures}");
+    }
+}
+
+/// AniList dates a finished title by the day it's saved, maybe even when told
+/// there's no date. Added as Completed, one by one or many at once, a title
+/// ends up without one on both sides, also when clearing it fails at first. A
+/// date you set, and finishing a title here, are left alone.
+#[tokio::test]
+async fn a_title_added_as_completed_gets_no_finish_date_from_anilist() {
+    // (takes an empty date, how often clearing fails, one by one)
+    for (takes_empty, failures, single) in [(true, 0, false), (false, 0, false), (false, 1, false), (false, 0, true)] {
+        let case = format!("{takes_empty} {failures} {single}");
+        let entry: Arc<Mutex<Option<Value>>> = Default::default();
+        let failing = Arc::new(Mutex::new(failures));
+        let (e, f) = (entry.clone(), failing.clone());
+        let fake = fake_anilist(move |q, v| {
+            let mut entry = e.lock().unwrap();
+            if q.contains("SaveMediaListEntry") {
+                let empty = json!({"year": null, "month": null, "day": null});
+                if v.get("status").is_none() && *f.lock().unwrap() > 0 {
+                    *f.lock().unwrap() -= 1;
+                    return (500, json!({"data": null, "errors": [{"message": "Internal Server Error", "status": 500}]}), None);
+                }
+                let mut now = entry.clone().unwrap_or(json!({"id": 555, "score": 0, "repeat": 0, "startedAt": empty, "completedAt": empty, "updatedAt": 1_700_000_000}));
+                for (key, value) in v.as_object().unwrap() {
+                    now[key] = value.clone();
+                }
+                let told = v.get("completedAt").is_some();
+                if v["status"] == "COMPLETED" && now["completedAt"]["year"].is_null() && !(told && takes_empty) {
+                    now["completedAt"] = anilist::fuzzy_date_input(Some(&db::today()));
+                }
+                now["updatedAt"] = json!(now["updatedAt"].as_i64().unwrap() + 1);
+                *entry = Some(now.clone());
+                return (200, json!({"data": {"SaveMediaListEntry": now}}), None);
+            }
+            if q.contains("MediaList(userId") {
+                if let Some(now) = entry.clone() {
+                    return (200, json!({"data": {"Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}}, "MediaList": now}}), None);
+                }
+            }
+            if q.contains("Media(id: $id)") {
+                return (200, json!({"data": {"Media": media_node(1, "ANIME")}}), None);
+            }
+            catalog_by_ids(vec![(1, "ANIME")])(q, v)
+        })
+        .await;
+        let st = state_with(&fake);
+        login(&st);
+        let (code, b) = if single {
+            call(&st, "POST", "/media", Some(json!({"anilist_id": 1, "media_type": "anime", "title": "One", "status": "completed"}))).await
+        } else {
+            call(&st, "POST", "/library/add", Some(json!({"media_type": "anime", "ids": [1], "status": "completed"}))).await
+        };
+        assert_eq!(code, 200, "{case}: {b}");
+        let id = st.db.get_media_by_anilist_id(1).unwrap().unwrap().id;
+        if failures > 0 {
+            wait_for(|| *failing.lock().unwrap() == 0).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(st.db.queued_pushes().unwrap(), [id], "{case}: still to be cleared");
+            sync::retry_pushes(&st, Duration::ZERO).await;
+        }
+        wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+        let finished = |of: &Arc<Mutex<Option<Value>>>| anilist::fuzzy_date(&of.lock().unwrap().as_ref().unwrap()["completedAt"]);
+        let here = || st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!((finished(&entry), here().dates.completed_at, here().pending_conflict), (None, None, false), "{case}");
+        if takes_empty {
+            assert_eq!(fake.calls_containing("SaveMediaListEntry").len(), 1, "{case}: no save more than before");
+        }
+
+        // One you set stays, and so does today's when you finish it here.
+        for (date, status) in [(Some("2020-05-01"), "completed"), (None, "completed")] {
+            st.db.update_status(id, "watching").unwrap();
+            st.db.set_dates(id, &db::ListDates { started_at: None, completed_at: date.map(Into::into) }).unwrap();
+            st.db.update_status(id, status).unwrap();
+            sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+            let want = date.map_or_else(db::today, Into::into);
+            assert_eq!((finished(&entry), here().dates.completed_at), (Some(want.clone()), Some(want)), "{case}");
+        }
+    }
+}
+
+/// AniList dates the new entry itself, and then it's edited on AniList's site
+/// before the app has cleared that date: a date set there is never erased.
+#[tokio::test]
+async fn a_date_set_on_anilist_before_the_clearing_save_stays() {
+    // (the edit comes after a failed clearing, or else while it waits; the date set)
+    for (after_failure, edited) in [(false, Some("2019-05-01")), (false, None), (true, Some("2019-05-01"))] {
+        let entry: Arc<Mutex<Option<Value>>> = Default::default();
+        let e = entry.clone();
+        let edit = move |entry: &mut Value| {
+            entry["progress"] = json!(7);
+            entry["updatedAt"] = json!(1_700_000_500);
+            if edited.is_some() {
+                entry["completedAt"] = anilist::fuzzy_date_input(edited);
+            }
+        };
+        let fake = fake_anilist(move |q, v| {
+            let mut entry = e.lock().unwrap();
+            if q.contains("SaveMediaListEntry") {
+                let mut now = entry.clone().unwrap_or(json!({"id": 555, "score": 0, "repeat": 0, "updatedAt": 1_700_000_000}));
+                for (key, value) in v.as_object().unwrap() {
+                    now[key] = value.clone();
+                }
+                if v.get("status").is_some() {
+                    now["completedAt"] = anilist::fuzzy_date_input(Some(&db::today()));
+                }
+                let answer = now.clone();
+                if v.get("status").is_some() && !after_failure {
+                    edit(&mut now);
+                }
+                *entry = Some(now);
+                return (200, json!({"data": {"SaveMediaListEntry": answer}}), None);
+            }
+            if let (true, Some(now)) = (q.contains("MediaList(userId"), entry.as_mut()) {
+                if after_failure && now["progress"] != 7 {
+                    edit(now);
+                    return (500, json!({"data": null, "errors": [{"message": "Internal Server Error", "status": 500}]}), None);
+                }
+                return (200, json!({"data": {"Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}}, "MediaList": now}}), None);
+            }
+            catalog_by_ids(vec![(1, "ANIME")])(q, v)
+        })
+        .await;
+        let st = state_with(&fake);
+        login(&st);
+        let (code, _) = call(&st, "POST", "/library/add", Some(json!({"media_type": "anime", "ids": [1], "status": "completed"}))).await;
+        assert_eq!(code, 200);
+        let id = st.db.get_media_by_anilist_id(1).unwrap().unwrap().id;
+        if after_failure {
+            wait_for(|| entry.lock().unwrap().as_ref().is_some_and(|e| e["progress"] == 7)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sync::retry_pushes(&st, Duration::ZERO).await;
+        }
+        wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+        let now = entry.lock().unwrap().clone().unwrap();
+        assert_eq!((anilist::fuzzy_date(&now["completedAt"]).as_deref(), &now["progress"]), (edited, &json!(7)), "{after_failure} {edited:?}");
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!(m.pending_conflict, after_failure, "asks when it can't tell");
+        if !after_failure {
+            assert_eq!(m.remote_synced_at.as_deref().map(|t| t.starts_with("2023-11-14T22:13:20")), Some(true), "the next Pull finds the edit");
+        }
     }
 }
 

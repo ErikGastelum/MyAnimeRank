@@ -1027,11 +1027,14 @@ impl Db {
     /// FR-4: same anilist_id updates the existing row instead of duplicating.
     /// media_type is written on insert only, never changed afterwards.
     /// `status` is None for Pull imports (status lands via apply_remote_entry).
+    /// Added as Completed, a title was most likely finished some other day, so
+    /// it gets no finish date.
     pub fn insert_or_update_media(&self, f: &MediaFields, status: Option<&str>) -> DbResult<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let new = tx.query_row("SELECT 1 FROM media WHERE anilist_id = ?", [f.anilist_id], |_| Ok(())).optional()?.is_none();
         let id = Self::upsert_media(&tx, f, status)?;
-        if let Some(status) = status {
+        if let Some(status) = status.filter(|s| !(new && *s == "completed")) {
             stamp_status_dates(&tx, id, status)?;
         }
         tx.commit()?;

@@ -664,13 +664,14 @@ pub struct PushLookup {
 }
 
 /// Backlog idea 36: only the dates that differ from AniList's are sent, so
-/// a push never rewrites a date nobody changed. Off the list, every known
-/// date is sent.
+/// a push never rewrites a date nobody changed. Off the list, both are sent,
+/// a date that isn't known as an empty one: left out, AniList fills in the
+/// day it's saved.
 fn date_changes(local: &ListDates, remote: Option<&ListDates>) -> DateChanges {
     let change = |mine: &Option<String>, theirs: Option<&Option<String>>| match theirs {
         Some(theirs) if theirs == mine => None,
         Some(_) => Some(mine.clone()),
-        None => mine.clone().map(Some),
+        None => Some(mine.clone()),
     };
     DateChanges {
         started_at: change(&local.started_at, remote.map(|r| &r.started_at)),
@@ -855,8 +856,52 @@ async fn push_inner(
     if local.push_rejected.is_some() {
         st.db.set_push_rejected(local.id, None)?;
     }
+    // AniList can fill in a date all the same. The save is on record by now,
+    // so if this fails the next push finds just the date to clear.
+    let started = filled_in(&local.dates.started_at, &saved.dates.started_at);
+    let completed = filled_in(&local.dates.completed_at, &saved.dates.completed_at);
+    if started || completed {
+        match clear_filled_in(anilist, auth, local, &saved.dates, (started, completed), remote_now.as_deref()).await {
+            Ok(Some(updated_at)) => {
+                same_account(st, auth)?;
+                st.db.set_synced(local.id, &now, Some(&updated_at))?;
+            }
+            Ok(None) => {}
+            Err(e) if e.is_network() => return Err(e.into()),
+            Err(e) => log::warn!("clearing the date AniList filled in for media_id={} failed: {e}", local.id),
+        }
+    }
     dequeue(st, local.id, queued_at);
     Ok(json!({"synced_at": now, "score_format_drift": false}))
+}
+
+/// Clears the dates AniList filled in (`filled`: start, finish) on the save
+/// that answered with `saved`. The wait for budget can take a minute, so the
+/// entry is read again right before: a date that's another one by now was set
+/// by someone, and stays. Answers with the entry's new updatedAt, or None when
+/// it also changed since our save (`ours`), for the next Pull to find.
+async fn clear_filled_in(anilist: &AniList, auth: &crate::db::Auth, local: &Media, saved: &ListDates, filled: (bool, bool), ours: Option<&str>) -> Result<Option<String>, AlError> {
+    let f = &local.fields;
+    let anilist = anilist.holding_again(2).await?;
+    let (Some(entry), _) = anilist.get_list_entry(&auth.access_token, auth.anilist_user_id, f.anilist_id, &f.media_type).await? else {
+        return Ok(None);
+    };
+    let started = filled.0 && entry.dates.started_at == saved.started_at;
+    let completed = filled.1 && entry.dates.completed_at == saved.completed_at;
+    if !started && !completed {
+        return Ok(None);
+    }
+    let updated_at = anilist.clear_dates(&auth.access_token, f.anilist_id, started, completed).await?;
+    Ok(updated_at.filter(|_| entry.updated_at.as_deref() == ours))
+}
+
+/// Whether AniList put the day of the save where there's no date here. It
+/// goes by its own time zone, so a day off counts. Any other date is one
+/// somebody set.
+fn filled_in(local: &Option<String>, saved: &Option<String>) -> bool {
+    let day = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok();
+    let (None, Some(saved), Some(today)) = (local, saved.as_deref().and_then(day), day(&crate::db::today())) else { return false };
+    (saved - today).num_days().abs() <= 1
 }
 
 /// The later of two optional timestamps.
@@ -1002,7 +1047,9 @@ async fn push_looked_up(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, 
     );
     // A flagged title waits for the user even when only AniList looks changed,
     // and so does a note changed on both sides, whatever the sync times say.
-    let conflict = notes == NotesStep::Ask || outcome == SyncOutcome::Conflict || (outcome == SyncOutcome::Remote && local.pending_conflict);
+    // So does one still queued though its last change was saved, as when
+    // clearing a date AniList filled in failed: the change there is newer.
+    let conflict = notes == NotesStep::Ask || outcome == SyncOutcome::Conflict || (outcome == SyncOutcome::Remote && (local.pending_conflict || queued_at.is_some()));
     if conflict && !matches {
         st.db.set_pending_conflict(media_id, true)?;
         // Only an explicit POST /sync/resolve can settle a conflict.
