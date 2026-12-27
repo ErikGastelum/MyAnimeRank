@@ -39,10 +39,14 @@ test('a row opens to the titles behind it, and Back finds it open', async ({ ui,
   await isReadable(ui, 'with a row open');
 
   await ui.page.setViewportSize({ width: 900, height: 600 });
-  await behind.scrollIntoViewIfNeeded();
-  const top = await page.locator('#main-scroll').evaluate((n) => n.scrollTop);
-  expect(top).toBeGreaterThan(0);
+  // Read at the click itself: Playwright may scroll further to make it.
+  await page.evaluate(() => {
+    const read = () => { window.leftAt = document.getElementById('main-scroll').scrollTop; };
+    document.addEventListener('click', read, { capture: true, once: true });
+  });
   await behind.getByText('Moth Parade').click();
+  const top = await page.evaluate(() => window.leftAt);
+  expect(top).toBeGreaterThan(0);
   await expect(page.getByRole('heading', { name: 'Moth Parade' })).toBeVisible();
   await ui.act('backView').first().click();
   await expect(behind).toBeVisible();
