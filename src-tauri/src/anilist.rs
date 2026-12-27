@@ -226,9 +226,10 @@ impl AniList {
         Ok(AniList { hold: Some(Arc::new(hold)), ..al })
     }
 
-    /// The same priority without the held turns: requests wait as usual.
-    pub fn unheld(&self) -> AniList {
-        AniList { hold: None, ..self.clone() }
+    /// `holding` anew, at the priority this one has.
+    pub async fn holding_again(&self, turns: usize) -> AlResult<AniList> {
+        let hold = self.limiter.hold(&self.lane, turns).await.map_err(paused)?;
+        Ok(AniList { hold: Some(Arc::new(hold)), ..self.clone() })
     }
 
     pub fn lane(&self) -> &Lane {

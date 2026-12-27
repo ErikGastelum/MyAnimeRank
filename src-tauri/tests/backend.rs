@@ -11686,6 +11686,69 @@ async fn a_title_added_as_completed_gets_no_finish_date_from_anilist() {
     }
 }
 
+/// AniList dates the new entry itself, and then it's edited on AniList's site
+/// before the app has cleared that date: a date set there is never erased.
+#[tokio::test]
+async fn a_date_set_on_anilist_before_the_clearing_save_stays() {
+    // (the edit comes after a failed clearing, or else while it waits; the date set)
+    for (after_failure, edited) in [(false, Some("2019-05-01")), (false, None), (true, Some("2019-05-01"))] {
+        let entry: Arc<Mutex<Option<Value>>> = Default::default();
+        let e = entry.clone();
+        let edit = move |entry: &mut Value| {
+            entry["progress"] = json!(7);
+            entry["updatedAt"] = json!(1_700_000_500);
+            if edited.is_some() {
+                entry["completedAt"] = anilist::fuzzy_date_input(edited);
+            }
+        };
+        let fake = fake_anilist(move |q, v| {
+            let mut entry = e.lock().unwrap();
+            if q.contains("SaveMediaListEntry") {
+                let mut now = entry.clone().unwrap_or(json!({"id": 555, "score": 0, "repeat": 0, "updatedAt": 1_700_000_000}));
+                for (key, value) in v.as_object().unwrap() {
+                    now[key] = value.clone();
+                }
+                if v.get("status").is_some() {
+                    now["completedAt"] = anilist::fuzzy_date_input(Some(&db::today()));
+                }
+                let answer = now.clone();
+                if v.get("status").is_some() && !after_failure {
+                    edit(&mut now);
+                }
+                *entry = Some(now);
+                return (200, json!({"data": {"SaveMediaListEntry": answer}}), None);
+            }
+            if let (true, Some(now)) = (q.contains("MediaList(userId"), entry.as_mut()) {
+                if after_failure && now["progress"] != 7 {
+                    edit(now);
+                    return (500, json!({"data": null, "errors": [{"message": "Internal Server Error", "status": 500}]}), None);
+                }
+                return (200, json!({"data": {"Viewer": {"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}}, "MediaList": now}}), None);
+            }
+            catalog_by_ids(vec![(1, "ANIME")])(q, v)
+        })
+        .await;
+        let st = state_with(&fake);
+        login(&st);
+        let (code, _) = call(&st, "POST", "/library/add", Some(json!({"media_type": "anime", "ids": [1], "status": "completed"}))).await;
+        assert_eq!(code, 200);
+        let id = st.db.get_media_by_anilist_id(1).unwrap().unwrap().id;
+        if after_failure {
+            wait_for(|| entry.lock().unwrap().as_ref().is_some_and(|e| e["progress"] == 7)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sync::retry_pushes(&st, Duration::ZERO).await;
+        }
+        wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+        let now = entry.lock().unwrap().clone().unwrap();
+        assert_eq!((anilist::fuzzy_date(&now["completedAt"]).as_deref(), &now["progress"]), (edited, &json!(7)), "{after_failure} {edited:?}");
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!(m.pending_conflict, after_failure, "asks when it can't tell");
+        if !after_failure {
+            assert_eq!(m.remote_synced_at.as_deref().map(|t| t.starts_with("2023-11-14T22:13:20")), Some(true), "the next Pull finds the edit");
+        }
+    }
+}
+
 /// Another account signs in while the titles are being read from AniList:
 /// they aren't put on its queue. Logged out and in again as the same one, they
 /// are added and sent.
