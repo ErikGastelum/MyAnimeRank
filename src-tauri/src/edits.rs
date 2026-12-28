@@ -1,0 +1,401 @@
+//! Undo history (PRD 4.53, backlog idea 68): a log of the changes you made to
+//! your titles, each of which can be taken back, and put back again.
+//!
+//! Every write that is an edit of yours reads the title before (`state`) and
+//! logs what differs after (`record`), in its own transaction. One action is
+//! one `edit`, however many titles it changed. What a Pull or a check brings
+//! in from AniList isn't logged.
+//!
+//! An undo writes the old values as an edit made now, so it goes to AniList
+//! through the same queue and the same look at the entry first (FR-58) as any
+//! other. It never goes over something newer: a title is only changed while
+//! everything the edit wrote is still as the edit left it.
+
+use chrono::{Duration, SecondsFormat, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
+
+use crate::db::{now_iso, ts_after, Db, DbResult, HistoryCause};
+
+/// How long a change stays in the log.
+pub const KEPT_DAYS: i64 = 90;
+/// Starting a rewatch from a title's page is two requests, the status and then
+/// progress 0. Within this time they're one change.
+const REWATCH_START: Duration = Duration::seconds(10);
+
+/// Everything about a title an edit can change, by name.
+pub type State = Map<String, Value>;
+
+/// None when there is no such title.
+pub fn state(conn: &Connection, media_id: i64) -> DbResult<Option<State>> {
+    let row = conn
+        .query_row(
+            "SELECT status, progress, repeat_count, started_at, completed_at, notes FROM media WHERE id = ?",
+            [media_id],
+            |r| {
+                Ok(json!({
+                    "status": r.get::<_, String>(0)?,
+                    "progress": r.get::<_, i64>(1)?,
+                    "repeat_count": r.get::<_, i64>(2)?,
+                    "started_at": r.get::<_, Option<String>>(3)?,
+                    "completed_at": r.get::<_, Option<String>>(4)?,
+                    "notes": r.get::<_, String>(5)?,
+                }))
+            },
+        )
+        .optional()?;
+    let Some(Value::Object(mut state)) = row else { return Ok(None) };
+    let rating = Db::rating_for(conn, media_id)?.map(|r| {
+        json!({
+            "story": r.story, "characters": r.characters, "animation": r.animation, "audio": r.audio,
+            "enjoyment": r.enjoyment, "overall": r.overall, "source": r.source,
+        })
+    });
+    state.insert("rating".into(), json!(rating));
+    let mut stmt = conn.prepare_cached("SELECT number, started_at, finished_at FROM rewatch WHERE media_id = ? ORDER BY number")?;
+    let rewatches = stmt
+        .query_map([media_id], |r| Ok(json!([r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?])))?
+        .collect::<DbResult<Vec<Value>>>()?;
+    state.insert("rewatches".into(), Value::Array(rewatches));
+    Ok(Some(state))
+}
+
+/// Logs what an edit did to a title, given how it was `before`: nothing when
+/// it's the same now, or was only just added. `edit` is the log entry the
+/// action already has, for one that changes several titles; the first of them
+/// makes it. Call it in the transaction that made the change, after it.
+pub fn record(conn: &Connection, action: &str, media_id: i64, before: Option<State>, edit: &mut Option<i64>) -> DbResult<()> {
+    let (Some(before), Some(after)) = (before, state(conn, media_id)?) else { return Ok(()) };
+    let (before, after): (State, State) = {
+        let moved: Vec<&String> = after.keys().filter(|k| before[*k] != after[*k]).collect();
+        let only = |s: &State| moved.iter().map(|k| (k.to_string(), s[*k].clone())).collect();
+        (only(&before), only(&after))
+    };
+    if after.is_empty() {
+        return Ok(());
+    }
+    if edit.is_none() && action == "progress" && joins_rewatch(conn, media_id, &before, &after)? {
+        return Ok(());
+    }
+    let id = match *edit {
+        Some(id) => id,
+        None => {
+            prune(conn)?;
+            conn.execute("INSERT INTO edit (action, created_at) VALUES (?, ?)", params![action, now_iso()])?;
+            *edit.insert(conn.last_insert_rowid())
+        }
+    };
+    conn.execute(
+        "INSERT INTO edit_title (edit_id, media_id, before, after) VALUES (?, ?, ?, ?)",
+        params![id, media_id, text(&before), text(&after)],
+    )?;
+    Ok(())
+}
+
+/// Puts progress going back to 0 with the start of the rewatch it belongs to.
+fn joins_rewatch(conn: &Connection, media_id: i64, before: &State, after: &State) -> DbResult<bool> {
+    if after.len() != 1 || after.get("progress") != Some(&json!(0)) {
+        return Ok(false);
+    }
+    let last = conn
+        .query_row(
+            "SELECT t.edit_id, e.created_at, t.before, t.after FROM edit_title t JOIN edit e ON e.id = t.edit_id
+             WHERE t.media_id = ? AND t.undone = 0 AND e.action = 'status' ORDER BY t.edit_id DESC LIMIT 1",
+            [media_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, parse(r.get(2)?), parse(r.get(3)?))),
+        )
+        .optional()?;
+    let Some((id, at, mut was, mut is)) = last else { return Ok(false) };
+    let newest: i64 = conn.query_row("SELECT MAX(edit_id) FROM edit_title WHERE media_id = ?", [media_id], |r| r.get(0))?;
+    let starts = matches!(is.get("status").and_then(Value::as_str), Some("rewatching" | "rereading"));
+    if id != newest || !starts || is.contains_key("progress") || !ts_after(&at, &ago(REWATCH_START)) {
+        return Ok(false);
+    }
+    was.insert("progress".into(), before["progress"].clone());
+    is.insert("progress".into(), json!(0));
+    conn.execute(
+        "UPDATE edit_title SET before = ?, after = ? WHERE edit_id = ? AND media_id = ?",
+        params![text(&was), text(&is), id, media_id],
+    )?;
+    Ok(true)
+}
+
+/// Drops what's older than `KEPT_DAYS`.
+pub fn prune(conn: &Connection) -> DbResult<()> {
+    conn.execute("DELETE FROM edit WHERE created_at < ?", [ago(Duration::days(KEPT_DAYS))])?;
+    Ok(())
+}
+
+fn ago(d: Duration) -> String {
+    (Utc::now() - d).to_rfc3339_opts(SecondsFormat::Micros, false)
+}
+
+fn text(s: &State) -> String {
+    serde_json::to_string(s).unwrap_or_default()
+}
+
+fn parse(s: String) -> State {
+    serde_json::from_str(&s).unwrap_or_default()
+}
+
+/// One title of an edit, with whether it can be taken back (or put back, when
+/// it's undone already) right now.
+struct Changed {
+    edit_id: i64,
+    media_id: i64,
+    before: State,
+    after: State,
+    undone: bool,
+    /// Why not, when it can't.
+    blocked: Option<&'static str>,
+    title: Value,
+}
+
+impl Changed {
+    fn json(&self) -> Value {
+        let mut v = self.title.clone();
+        v["media_id"] = json!(self.media_id);
+        v["before"] = json!(self.before);
+        v["after"] = json!(self.after);
+        v["undone"] = json!(self.undone);
+        v["blocked"] = json!(self.blocked);
+        v
+    }
+}
+
+fn titles_of(conn: &Connection, edit_id: i64) -> DbResult<Vec<Changed>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.media_id, t.before, t.after, t.undone, m.anilist_id, m.media_type, m.title, m.title_english, m.cover_url
+         FROM edit_title t JOIN media m ON m.id = t.media_id WHERE t.edit_id = ? ORDER BY t.rowid",
+    )?;
+    let mut titles = stmt
+        .query_map([edit_id], |r| {
+            Ok(Changed {
+                edit_id,
+                media_id: r.get(0)?,
+                before: parse(r.get(1)?),
+                after: parse(r.get(2)?),
+                undone: r.get(3)?,
+                blocked: None,
+                title: json!({
+                    "anilist_id": r.get::<_, i64>(4)?, "media_type": r.get::<_, String>(5)?, "title": r.get::<_, Option<String>>(6)?,
+                    "title_english": r.get::<_, Option<String>>(7)?, "cover_url": r.get::<_, Option<String>>(8)?,
+                }),
+            })
+        })?
+        .collect::<DbResult<Vec<_>>>()?;
+    for t in &mut titles {
+        t.blocked = blocked(conn, t)?;
+    }
+    Ok(titles)
+}
+
+/// - `later`: a change further up the log wrote the same thing since; that one
+///   has to be undone first.
+/// - `changed`: it's no longer what this edit left, by AniList or otherwise.
+/// - `asked`: which scores to keep, yours or AniList's, is an open question.
+fn blocked(conn: &Connection, t: &Changed) -> DbResult<Option<&'static str>> {
+    let Some(now) = state(conn, t.media_id)? else { return Ok(Some("changed")) };
+    let left = if t.undone { &t.before } else { &t.after };
+    let moved: Vec<&String> = left.iter().filter(|(k, v)| now.get(*k) != Some(v)).map(|(k, _)| k).collect();
+    if !moved.is_empty() {
+        let mut stmt = conn.prepare_cached("SELECT after FROM edit_title WHERE media_id = ? AND edit_id > ? AND undone = 0")?;
+        let later = stmt.query_map([t.media_id, t.edit_id], |r| Ok(parse(r.get(0)?)))?.collect::<DbResult<Vec<_>>>()?;
+        let by_later = later.iter().any(|after| moved.iter().any(|k| after.contains_key(*k)));
+        return Ok(Some(if by_later { "later" } else { "changed" }));
+    }
+    if left.contains_key("rating") {
+        let asked = conn.query_row("SELECT 1 FROM criteria_conflict WHERE media_id = ?", [t.media_id], |_| Ok(())).optional()?;
+        return Ok(asked.map(|_| "asked"));
+    }
+    Ok(None)
+}
+
+/// How many titles an entry in the list names; `Db::edit` has them all.
+const LISTED_TITLES: usize = 3;
+
+fn edit_json(id: i64, action: &str, at: &str, titles: &[Changed], listed: usize) -> Value {
+    let count = |undone: bool| titles.iter().filter(|t| t.undone == undone && t.blocked.is_none()).count();
+    json!({
+        "id": id, "action": action, "created_at": at, "count": titles.len(),
+        "undone": titles.iter().filter(|t| t.undone).count(),
+        "can_undo": count(false), "can_redo": count(true),
+        "titles": titles.iter().take(listed).map(Changed::json).collect::<Vec<_>>(),
+    })
+}
+
+/// What `Db::revert_edit` did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Reverted {
+    pub changed: Vec<i64>,
+    /// The changed ones AniList has to hear about, on the push queue already.
+    /// Rewatch dates are only kept here.
+    pub to_push: Vec<i64>,
+    /// Title id and why it was left as it is (see `blocked`).
+    pub skipped: Vec<(i64, &'static str)>,
+}
+
+impl Db {
+    /// The log, newest first: `limit` entries older than `before`, and whether
+    /// there are more.
+    pub fn edits(&self, before: Option<i64>, limit: usize) -> DbResult<Value> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, action, created_at FROM edit e WHERE id < ? AND EXISTS (SELECT 1 FROM edit_title t WHERE t.edit_id = e.id)
+             ORDER BY id DESC LIMIT ?",
+        )?;
+        let mut rows = stmt
+            .query_map(params![before.unwrap_or(i64::MAX), limit as i64 + 1], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?
+            .collect::<DbResult<Vec<_>>>()?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let edits = rows
+            .iter()
+            .map(|(id, action, at)| Ok(edit_json(*id, action, at, &titles_of(&conn, *id)?, LISTED_TITLES)))
+            .collect::<DbResult<Vec<_>>>()?;
+        Ok(json!({"edits": edits, "has_more": more}))
+    }
+
+    /// One entry with all its titles; None when it's gone.
+    pub fn edit(&self, id: i64) -> DbResult<Option<Value>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row("SELECT action, created_at FROM edit WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .optional()?;
+        let Some((action, at)) = row else { return Ok(None) };
+        let titles = titles_of(&conn, id)?;
+        Ok((!titles.is_empty()).then(|| edit_json(id, &action, &at, &titles, usize::MAX)))
+    }
+
+    /// Takes an edit back, or with `redo` puts it back, for `only` these of its
+    /// titles or all of them. A title that can't be is left out and reported;
+    /// the others change together or not at all. None when there's no such
+    /// edit.
+    pub fn revert_edit(&self, id: i64, redo: bool, only: Option<&[i64]>) -> DbResult<Option<Reverted>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let titles = titles_of(&tx, id)?;
+        if titles.is_empty() {
+            return Ok(None);
+        }
+        let mut done = Reverted::default();
+        let now = now_iso();
+        for t in titles.iter().filter(|t| t.undone == redo && only.is_none_or(|ids| ids.contains(&t.media_id))) {
+            if let Some(why) = t.blocked {
+                done.skipped.push((t.media_id, why));
+                continue;
+            }
+            let to = if redo { &t.after } else { &t.before };
+            write(&tx, t.media_id, to, &now)?;
+            tx.execute("UPDATE edit_title SET undone = ? WHERE edit_id = ? AND media_id = ?", params![!redo, id, t.media_id])?;
+            done.changed.push(t.media_id);
+            if to.keys().any(|k| k != "rewatches") {
+                tx.execute("UPDATE media SET updated_at = ? WHERE id = ?", params![now, t.media_id])?;
+                tx.execute("INSERT OR REPLACE INTO push_queue (media_id, queued_at) VALUES (?, ?)", params![t.media_id, now])?;
+                done.to_push.push(t.media_id);
+            }
+        }
+        tx.commit()?;
+        Ok(Some(done))
+    }
+
+    // ------------------------------------------------ scores taken back ----
+
+    /// When the scores this title had here were taken back, while AniList may
+    /// still have them. None once it's rated again.
+    pub fn rating_cleared_at(&self, media_id: i64) -> DbResult<Option<String>> {
+        self.conn()
+            .query_row(
+                "SELECT cleared_at FROM rating_cleared c WHERE media_id = ?
+                 AND NOT EXISTS (SELECT 1 FROM rating r WHERE r.media_id = c.media_id AND r.source = 'app')",
+                [media_id],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// AniList has let go of them too, unless they were taken back again since
+    /// `cleared_at`.
+    pub fn settle_cleared_rating(&self, media_id: i64, cleared_at: &str) -> DbResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM criteria_synced WHERE media_id = ?", [media_id])?;
+        tx.execute("DELETE FROM rating_cleared WHERE media_id = ? AND cleared_at = ?", params![media_id, cleared_at])?;
+        tx.commit()
+    }
+}
+
+/// Sets the parts of a title that `to` names.
+fn write(tx: &Connection, media_id: i64, to: &State, now: &str) -> DbResult<()> {
+    for (key, value) in to {
+        match key.as_str() {
+            "status" | "started_at" | "completed_at" | "notes" => {
+                tx.execute(&format!("UPDATE media SET {key} = ? WHERE id = ?"), params![value.as_str(), media_id])?;
+            }
+            "progress" | "repeat_count" => {
+                tx.execute(&format!("UPDATE media SET {key} = ? WHERE id = ?"), params![value.as_i64(), media_id])?;
+            }
+            "rewatches" => {
+                tx.execute("DELETE FROM rewatch WHERE media_id = ?", [media_id])?;
+                for r in value.as_array().into_iter().flatten() {
+                    tx.execute(
+                        "INSERT INTO rewatch (media_id, number, started_at, finished_at) VALUES (?, ?, ?, ?)",
+                        params![media_id, r[0].as_i64(), r[1].as_str(), r[2].as_str()],
+                    )?;
+                }
+            }
+            "rating" => write_rating(tx, media_id, value, now)?,
+            other => log::error!("undo history: nothing is called {other}"),
+        }
+    }
+    crate::db::prune_rewatches(tx, media_id)
+}
+
+/// Null takes the rating away, and its history with it: the title was never
+/// rated, as far as your stats go. The log still has the scores.
+fn write_rating(tx: &Connection, media_id: i64, r: &Value, now: &str) -> DbResult<()> {
+    let was_app = Db::rating_for(tx, media_id)?.is_some_and(|r| r.source == "app");
+    if r.is_null() {
+        tx.execute("DELETE FROM rating WHERE media_id = ?", [media_id])?;
+        tx.execute("DELETE FROM rating_history WHERE media_id = ?", [media_id])?;
+        return mark_cleared(tx, media_id, now);
+    }
+    let score = |k: &str| r[k].as_f64();
+    let source = r["source"].as_str().unwrap_or("app");
+    tx.execute(
+        "INSERT INTO rating (media_id, story, characters, animation, audio, enjoyment, overall, updated_at, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(media_id) DO UPDATE SET story = ?2, characters = ?3, animation = ?4, audio = ?5,
+            enjoyment = ?6, overall = ?7, updated_at = ?8, source = ?9",
+        params![media_id, score("story"), score("characters"), score("animation"), score("audio"), score("enjoyment"), score("overall"), now, source],
+    )?;
+    follow_source(tx, media_id, was_app, source, now)?;
+    crate::db::record_history(tx, media_id, HistoryCause::Undo, None, now)?;
+    Ok(())
+}
+
+/// After a rating was put back to an earlier one. Criteria copied from
+/// AniList's overall aren't real, so they're never sent; but the real ones
+/// they replace may be on AniList, where the next Pull would find them.
+pub fn follow_source(tx: &Connection, media_id: i64, was_app: bool, source: &str, now: &str) -> DbResult<()> {
+    if source == "app" {
+        unmark_cleared(tx, media_id)
+    } else if was_app {
+        mark_cleared(tx, media_id, now)
+    } else {
+        Ok(())
+    }
+}
+
+fn mark_cleared(tx: &Connection, media_id: i64, now: &str) -> DbResult<()> {
+    tx.execute("INSERT OR REPLACE INTO rating_cleared (media_id, cleared_at) VALUES (?, ?)", params![media_id, now])?;
+    Ok(())
+}
+
+/// The title has a rating again that says it all.
+pub fn unmark_cleared(tx: &Connection, media_id: i64) -> DbResult<()> {
+    tx.execute("DELETE FROM rating_cleared WHERE media_id = ?", [media_id])?;
+    Ok(())
+}

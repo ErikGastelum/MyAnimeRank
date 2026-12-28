@@ -18,6 +18,7 @@ pub mod config;
 pub mod daily;
 pub mod db;
 pub mod duel;
+pub mod edits;
 pub mod export;
 pub mod franchise;
 pub mod friend_codes;

@@ -164,6 +164,19 @@ pub fn advanced_scores(
     )
 }
 
+/// `SaveMediaListEntry.advancedScores` for a title whose criteria were taken
+/// back here (PRD 4.53): 0, AniList's "not scored", in every category this app
+/// fills, and the others as AniList has them. None when it has none of ours.
+pub fn cleared_advanced_scores(media_type: &str, options: &ListOptions, remote: Option<&BTreeMap<String, f64>>) -> Option<Vec<f64>> {
+    let scoring = options.for_type(media_type);
+    let ours = |category: &str| criterion_for_category(media_type, category).is_some();
+    if !scoring.enabled || !options.score_format.as_deref().is_some_and(takes_advanced_scores) {
+        return None;
+    }
+    let remote = remote.filter(|r| scoring.categories.iter().any(|c| ours(c) && r.get(c).is_some_and(|v| *v != 0.0)))?;
+    Some(scoring.categories.iter().map(|c| if ours(c) { 0.0 } else { remote.get(c).copied().unwrap_or(0.0) }).collect())
+}
+
 /// `MediaList.advancedScores` (a JSON object, category -> score).
 pub fn parse_advanced_scores(v: &Value) -> Option<BTreeMap<String, f64>> {
     let obj = v.as_object()?;

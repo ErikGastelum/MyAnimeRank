@@ -24,6 +24,7 @@ const PAGES = [
   ['Stats, taste map', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); await ui.act('setStatsTab', 'map').click(); }, ['Taste map', 'Not scored', 'on average']],
   ['Stats, scoring', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); await ui.act('setStatsTab', 'scoring').click(); }, ['Score distribution', 'Two Left Shoes']],
   ['Stats, habits', async (ui) => { await ui.nav('profile'); await ui.act('openInsights').click(); await ui.act('setStatsTab', 'habits').click(); }, ['You usually drop at episode 4']],
+  ['Recent changes', async (ui) => { await ui.nav('profile'); await ui.act('openChanges').click(); }, ['Recent changes', 'Nothing yet']],
   ['Year in review', async (ui) => { await ui.nav('profile'); await ui.act('openReview').click(); await ui.act('reviewYear', YEAR - 1).click(); }, [`${YEAR - 1} in Review`, 'Top Titles', 'Harbor of Glass']],
   ['Season', (ui) => ui.act('openSeason').click(), ['This season', 'Not scored yet', 'Paper Comets']],
   ['Airing next', async (ui) => { await ui.act('openSeason').click(); await ui.act('setSeasonTab', 'airing').click(); }, ['Paper Comets', 'Episode 6']],

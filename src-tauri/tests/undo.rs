@@ -1,0 +1,469 @@
+//! Undo history (PRD 4.53): what's logged, what an undo puts back, and that it
+//! holds against AniList: a change made there is never overwritten, and a Pull
+//! or a check doesn't bring back what was undone.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::Request;
+use axum::response::IntoResponse;
+use http_body_util::BodyExt;
+use myanimerank_lib::anilist::AniList;
+use myanimerank_lib::config::Config;
+use myanimerank_lib::db::{Db, ListDates, Media, MediaFields, Scores};
+use myanimerank_lib::{api, sync, AppState, Shared};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const CATEGORIES: [&str; 5] = ["Story", "Characters", "Visuals", "Audio", "Enjoyment"];
+
+/// An account's anime list on AniList, which the app reads and saves to, and
+/// which can be edited there with `edit`.
+#[derive(Clone)]
+struct List {
+    entries: Arc<Mutex<BTreeMap<i64, Value>>>,
+    saves: Arc<Mutex<Vec<Value>>>,
+    down: Arc<Mutex<bool>>,
+}
+
+impl List {
+    fn new(ids: impl IntoIterator<Item = i64>) -> List {
+        let none = json!({"year": null, "month": null, "day": null});
+        let entry = |id: i64| {
+            json!({
+                "id": 1000 + id, "status": "CURRENT", "progress": 3, "repeat": 0, "score": 0.0, "notes": null, "updatedAt": 1_700_000_000,
+                "advancedScores": CATEGORIES.map(|c| (c.to_string(), 0.0)).into_iter().collect::<BTreeMap<_, _>>(),
+                "startedAt": {"year": 2023, "month": 1, "day": 2}, "completedAt": none,
+                "media": {
+                    "id": id, "type": "ANIME", "title": {"romaji": format!("Title {id}"), "english": null, "native": null},
+                    "coverImage": {"large": null}, "genres": ["Action"], "tags": [], "studios": {"nodes": []}, "seasonYear": 2020,
+                    "season": null, "format": "TV", "episodes": 12, "chapters": null, "volumes": null, "duration": null,
+                    "description": null, "averageScore": 75,
+                },
+            })
+        };
+        List {
+            entries: Arc::new(Mutex::new(ids.into_iter().map(|id| (id, entry(id))).collect())),
+            saves: Default::default(),
+            down: Default::default(),
+        }
+    }
+
+    fn get(&self, id: i64, key: &str) -> Value {
+        self.entries.lock().unwrap()[&id][key].clone()
+    }
+
+    /// Someone changes the entry on AniList's site.
+    fn edit(&self, id: i64, changes: Value) {
+        let mut entries = self.entries.lock().unwrap();
+        let at = entries.values().map(|e| e["updatedAt"].as_i64().unwrap()).max().unwrap() + 1;
+        let entry = entries.get_mut(&id).unwrap();
+        for (k, v) in changes.as_object().unwrap() {
+            if k == "advancedScores" && v.is_array() {
+                entry[k] = json!(CATEGORIES.iter().zip(v.as_array().unwrap()).collect::<BTreeMap<_, _>>());
+            } else if k != "mediaId" {
+                entry[k] = v.clone();
+            }
+        }
+        entry["updatedAt"] = json!(at);
+    }
+
+    fn saves(&self) -> usize {
+        self.saves.lock().unwrap().len()
+    }
+
+    fn answer(&self, q: &str, v: &Value) -> (u16, Value) {
+        if *self.down.lock().unwrap() {
+            return (500, json!({"data": null, "errors": [{"message": "Internal Server Error", "status": 500}]}));
+        }
+        let list = json!({"advancedScoring": CATEGORIES, "advancedScoringEnabled": true});
+        let options = json!({"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL", "animeList": list, "mangaList": list}});
+        let data = if q.contains("SaveMediaListEntry") {
+            self.saves.lock().unwrap().push(v.clone());
+            let id = v["mediaId"].as_i64().unwrap();
+            self.edit(id, v.clone());
+            json!({"SaveMediaListEntry": self.entries.lock().unwrap()[&id]})
+        } else if q.contains("MediaListCollection") {
+            let entries: Vec<Value> = if v["type"] == "ANIME" { self.entries.lock().unwrap().values().cloned().collect() } else { vec![] };
+            json!({"MediaListCollection": {"user": options, "lists": [{"entries": entries}]}})
+        } else if q.contains("UPDATED_TIME_DESC") {
+            let mut entries: Vec<Value> = self.entries.lock().unwrap().values().cloned().collect();
+            entries.sort_by_key(|e| -e["updatedAt"].as_i64().unwrap());
+            entries.truncate(v["perPage"].as_u64().unwrap() as usize);
+            json!({"Viewer": options, "Page": {"mediaList": entries}})
+        } else if q.contains("MediaList(userId") {
+            json!({"Viewer": options, "MediaList": self.entries.lock().unwrap()[&v["mediaId"].as_i64().unwrap()]})
+        } else {
+            return (404, json!({"data": null, "errors": [{"message": "Not Found.", "status": 404}]}));
+        };
+        (200, json!({"data": data}))
+    }
+}
+
+/// The app, signed in and in step with a list of these titles.
+/// Its request budget (FR-86) is full again after a moment, not a minute.
+async fn app(ids: impl IntoIterator<Item = i64>) -> (List, Shared) {
+    let list = List::new(ids);
+    let answers = list.clone();
+    let router = axum::Router::new().fallback(move |body: String| {
+        let answers = answers.clone();
+        async move {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let (status, json) = answers.answer(body["query"].as_str().unwrap(), &body["variables"]);
+            (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(json)).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let st = AppState::new(Db::open_in_memory().unwrap(), AniList::with_window(&url, Duration::from_millis(200)), Config { client_id: "1".into() });
+    st.db.save_auth("test-token", None, 1, "tester", Some("POINT_10_DECIMAL")).unwrap();
+    sync::pull(&st).await.unwrap();
+    (list, st)
+}
+
+async fn call(st: &Shared, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let req = Request::builder().method(method).uri(path).body(Body::from(body.to_string())).unwrap();
+    let resp = api::router(st.clone()).oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn put(st: &Shared, id: i64, what: &str, body: Value) {
+    let (code, b) = call(st, "PUT", &format!("/media/{id}/{what}"), body).await;
+    assert_eq!(code, 200, "{b}");
+}
+
+/// Until every push has gone through.
+async fn sent(st: &Shared) {
+    for _ in 0..250 {
+        if st.db.queued_pushes().unwrap().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("still queued: {:?}", st.db.queued_pushes());
+}
+
+fn title(st: &Shared, anilist_id: i64) -> Media {
+    st.db.get_media_by_anilist_id(anilist_id).unwrap().unwrap()
+}
+
+async fn edits(st: &Shared) -> Vec<Value> {
+    call(st, "GET", "/edits", Value::Null).await.1["edits"].as_array().unwrap().clone()
+}
+
+async fn revert(st: &Shared, edit: &Value, how: &str) -> Value {
+    let (code, b) = call(st, "POST", &format!("/edits/{}/{how}", edit["id"]), json!({})).await;
+    assert_eq!(code, 200, "{b}");
+    b
+}
+
+/// Undoes the newest change.
+async fn undo(st: &Shared) -> Value {
+    revert(st, &edits(st).await[0], "undo").await
+}
+
+/// What an undo has to bring back: all but the times.
+fn shape(m: &Media, st: &Shared) -> Value {
+    let rating = m.rating.as_ref().map(|r| (r.overall, r.story, r.source.clone()));
+    json!([m.status, m.progress, m.repeat_count, m.dates, m.notes, rating, st.db.rewatch_log(m.id).unwrap()])
+}
+
+fn scores(v: f64) -> Value {
+    json!({"story": v, "characters": v, "animation": v, "audio": v, "enjoyment": v})
+}
+
+#[tokio::test]
+async fn every_kind_of_change_is_logged_undone_and_redone_here_and_on_anilist() {
+    let (list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    assert_eq!(edits(&st).await, Vec::<Value>::new(), "what a Pull brings in isn't a change of yours");
+    put(&st, id, "rating", scores(7.0)).await;
+    sent(&st).await;
+    let steps = [
+        ("progress", json!({"progress": 4}), "progress"),
+        ("progress", json!({"progress": 12}), "progress"), // finishes it, with a date
+        ("rating", scores(9.0), "rating"),
+        ("notes", json!({"notes": "so good", "expected": ""}), "notes"),
+        ("status", json!({"status": "rewatching"}), "status"),
+        ("progress", json!({"progress": 5}), "progress"),
+        ("progress", json!({"progress": 12}), "progress"), // counts the rewatch
+        ("rewatches", json!({"number": 1, "started_at": "2026-01-01", "finished_at": "2026-02-02"}), "rewatch"),
+        ("dates", json!({"started_at": "2020-01-01", "completed_at": "2020-02"}), "dates"),
+        ("repeat", json!({"repeat_count": 0}), "repeat"), // drops the rewatch's dates
+        ("status", json!({"status": "dropped"}), "status"),
+    ];
+    let remote = |list: &List| {
+        let mut e = list.entries.lock().unwrap()[&1].clone();
+        e["updatedAt"] = Value::Null;
+        e["notes"] = json!(e["notes"].as_str().unwrap_or_default());
+        e
+    };
+    let mut was = vec![(shape(&title(&st, 1), &st), remote(&list))];
+    for (what, body, action) in &steps {
+        put(&st, id, what, body.clone()).await;
+        sent(&st).await;
+        assert_eq!(edits(&st).await[0]["action"], *action);
+        was.push((shape(&title(&st, 1), &st), remote(&list)));
+    }
+    let log: Vec<Value> = edits(&st).await.into_iter().take(steps.len()).collect();
+    for (i, e) in log.iter().enumerate() {
+        let b = revert(&st, e, "undo").await;
+        assert_eq!((b["changed"].as_array().unwrap().len(), &b["edit"]["undone"]), (1, &json!(1)), "{b}");
+        sent(&st).await;
+        let (here, there) = &was[was.len() - 2 - i];
+        assert_eq!((&shape(&title(&st, 1), &st), &remote(&list)), (here, there), "undoing {}", e["action"]);
+    }
+    for (i, e) in log.iter().rev().enumerate() {
+        revert(&st, e, "redo").await;
+        sent(&st).await;
+        let (here, there) = &was[i + 1];
+        assert_eq!((&shape(&title(&st, 1), &st), &remote(&list)), (here, there), "redoing {}", e["action"]);
+    }
+    assert!(!title(&st, 1).pending_conflict);
+}
+
+#[tokio::test]
+async fn a_bulk_edit_is_one_change_and_leaves_out_what_changed_since() {
+    let (list, st) = app(1..=30).await;
+    let ids: Vec<i64> = (1..=30).map(|n| title(&st, n).id).collect();
+    let (_, b) = call(&st, "PUT", "/library/status", json!({"ids": ids, "status": "completed"})).await;
+    let log = edits(&st).await;
+    assert_eq!((log.len(), &log[0]["id"], &log[0]["count"], &log[0]["can_undo"]), (1, &b["edit"], &json!(30), &json!(30)));
+    assert_eq!(log[0]["titles"].as_array().unwrap().len(), 3, "the list names a few");
+    // None of it has to have gone out yet. One was changed again meanwhile, one deleted.
+    put(&st, ids[0], "status", json!({"status": "paused"})).await;
+    st.db.delete_media(ids[1]).unwrap();
+    let b = revert(&st, &log[0], "undo").await;
+    assert_eq!((b["changed"].as_array().unwrap().len(), &b["skipped"]), (28, &json!([{"media_id": ids[0], "why": "later"}])));
+    assert_eq!(b["edit"]["titles"].as_array().unwrap().len(), 29, "all of them here");
+    for n in 3..=30 {
+        let m = title(&st, n);
+        assert_eq!((m.status.as_str(), m.progress, m.dates.completed_at), ("watching", 3, None));
+        assert!(st.db.push_queued_at(m.id).unwrap().is_some() || list.get(n, "status") == "CURRENT", "{n} is on its way");
+    }
+    // Once the later change is undone too, this one can be for that title.
+    undo(&st).await;
+    let b = revert(&st, &log[0], "undo").await;
+    assert_eq!((&b["changed"], &b["edit"]["can_undo"], &b["edit"]["can_redo"]), (&json!([ids[0]]), &json!(0), &json!(29)));
+    // And one title alone put back.
+    let (_, b) = call(&st, "POST", &format!("/edits/{}/redo", log[0]["id"]), json!({"media_ids": [ids[5]]})).await;
+    assert_eq!((&b["changed"], title(&st, 6).status.as_str(), title(&st, 7).status.as_str()), (&json!([ids[5]]), "completed", "watching"));
+}
+
+#[tokio::test]
+async fn a_change_made_on_anilist_since_is_never_overwritten() {
+    // Brought in already: there's nothing left to undo.
+    let (list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    put(&st, id, "progress", json!({"progress": 4})).await;
+    sent(&st).await;
+    list.edit(1, json!({"progress": 8}));
+    sync::check(&st).await.unwrap().unwrap();
+    assert_eq!(edits(&st).await[0]["titles"][0]["blocked"], "changed");
+    let b = undo(&st).await;
+    assert_eq!((&b["changed"], &b["skipped"][0]["why"]), (&json!([]), &json!("changed")));
+    assert_eq!((title(&st, 1).progress, list.get(1, "progress")), (8, json!(8)));
+
+    // Not seen here yet: the push finds it and asks.
+    put(&st, id, "progress", json!({"progress": 9})).await;
+    sent(&st).await;
+    list.edit(1, json!({"progress": 11}));
+    assert_eq!(undo(&st).await["changed"], json!([id]));
+    sent(&st).await;
+    assert_eq!((title(&st, 1).progress, title(&st, 1).pending_conflict, list.get(1, "progress")), (8, true, json!(11)));
+}
+
+#[tokio::test]
+async fn a_pull_or_a_check_around_an_undo_does_not_bring_the_change_back() {
+    for whole in [true, false] {
+        let (list, st) = app([1]).await;
+        let id = title(&st, 1).id;
+        for (what, body) in [("rating", scores(8.0)), ("progress", json!({"progress": 5})), ("rating", scores(9.5))] {
+            put(&st, id, what, body).await;
+            sent(&st).await;
+        }
+        let look = || async {
+            if whole { sync::pull(&st).await.map(|_| ()) } else { sync::check(&st).await.map(|_| ()) }
+        };
+        // While AniList can't be reached, the undo waits; then it answers a
+        // look first, with what it had before the undo.
+        *list.down.lock().unwrap() = true;
+        for e in &edits(&st).await[..2] {
+            assert_eq!(revert(&st, e, "undo").await["changed"], json!([id]));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        *list.down.lock().unwrap() = false;
+        let undone = |st: &Shared| {
+            let m = title(st, 1);
+            (m.rating.unwrap().overall, m.progress, m.pending_conflict)
+        };
+        look().await.unwrap();
+        assert_eq!(undone(&st), (8.0, 3, false), "before it went out");
+        sync::retry_pushes(&st, Duration::ZERO).await;
+        sent(&st).await;
+        look().await.unwrap();
+        assert_eq!(undone(&st), (8.0, 3, false), "and after");
+        assert_eq!((list.get(1, "score"), list.get(1, "progress"), list.get(1, "advancedScores")["Story"].clone()), (json!(8.0), json!(3), json!(8.0)));
+    }
+}
+
+/// Undoing a first rating takes it off AniList too, and until it's off there a
+/// Pull doesn't take it for news.
+#[tokio::test]
+async fn undoing_a_first_rating_unrates_the_title_everywhere() {
+    let (list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    list.edit(1, json!({"notes": "from the site"}));
+    sync::pull(&st).await.unwrap();
+    put(&st, id, "rating", scores(8.5)).await;
+    sent(&st).await;
+    assert_eq!((list.get(1, "score"), list.get(1, "advancedScores")["Audio"].clone()), (json!(8.5), json!(8.5)));
+
+    *list.down.lock().unwrap() = true;
+    undo(&st).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    *list.down.lock().unwrap() = false;
+    assert_eq!(call(&st, "GET", &format!("/media/{id}/rating/history"), Value::Null).await.1["history"], json!([]));
+    sync::pull(&st).await.unwrap();
+    assert_eq!(title(&st, 1).rating, None, "AniList still has it, but the undo is on its way");
+    sync::retry_pushes(&st, Duration::ZERO).await;
+    sent(&st).await;
+    assert_eq!((list.get(1, "score"), list.get(1, "advancedScores")["Audio"].clone()), (json!(0.0), json!(0.0)));
+    assert_eq!(list.get(1, "notes"), "from the site");
+    sync::pull(&st).await.unwrap();
+    assert_eq!((title(&st, 1).rating, title(&st, 1).pending_conflict), (None, false));
+
+    // Redone, it's rated again on both sides, and stays so.
+    let e = edits(&st).await;
+    assert_eq!((&e[0]["can_undo"], &e[0]["can_redo"]), (&json!(0), &json!(1)));
+    revert(&st, &e[0], "redo").await;
+    sent(&st).await;
+    sync::pull(&st).await.unwrap();
+    assert_eq!((title(&st, 1).rating.unwrap().overall, list.get(1, "score")), (8.5, json!(8.5)));
+    // An ordinary edit of an unrated title still says nothing about scores.
+    let saves = list.saves();
+    undo(&st).await;
+    sent(&st).await;
+    put(&st, id, "progress", json!({"progress": 4})).await;
+    sent(&st).await;
+    let all = list.saves.lock().unwrap();
+    assert_eq!((all[saves]["score"].clone(), all.last().unwrap().get("score")), (json!(0.0), None));
+}
+
+/// An overall AniList had, rated in the app and undone, by the history or by
+/// the score history's own undo: the criteria sent meanwhile go again.
+#[tokio::test]
+async fn undoing_a_rating_over_an_anilist_overall_clears_the_criteria_it_sent() {
+    for by_score_history in [false, true] {
+        let (list, st) = app([1]).await;
+        let id = title(&st, 1).id;
+        list.edit(1, json!({"score": 7.3}));
+        sync::pull(&st).await.unwrap();
+        put(&st, id, "rating", scores(9.0)).await;
+        sent(&st).await;
+        if by_score_history {
+            assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/undo"), Value::Null).await.0, 200);
+            assert_eq!(edits(&st).await[0]["action"], "restore");
+        } else {
+            undo(&st).await;
+        }
+        sent(&st).await;
+        sync::pull(&st).await.unwrap();
+        let r = title(&st, 1).rating.unwrap();
+        assert_eq!((r.overall, r.source.as_str()), (7.3, "anilist"));
+        assert_eq!((list.get(1, "score"), list.get(1, "advancedScores")["Story"].clone()), (json!(7.3), json!(0.0)));
+    }
+}
+
+#[tokio::test]
+async fn starting_a_rewatch_from_a_title_is_one_change() {
+    let (_list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    put(&st, id, "progress", json!({"progress": 12})).await;
+    let before = shape(&title(&st, 1), &st);
+    put(&st, id, "status", json!({"status": "rewatching"})).await;
+    put(&st, id, "progress", json!({"progress": 0})).await;
+    assert_eq!(edits(&st).await.len(), 2);
+    undo(&st).await;
+    assert_eq!(shape(&title(&st, 1), &st), before);
+    // A count set back to 0 by hand is its own.
+    put(&st, id, "progress", json!({"progress": 0})).await;
+    assert_eq!(edits(&st).await[0]["action"], "progress");
+}
+
+#[tokio::test]
+async fn a_round_of_score_suggestions_is_one_change() {
+    let (_list, st) = app([1, 2]).await;
+    let ids = [title(&st, 1).id, title(&st, 2).id];
+    for id in ids {
+        put(&st, id, "rating", scores(7.0)).await;
+    }
+    let change = |id: i64| json!({"media_id": id, "criterion": "story", "from": 7.0, "to": 8.0});
+    for path in ["/duel/apply", "/reorder/apply"] {
+        call(&st, "POST", path, json!({"changes": ids.map(change)})).await;
+        let e = &edits(&st).await[0];
+        assert_eq!((&e["action"], &e["count"]), (&json!(path[1..].split('/').next().unwrap()), &json!(2)));
+        undo(&st).await;
+        assert!(ids.iter().all(|&id| st.db.get_media_by_id(id).unwrap().unwrap().rating.unwrap().story == 7.0));
+    }
+}
+
+#[tokio::test]
+async fn scores_wait_while_anilists_are_asked_about() {
+    let (_list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    put(&st, id, "rating", scores(7.0)).await;
+    st.db.save_criteria_conflict(id, &Scores { story: 5.0, characters: 5.0, animation: 5.0, audio: 5.0, enjoyment: 5.0 }).unwrap();
+    assert_eq!(undo(&st).await["skipped"][0]["why"], "asked");
+    assert!(title(&st, 1).rating.is_some());
+}
+
+#[tokio::test]
+async fn the_log_comes_in_pages_and_forgets_after_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let db = Db::open(&path).unwrap();
+    let f = MediaFields { anilist_id: 1, media_type: "anime".into(), title: Some("One".into()), ..Default::default() };
+    let id = db.insert_or_update_media(&f, Some("watching")).unwrap();
+    for n in 1..=5 {
+        db.update_progress(id, n).unwrap();
+    }
+    let ids = |v: &Value| v["edits"].as_array().unwrap().iter().map(|e| e["id"].as_i64().unwrap()).collect::<Vec<_>>();
+    let first = db.edits(None, 3).unwrap();
+    assert_eq!((ids(&first).len(), &first["has_more"]), (3, &json!(true)));
+    let rest = db.edits(ids(&first).last().copied(), 3).unwrap();
+    assert_eq!((ids(&rest).len(), &rest["has_more"]), (2, &json!(false)));
+    assert_eq!(first["edits"][1]["titles"][0]["blocked"], "later");
+    // Added again as something else, from a search, is a change of status.
+    db.insert_or_update_media(&f, Some("paused")).unwrap();
+    assert_eq!(db.edits(None, 1).unwrap()["edits"][0]["titles"][0]["after"], json!({"status": "paused"}));
+    db.set_dates(id, &ListDates { started_at: Some("2020".into()), completed_at: None }).unwrap();
+
+    let side = rusqlite::Connection::open(&path).unwrap();
+    side.execute("UPDATE edit SET created_at = '2020-01-01T00:00:00+00:00' WHERE id <= ?", [ids(&rest)[0]]).unwrap();
+    drop(side);
+    drop(db);
+    assert_eq!(ids(&Db::open(&path).unwrap().edits(None, 50).unwrap()).len(), 5);
+    let db = Db::open(&path).unwrap();
+    db.delete_media(id).unwrap();
+    assert_eq!(db.edits(None, 50).unwrap(), json!({"edits": [], "has_more": false}));
+    assert_eq!(db.revert_edit(1, false, None).unwrap(), None);
+}
+
+/// Scores taken back for one account say nothing about another's list.
+#[tokio::test]
+async fn another_accounts_scores_are_not_cleared() {
+    let (list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    put(&st, id, "rating", scores(8.0)).await;
+    sent(&st).await;
+    *list.down.lock().unwrap() = true;
+    undo(&st).await;
+    st.db.save_auth("other", None, 2, "other", Some("POINT_10_DECIMAL")).unwrap();
+    assert_eq!(st.db.rating_cleared_at(id).unwrap(), None);
+}
