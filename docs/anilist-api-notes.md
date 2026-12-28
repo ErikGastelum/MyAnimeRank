@@ -260,3 +260,5 @@ ScoreFormat:       POINT_100, POINT_10_DECIMAL, POINT_10, POINT_5, POINT_3
     - **Emoji are stored as character references.** Of 263 notes containing `&#`, 224 held numeric references, mostly emoji (`&#x1f525;`) and some `&#039;`. 76 others had a standalone `??`, which is what AniList text fields turn a raw emoji into (known from its activity posts). Some notes do hold raw emoji, so both forms are read. The app sends characters above U+FFFF as references.
     - `notes_like` works together with `mediaId`; on its own it answers HTTP 500.
     - **Not confirmed against a real account:** that `notes: ""` clears a note, and that leaving `notes` out of the mutation leaves it alone (as it does for the other fields).
+
+34. **The latest list changes of both types fit in one request** (checked live 2026-12-28, logged out). `Page(perPage: 50) { mediaList(userId: …, sort: [UPDATED_TIME_DESC]) { … media { … } } }` answers with one user's anime and manga entries together, newest `updatedAt` first. `POST /sync/check` reads 25. Not checked: whether your own private entries are in it with your token; a Pull reads them either way.

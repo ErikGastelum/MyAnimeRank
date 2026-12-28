@@ -45,6 +45,7 @@ type Page {
     averageScore_greater: Int, popularity_greater: Int, popularity_lesser: Int,
     sort: [MediaSort]
   ): [Media]
+  mediaList(userId: Int, sort: [MediaListSort]): [MediaList]
   users(search: String): [User]
   characters(search: String): [Character]
   staff(search: String): [Staff]
@@ -321,6 +322,10 @@ enum CharacterSort {
 
 enum MediaFormat {
   TV TV_SHORT MOVIE SPECIAL OVA ONA MUSIC MANGA NOVEL ONE_SHOT
+}
+
+enum MediaListSort {
+  UPDATED_TIME_DESC
 }
 
 enum MediaListStatus {

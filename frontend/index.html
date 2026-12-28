@@ -102,6 +102,13 @@
 #sync-warning[role=alert]~#login-warning{bottom:130px;}
 #sync-warning[role=alert]~* #main-scroll,#login-warning[role=alert]~* #main-scroll{padding-bottom:66px;}
 #sync-warning[role=alert]~#login-warning[role=alert]~* #main-scroll{padding-bottom:118px;}
+/* What you finished outside the app sits above both. */
+#finished-bar{bottom:78px;z-index:4;}
+#sync-warning[role=alert]~#finished-bar,#login-warning[role=alert]~#finished-bar{bottom:130px;}
+#sync-warning[role=alert]~#login-warning[role=alert]~#finished-bar{bottom:182px;}
+#finished-bar[role=status]~* #main-scroll{padding-bottom:66px;}
+#sync-warning[role=alert]~#finished-bar[role=status]~* #main-scroll,#login-warning[role=alert]~#finished-bar[role=status]~* #main-scroll{padding-bottom:118px;}
+#sync-warning[role=alert]~#login-warning[role=alert]~#finished-bar[role=status]~* #main-scroll{padding-bottom:170px;}
 </style>
 </head>
 <body>
@@ -254,6 +261,7 @@ const api={
   getCharacter:(anilistId)=>apiFetch(`/characters/${anilistId}`),
   getStaff:(anilistId)=>apiFetch(`/staff/${anilistId}`),
   syncPull:()=>apiFetch('/sync/pull',{method:'POST'}),
+  syncCheck:()=>apiFetch('/sync/check',{method:'POST'}), // null when nothing changed
   getPendingConflicts:()=>apiFetch('/sync/pending-conflicts'),
   resolveConflict:(mediaId,winner)=>apiFetch(`/sync/resolve/${mediaId}`,{method:'POST',body:JSON.stringify({winner})}),
   resolveCriteria:(mediaId,winner)=>apiFetch(`/sync/criteria-conflicts/${mediaId}`,{method:'POST',body:JSON.stringify({winner})}),
@@ -1205,7 +1213,9 @@ function pushes(id,send,kind){_lastCount.delete(id);return inTurn(id,send).then(
 // A title's edits are sent one at a time, in the order they were made: two on
 // their way at once can swap places, and the older count would stay.
 const _edits=new Map(); // id -> the last one
+let _editsMade=0; // so that what was read while one was made is known to be old
 function inTurn(id,send){
+  _editsMade++;
   const before=_edits.get(id),now=before?before.then(send,send):send(); // one that failed doesn't stop the next
   const done=()=>{if(_edits.get(id)===now)_edits.delete(id);};
   _edits.set(id,now);now.then(done,done);
@@ -1296,8 +1306,7 @@ async function takeTrayEdit(path){
   if(!byId(id))return; // still loading: the library comes with the edit in it
   if(/\/(progress|status)$/.test(path))editSaved(id,'list');
   try{
-    while(_edits.has(id))await _edits.get(id).catch(()=>{}); // or its count would go back until ours is in
-    const row=await api.getMedia(id),it=byId(id);
+    const row=await readTitle(id),it=byId(id);
     if(!it)return;
     applyProgress(it,row.progress); // offers the re-rate when it finished a rewatch
     Object.assign(it,row);
@@ -1305,6 +1314,110 @@ async function takeTrayEdit(path){
   outdate(_rewatches,id);
   watchPush(id);invalidateInsights();render();
 }
+// A title as it's saved now, with every edit made here in it: a row read before
+// one was saved would put the old count back on the page.
+async function readTitle(id){
+  let row,made;
+  do{
+    while(_edits.has(id))await _edits.get(id).catch(()=>{});
+    made=_editsMade;row=await api.getMedia(id);
+  }while(_edits.has(id)||made!==_editsMade);
+  return row;
+}
+
+/* ---- changes made on AniList (FR-335) ----
+   An episode logged elsewhere, by a browser extension for one, shows up on its
+   own: AniList is asked what changed every few minutes, and when you come back
+   to the app. Only the titles that did are read again, as after an edit in the
+   mini-player, so whatever you're in the middle of stays. */
+const CHECK_EVERY_MS=5*60*1000,CHECK_GAP_MS=30*1000;
+let _checkTimer=null,_checkedAt=0,_checkingLists=false;
+function checkListsIn(ms){clearTimeout(_checkTimer);_checkTimer=setTimeout(checkLists,ms);}
+function listsRead(){_checkedAt=Date.now();checkListsIn(CHECK_EVERY_MS);} // by a Pull or a check
+// Or opened the mini-player, with this window perhaps still in the tray.
+// Going back and forth asks once per CHECK_GAP_MS, the last time included.
+function cameBack(){
+  if(_checkedAt)checkListsIn(Math.min(CHECK_GAP_MS,Math.max(0,_checkedAt+CHECK_GAP_MS-Date.now())));
+}
+window.addEventListener('focus',cameBack);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)cameBack();});
+async function checkLists(){
+  listsRead();
+  if(!state.connected||state.booting||state.pulling||_checkingLists||(loginExpiry()||{}).expired)return;
+  _checkingLists=true;
+  try{
+    const got=await api.syncCheck();
+    if(got&&state.connected)await takeChecked(got);
+  }catch(e){console.warn('checking AniList failed:',e);} // the next one tries again
+  _checkingLists=false;
+}
+async function takeChecked(got){
+  if(got.changed.length>10)await loadRealLibrary();
+  else if(got.changed.length){
+    for(const id of got.changed){
+      try{await takeTitle(id);}
+      catch(e){if(e.status!==404)console.error('reading a changed title failed:',e);} // deleted since
+    }
+    await loadRerateDue();
+    invalidateInsights();
+  }
+  // Added to the lists, whose places the dialogs may be holding.
+  const add=(list,more)=>[...(list||[]),...more.filter(c=>!(list||[]).some(x=>x.media_id===c.media_id))];
+  if(got.conflicts.length){state.pendingConflicts=add(state.pendingConflicts,got.conflicts);state.syncWarningHidden=false;}
+  state.criteriaConflicts=add(state.criteriaConflicts,got.criteria_conflicts);
+  addFinished(got.finished);
+  if(state.view==='together')loadTogether(true);
+  renderSoon();
+}
+async function takeTitle(id){
+  const row=await readTitle(id),it=byId(id);
+  if(it){
+    const rating=state.view==='rating'&&curRatingItem()===it,before=scoresOf(it);
+    Object.assign(it,row);
+    if(rating&&scoresOf(it)!==before)rebaseRating();
+    return;
+  }
+  if(library.some(x=>x.anilist_id===row.anilist_id))return;
+  library.push(row);_uid=Math.max(_uid,row.id);
+  const cur=state.current;
+  if(cur&&cur.source!=='lib'&&cur.item.anilist_id===row.anilist_id){row._fav=cur.item._fav;state.current={source:'lib',item:row};}
+}
+
+/* What a Pull or a check found finished, to rate while it's fresh (FR-336).
+   Kept on this device until it's rated or hidden: the page starts over when
+   the app has been in the tray for a while. By AniList id, as a restored
+   backup can number titles anew. */
+const FINISHED_KEY='mar_finished';
+let _finished=[];
+try{const v=JSON.parse(localStorage.getItem(FINISHED_KEY)||'[]');if(Array.isArray(v))_finished=v;}catch(e){}
+function finishedTitles(){
+  return _finished.map(id=>library.find(x=>x.anilist_id===id)).filter(x=>x&&x.status==='completed'&&(!x.rating||rerateDue(x)));
+}
+function setFinished(ids){_finished=ids;try{localStorage.setItem(FINISHED_KEY,JSON.stringify(ids));}catch(e){}}
+// Once the library has the titles in it. Drops the ones rated since.
+function addFinished(ids){
+  const all=[..._finished,...(ids||[]).map(byId).filter(Boolean).map(x=>x.anilist_id)];
+  _finished=[...new Set(all)];
+  setFinished(finishedTitles().map(x=>x.anilist_id));
+}
+function finishedBar(){
+  const list=state.connected&&state.view!=='rating'?finishedTitles():[];
+  if(!list.length)return `<div id="finished-bar" style="display:none;"></div>`;
+  const one=list.length===1,what=one?displayTitle(list[0]):`${list.length} titles`;
+  return `<div id="finished-bar" role="status" style="position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:12px;width:max-content;max-width:calc(100vw - 32px);padding:10px 12px 10px 14px;border-radius:11px;background:var(--s1);border:1px solid color-mix(in srgb,var(--accent) 55%,transparent);box-shadow:0 12px 40px var(--shadow);font-size:var(--fs-small);color:var(--t2);">
+    <span style="color:var(--accent);font-weight:700;flex:0 0 auto;">Finished</span>
+    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${esc(what)}</span>
+    <span data-act="rateFinished" style="flex:0 0 auto;color:var(--accent);font-weight:700;cursor:pointer;">${!one?'Rate them':list[0].rating?'Re-rate':'Rate it'}</span>
+    <span data-act="hideFinished" aria-label="Hide" title="Hide" style="flex:0 0 auto;color:var(--t4);cursor:pointer;padding:0 2px;">&times;</span>
+  </div>`;
+}
+H.rateFinished = ()=>{
+  const list=finishedTitles(),fresh=list.filter(x=>!x.rating).map(x=>x.id);
+  if(fresh.length)openRating(fresh,fresh.length>1?{queue:{}}:{});
+  else if(list.length)startRerate(list[0]); // the others stay in the bar
+};
+H.hideFinished = ()=>{setFinished([]);refreshModal('finished-bar',finishedBar);};
+
 async function openTrayTitle(){
   if(!TAURI||state.booting||!state.connected)return; // boot() asks again at its end
   if(_typedDate)finishDate(true);
@@ -1867,7 +1980,9 @@ H.pull = async ()=>{
   state.pulling=true;render();
   try{
     const resp=await api.syncPull();
+    listsRead();
     await loadRealLibrary();
+    addFinished(resp.finished);
     state.pendingConflicts=resp.conflicts||[];
     state.criteriaConflicts=resp.criteria_conflicts||[];
     state.conflictLoadFailed=null;
@@ -2309,7 +2424,11 @@ function scoresUntouched(){
 // changed on AniList. The criteria you haven't moved take the new values, so
 // finishing never writes the old ones back over them.
 function rebaseRateAll(){
-  const r=state.rating;if(state.view!=='rating'||!r||!(r.all||r.season)||r.done)return;
+  const r=state.rating;if(r&&(r.all||r.season))rebaseRating();
+}
+// Any other rating too, when AniList's scores for the title changed meanwhile.
+function rebaseRating(){
+  const r=state.rating;if(state.view!=='rating'||!r||r.done)return;
   const it=curRatingItem();if(!it)return;
   const mine={},touched=r.touched;
   crits(it.media_type).forEach(c=>{if(r.copied?touched[c.key]:r.scores[c.key]!==r.opened[c.key])mine[c.key]=r.scores[c.key];});
@@ -3239,7 +3358,7 @@ function view(){
   if(state.booting)return bootView();
   // The warnings come first so the CSS that makes room for them can see the
   // page after them.
-  return syncWarning() + loginWarning() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + recommendModal() + profileSettingsModal() + themeMakerModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + bulkDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
+  return syncWarning() + loginWarning() + finishedBar() + (state.connected ? shell() : loginGate()) + importModal() + discoverSearchModal() + pickModal() + recommendModal() + profileSettingsModal() + themeMakerModal() + backupsModal() + exportModal() + logsModal() + rewatchDialog() + bulkDialog() + rerateDialog() + conflictDialog() + criteriaConflictDialog() + paletteModal() + updateBanner();
 }
 
 // FR-58: per-entry conflict resolution UI. Doesn't exist in the original mock
@@ -5196,7 +5315,7 @@ function profileSettingsModal(){
         <div data-act="closeProfileSettings" title="Close" data-hover="background:var(--s3);color:var(--t1)" style="width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--t3);"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1 L11 11 M11 1 L1 11" stroke="currentColor" stroke-width="1.4"/></svg></div>
       </div>
       ${settingsGroup('Sync',[
-        settingsRow(`<span style="display:flex;align-items:center;gap:9px;"><span style="flex:0 0 8px;width:8px;height:8px;border-radius:50%;background:${expiry?'var(--warn)':'var(--good)'};"></span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Connected as ${esc(state.username)}</span></span>`,expiry?'AniList':loginUntil?`AniList login valid until ${loginUntil}`:'AniList',actBtn(state.pulling?'Pulling…':'Pull from AniList','pull','',false,state.pulling,'Bring in changes made on AniList')),
+        settingsRow(`<span style="display:flex;align-items:center;gap:9px;"><span style="flex:0 0 8px;width:8px;height:8px;border-radius:50%;background:${expiry?'var(--warn)':'var(--good)'};"></span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Connected as ${esc(state.username)}</span></span>`,expiry?'AniList':loginUntil?`AniList login valid until ${loginUntil}`:'AniList',actBtn(state.pulling?'Pulling…':'Pull from AniList','pull','',false,state.pulling,'Changes made on AniList also come in on their own, every few minutes')),
         expiry?review(expiry.text,'connect','Log in again'):'',
         conflicts?review(`${conflicts} conflict${conflicts===1?' needs':'s need'} review`,'openConflicts'):'',
         differ?review(`${differ} rating${differ===1?' differs':'s differ'} from AniList`,'openCriteriaConflicts'):'',
@@ -9728,7 +9847,14 @@ wireHover(document.getElementById('titlebar'));
 
 async function loadRealLibrary(){
   try{
-    const resp=await api.getLibrary();
+    // Read again when an edit was made or still on its way meanwhile, or the
+    // title would go back to what it was before it.
+    let resp,made;
+    do{
+      await editsSaved();
+      made=_editsMade;resp=await api.getLibrary();
+    }while(_edits.size||made!==_editsMade);
+    const rating=state.view==='rating'&&state.rating&&curRatingItem(),scores=rating&&scoresOf(rating);
     // A title keeps its object, with everything in it replaced: the pages Back
     // returns to hold on to theirs, and an edit there must start from what this
     // brought in. By AniList id, because a restored backup can number them anew.
@@ -9740,7 +9866,7 @@ async function loadRealLibrary(){
       Object.keys(it).forEach(k=>{if(k!=='_fav')delete it[k];});
       library.push(Object.assign(it,x));
     });
-    rebaseRateAll();
+    if(rating&&scoresOf(rating)!==scores)rebaseRating();else rebaseRateAll();
     _uid=library.reduce((m,x)=>Math.max(m,x.id||0),_uid);
   }catch(e){console.error('failed to load real library:',e);}
   await loadRerateDue();
@@ -9751,9 +9877,12 @@ async function loadRealLibrary(){
 // Pull first, then load, so the library the user first sees is already
 // post-pull (no stale-then-refreshed flash). Shared by app open and login.
 async function pullThenLoadLibrary(){
-  try{ const resp=await api.syncPull(); state.pendingConflicts=resp.conflicts||[]; state.criteriaConflicts=resp.criteria_conflicts||[]; }
+  let finished=[];
+  try{ const resp=await api.syncPull(); state.pendingConflicts=resp.conflicts||[]; state.criteriaConflicts=resp.criteria_conflicts||[]; finished=resp.finished; }
   catch(e){ /* non-fatal -- a slow/unreachable AniList never blocks login or the library from loading */ }
+  listsRead();
   await loadRealLibrary();
+  addFinished(finished);
   checkUpcoming();
   // Ask about differing criteria once per session, without waiting for the
   // user to find them under Settings.
@@ -9767,6 +9896,7 @@ async function pullThenLoadLibrary(){
     // Heard as this window: a plain listen() would also get the mini-player's events.
     appWindow().listen('library-changed',e=>takeTrayEdit(e.payload));
     appWindow().listen('open-title',openTrayTitle);
+    for(const shown of ['mini-shown','tauri://focus'])appWindow().listen(shown,cameBack);
     appWindow().listen('tray-changed',loadTrayInfo);
     appWindow().listen('edit-lost',e=>lostElsewhere(e.payload));
     appWindow().listen('quit-asked',e=>quitAsked(e.payload)).then(()=>TAURI.core.invoke('quit_listening'));

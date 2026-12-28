@@ -930,7 +930,7 @@ async fn pull_imports_both_media_types_and_seeds_ratings_from_anilist_scores() {
     login(&st);
 
     // New entries import without prompting.
-    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 3, "updated": 0, "conflicts": [], "criteria_conflicts": []}));
+    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 3, "updated": 0, "finished": [], "conflicts": [], "criteria_conflicts": []}));
     let anime = st.db.get_media_by_anilist_id(1).unwrap().unwrap();
     let manga = st.db.get_media_by_anilist_id(2).unwrap().unwrap();
     assert_eq!((anime.fields.media_type.as_str(), anime.status.as_str(), anime.anilist_list_entry_id), ("anime", "watching", Some(1001)));
@@ -969,7 +969,7 @@ async fn a_pull_that_only_changes_the_overall_keeps_the_ratings_source() {
 
     // Both scores change on AniList later; Pull overwrites the overall only.
     *remote.lock().unwrap() = (1_900_000_000, 6.0, 7.0);
-    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 0, "updated": 2, "conflicts": [], "criteria_conflicts": []}));
+    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 0, "updated": 2, "finished": [], "conflicts": [], "criteria_conflicts": []}));
     let (one, two) = (rating(1), rating(2));
     assert_eq!((one.overall, one.source.as_str(), one.story, one.enjoyment), (6.0, "anilist", 8.5, 8.5));
     assert_eq!((two.overall, two.source.as_str(), two.story, two.animation, two.enjoyment), (7.0, "app", 9.0, Some(7.0), 9.5));
@@ -1009,7 +1009,7 @@ async fn pull_leaves_local_only_rows_alone() {
     let id = st.db.insert_or_update_media(&fields(1, "anime"), Some("watching")).unwrap();
     st.db.update_progress(id, 3).unwrap();
     let before = st.db.get_media_by_id(id).unwrap().unwrap();
-    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 0, "updated": 0, "conflicts": [], "criteria_conflicts": []}));
+    assert_eq!(sync::pull(&st).await.unwrap(), json!({"imported": 0, "updated": 0, "finished": [], "conflicts": [], "criteria_conflicts": []}));
     assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap(), before);
 }
 
@@ -5384,6 +5384,7 @@ async fn a_stepper_rating_from_an_old_build_that_differs_from_anilist_is_asked_a
         assert_eq!(criteria_of(&st, 101).2, "anilist");
         let (s, _) = call(&st, "PUT", &format!("/media/{id}/rating"), Some(json!({"story": 8.5, "characters": 8.0, "animation": 8.0, "audio": 7.0, "enjoyment": 8.0}))).await;
         assert_eq!(s, 200);
+        wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
         let synced = chrono::Utc::now();
         st.db.set_last_synced(id, &synced.to_rfc3339()).unwrap();
         assert_eq!(st.db.get_criteria_synced(id).unwrap(), None, "the old build never compared criteria");
@@ -11921,4 +11922,301 @@ async fn names_are_matched_among_popular_titles_first_and_then_searched() {
     assert_eq!(b["results"][0]["match"], Value::Null);
     assert_eq!(call(&st, "POST", "/catalog/match", Some(look_up(json!(["a", "b"]), true))).await.0, 422);
     assert_eq!(call(&st, "GET", "/catalog/popular?media_type=anime&page=101", None).await.0, 422);
+}
+
+// ------------------------------------------------ checking AniList (FR-335) ----
+
+/// An AniList account whose lists a test can change: AniList id -> its entry.
+type Lists = Arc<Mutex<std::collections::BTreeMap<i64, Value>>>;
+
+/// Answers Pull, a check (newest first, as many as asked for), a push's
+/// look-up, and saves, which are applied with a later updatedAt.
+async fn account(lists: Lists) -> Fake {
+    fake_anilist(move |q, v| {
+        let mut lists = lists.lock().unwrap();
+        let newest = |lists: &std::collections::BTreeMap<i64, Value>| {
+            let mut all: Vec<Value> = lists.values().cloned().collect();
+            all.sort_by_key(|e| std::cmp::Reverse(e["updatedAt"].as_i64()));
+            all
+        };
+        let options = json!({"mediaListOptions": {"scoreFormat": "POINT_10_DECIMAL"}});
+        if q.contains("SaveMediaListEntry") {
+            let id = v["mediaId"].as_i64().unwrap();
+            let at = newest(&lists)[0]["updatedAt"].as_i64().unwrap() + 1;
+            let entry = lists.get_mut(&id).unwrap();
+            for key in ["status", "progress", "repeat"] {
+                entry[key] = v[key].clone();
+            }
+            entry["updatedAt"] = json!(at);
+            return (200, json!({"data": {"SaveMediaListEntry": entry}}), None);
+        }
+        if q.contains("mediaList(userId") {
+            let mut entries = newest(&lists);
+            entries.truncate(v["perPage"].as_u64().unwrap() as usize);
+            return (200, json!({"data": {"Viewer": options, "Page": {"mediaList": entries}}}), None);
+        }
+        if q.contains("MediaList(userId") {
+            return (200, json!({"data": {"Viewer": options, "MediaList": lists[&v["mediaId"].as_i64().unwrap()]}}), None);
+        }
+        let entries: Vec<_> = lists.values().filter(|e| e["media"]["type"] == v["type"]).cloned().collect();
+        (200, json!({"data": {"MediaListCollection": {"user": options, "lists": [{"entries": entries}]}}}), None)
+    })
+    .await
+}
+
+const T0: i64 = 1_700_000_000;
+
+fn lists_of(entries: Vec<Value>) -> Lists {
+    Arc::new(Mutex::new(entries.into_iter().map(|e| (e["media"]["id"].as_i64().unwrap(), e)).collect()))
+}
+
+/// Changes an entry the way an extension would.
+fn log_elsewhere(lists: &Lists, id: i64, status: &str, progress: i64, at: i64) {
+    let mut lists = lists.lock().unwrap();
+    let entry = lists.get_mut(&id).unwrap();
+    entry["status"] = json!(status);
+    entry["progress"] = json!(progress);
+    entry["updatedAt"] = json!(at);
+}
+
+fn local_id(st: &Shared, anilist_id: i64) -> i64 {
+    st.db.get_media_by_anilist_id(anilist_id).unwrap().unwrap().id
+}
+
+#[tokio::test]
+async fn a_check_brings_in_what_changed_elsewhere_for_one_request() {
+    let lists = lists_of(vec![list_node(1, "ANIME", T0, 0.0), list_node(2, "MANGA", T0 + 5, 0.0)]);
+    let fake = account(lists.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_at(&fake, &dir.path().join("library.db"));
+    login(&st);
+    sync::pull(&st).await.unwrap();
+    let sent = fake.calls().len();
+
+    // Nothing new: 204, so no window reloads.
+    assert_eq!(call(&st, "POST", "/sync/check", None).await, (204, Value::Null));
+    assert_eq!(fake.calls().len(), sent + 1);
+
+    log_elsewhere(&lists, 1, "CURRENT", 4, T0 + 100);
+    log_elsewhere(&lists, 2, "COMPLETED", 40, T0 + 101);
+    lists.lock().unwrap().insert(3, list_node(3, "ANIME", T0 + 102, 0.0));
+    let (status, got) = call(&st, "POST", "/sync/check", None).await;
+    let (one, two, three) = (local_id(&st, 1), local_id(&st, 2), local_id(&st, 3));
+    assert_eq!((status, got), (200, json!({"changed": [three, two, one], "finished": [two], "conflicts": [], "criteria_conflicts": []})));
+    assert_eq!(fake.calls().len(), sent + 2);
+    let m = st.db.get_media_by_id(one).unwrap().unwrap();
+    assert_eq!((m.status.as_str(), m.progress), ("watching", 4));
+    assert!(sync::check(&st).await.unwrap().is_none());
+
+    // Pull's own backups aren't pushed out by checks.
+    assert_eq!(kinds(&st.db.list_backups().unwrap()), vec![Kind::Pull]);
+    // Taking a change in is no edit: nothing goes back.
+    assert!(st.db.queued_pushes().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_check_reads_both_lists_after_many_changes_or_a_failed_first_pull() {
+    let count = sync::CHECK_ENTRIES as i64 + 5;
+    let lists = lists_of((1..=count).map(|i| list_node(i, "ANIME", T0 + i, 0.0)).collect());
+    let fake = account(lists.clone()).await;
+    let st = state_with(&fake);
+    login(&st);
+    // No Pull got through yet, so this one is.
+    let got = sync::check(&st).await.unwrap().unwrap();
+    assert_eq!(got["changed"].as_array().unwrap().len(), count as usize);
+    assert_eq!(fake.calls_containing("MediaListCollection").len(), 2);
+
+    for i in 1..=count {
+        log_elsewhere(&lists, i, "CURRENT", 7, T0 + 1000 + i);
+    }
+    let got = sync::check(&st).await.unwrap().unwrap();
+    assert_eq!(got["changed"].as_array().unwrap().len(), count as usize);
+    assert_eq!(fake.calls_containing("MediaListCollection").len(), 4);
+    // And back to one request.
+    assert!(sync::check(&st).await.unwrap().is_none());
+    assert_eq!(fake.calls_containing("MediaListCollection").len(), 4);
+}
+
+/// AniList can have taken an earlier +1 whose answer isn't in yet. Beside the
+/// next one, still waiting here, that's no change made there.
+#[tokio::test]
+async fn a_check_leaves_a_title_with_an_edit_on_its_way_to_its_push() {
+    let lists = lists_of(vec![list_node(1, "ANIME", T0, 0.0)]);
+    let fake = account(lists.clone()).await;
+    let st = state_with(&fake);
+    login(&st);
+    sync::pull(&st).await.unwrap();
+    let id = local_id(&st, 1);
+
+    st.db.update_progress(id, 5).unwrap();
+    log_elsewhere(&lists, 1, "CURRENT", 4, T0 + 100);
+    for queued in [true, false] {
+        // Queued, or its push running right now.
+        let turn = if queued { st.db.queue_push(id).unwrap(); None } else { st.db.unqueue_push(id).unwrap(); Some(sync::push_lock(&st, id).await) };
+        assert!(sync::check(&st).await.unwrap().is_none(), "queued: {queued}");
+        drop(turn);
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!((m.progress, m.pending_conflict), (5, false), "queued: {queued}");
+    }
+    // The push compares both sides itself.
+    sync::push_now_guarded(&st, id, Priority::Interactive).await.unwrap();
+    let m = st.db.get_media_by_id(id).unwrap().unwrap();
+    assert_eq!((m.progress, m.pending_conflict), (5, true));
+    assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
+    // It waits for the answer, however often AniList is checked.
+    log_elsewhere(&lists, 1, "CURRENT", 6, T0 + 200);
+    assert!(sync::check(&st).await.unwrap().is_none());
+    assert_eq!(st.db.get_media_by_id(id).unwrap().unwrap().progress, 5);
+}
+
+#[tokio::test]
+async fn our_own_saves_are_no_news_to_a_check() {
+    let lists = lists_of(vec![list_node(1, "ANIME", T0, 0.0)]);
+    let fake = account(lists.clone()).await;
+    let st = state_with(&fake);
+    login(&st);
+    sync::pull(&st).await.unwrap();
+    let id = local_id(&st, 1);
+    assert_eq!(call(&st, "PUT", &format!("/media/{id}/progress"), Some(json!({"progress": 6}))).await.0, 200);
+    wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+    assert_eq!(lists.lock().unwrap()[&1]["progress"], 6);
+    assert!(sync::check(&st).await.unwrap().is_none());
+    // A real change right after it is.
+    log_elsewhere(&lists, 1, "CURRENT", 7, T0 + 500);
+    assert_eq!(sync::check(&st).await.unwrap().unwrap()["changed"], json!([id]));
+}
+
+/// A backup is restored to undo something: a check only brings in what's new
+/// since, and leaves the rest to the next Pull. The title AniList changed last
+/// is no exception, nor one changed here, nor when both lists are read.
+#[tokio::test]
+async fn a_check_does_not_undo_a_restored_backup() {
+    let count = sync::CHECK_ENTRIES as i64 + 5;
+    let mut entries = vec![list_node(1, "ANIME", T0, 0.0), list_node(2, "MANGA", T0 + 5, 0.0), list_node(3, "ANIME", T0, 0.0)];
+    entries.extend((10..10 + count).map(|i| list_node(i, "ANIME", T0, 0.0)));
+    let lists = lists_of(entries);
+    let fake = account(lists.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_at(&fake, &dir.path().join("library.db"));
+    login(&st);
+    sync::pull(&st).await.unwrap();
+    let progress = |id| st.db.get_media_by_anilist_id(id).unwrap().unwrap().progress;
+    let backup = st.db.backup(Kind::Manual).unwrap();
+
+    log_elsewhere(&lists, 1, "CURRENT", 9, T0 + 100);
+    log_elsewhere(&lists, 2, "CURRENT", 9, T0 + 200);
+    sync::check(&st).await.unwrap().unwrap();
+    let three = local_id(&st, 3);
+    assert_eq!(call(&st, "PUT", &format!("/media/{three}/progress"), Some(json!({"progress": 9}))).await.0, 200);
+    wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+    assert_eq!((progress(1), progress(2), progress(3)), (9, 9, 9));
+
+    st.db.restore_backup(backup.file_name().unwrap().to_str().unwrap()).unwrap();
+    assert!(sync::check(&st).await.unwrap().is_none());
+    assert_eq!((progress(1), progress(2), progress(3)), (3, 3, 3));
+
+    for i in 10..10 + count {
+        log_elsewhere(&lists, i, "CURRENT", 7, T0 + 1000 + i);
+    }
+    assert_eq!(sync::check(&st).await.unwrap().unwrap()["changed"].as_array().unwrap().len(), count as usize);
+    assert_eq!((progress(1), progress(2), progress(3)), (3, 3, 3));
+    // A new change is news again.
+    log_elsewhere(&lists, 2, "CURRENT", 10, T0 + 9000);
+    sync::check(&st).await.unwrap().unwrap();
+    assert_eq!((progress(1), progress(2)), (3, 10));
+}
+
+/// AniList has taken the first +1, whose push still waits for the answer, and
+/// the second is queued behind it. Reading both lists then, in a check after a
+/// failed launch Pull or in a Pull, is no reason for a conflict either.
+#[tokio::test]
+async fn reading_both_lists_leaves_a_title_that_is_being_pushed() {
+    for pull in [false, true] {
+        let lists = lists_of(vec![list_node(1, "ANIME", T0, 0.0)]);
+        let fake = account(lists.clone()).await;
+        let st = state_with(&fake);
+        login(&st);
+        sync::pull(&st).await.unwrap();
+        *st.lists_read.lock().unwrap() = None;
+        let id = local_id(&st, 1);
+        let first = sync::push_lock(&st, id).await;
+        st.db.update_progress(id, 5).unwrap();
+        st.db.queue_push(id).unwrap();
+        log_elsewhere(&lists, 1, "CURRENT", 4, T0 + 100);
+        if pull {
+            assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+        } else {
+            assert!(sync::check(&st).await.unwrap().is_none());
+        }
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!((m.progress, m.pending_conflict, st.db.queued_pushes().unwrap()), (5, false, vec![id]), "pull: {pull}");
+        // The first push records its save, and the second goes out.
+        st.db.set_synced(id, &db::now_iso(), Some(&chrono::DateTime::from_timestamp(T0 + 100, 0).unwrap().to_rfc3339())).unwrap();
+        drop(first);
+        sync::retry_pushes(&st, Duration::from_millis(1)).await;
+        assert_eq!(lists.lock().unwrap()[&1]["progress"], 5, "pull: {pull}");
+        assert!(!st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+    }
+}
+
+/// A Pull reads the lists, waits for a save that's on its way, and only then
+/// gets to the title: what it read is from before that save, also when both
+/// fall in the same second on AniList's clock.
+#[tokio::test]
+async fn a_pull_never_takes_back_what_was_saved_while_it_waited() {
+    for save_at in [T0, T0 + 50] {
+        let fake = fake_anilist(|q, v| {
+            let entries = if q.contains("MediaListCollection") && v["type"] == "ANIME" {
+                vec![advanced_node(1, "ANIME", T0, 7.9, anilist_enjoyment_7_5())]
+            } else {
+                vec![]
+            };
+            (200, collection_with(entries, "POINT_10_DECIMAL", true), None)
+        })
+        .await;
+        let st = state_with(&fake);
+        login(&st);
+        sync::pull(&st).await.unwrap();
+        let id = local_id(&st, 1);
+        let push = sync::push_lock(&st, id).await;
+        let mine = scores(3.0);
+        let edit = db::ListDates { started_at: Some("2026-01-02".into()), completed_at: None };
+        let pull = tokio::spawn({
+            let st = st.clone();
+            async move { sync::pull(&st).await.unwrap() }
+        });
+        wait_for(|| fake.calls_containing("MediaListCollection").len() >= 3).await;
+        tokio::time::sleep(Duration::from_millis(100)).await; // it has the list now
+        st.db.upsert_rating(id, &mine).unwrap();
+        st.db.update_progress(id, 6).unwrap();
+        st.db.set_dates(id, &edit).unwrap();
+        st.db.take_notes(id, "mine", None).unwrap();
+        // The save goes through, and is recorded as a push does.
+        let at = chrono::DateTime::from_timestamp(save_at, 0).unwrap().to_rfc3339();
+        st.db.set_criteria_synced(id, &mine).unwrap();
+        st.db.set_synced(id, &db::now_iso(), Some(&at)).unwrap();
+        drop(push);
+        let got = pull.await.unwrap();
+        assert_eq!((&got["updated"], &got["conflicts"], &got["criteria_conflicts"]), (&json!(0), &json!([]), &json!([])));
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!((m.rating.unwrap().scores(), m.progress, m.dates, m.notes.as_str()), (mine, 6, edit, "mine"), "saved at {save_at}");
+        assert_eq!(m.remote_synced_at.as_deref(), Some(at.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_check_changes_nothing_and_the_next_one_catches_up() {
+    let lists = lists_of(vec![list_node(1, "ANIME", T0, 0.0)]);
+    let fake = account(lists.clone()).await;
+    let st = state_with(&fake);
+    assert_eq!(call(&st, "POST", "/sync/check", None).await.0, 401);
+    login(&st);
+    sync::pull(&st).await.unwrap();
+    log_elsewhere(&lists, 1, "COMPLETED", 12, T0 + 100);
+    let broken = lists.lock().unwrap().insert(2, json!({"id": 5, "updatedAt": T0 + 101, "media": {"id": 2, "type": "NOVEL"}}));
+    assert!(broken.is_none());
+    assert!(sync::check(&st).await.is_err());
+    assert_eq!(st.db.get_media_by_anilist_id(1).unwrap().unwrap().progress, 3);
+    lists.lock().unwrap().remove(&2);
+    assert_eq!(sync::check(&st).await.unwrap().unwrap()["finished"], json!([local_id(&st, 1)]));
 }
