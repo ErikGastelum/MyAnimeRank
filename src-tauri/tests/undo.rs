@@ -676,3 +676,99 @@ async fn no_undo_touches_what_its_entry_does_not_name() {
     }
     assert!(reverted > 50, "{reverted}");
 }
+
+/// Someone else signs in on the same library: what was changed before isn't
+/// theirs to undo, or their AniList would get another person's old values.
+#[tokio::test]
+async fn another_accounts_changes_are_not_undone() {
+    let (list, st) = app([1, 2, 3]).await;
+    let id = title(&st, 1).id;
+    let sign_in = |user: i64| st.db.save_auth("test-token", None, user, "someone", Some("POINT_10_DECIMAL")).unwrap();
+    put(&st, id, "notes", json!({"notes": "private", "expected": ""})).await;
+    put(&st, id, "notes", json!({"notes": "", "expected": "private"})).await;
+    put(&st, id, "progress", json!({"progress": 4})).await;
+    for v in [6.0, 8.0] {
+        put(&st, id, "rating", scores(v)).await;
+    }
+    sent(&st).await;
+    let both = [title(&st, 2).id, title(&st, 3).id];
+    call(&st, "PUT", "/library/status", json!({"ids": both, "status": "paused"})).await;
+    sent(&st).await;
+    // Signed out, the app answers nothing. A change on its way in just then
+    // still belongs to the account the library is in step with.
+    st.db.clear_auth().unwrap();
+    assert_eq!(call(&st, "GET", "/edits", Value::Null).await.0, 401);
+    st.db.update_status(both[0], "dropped").unwrap();
+    sign_in(1);
+    let theirs = edits(&st).await;
+    assert_eq!(theirs.len(), 7);
+    revert(&st, &theirs[0], "undo").await;
+    let scored = call(&st, "GET", &format!("/media/{id}/rating/history"), Value::Null).await.1["history"].clone();
+    assert_eq!(scored.as_array().unwrap().len(), 2);
+
+    sign_in(2);
+    let was = (list.saves(), shape(&title(&st, 1), &st), shape(&title(&st, 2), &st));
+    assert_eq!(edits(&st).await, Vec::<Value>::new());
+    for e in &theirs {
+        assert_eq!(call(&st, "GET", &format!("/edits/{}", e["id"]), Value::Null).await.0, 404);
+        for how in ["undo", "redo"] {
+            assert_eq!(call(&st, "POST", &format!("/edits/{}/{how}", e["id"]), json!({})).await.0, 404);
+        }
+    }
+    // Nor by the score history's own undo and restore.
+    let history = || async { call(&st, "GET", &format!("/media/{id}/rating/history"), Value::Null).await.1["history"].as_array().unwrap().len() };
+    assert_eq!(history().await, 0);
+    assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/undo"), Value::Null).await.0, 409);
+    assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/restore"), json!({"history_id": scored[1]["id"]})).await.0, 409);
+    assert_eq!((list.saves(), shape(&title(&st, 1), &st), shape(&title(&st, 2), &st)), was);
+    assert_eq!(st.db.queued_pushes().unwrap(), Vec::<i64>::new());
+
+    // Their own changes are, and lead back no further than to them.
+    let change = |v: f64| st.db.upsert_rating(id, &Scores { story: v, characters: v, animation: v, audio: v, enjoyment: v });
+    change(5.0).unwrap();
+    assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/undo"), Value::Null).await.0, 409);
+    change(9.0).unwrap();
+    assert_eq!((edits(&st).await.len(), history().await), (2, 2));
+    assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/undo"), Value::Null).await.1["rating"]["overall"], json!(5.0));
+
+    // Back with the first account, its changes are there again, but not to go
+    // over what the other one changed since.
+    sign_in(1);
+    let log = edits(&st).await;
+    assert_eq!(log.iter().map(|e| &e["id"]).collect::<Vec<_>>(), theirs.iter().map(|e| &e["id"]).collect::<Vec<_>>());
+    let rated: Vec<&Value> = log.iter().filter(|e| e["action"] == "rating").map(|e| &e["titles"][0]["blocked"]).collect();
+    assert_eq!(rated, [&json!("changed"), &json!("changed")]);
+    assert_eq!(log[1]["can_undo"], 2, "nobody touched the bulk edit's titles");
+    // The score history goes back to this account's own latest first.
+    assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/undo"), Value::Null).await.1["rating"]["overall"], json!(8.0));
+}
+
+/// A library from before accounts were kept: its scores are the account's it
+/// syncs with, not whoever's signs in next.
+#[test]
+fn older_score_history_belongs_to_the_account_it_synced_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let id = {
+        let db = Db::open(&path).unwrap();
+        db.save_auth("t", None, 1, "tester", None).unwrap();
+        let id = db.insert_or_update_media(&MediaFields { anilist_id: 1, media_type: "anime".into(), title: Some("One".into()), ..Default::default() }, Some("completed")).unwrap();
+        for v in [6.0, 7.0] {
+            db.upsert_rating(id, &Scores { story: v, characters: v, animation: v, audio: v, enjoyment: v }).unwrap();
+        }
+        id
+    };
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE rating_history DROP COLUMN account; DROP TABLE edit_title; DROP TABLE edit; DROP TABLE rating_cleared; PRAGMA user_version = 12;")
+        .unwrap();
+    for _ in 0..2 {
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.rating_history(id).unwrap().unwrap().len(), 2);
+    }
+    let db = Db::open(&path).unwrap();
+    db.save_auth("t", None, 2, "other", None).unwrap();
+    assert_eq!(db.rating_history(id).unwrap().unwrap().len(), 0);
+    drop(db);
+    assert_eq!(Db::open(&path).unwrap().rating_history(id).unwrap().unwrap().len(), 0, "not claimed on the next start either");
+}

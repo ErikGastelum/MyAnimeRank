@@ -278,7 +278,7 @@ Backlog idea 4. Every score change is recorded, so each title has a timeline ("S
 | FR-96 | Every write to a title's rating records a snapshot of the whole rating (every criterion, overall, source) in `rating_history` (§5), in the same transaction as the write: the rating stepper and Rate Series (cause `rating`), This or That's applied suggestions (`duel`), a Pull or import taking AniList's score or advanced scores (`pull`), picking AniList's side of a sync or criteria conflict (`conflict`), undo/restore (`undo`), and drag to reorder's applied suggestions (`reorder`, FR-124). A write that leaves every value and the source as the latest snapshot has them records nothing, so a Pull that finds no change adds no row. |
 | FR-97 | Ratings that existed before score history get one `baseline` snapshot on the first open, dated by the rating's own updated_at, so their first real change has a "before". Deleting a title deletes its history. |
 | FR-98 | The title's Detail page has a "Score history" link under the category scores that opens the list, newest first: the date, what moved since the snapshot before (each criterion and the overall, old → new, green up / red down), what wrote it (Rated, This or That, Reordered, From AniList, Took AniList's, Restored to <date and time>, Before history), and "After rewatch" when the rewatch count went up since the snapshot before. Five rows show; "Show all N changes" expands. |
-| FR-99 | "Undo last change" puts the rating back to the snapshot before the newest one; each older row has "Restore" to put back that snapshot. Either is a local edit: the values (source included, so a rating copied from AniList stays copied with AniList's exact overall) are written, media.updated_at moves, it pushes like any rating change (FR-24, through the guarded push), and the restore is itself recorded, so undoing twice redoes. The scores keep the date they were first given (Year in Review goes by it). Restoring the values the rating already has writes nothing. |
+| FR-99 | "Undo last change" puts the rating back to the snapshot before the newest one; each older row has "Restore" to put back that snapshot. Either is a local edit: the values (source included, so a rating copied from AniList stays copied with AniList's exact overall) are written, media.updated_at moves, it pushes like any rating change (FR-24, through the guarded push), and the restore is itself recorded, so undoing twice redoes. The scores keep the date they were first given (Year in Review goes by it). Only scores made under the AniList account that's signed in are listed and can be put back (FR-297). Restoring the values the rating already has writes nothing. |
 | FR-100 | `GET /history/changes?from=&to=` reports how each title's overall moved in the window: the overall just before it, the latest inside it, the delta, and how many changes fell inside; biggest rise first, titles first rated inside the window last. Year in Review's risers are the rows with a positive delta. (Shipped in the score history PR, 2026-12.) |
 
 ## 4.17 Local Backup & Restore
@@ -702,7 +702,7 @@ A list of what you changed on your titles, each entry with Undo (backlog idea 68
 | FR-294 | **AniList.** An undo is an edit made now: it's on the saved push queue (FR-26) before the answer comes, goes to AniList in the background, and is checked for a change made there first (FR-58). A Pull or a check meanwhile leaves the titles still waiting alone, so it can't bring the undone values back. |
 | FR-295 | **Taking back a first score.** The title is unrated again and its score history is empty. It isn't offered when the history has scores from AniList. AniList gets score 0, and 0 in the categories this app fills in, so the next Pull doesn't bring the scores back. |
 | FR-296 | **After a bulk edit.** The line that follows a bulk edit (FR-256) has Undo for it, and then follows the undo the same way. The line is on Recent changes too. |
-| FR-297 | **Backups and accounts.** The log is part of the library, so restoring a backup brings back the log it had. |
+| FR-297 | **Backups and accounts.** The log is part of the library, so restoring a backup brings back the log it had. An entry belongs to the AniList account the library was in step with when it was made, which is the last one signed in if nobody was. Under another account it's neither listed nor undone or redone, so one person's old values never reach another's list; signing in to its own account again brings it back, except on titles the other account changed since. The score history's Undo and Restore (FR-99) keep to the account's own scores in the same way. Scores from before version 13 count as the account's the library last synced with. |
 
 ## 4.54 Library Cleanup
 
@@ -941,6 +941,7 @@ FR-96/FR-97. One snapshot per recorded change, oldest first by id. Created on op
 | repeat_count | INTEGER | media.repeat_count at that moment; an increase from the snapshot before means "after rewatch" |
 | restored_from | INTEGER | For 'undo': the snapshot it went back to; NULL otherwise |
 | changed_at | TEXT | ISO timestamp (UTC); a baseline carries the rating's own updated_at. Indexed for date windows |
+| account | INTEGER | The AniList user the library was in step with (FR-297), NULL when none was known. Added on open if missing, schema version 13 |
 
 ## prediction
 
@@ -1030,13 +1031,13 @@ FR-290 to FR-295. Created on open if missing; schema version 13. Entries older t
 
 | **Table** | **Columns** |
 | --- | --- |
-| edit | id (PK, in the order they were made), action ('status', 'progress', 'repeat', 'dates', 'notes', 'rewatch', 'rating', 'duel', 'reorder', 'restore'), created_at |
+| edit | id (PK, in the order they were made), account (the AniList user it was made under, NULL when none was known), action ('status', 'progress', 'repeat', 'dates', 'notes', 'rewatch', 'rating', 'duel', 'reorder', 'restore'), created_at |
 | edit_title | edit_id, media_id (both ON DELETE CASCADE), before and after (JSON, only the fields the edit changed), undone |
 | rating_cleared | media_id (PK), cleared_at: scores taken back here that AniList may still have; gone once it has let go of them or the title is rated again |
 
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 13: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`, 13 `edit`, `edit_title` and `rating_cleared`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 13: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`, 13 `edit`, `edit_title`, `rating_cleared` and `rating_history.account`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 

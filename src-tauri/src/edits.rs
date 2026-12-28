@@ -10,12 +10,17 @@
 //! through the same queue and the same look at the entry first (FR-58) as any
 //! other. It never goes over something newer: a title is only changed while
 //! everything the edit wrote is still as the edit left it.
+//!
+//! An edit belongs to the AniList account the library synced with when it was
+//! made (`db::OWN`), also when that was signed out at the time. Under another
+//! account it's neither listed nor undone: it would put one person's old
+//! values on another's list. It's back when its own account is.
 
 use chrono::{Duration, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
-use crate::db::{now_iso, ts_after, Db, DbResult, HistoryCause};
+use crate::db::{now_iso, ts_after, Db, DbResult, HistoryCause, OWN};
 
 /// How long a change stays in the log.
 pub const KEPT_DAYS: i64 = 90;
@@ -102,7 +107,7 @@ pub fn record(conn: &Connection, action: &str, media_id: i64, before: Option<Sta
         Some(id) => id,
         None => {
             prune(conn)?;
-            conn.execute("INSERT INTO edit (action, created_at) VALUES (?, ?)", params![action, now_iso()])?;
+            conn.execute(&format!("INSERT INTO edit (action, created_at, account) VALUES (?, ?, {OWN})"), params![action, now_iso()])?;
             *edit.insert(conn.last_insert_rowid())
         }
     };
@@ -120,8 +125,10 @@ fn joins_rewatch(conn: &Connection, media_id: i64, before: &State, after: &State
     }
     let last = conn
         .query_row(
-            "SELECT t.edit_id, e.created_at, t.before, t.after FROM edit_title t JOIN edit e ON e.id = t.edit_id
-             WHERE t.media_id = ? AND t.undone = 0 AND e.action = 'status' ORDER BY t.edit_id DESC LIMIT 1",
+            &format!(
+                "SELECT t.edit_id, e.created_at, t.before, t.after FROM edit_title t JOIN edit e ON e.id = t.edit_id
+                 WHERE t.media_id = ? AND t.undone = 0 AND e.action = 'status' AND e.account IS {OWN} ORDER BY t.edit_id DESC LIMIT 1"
+            ),
             [media_id],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, parse(r.get(2)?), parse(r.get(3)?))),
         )
@@ -184,11 +191,13 @@ impl Changed {
     }
 }
 
+/// Every title of an edit; none for another account's.
 fn titles_of(conn: &Connection, edit_id: i64) -> DbResult<Vec<Changed>> {
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT t.media_id, t.before, t.after, t.undone, m.anilist_id, m.media_type, m.title, m.title_english, m.cover_url
-         FROM edit_title t JOIN media m ON m.id = t.media_id WHERE t.edit_id = ? ORDER BY t.rowid",
-    )?;
+         FROM edit_title t JOIN media m ON m.id = t.media_id JOIN edit e ON e.id = t.edit_id
+         WHERE t.edit_id = ? AND e.account IS {OWN} ORDER BY t.rowid",
+    ))?;
     let mut titles = stmt
         .query_map([edit_id], |r| {
             Ok(Changed {
@@ -234,14 +243,18 @@ fn blocked(conn: &Connection, t: &Changed) -> DbResult<Option<&'static str>> {
     // undone first while it still is what it left itself.
     let (mut newer, mut first) = (false, false);
     let mut open = keys.clone();
-    let mut stmt = conn.prepare_cached("SELECT after FROM edit_title WHERE media_id = ? AND edit_id > ? AND undone = 0 ORDER BY edit_id DESC")?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT t.after, e.account IS {OWN} FROM edit_title t JOIN edit e ON e.id = t.edit_id
+         WHERE t.media_id = ? AND t.edit_id > ? AND t.undone = 0 ORDER BY t.edit_id DESC"
+    ))?;
     let mut rows = stmt.query([t.media_id, t.edit_id])?;
     while let (false, Some(row)) = (open.is_empty() || first, rows.next()?) {
-        let after = parse(row.get(0)?);
+        // One made under another account can't be undone here first.
+        let (after, own) = (parse(row.get(0)?), row.get::<_, bool>(1)?);
         open.retain(|k| {
             let Some(v) = after.get(*k) else { return true };
             newer = true;
-            first |= now.get(*k).is_some_and(|n| same(n, v));
+            first |= own && now.get(*k).is_some_and(|n| same(n, v));
             false
         });
     }
@@ -249,7 +262,10 @@ fn blocked(conn: &Connection, t: &Changed) -> DbResult<Option<&'static str>> {
         return Ok(Some("later"));
     }
     if !stands || newer {
-        let mut stmt = conn.prepare_cached("SELECT after FROM edit_title WHERE media_id = ? AND edit_id < ? AND undone = 1")?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT t.after FROM edit_title t JOIN edit e ON e.id = t.edit_id
+             WHERE t.media_id = ? AND t.edit_id < ? AND t.undone = 1 AND e.account IS {OWN}"
+        ))?;
         let mut rows = stmt.query([t.media_id, t.edit_id])?;
         while let (true, Some(row)) = (t.undone, rows.next()?) {
             let after = parse(row.get(0)?);
@@ -316,10 +332,10 @@ impl Db {
     /// there are more.
     pub fn edits(&self, before: Option<i64>, limit: usize) -> DbResult<Value> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, action, created_at FROM edit e WHERE id < ? AND EXISTS (SELECT 1 FROM edit_title t WHERE t.edit_id = e.id)
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, action, created_at FROM edit e WHERE id < ? AND account IS {OWN} AND EXISTS (SELECT 1 FROM edit_title t WHERE t.edit_id = e.id)
              ORDER BY id DESC LIMIT ?",
-        )?;
+        ))?;
         let mut rows = stmt
             .query_map(params![before.unwrap_or(i64::MAX), limit as i64 + 1], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))

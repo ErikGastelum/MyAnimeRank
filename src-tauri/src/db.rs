@@ -183,7 +183,8 @@ CREATE TABLE IF NOT EXISTS rating_history (
     cause TEXT NOT NULL,
     repeat_count INTEGER NOT NULL DEFAULT 0,
     restored_from INTEGER,
-    changed_at TEXT NOT NULL
+    changed_at TEXT NOT NULL,
+    account INTEGER
 );
 CREATE INDEX IF NOT EXISTS rating_history_media ON rating_history (media_id, id);
 CREATE INDEX IF NOT EXISTS rating_history_changed ON rating_history (changed_at);
@@ -359,7 +360,8 @@ CREATE TABLE IF NOT EXISTS recommendation (
 CREATE TABLE IF NOT EXISTS edit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    account INTEGER
 );
 CREATE INDEX IF NOT EXISTS edit_created ON edit (created_at);
 CREATE TABLE IF NOT EXISTS edit_title (
@@ -2187,15 +2189,17 @@ impl Db {
     // ----------------------------------------------------- score history ----
 
     /// Backlog idea 4: every snapshot of this title's rating, newest first,
-    /// each with what moved since the one before it. None when the title
-    /// isn't in the library; an empty list when it was never rated.
+    /// each with what moved since the one before it. Only those made under
+    /// this AniList account: another person's scores aren't for going back to.
+    /// None when the title isn't in the library; an empty list when it was
+    /// never rated.
     pub fn rating_history(&self, media_id: i64) -> DbResult<Option<Vec<HistoryEntry>>> {
         let conn = self.conn();
         let media_type: Option<String> = conn
             .query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))
             .optional()?;
         let Some(media_type) = media_type else { return Ok(None) };
-        let mut stmt = conn.prepare("SELECT * FROM rating_history WHERE media_id = ? ORDER BY id")?;
+        let mut stmt = conn.prepare(&format!("SELECT * FROM rating_history WHERE media_id = ? AND account IS {OWN} ORDER BY id"))?;
         let snaps = stmt.query_map([media_id], row_to_snapshot)?.collect::<DbResult<Vec<_>>>()?;
         let mut out: Vec<HistoryEntry> = Vec::with_capacity(snaps.len());
         let mut prev: Option<&Snapshot> = None;
@@ -2219,7 +2223,11 @@ impl Db {
             return Ok(RestoreOutcome::NoMedia);
         }
         let snap = tx
-            .query_row("SELECT * FROM rating_history WHERE id = ? AND media_id = ?", params![history_id, media_id], row_to_snapshot)
+            .query_row(
+                &format!("SELECT * FROM rating_history WHERE id = ? AND media_id = ? AND account IS {OWN}"),
+                params![history_id, media_id],
+                row_to_snapshot,
+            )
             .optional()?;
         let Some(snap) = snap else { return Ok(RestoreOutcome::NoSnapshot) };
         let before = edits::state(&tx, media_id)?;
@@ -2238,13 +2246,14 @@ impl Db {
         if !exists {
             return Ok(RestoreOutcome::NoMedia);
         }
-        let snap = tx
-            .query_row(
-                "SELECT * FROM rating_history WHERE media_id = ? ORDER BY id DESC LIMIT 1 OFFSET 1",
-                [media_id],
-                row_to_snapshot,
-            )
-            .optional()?;
+        let own = tx
+            .prepare(&format!("SELECT * FROM rating_history WHERE media_id = ? AND account IS {OWN} ORDER BY id DESC LIMIT 2"))?
+            .query_map([media_id], row_to_snapshot)?
+            .collect::<DbResult<Vec<_>>>()?;
+        // The newest one is the rating as it is, unless another account's
+        // came after it: then that is what's undone.
+        let current = Self::rating_for(&tx, media_id)?;
+        let snap = own.into_iter().find(|s| !current.as_ref().is_some_and(|r| s.same_as(r)));
         let Some(snap) = snap else { return Ok(RestoreOutcome::NoSnapshot) };
         let before = edits::state(&tx, media_id)?;
         let outcome = Self::write_snapshot(&tx, media_id, &snap)?;
@@ -3376,8 +3385,15 @@ fn migrate(conn: &Connection) -> DbResult<()> {
     migrate_rating_source(conn)?;
     migrate_friend_table(conn)?;
     migrate_comparison_margin(conn)?;
+    let account = sync_account(conn)?;
+    let unclaimed = add_account_columns(conn)?;
     seed_rating_history(conn)?;
     adopt_account(conn)?;
+    if unclaimed {
+        // Scores from before this was kept: the account the library synced
+        // with until now is as close as can be known.
+        conn.execute(&format!("UPDATE rating_history SET account = COALESCE(?, {OWN}) WHERE account IS NULL"), [account])?;
+    }
     edits::prune(conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < SCHEMA_VERSION {
@@ -3385,6 +3401,12 @@ fn migrate(conn: &Connection) -> DbResult<()> {
     }
     Ok(())
 }
+
+/// SQL for the AniList user the library syncs with, NULL when it has never been
+/// known. A score snapshot or a change made (`edits`) keeps it as `account`,
+/// and only goes back for the same one: compare with IS. It stays after logging
+/// out, so what's changed until the next sign-in belongs to the last account.
+pub(crate) const OWN: &str = "(SELECT anilist_user_id FROM sync_account WHERE id = 1)";
 
 fn sync_account(conn: &Connection) -> DbResult<Option<i64>> {
     conn.query_row("SELECT anilist_user_id FROM sync_account WHERE id = 1", [], |r| r.get(0)).optional()
@@ -3433,6 +3455,20 @@ fn adopt_account(conn: &Connection) -> DbResult<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// Whose a score snapshot is. True when it wasn't kept until now.
+fn add_account_columns(conn: &Connection) -> DbResult<bool> {
+    let mut added = false;
+    for table in ["edit", "rating_history"] {
+        let has: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = 'account'", [table], |r| r.get(0))?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN account INTEGER"))?;
+            log::info!("migrated: added {table}.account");
+            added = table == "rating_history";
+        }
+    }
+    Ok(added)
 }
 
 /// CREATE TABLE IF NOT EXISTS is a no-op on an existing table, so an older
@@ -4170,14 +4206,20 @@ impl Snapshot {
 pub(crate) fn record_history(conn: &Connection, media_id: i64, cause: HistoryCause, restored_from: Option<i64>, repeat_count: Option<i64>, ts: &str) -> DbResult<bool> {
     let Some(rating) = Db::rating_for(conn, media_id)? else { return Ok(false) };
     let last = conn
-        .query_row("SELECT * FROM rating_history WHERE media_id = ? ORDER BY id DESC LIMIT 1", [media_id], row_to_snapshot)
+        .query_row(
+            &format!("SELECT *, account IS {OWN} AS own FROM rating_history WHERE media_id = ? ORDER BY id DESC LIMIT 1"),
+            [media_id],
+            |r| Ok((row_to_snapshot(r)?, r.get::<_, bool>("own")?)),
+        )
         .optional()?;
-    if last.is_some_and(|s| s.same_as(&rating)) {
+    if last.is_some_and(|(s, own)| own && s.same_as(&rating)) {
         return Ok(false);
     }
     conn.execute(
-        "INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, restored_from, changed_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?12, repeat_count), ?10, ?11 FROM media WHERE id = ?1",
+        &format!(
+            "INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, restored_from, changed_at, account)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?12, repeat_count), ?10, ?11, {OWN} FROM media WHERE id = ?1"
+        ),
         params![
             media_id,
             rating.story,
@@ -4201,11 +4243,11 @@ pub(crate) fn record_history(conn: &Connection, media_id: i64, cause: HistoryCau
 /// is every rating there is. Later opens find nothing to do.
 fn seed_rating_history(conn: &Connection) -> DbResult<()> {
     let n = conn.execute(
-        "INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, changed_at)
-         SELECT r.media_id, r.story, r.characters, r.animation, r.audio, r.enjoyment, r.overall, r.source, 'baseline', m.repeat_count, r.updated_at
+        &format!("INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, changed_at, account)
+         SELECT r.media_id, r.story, r.characters, r.animation, r.audio, r.enjoyment, r.overall, r.source, 'baseline', m.repeat_count, r.updated_at, {OWN}
          FROM rating r JOIN media m ON m.id = r.media_id
          WHERE NOT EXISTS (SELECT 1 FROM rating_history h WHERE h.media_id = r.media_id)
-         ORDER BY r.media_id",
+         ORDER BY r.media_id"),
         [],
     )?;
     if n > 0 {
