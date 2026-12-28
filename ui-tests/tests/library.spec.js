@@ -78,6 +78,24 @@ test('a rewatch asks before it resets the progress', async ({ ui, anilist }) => 
   await expect.poll(() => anilist.entry(1003)).toMatchObject({ progress: 0, status: 'REPEATING' });
 });
 
+test('Search and Discover offer the closest titles for a name with a wrong word', async ({ ui, page }) => {
+  await ui.open();
+  await ui.nav('discover');
+  await ui.act('openDiscoverSearch').click();
+  await page.locator('#in-dquery').fill('lantern keeperz');
+  await expect(page.locator('#modal-search .near-note')).toContainText('Nothing matches “lantern keeperz” exactly');
+  await expect(ui.act('openImport', 1022)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await ui.nav('anime');
+  await ui.act('openSearch').click();
+  await page.locator('#in-query').fill('lantrn keepers');
+  await expect(page.locator('.near-note')).toBeVisible();
+  await expect(ui.act('openImport', 1022)).toBeVisible();
+  await page.locator('#in-query').fill('no such show');
+  await expect(page.getByText('no titles match "no such show"')).toBeVisible();
+  await expect(page.locator('.near-note')).toHaveCount(0);
+});
+
 test('adds a title found on AniList, then removes it', async ({ ui, page, anilist }) => {
   await ui.open();
   await ui.act('openSearch').click();

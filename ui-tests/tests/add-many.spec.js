@@ -134,6 +134,24 @@ test('a name with a wrong word is offered, unticked, for you to check', async ({
   await expect(bar(ui)).toContainText('1 ticked');
 });
 
+test('the search box offers the closest titles, and says so', async ({ ui, page, anilist }) => {
+  await openAddMany(ui);
+  await page.locator('#in-addQuery').fill('Whale of Tin');
+  await expect(page.locator('.near-note')).toContainText('Nothing matches “Whale of Tin” exactly');
+  await expect(box(ui, 'Tin Whale')).not.toBeChecked();
+  await expect(bar(ui)).toContainText('Tick titles to add');
+  await box(ui, 'Tin Whale').click();
+  await expect(bar(ui)).toContainText('1 ticked');
+  // Typing on, only what it ends with is looked up, and a real match has no note.
+  anilist.requests.length = 0;
+  await page.locator('#in-addQuery').fill('');
+  await page.locator('#in-addQuery').pressSequentially('zzz whale of lantern', { delay: 60 });
+  await page.locator('#in-addQuery').fill('tin whale');
+  await expect(box(ui, 'Tin Whale')).toBeChecked();
+  await expect(page.locator('.near-note')).toHaveCount(0);
+  expect(anilist.requests.filter((r) => r.includes('SEARCH_MATCH')).length).toBe(1);
+});
+
 test('goes on to rate what was added', async ({ ui, page }) => {
   await openAddMany(ui);
   await box(ui, 'Lantern Keepers').click();

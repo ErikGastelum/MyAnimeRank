@@ -63,7 +63,7 @@ The app runs entirely on your machine: a Rust backend running in-process inside 
 
 | **ID** | **Requirement** |
 | --- | --- |
-| FR-1 | User can search AniList by title, scoped to a media type toggle: Anime or Manga. |
+| FR-1 | User can search AniList by title, scoped to a media type toggle: Anime or Manga. When AniList finds nothing, the closest titles are looked up (as in FR-331) once the typing has stopped, and shown as such: "Nothing matches … exactly. These are the closest titles". The same goes for the search in Discover and in Add many titles (FR-329). |
 | FR-2 | Selecting a result imports: title, native title, English title, cover image, genres, tags, producers, year, season, format, episodes (anime) or chapters/volumes (manga), average runtime per episode, synopsis, AniList average score. Tags and producers are stored the same way as genres — static metadata captured at import, refreshed only on re-import. |
 | FR-3 | `media_type` is taken directly from the AniList result and stored immutably on import — it is never edited after the fact. |
 | FR-4 | Duplicate import (same `anilist_id`) updates the existing row rather than creating a second entry. |
@@ -774,7 +774,7 @@ For someone who arrives without an AniList history, or with a long list somewher
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-328 | **The page.** "Add many at once", for anime or manga, opened from Search, an empty Home, an empty library tab or the command palette (4.47). Two tabs, "Tick titles" and "Paste a list", fill one selection. Anime and manga each keep their own until it's added or the app closes. |
-| FR-329 | **Tick titles.** AniList's most popular titles as covers, 50 more with each "Show more", and a search in the same place. Ticks stay while you search or change tabs. Titles you already have say so and can't be ticked. |
+| FR-329 | **Tick titles.** AniList's most popular titles as covers, 50 more with each "Show more", and a search in the same place, with the closest titles when nothing matches (FR-1). Ticks stay while you search or change tabs. Titles you already have say so and can't be ticked. |
 | FR-330 | **Paste a list.** One title a line (or one line with commas), with or without numbers and bullets. Each name shows the title it was matched to. A certain match is ticked. One worth a look, such as a name two titles share, is listed first and left unticked, with other titles to swap in. A name that isn't found can be searched for by hand. |
 | FR-331 | **Matching.** Names are looked for among the most popular titles first (up to 500, kept 24 hours), then the rest are searched one request each, through the shared limiter (FR-86). AniList finds nothing when one word is wrong or misses its apostrophe. The name is then compared with the popular titles, and if none is very near, each half of it is searched (two requests more at most). What's most like it is offered to check, never ticked, and those searches leave adult titles out. It can be unrelated when the name isn't a title, and a misspelled remake ("hunter x huntr") offers only one of the versions. For the certain ones, titles of the same name are looked for among what AniList relates to them, 50 in one request, so a remake (Hunter x Hunter, Fruits Basket, Berserk) is left for you to choose. If AniList doesn't answer that, the matches stay but aren't ticked, and the page says so. A lookup that fails can be tried again without starting over. |
 | FR-332 | **Adding.** One status for the whole selection, Completed by default, and up to 500 titles at a time. All are added or none. Completed sets progress to the last episode or chapter; no start or finish date is made up, here or by AniList (FR-182). A title already in the library is left as it is. If another AniList account signs in while titles are being added, none are. |
@@ -1090,6 +1090,8 @@ Response: { "results": [ {
   episodes, chapters, volumes, runtime_minutes, synopsis, avg_score
 } ], "q": string }
 ```
+
+GET /search/near?q=&type= answers the same way with up to 6 titles most like a search that found nothing, the nearest first, adult ones left out. It takes up to three AniList requests, and one more a day for the most popular titles.
 
 ## POST /media
 

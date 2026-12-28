@@ -11781,6 +11781,39 @@ async fn a_name_with_a_wrong_word_is_searched_by_its_halves() {
     }
 }
 
+/// The search boxes: the closest titles whole, the nearest first, and no
+/// adult ones.
+#[tokio::test]
+async fn a_search_that_finds_nothing_offers_the_closest_titles() {
+    let fake = fake_anilist(|q, v| {
+        let named = |id: i64, name: &str| {
+            let mut m = media_node(id, "MANGA");
+            m["title"]["english"] = json!(name);
+            m
+        };
+        let goblin = named(7, "So What's Wrong with Getting Reborn as a Goblin?");
+        let other = named(5, "What's Wrong with Being Reborn as a Goblin King?");
+        let found = match (v["q"].as_str(), v["idIn"].is_null()) {
+            (Some("reborn as a goblin"), _) => vec![other, goblin],
+            (Some("Breaking"), _) if !q.contains("isAdult: false") => vec![named(8, "Breaking Bed")],
+            (None, false) => vec![other, goblin],
+            _ => vec![],
+        };
+        (200, json!({"data": {"Page": {"media": found}}}), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    for (q, found, asked) in [("so%20whats%20wrong%20with%20getting%20reborn%20as%20a%20goblin", vec![7, 5], 3), ("Breaking%20Bad", vec![], 2)] {
+        let before = fake.calls().len();
+        let (code, b) = call(&st, "GET", &format!("/search/near?q={q}&type=manga"), None).await;
+        let ids: Vec<i64> = b["results"].as_array().unwrap().iter().map(|t| t["anilist_id"].as_i64().unwrap()).collect();
+        assert_eq!((code, ids), (200, found), "{b}");
+        assert_eq!(fake.calls().len() - before, asked, "{q}");
+    }
+    assert_eq!(call(&st, "GET", "/search/near?q=x&type=film", None).await.0, 400);
+}
+
 /// Another account signs in while the titles are being read from AniList:
 /// they aren't put on its queue. Logged out and in again as the same one, they
 /// are added and sent.
