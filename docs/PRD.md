@@ -659,7 +659,7 @@ A page of sections to put in your own order, and the one the app opens on (backl
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-262 | **Where.** Home is the first tab of the bottom bar, and the app opens on it. A title or page opened from it leads back to it. The actions under "Rate and rank" run as from that tab's Rank menu (FR-207) and end on that tab. |
-| FR-263 | **Sections.** Continue watching and reading (with +1; titles keep their places while you count; anime and manga are never in one row: an Anime/Manga switch beside the heading picks which is shown, this computer remembers it, and with only one of the two in progress that one shows without the switch), Airing this week (up to 5 episodes within 7 days, FR-225's dates), Daily duel (both media types, FR-209), Next in your backlog (the top 5 Planning titles of each type, ranked ones first, with Pick for me), Rate and rank, Sequels to what you rated (3, news first), Your top titles (5 of each type), and Your stats and year (Profile's two previews). A section with nothing to show is left out. |
+| FR-263 | **Sections.** Continue watching and reading (with +1; titles keep their places while you count; anime and manga are never in one row: an Anime/Manga switch beside the heading picks which is shown, this computer remembers it, and with only one of the two in progress that one shows without the switch), Airing this week (up to 5 episodes within 7 days, FR-225's dates), Daily duel (both media types, FR-209), Next in your backlog (the top 5 Planning titles of each type, ranked ones first, with Pick for me), Your smart lists (FR-313), Rate and rank, Sequels to what you rated (3, news first), Your top titles (5 of each type), and Your stats and year (Profile's two previews). A section with nothing to show is left out. |
 | FR-264 | **Customize.** Lists every section with its place, what it's for, and whether it has anything to show now. A section moves by dragging it or with its up and down buttons, and Hide takes it off the page. Each change is saved at once, on this computer. "Reset to the original layout" shows once something was changed. All of it works from the keyboard, and the command palette (4.47) has Home and Customize Home. |
 | FR-265 | **Adding sections.** Each section is one entry in `HOME_SECTIONS` (frontend/index.html), in the original order. In a layout already saved, a new section comes right after the section before it in that order, and one that no longer exists is ignored. |
 
@@ -718,6 +718,21 @@ Backlog idea 69. One page per media type for what your library is missing: score
 | FR-303 | **Leave out.** Progress and Dates have "Leave out" on each title, and "No dates" has it for all of them at once. What's left out is no longer listed or counted; "Show the N left out" brings titles back, one or all. Kept on this computer, per AniList account, and not part of a library backup. |
 | FR-304 | **Rows stay put.** A row that has everything stays where it is with a check, so a typing mistake can still be put right, until the tab is opened again. |
 | FR-305 | **Long lists.** 50 titles at a time, most recently updated first. A title opens its page, and Back finds the list scrolled as it was. |
+
+## 4.55 Smart Lists
+
+Lists that fill themselves (backlog idea 63): a name and rules, such as "unrated, under 13 episodes", and the list always shows the titles in your library that match. Lists filled by hand (idea 17) are not part of this. They stay in the app: nothing about them goes to AniList.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-306 | **Where.** "Smart lists" in the header of the Anime and Manga tabs (4.37). Anime and manga each have their own lists, never mixed. The page shows each list with its rules in words, its first covers and how many titles match; Back leads to where it was opened from. |
+| FR-307 | **Rules.** Status, format (any of those picked), genres and tags (all those it must have, none it must not), your score (any, unrated, or rated, from and to), episodes or chapters of the whole title, year, and AniList's average. All the rules set must hold, and both ends of a range count. A title whose value isn't known, such as an airing show's episodes, doesn't match a range on it. "Unrated" includes Planning unless a status is picked. |
+| FR-308 | **Editor.** The count and the matching titles (first 30) follow each change. Saving needs at least one rule, and no range that starts higher than it ends. The name is optional, up to 60 characters; without one the rules in words are the name. A half-made list is still there after a look at another tab, until the app closes or another list is opened. |
+| FR-309 | **Always current.** Only the rules are stored. The titles are worked out from the library whenever the page is drawn, so a rating, +1, status change, Pull or check (4.60) moves titles in and out at once. |
+| FR-310 | **A list.** Rows as on the tab, with status and +1, in the list's own order: title, your score, AniList average, shortest or newest first. "Rate N unrated" goes through its unrated titles, except Planning ones, and leads back to the list. |
+| FR-311 | **Ideas.** Five ready-made sets of rules for each media type, "Unrated, under 13 episodes" first (for manga, under 50 chapters). Picking one opens it in the editor. One already saved isn't offered. |
+| FR-312 | **Deleting.** Asks first, and removes only the list, never a title. |
+| FR-313 | **Elsewhere.** Home has a "Your smart lists" section (FR-263) with each list and its count, up to 5 per media type, left out while there are none. The command palette (4.47) opens every list and makes a new one. Lists are part of backups (4.17). |
 
 ## 4.56 Watch Together
 
@@ -1035,9 +1050,20 @@ FR-290 to FR-295. Created on open if missing; schema version 13. Entries older t
 | edit_title | edit_id, media_id (both ON DELETE CASCADE), before and after (JSON, only the fields the edit changed), undone |
 | rating_cleared | media_id (PK), cleared_at: scores taken back here that AniList may still have; gone once it has let go of them or the title is rated again |
 
+## smart_list
+
+FR-306 to FR-313. Created on open if missing; schema version 14.
+
+| **Field** | **Type** | **Notes** |
+| --- | --- | --- |
+| id | INTEGER PK | Lists show in this order |
+| media_type | TEXT | 'anime' \| 'manga', CHECK; never changes |
+| name | TEXT | Up to 60 characters; '' shows the rules in words |
+| rules | TEXT (JSON) | `Rules` (section 7, GET /smart-lists). The matching titles are never stored |
+
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 13: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`, 13 `edit`, `edit_title`, `rating_cleared` and `rating_history.account`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 14: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`, 13 `edit`, `edit_title`, `rating_cleared` and `rating_history.account`, 14 `smart_list`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -1931,6 +1957,30 @@ Response: { "id": number, "kept_repeat_count": number }
 // FR-150: saves "Keep my scores" with the library. 404 when there is no such title.
 ```
 
+## GET /smart-lists
+
+```
+Response: { lists: [ { id, media_type, name, rules: Rules } ] }
+Rules = { statuses: string[], rated: boolean | null, score_min, score_max, length_min, length_max, formats: string[],
+          genres: string[], not_genres: string[], tags: string[], not_tags: string[], year_min, year_max,
+          average_min, average_max, sort: "" | "title" | "score" | "average" | "length" | "year" }   // numbers or null
+// PRD 4.55. The page works out the titles. None of these endpoints calls AniList or touches a title.
+```
+
+## POST /smart-lists, PUT /smart-lists/{id}
+
+```
+Request:  { media_type, name?, rules }   // a rule left out is not set
+Response: the list
+// 422: no rule set, a long name, an unknown status or sort, a range that starts higher than it ends, or a score range on unrated titles. 404: no such list of that media type.
+```
+
+## DELETE /smart-lists/{id}
+
+```
+Response: { "deleted": true }   // 404 when it's gone already
+```
+
 ## GET /backups
 
 ```
@@ -2082,6 +2132,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M49 | Detailed taste profile and taste map (4.52, FR-270 to FR-277, backlog idea 78): a fuller Taste tab whose rows open to their titles, and your titles grouped by similarity; GET /taste-map and `taste_detail` on GET /insights, no schema change. |
 | M50 | Recent changes and undo (4.53, FR-290 to FR-297, backlog idea 68): a list of what you changed with Undo and Redo for each, a whole bulk edit included, here and on AniList; GET /edits, GET /edits/{id}, POST /edits/{id}/undo and /redo, the `edit`, `edit_title` and `rating_cleared` tables (schema version 13). |
 | M51 | Library cleanup (4.54, FR-298 to FR-305, backlog idea 69): one page for missing scores, progress and dates, reached from the Rank menu; UI only. |
+| M52 | Smart lists (4.55, FR-306 to FR-313, backlog idea 63): lists that fill themselves by rules; GET and POST /smart-lists, PUT and DELETE /smart-lists/{id}, the `smart_list` table (schema version 14). |
 | M53 | Watch together (4.56, FR-314 to FR-317, backlog idea 85): a Social page of the titles on both your Planning list and a friend's; GET /friends/together, no schema change. |
 | M54 | Friend duel (4.57, FR-318 to FR-321, backlog idea 86): the same This or That pairs answered by two friends, passed between their apps as a code in a message; the `friend_duel` table (schema version 12). |
 | M55 | Recommend to a friend (4.58, FR-322 to FR-325, backlog idea 87): a title and a note as a code, listed for the friend and added only when they choose; the `recommendation` table (schema version 12). |

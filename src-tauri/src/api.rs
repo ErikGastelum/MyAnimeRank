@@ -36,6 +36,7 @@ use crate::limiter::Priority;
 use crate::predict;
 use crate::sync::{self, SyncError};
 use crate::season::Season;
+use crate::smart_list;
 use crate::{oauth, upcoming, Shared};
 
 const FRONTEND_HTML: &str = include_str!("../../frontend/index.html");
@@ -310,6 +311,8 @@ pub fn router(st: Shared) -> Router {
         .route("/friend-duels/{id}", delete(friend_duel_delete))
         .route("/recommendations", post(recommendation_create))
         .route("/recommendations/{id}", delete(recommendation_delete))
+        .route("/smart-lists", get(smart_lists_get).post(smart_list_create))
+        .route("/smart-lists/{id}", put(smart_list_update).delete(smart_list_delete))
         .route("/friends/{id}/refresh", post(friends_refresh))
         .route("/friends/{id}/unhide", post(friends_unhide))
         .route("/friends/{id}/compare", get(friends_compare))
@@ -2641,6 +2644,53 @@ async fn recommendation_create(State(st): State<Shared>, Extension(auth): Extens
 async fn recommendation_delete(State(st): State<Shared>, Id(id): Id) -> ApiResult {
     if !st.db.delete_recommendation(id)? {
         return Err(ApiError::new(404, "recommendation not found"));
+    }
+    ok(json!({"deleted": true}))
+}
+
+// ------------------------------------------------- smart lists (PRD 4.55) ----
+// A name and rules, kept here only: AniList is never called, and no title is
+// read or changed. The page finds the matches itself.
+
+#[derive(Deserialize)]
+struct SmartListIn {
+    media_type: String,
+    #[serde(default)]
+    name: String,
+    rules: smart_list::Rules,
+}
+
+impl SmartListIn {
+    /// The name as it's kept, once everything is in order.
+    fn checked_name(&self) -> Result<&str, ApiError> {
+        check_media_type(Some(&self.media_type), "media_type")?;
+        let name = self.name.trim();
+        if name.chars().count() > smart_list::NAME_MAX {
+            return Err(ApiError::new(422, format!("A name can be up to {} characters.", smart_list::NAME_MAX)));
+        }
+        match self.rules.problem(&self.media_type) {
+            Some(problem) => Err(ApiError::new(422, problem)),
+            None => Ok(name),
+        }
+    }
+}
+
+async fn smart_lists_get(State(st): State<Shared>) -> ApiResult {
+    ok(json!({"lists": st.db.smart_lists()?}))
+}
+
+async fn smart_list_create(State(st): State<Shared>, Body(body): Body<SmartListIn>) -> ApiResult {
+    ok(to_json(&st.db.add_smart_list(&body.media_type, body.checked_name()?, &body.rules)?))
+}
+
+async fn smart_list_update(State(st): State<Shared>, Id(id): Id, Body(body): Body<SmartListIn>) -> ApiResult {
+    let list = st.db.update_smart_list(id, &body.media_type, body.checked_name()?, &body.rules)?;
+    ok(to_json(&list.ok_or_else(|| ApiError::new(404, "smart list not found"))?))
+}
+
+async fn smart_list_delete(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    if !st.db.delete_smart_list(id)? {
+        return Err(ApiError::new(404, "smart list not found"));
     }
     ok(json!({"deleted": true}))
 }
