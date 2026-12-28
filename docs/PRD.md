@@ -697,7 +697,7 @@ Lists that fill themselves (backlog idea 63): a name and rules, such as "unrated
 | --- | --- |
 | FR-306 | **Where.** "Smart lists" in the header of the Anime and Manga tabs (4.37). Anime and manga each have their own lists, never mixed. The page shows each list with its rules in words, its first covers and how many titles match; Back leads to where it was opened from. |
 | FR-307 | **Rules.** Status, format (any of those picked), genres and tags (all those it must have, none it must not), your score (any, unrated, or rated, from and to), episodes or chapters of the whole title, year, and AniList's average. All the rules set must hold, and both ends of a range count. A title whose value isn't known, such as an airing show's episodes, doesn't match a range on it. "Unrated" includes Planning unless a status is picked. |
-| FR-308 | **Editor.** The count and the matching titles (first 30) follow each change. Saving needs at least one rule. The name is optional, up to 60 characters; without one the rules in words are the name. A half-made list is still there after a look at another tab, until the app closes or another list is opened. |
+| FR-308 | **Editor.** The count and the matching titles (first 30) follow each change. Saving needs at least one rule, and no range that starts higher than it ends. The name is optional, up to 60 characters; without one the rules in words are the name. A half-made list is still there after a look at another tab, until the app closes or another list is opened. |
 | FR-309 | **Always current.** Only the rules are stored. The titles are worked out from the library whenever the page is drawn, so a rating, +1, status change, Pull or check (4.60) moves titles in and out at once. |
 | FR-310 | **A list.** Rows as on the tab, with status and +1, in the list's own order: title, your score, AniList average, shortest or newest first. "Rate N unrated" goes through its unrated titles, except Planning ones, and leads back to the list. |
 | FR-311 | **Ideas.** Five ready-made sets of rules for each media type, "Unrated, under 13 episodes" first (for manga, under 50 chapters). Picking one opens it in the editor. One already saved isn't offered. |
@@ -1919,7 +1919,7 @@ Rules = { statuses: string[], rated: boolean | null, score_min, score_max, lengt
 ```
 Request:  { media_type, name?, rules }   // a rule left out is not set
 Response: the list
-// 422: no rule set, a long name, an unknown status or sort, or a score range on unrated titles. 404: no such list of that media type.
+// 422: no rule set, a long name, an unknown status or sort, a range that starts higher than it ends, or a score range on unrated titles. 404: no such list of that media type.
 ```
 
 ## DELETE /smart-lists/{id}

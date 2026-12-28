@@ -68,6 +68,16 @@ impl Rules {
         if self.rated == Some(false) && (self.score_min.is_some() || self.score_max.is_some()) {
             return Some("unrated titles have no score to compare");
         }
+        fn backwards<T: PartialOrd>(min: Option<T>, max: Option<T>) -> bool {
+            matches!((min, max), (Some(a), Some(b)) if a > b)
+        }
+        if backwards(self.score_min, self.score_max)
+            || backwards(self.length_min, self.length_max)
+            || backwards(self.year_min, self.year_max)
+            || backwards(self.average_min, self.average_max)
+        {
+            return Some("a range starts higher than it ends");
+        }
         None
     }
 }

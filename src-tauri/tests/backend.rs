@@ -12264,6 +12264,7 @@ async fn a_smart_list_that_makes_no_sense_isnt_saved() {
         ("a manga status", "anime", "x", json!({"statuses": ["reading"]})),
         ("no such order", "anime", "x", json!({"rated": true, "sort": "luck"})),
         ("a score on unrated titles", "anime", "x", json!({"rated": false, "score_min": 8})),
+        ("a range typed backwards", "anime", "x", json!({"length_min": 20, "length_max": 10})),
         ("an empty genre", "anime", "x", json!({"genres": [""]})),
         ("words for a number", "anime", "x", json!({"length_max": "twelve"})),
         ("a long name", "anime", &long, json!({"rated": true})),

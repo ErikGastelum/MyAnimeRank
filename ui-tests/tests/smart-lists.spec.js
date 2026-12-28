@@ -229,3 +229,50 @@ test('every page of it fits the smallest window and is readable in each theme', 
   await ui.act('smartBack').click();
   await looks('all lists');
 });
+
+test('a range typed backwards is not saved', async ({ ui, page }) => {
+  await ui.open();
+  await openLists(ui);
+  await ui.act('smartNew').click();
+  await page.locator('#in-smart-length_min').fill('20');
+  await page.locator('#in-smart-length_max').fill('10');
+  await expect(bar(page)).toContainText('Episodes: the first number is higher than the second');
+  await page.locator('#in-smart-length_max').press('Enter');
+  await expect(ui.act('smartSave')).toHaveCount(0);
+  await expect(bar(page)).toBeVisible();
+  await page.locator('#in-smart-length_max').fill('20');
+  await expect(ui.act('smartSave')).toBeVisible();
+});
+
+test('deleting a list that is gone already just leaves it', async ({ ui, page, app }) => {
+  ui.expectError(/404/);
+  await ui.open();
+  await saveIdea(ui);
+  const { lists } = await (await fetch(`${app.url}/smart-lists`)).json();
+  await fetch(`${app.url}/smart-lists/${lists[0].id}`, { method: 'DELETE' });
+  await ui.act('smartDelete').click();
+  await ui.act('smartDelete').click();
+  await expect(page.locator('#main-scroll')).toContainText('No lists yet.');
+});
+
+test('after a restore without the open manga list, Back leads to the manga lists', async ({ ui, page, app }) => {
+  await ui.open();
+  const { backups } = await (await fetch(`${app.url}/backups`, { method: 'POST' })).json();
+  const { name } = backups.find((b) => b.kind === 'manual');
+  await openLists(ui, 'manga');
+  await ui.act('smartNew').click();
+  await page.locator('#in-smart-length_min').fill('41');
+  await ui.act('smartSave').click();
+  await ui.act('openDetail').first().click();
+  await ui.settle();
+  await page.evaluate((arg) => {
+    H.openBackups();
+    H.askRestore({ dataset: { arg } });
+    return H.confirmRestore();
+  }, name);
+  await ui.settle();
+  await page.evaluate(() => H.closeBackups());
+  await ui.act('backView').click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Smart manga lists');
+  await expect(page.locator('#main-scroll')).toContainText('No lists yet.');
+});
