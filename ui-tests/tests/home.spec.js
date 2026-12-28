@@ -140,11 +140,15 @@ test('an air date is not lost when the sequel check answers with an older list',
 test('+1 counts without the titles trading places', async ({ ui, page, anilist }) => {
   await ui.openHome();
   const titles = () => section(page, 'now').locator('[data-act="openDetail"]').evaluateAll((els) => els.map((el) => el.title));
-  const before = await titles();
-  expect(before).toHaveLength(4);
+  await ui.act('homeNowType', 'manga').click(); // two that are far from done
+  const manga = await titles();
+  expect(manga).toHaveLength(2);
   await ui.act('incProgress', undefined, section(page, 'now')).last().click();
   await ui.settle();
-  expect(await titles()).toEqual(before);
+  expect(await titles()).toEqual(manga);
+  await ui.act('homeNowType', 'anime').click();
+  const before = await titles();
+  expect(before).toHaveLength(2);
   await section(page, 'now').getByRole('button', { name: '+1 for Paper Comets' }).click();
   await expect(section(page, 'now')).toContainText('4 / 12 eps');
   await expect.poll(() => anilist.entry(1010).progress).toBe(4);
@@ -152,7 +156,52 @@ test('+1 counts without the titles trading places', async ({ ui, page, anilist }
   expect(await titles()).toEqual(before);
   // The last episode finishes it, and it leaves.
   await section(page, 'now').getByRole('button', { name: '+1 for Nine Lives of Mio' }).click();
-  await expect.poll(async () => (await titles()).length).toBe(3);
+  await expect.poll(async () => (await titles()).length).toBe(1);
+});
+
+test('Continue watching and reading shows anime or manga, never both', async ({ ui, page, anilist }) => {
+  await ui.openHome();
+  const now = section(page, 'now');
+  const titles = async () => (await now.locator('[data-act="openDetail"]').evaluateAll((els) => els.map((el) => el.title))).sort();
+  const anime = ['Nine Lives of Mio', 'Paper Comets'];
+  const manga = await page.evaluate(() => library.filter((x) => x.media_type === 'manga' && x.status === 'reading').map((x) => displayTitle(x)).sort());
+  expect(manga).toHaveLength(2);
+  expect(await titles()).toEqual(anime);
+
+  // From the keyboard, and the focus stays on the switch.
+  await ui.act('homeNowType', 'manga').focus();
+  await page.keyboard.press('Enter');
+  expect(await titles()).toEqual(manga);
+  await expect(ui.act('homeNowType', 'manga')).toBeFocused();
+
+  // +1 counts there, and the pick outlives leaving the page and a restart.
+  await now.getByRole('button', { name: '+1 for The Long Corridor' }).click();
+  await expect(now).toContainText('61 / 100 ch');
+  await expect.poll(() => anilist.entry(2005).progress).toBe(61);
+  await ui.settle();
+  await ui.nav('anime');
+  await ui.nav('home');
+  expect(await titles()).toEqual(manga);
+  await ui.reloadHome();
+  await expect.poll(titles).toEqual(manga);
+
+  await ui.act('homeNowType', 'anime').click();
+  expect(await titles()).toEqual(anime);
+});
+
+test('with only one of the two in progress, that one shows without a switch', async ({ ui, page }) => {
+  await ui.openHome();
+  const now = section(page, 'now');
+  await ui.act('homeNowType', 'manga').click();
+  const move = (type, status) => page.evaluate(([mt, to]) => {
+    library.filter((x) => x.media_type === mt && inProgress(x)).forEach((x) => { x.status = to; });
+    render();
+  }, [type, status]);
+  await move('manga', 'paused');
+  await expect(now).toContainText('3 / 12 eps');
+  await expect(ui.act('homeNowType')).toHaveCount(0);
+  await move('anime', 'paused');
+  await expect(now).toHaveCount(0);
 });
 
 for (const path of ['insights', 'year-review', 'upcoming']) {
@@ -255,13 +304,15 @@ test('titles keep their places after Back too', async ({ ui, page }) => {
   await ui.openHome();
   const now = section(page, 'now');
   const titles = () => now.locator('[data-act="openDetail"]').evaluateAll((els) => els.map((el) => el.title));
+  await ui.act('homeNowType', 'manga').click();
+  const [first, last] = await titles();
   await ui.act('incProgress', undefined, now).last().click();
   await section(page, 'top').getByText('Last Train to Hoshimi').click();
   await ui.act('backView').click();
   await ui.settle();
   const back = await titles();
-  expect(back.indexOf('Paper Comets')).toBeGreaterThan(0);
-  await now.getByRole('button', { name: '+1 for Paper Comets' }).click();
+  expect(back).toEqual([last, first]); // the one counted last leads
+  await now.getByRole('button', { name: `+1 for ${first}` }).click();
   await ui.settle();
   expect(await titles()).toEqual(back);
 });
