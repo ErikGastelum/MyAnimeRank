@@ -736,6 +736,15 @@ For someone who arrives without an AniList history, or with a long list somewher
 | FR-333 | **AniList.** Titles are in the library right away and saved to AniList in the background through the saved queue, about 6 a minute, also after a restart. An entry AniList already has is never overwritten (FR-24). |
 | FR-334 | **Rating.** After adding, "Rate them now" goes through the new titles one by one (not offered for Planning). |
 
+## 4.60 Changes Made Elsewhere
+
+An episode logged on AniList by something else, such as a browser extension, shows up in the app without a Pull. It works with any extension or app that updates AniList.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-335 | **Checking.** While the app runs it asks AniList what changed every 5 minutes, and when you come back to its window or open the mini-player (at most every 30 seconds; a sooner return is checked when those are over). A check is one request for the 25 entries changed last, at normal priority (FR-86). Only those changed since the last Pull or check are applied, under FR-23's rules, and only their titles are redrawn, so a search, an open page or a half-done rating stays. In a half-done rating, criteria you haven't moved take a new AniList score. A title whose own edit is still on its way is left to that push, which compares both sides itself (FR-58), and one with an open conflict waits for your answer. If all 25 are new, or no Pull has got through yet, both lists are read whole. A failed check is only logged. A check makes a "before Pull" backup only when there's none from the last 20 hours, so checks don't push out the older ones (FR-103), and it doesn't bring back what a restored backup undid; the next Pull does. |
+| FR-336 | **Rate it.** When a Pull or a check finds a title newly Completed on AniList, a bar at the bottom offers "Rate it", "Re-rate" after a rewatch, or "Rate them" for several. It stays, also after a restart, until they're rated or it's hidden. Titles brought in by a first Pull don't count, nor does one at its last episode that AniList still has as Watching. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1166,9 +1175,19 @@ Response: { "connected": false }   // clears anilist_auth only; library data unt
 
 ```
 Fetches the connected account's full AniList anime + manga lists.
-Response: { "imported": number, "updated": number, "conflicts": [ { media_id, title, local: {status,progress,updated_at}, remote: {status,progress,updatedAt} } ] }
+Response: { "imported": number, "updated": number, "finished": number[], "conflicts": [ { media_id, title, local: {status,progress,updated_at}, remote: {status,progress,updatedAt} } ] }
+// finished = media ids that weren't Completed here and now are (FR-336).
 // conflicts = entries where BOTH sides changed since last_synced_at (FR-23); frontend prompts per-entry, then calls POST /sync/resolve for each choice.
 // Afterwards runs a friend sync (FR-79); its failure is logged and doesn't change this response.
+```
+
+## POST /sync/check
+
+```
+Brings in what changed on AniList since the last Pull or check (FR-335), usually for one request.
+204 when nothing changed here, else:
+Response: { "changed": number[], "finished": number[], "conflicts": [...], "criteria_conflicts": [...] }
+// changed, finished = media ids. The conflicts are the new ones, in sync/pull's shape; criteria_conflicts lists all of them.
 ```
 
 ## POST /sync/resolve/{media_id}
@@ -2012,6 +2031,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M54 | Friend duel (4.57, FR-318 to FR-321, backlog idea 86): the same This or That pairs answered by two friends, passed between their apps as a code in a message; the `friend_duel` table (schema version 12). |
 | M55 | Recommend to a friend (4.58, FR-322 to FR-325, backlog idea 87): a title and a note as a code, listed for the friend and added only when they choose; the `recommendation` table (schema version 12). |
 | M56 | Add many titles (4.59, FR-328 to FR-334): tick covers or paste a list, and add them together with one status; GET /catalog/popular, POST /catalog/match and POST /library/add, no schema change. |
+| M57 | Changes made elsewhere (4.60, FR-335 and FR-336): AniList is checked every few minutes and on coming back to the app, and finished shows offer a rating; POST /sync/check, no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

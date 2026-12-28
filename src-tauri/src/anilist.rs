@@ -415,24 +415,28 @@ impl AniList {
         let mut out = Vec::new();
         for list in arr(&data["MediaListCollection"]["lists"]) {
             for e in arr(&list["entries"]) {
-                let state = list_entry(&e, media_type);
-                let criteria = scoring::parse_advanced_scores(&e["advancedScores"])
-                    .and_then(|raw| scoring::criteria_from_advanced(media_type, &raw, &options));
-                out.push(ListEntry {
-                    list_entry_id: state.list_entry_id,
-                    status: state.status,
-                    progress: state.progress,
-                    repeat_count: state.repeat_count,
-                    dates: state.dates,
-                    score: state.score,
-                    notes: state.notes,
-                    updated_at: state.updated_at,
-                    media: map_media(&e["media"])?,
-                    criteria,
-                });
+                out.push(full_list_entry(&e, media_type, &options)?);
             }
         }
         Ok(out)
+    }
+
+    /// The `count` entries of both your lists that changed last, newest first,
+    /// in one request, each as `get_media_list_collection` has it.
+    pub async fn get_latest_list_entries(&self, token: &str, user_id: i64, count: usize) -> AlResult<Vec<ListEntry>> {
+        let q = format!(
+            "query ($userId: Int, $perPage: Int) {{
+               Viewer {{ {LIST_OPTIONS_FIELDS} }}
+               Page(perPage: $perPage) {{ mediaList(userId: $userId, sort: [UPDATED_TIME_DESC]) {{
+                 id status progress repeat score(format: POINT_10_DECIMAL) advancedScores notes updatedAt {LIST_DATES_FIELDS}
+                 media {{ {MEDIA_FIELDS} }} }} }} }}"
+        );
+        let data = self.graphql(&q, Some(json!({"userId": user_id, "perPage": count})), Some(token), 20).await?;
+        let options = ListOptions::from_json(&data["Viewer"]["mediaListOptions"]);
+        arr(&data["Page"]["mediaList"])
+            .iter()
+            .map(|e| full_list_entry(e, &to_media_type(&e["media"]["type"])?, &options))
+            .collect()
     }
 
     /// FR-24/FR-28/FR-58: one request for this title's own list entry (its
@@ -2225,6 +2229,25 @@ fn catalog_title(n: &Value) -> AlResult<CatalogTitle> {
         synonyms: arr(&n["synonyms"]).iter().filter_map(str_of).collect(),
         start_year: n["startDate"]["year"].as_i64(),
         popularity: n["popularity"].as_i64().unwrap_or(0),
+    })
+}
+
+/// A list entry read with its title, whose advanced scores `options` explains.
+fn full_list_entry(e: &Value, media_type: &str, options: &ListOptions) -> AlResult<ListEntry> {
+    let state = list_entry(e, media_type);
+    let criteria =
+        scoring::parse_advanced_scores(&e["advancedScores"]).and_then(|raw| scoring::criteria_from_advanced(media_type, &raw, options));
+    Ok(ListEntry {
+        list_entry_id: state.list_entry_id,
+        status: state.status,
+        progress: state.progress,
+        repeat_count: state.repeat_count,
+        dates: state.dates,
+        score: state.score,
+        notes: state.notes,
+        updated_at: state.updated_at,
+        media: map_media(&e["media"])?,
+        criteria,
     })
 }
 

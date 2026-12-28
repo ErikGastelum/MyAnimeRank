@@ -115,8 +115,9 @@ fn conflict_entry(local: &Media, remote: Option<&ListEntry>) -> Value {
 
 /// What one pulled entry did locally.
 enum Pulled {
-    Imported,
-    Updated,
+    Imported(i64),
+    /// `finished`: it wasn't Completed here, and now is.
+    Updated { id: i64, finished: bool },
     Conflict(Value),
     Unchanged,
 }
@@ -135,8 +136,45 @@ pub async fn pull(st: &Shared) -> SyncResult<Value> {
     // Backlog 38: every Pull can rewrite many rows at once, so the library
     // is snapshotted first. A failed snapshot is logged and the Pull goes on.
     st.db.backup_quietly(crate::backup::Kind::Pull);
-    let (mut imported, mut updated) = (0, 0);
-    let mut conflicts = Vec::new();
+    let got = pull_lists(st, &auth).await?;
+    Ok(json!({
+        "imported": got.imported.len(),
+        "updated": got.updated.len(),
+        "finished": got.finished,
+        "conflicts": got.conflicts,
+        "criteria_conflicts": st.db.get_criteria_conflicts()?,
+    }))
+}
+
+/// What a Pull or a check changed here, as media ids.
+#[derive(Default)]
+struct Got {
+    imported: Vec<i64>,
+    updated: Vec<i64>,
+    finished: Vec<i64>,
+    conflicts: Vec<Value>,
+}
+
+impl Got {
+    fn add(&mut self, pulled: Pulled) {
+        match pulled {
+            Pulled::Imported(id) => self.imported.push(id),
+            Pulled::Updated { id, finished } => {
+                self.updated.push(id);
+                if finished {
+                    self.finished.push(id);
+                }
+            }
+            Pulled::Conflict(c) => self.conflicts.push(c),
+            Pulled::Unchanged => {}
+        }
+    }
+}
+
+/// Both lists, read whole and applied title by title.
+async fn pull_lists(st: &Shared, auth: &crate::db::Auth) -> SyncResult<Got> {
+    let mut got = Got::default();
+    let mut read_to = None;
     let now = now_iso();
     let anilist = st.anilist.at(Priority::Normal);
     let ctx = PullContext { now: &now, format: auth.score_format.as_deref() };
@@ -145,26 +183,163 @@ pub async fn pull(st: &Shared) -> SyncResult<Value> {
         let entries = anilist
             .get_media_list_collection(&auth.access_token, auth.anilist_user_id, media_type)
             .await?;
-        same_account(st, &auth)?;
+        same_account(st, auth)?;
+        // Only as far as the list asked for first: the other one can have a
+        // later change than one made here since.
+        if media_type == "anime" {
+            read_to = entries.iter().fold(None, |to, e| latest(to, e.updated_at.clone()));
+        }
         for entry in entries {
             // One entry failing (say, a write that fails for a moment) must
             // not stop the rest. It's left untouched locally, so the next
             // pull tries it again.
             match pull_entry(st, &entry, &ctx) {
-                Ok(Pulled::Imported) => imported += 1,
-                Ok(Pulled::Updated) => updated += 1,
-                Ok(Pulled::Conflict(c)) => conflicts.push(c),
-                Ok(Pulled::Unchanged) => {}
+                Ok(pulled) => got.add(pulled),
                 Err(e) => log::error!("pull skipped AniList media {} ({media_type}): {e}", entry.media.anilist_id),
             }
         }
     }
-    Ok(json!({
-        "imported": imported,
-        "updated": updated,
-        "conflicts": conflicts,
-        "criteria_conflicts": st.db.get_criteria_conflicts()?,
-    }))
+    set_lists_read(st, auth, read_to);
+    Ok(got)
+}
+
+/// Up to which updatedAt this account's lists have been read (None: they were
+/// empty). Kept while the app runs, so its first read is always a Pull.
+pub struct ListsRead {
+    user: i64,
+    to: Option<String>,
+}
+
+fn set_lists_read(st: &Shared, auth: &crate::db::Auth, to: Option<String>) {
+    *st.lists_read.lock().unwrap_or_else(|e| e.into_inner()) = Some(ListsRead { user: auth.anilist_user_id, to });
+}
+
+/// How many of the latest changes a check asks for. With more than that since
+/// the last look, both lists are read whole.
+pub const CHECK_ENTRIES: usize = 25;
+
+/// FR-335: what changed on AniList since the last Pull or check, such as an
+/// episode a browser extension logged. The page asks every few minutes, so
+/// it's one request, and nothing is written unless something changed. Entries
+/// go through the same steps as in a Pull. None when nothing changed here.
+///
+/// A title whose own change is on its way out is left to that push, which
+/// compares both sides itself (`push_guarded_locked`): AniList may have just
+/// taken an earlier +1 whose answer isn't in yet, and beside the next one
+/// that would look like a change made there.
+pub async fn check(st: &Shared) -> SyncResult<Option<Value>> {
+    let Ok(_only) = st.checking.try_lock() else { return Ok(None) };
+    let auth = auth(st)?;
+    let asked = st.db.get_criteria_conflicts()?.len();
+    let read = {
+        let read = st.lists_read.lock().unwrap_or_else(|e| e.into_inner());
+        read.as_ref().filter(|r| r.user == auth.anilist_user_id).map(|r| r.to.clone())
+    };
+    let got = match read {
+        Some(to) => check_latest(st, &auth, to).await?,
+        // The Pull at launch didn't get through.
+        None => check_all(st, &auth).await?,
+    };
+    let differing = st.db.get_criteria_conflicts()?;
+    if got.imported.is_empty() && got.updated.is_empty() && got.conflicts.is_empty() && differing.len() == asked {
+        return Ok(None);
+    }
+    let changed = [got.imported, got.updated].concat();
+    Ok(Some(json!({
+        "changed": changed,
+        "finished": got.finished,
+        "conflicts": got.conflicts,
+        "criteria_conflicts": differing,
+    })))
+}
+
+/// A check keeps the last 10 "before Pull" backups for real Pulls: it makes
+/// one only when there's none from today.
+fn backup_before_check(st: &Shared) {
+    st.db.backup_if_due(crate::backup::Kind::Pull, crate::DAILY_BACKUP_EVERY);
+}
+
+async fn check_all(st: &Shared, auth: &crate::db::Auth) -> SyncResult<Got> {
+    backup_before_check(st);
+    pull_lists(st, auth).await
+}
+
+async fn check_latest(st: &Shared, auth: &crate::db::Auth, read_to: Option<String>) -> SyncResult<Got> {
+    let deletions = st.deletions.load(Ordering::SeqCst);
+    let entries = st
+        .anilist
+        .at(Priority::Normal)
+        .get_latest_list_entries(&auth.access_token, auth.anilist_user_id, CHECK_ENTRIES)
+        .await?;
+    let auth = &still_signed_in(st, auth)?;
+    let newest = entries.first().and_then(|e| e.updated_at.clone());
+    let after = |e: &ListEntry| match (&e.updated_at, &read_to) {
+        (Some(at), Some(to)) => crate::db::ts_after(at, to),
+        _ => true,
+    };
+    if entries.len() == CHECK_ENTRIES && entries.last().is_some_and(after) {
+        let got = check_all(st, auth).await?;
+        // These were read before the lists were, so nothing up to here is missed.
+        set_lists_read(st, auth, newest);
+        return Ok(got);
+    }
+    let now = now_iso();
+    let ctx = PullContext { now: &now, format: auth.score_format.as_deref() };
+    let (mut got, mut all, mut backed_up) = (Got::default(), true, false);
+    for entry in entries {
+        // updatedAt counts whole seconds, so one from the last second read counts.
+        if read_to.as_ref().zip(entry.updated_at.as_ref()).is_some_and(|(to, at)| crate::db::ts_after(to, at)) {
+            continue;
+        }
+        let local = st.db.get_media_by_anilist_id(entry.media.anilist_id)?;
+        let _turn = match &local {
+            // Deleted here while AniList was answering, it would come back.
+            None if st.deletions.load(Ordering::SeqCst) != deletions => {
+                all = false;
+                continue;
+            }
+            None => None,
+            Some(local) => {
+                let Ok(turn) = push_turn(st, local.id).try_lock_owned() else { continue };
+                let moved = matches!(
+                    detect_conflict_on_both_clocks(
+                        local.updated_at.as_deref(),
+                        entry.updated_at.as_deref(),
+                        local.last_synced_at.as_deref(),
+                        local.remote_synced_at.as_deref(),
+                    ),
+                    SyncOutcome::Remote | SyncOutcome::Conflict
+                );
+                // A conflict you haven't settled yet waits for you.
+                if !moved || local.pending_conflict || st.db.push_queued_at(local.id)?.is_some() {
+                    continue;
+                }
+                Some(turn)
+            }
+        };
+        if !backed_up {
+            backup_before_check(st);
+            backed_up = true;
+        }
+        match pull_entry(st, &entry, &ctx) {
+            // Added and finished since the last look, as a movie is.
+            Ok(Pulled::Imported(id)) => {
+                got.imported.push(id);
+                if entry.status == "completed" {
+                    got.finished.push(id);
+                }
+            }
+            Ok(pulled) => got.add(pulled),
+            Err(e) => {
+                all = false;
+                log::error!("check skipped AniList media {}: {e}", entry.media.anilist_id);
+            }
+        }
+    }
+    if all {
+        set_lists_read(st, auth, latest(read_to, newest));
+    }
+    Ok(got)
 }
 
 struct PullContext<'a> {
@@ -303,7 +478,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         )?;
         st.db.take_notes(media_id, &entry.notes, None)?;
         st.db.set_synced(media_id, now, entry.updated_at.as_deref())?;
-        return Ok(Pulled::Imported);
+        return Ok(Pulled::Imported(media_id));
     };
     let notes = settle_notes(st, local.id, &entry.notes, entry.updated_at.as_deref())?;
     let local = if notes == NotesStep::Take { self::local(st, local.id)? } else { local };
@@ -390,9 +565,10 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
             };
             st.db.apply_remote_entry(local.id, &entry.status, entry.progress, entry.repeat_count, &entry.dates, score, criteria, now)?;
             st.db.set_synced(local.id, now, entry.updated_at.as_deref())?;
-            Pulled::Updated
+            Pulled::Updated { id: local.id, finished: local.status != "completed" && entry.status == "completed" }
         }
         other => {
+            let updated = Pulled::Updated { id: local.id, finished: false };
             // Taking AniList's criteria isn't a local edit, so nothing is
             // pushed for it.
             let took = match &step {
@@ -418,9 +594,9 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
                     if !queued {
                         st.db.set_synced(local.id, now, entry.updated_at.as_deref())?;
                     }
-                    if took { Pulled::Updated } else { Pulled::Unchanged }
+                    if took { updated } else { Pulled::Unchanged }
                 }
-                _ if took => Pulled::Updated,
+                _ if took => updated,
                 _ => Pulled::Unchanged,
             }
         }
@@ -728,13 +904,14 @@ fn note_sign_in(st: &Shared, err: Option<&SyncError>) {
 /// would take our own save for a change made on AniList and raise a false
 /// conflict. Pushes of different titles still run side by side.
 pub async fn push_lock(st: &Shared, media_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
-    let lock = {
-        let mut locks = st.push_locks.lock().unwrap_or_else(|e| e.into_inner());
-        // Drop locks no push holds or waits on, so the map stays small.
-        locks.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
-        locks.entry(media_id).or_default().clone()
-    };
-    lock.lock_owned().await
+    push_turn(st, media_id).lock_owned().await
+}
+
+fn push_turn(st: &Shared, media_id: i64) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut locks = st.push_locks.lock().unwrap_or_else(|e| e.into_inner());
+    // Drop locks no push holds or waits on, so the map stays small.
+    locks.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+    locks.entry(media_id).or_default().clone()
 }
 
 async fn push_now_locked(st: &Shared, anilist: &AniList, auth: &crate::db::Auth, media_id: i64, lookup: Option<PushLookup>) -> SyncResult<Value> {

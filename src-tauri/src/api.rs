@@ -250,6 +250,7 @@ pub fn router(st: Shared) -> Router {
         .route("/reorder/suggest", post(reorder_suggest))
         .route("/reorder/apply", post(reorder_apply))
         .route("/sync/pull", post(sync_pull))
+        .route("/sync/check", post(sync_check))
         .route("/sync/pending-conflicts", get(sync_pending_conflicts))
         .route("/sync/resolve/{id}", post(sync_resolve))
         .route("/sync/push/{id}", post(sync_push))
@@ -1631,6 +1632,15 @@ async fn sync_pull(State(st): State<Shared>) -> ApiResult {
     ok(result)
 }
 
+/// POST /sync/check: brings in what changed on AniList since the last Pull or
+/// check, for one request. 204 when that's nothing.
+async fn sync_check(State(st): State<Shared>) -> Result<Response, ApiError> {
+    Ok(match sync::check(&st).await? {
+        Some(changes) => Json(changes).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
+}
+
 async fn sync_pending_conflicts(State(st): State<Shared>) -> ApiResult {
     ok(json!({"conflicts": sync::get_pending_conflicts(&st).await?}))
 }
@@ -1856,7 +1866,9 @@ async fn delete_media(State(st): State<Shared>, Id(id): Id) -> ApiResult {
         Err(e) => return Err(e.into()),
         Ok(()) => {}
     }
-    ok(json!({"deleted": st.db.delete_media(id)?}))
+    let deleted = st.db.delete_media(id)?;
+    st.deletions.fetch_add(1, Ordering::SeqCst);
+    ok(json!({"deleted": deleted}))
 }
 
 async fn get_insights(State(st): State<Shared>) -> ApiResult {

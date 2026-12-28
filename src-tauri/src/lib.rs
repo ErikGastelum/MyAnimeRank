@@ -46,7 +46,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::http::{header, Method, Request};
+use axum::http::{header, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use tauri::Manager;
 use tower::ServiceExt;
@@ -69,6 +69,12 @@ pub struct AppState {
     /// FR-58: one push of a title at a time (see `sync::push_lock`), so a
     /// second fast click never compares against the first push's own save.
     pub push_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// How far the last Pull or check of AniList read (`sync::check`).
+    pub lists_read: Mutex<Option<sync::ListsRead>>,
+    /// Held by a running check, so there's one at a time.
+    pub checking: tokio::sync::Mutex<()>,
+    /// Titles deleted here since the app started.
+    pub deletions: std::sync::atomic::AtomicUsize,
     /// AniList didn't take the sign-in at the last push (`sync::note_sign_in`).
     pub sign_in_refused: std::sync::atomic::AtomicBool,
 }
@@ -86,6 +92,9 @@ impl AppState {
             oauth_active: Mutex::new(false),
             friend_fetching: Mutex::new(HashMap::new()),
             push_locks: Mutex::new(HashMap::new()),
+            lists_read: Mutex::new(None),
+            checking: Default::default(),
+            deletions: Default::default(),
             sign_in_refused: Default::default(),
         })
     }
@@ -123,7 +132,8 @@ async fn api(
         .map_err(|e| e.to_string())?;
     let response = router.inner().clone().oneshot(request).await.map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
-    if edit && response.status().is_success() {
+    // No content: a check that found nothing new on AniList.
+    if edit && response.status().is_success() && response.status() != StatusCode::NO_CONTENT {
         tray::library_changed(&window, &path);
     }
     let bytes = response.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();

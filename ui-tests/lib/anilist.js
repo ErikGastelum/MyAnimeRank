@@ -177,6 +177,7 @@ class FakeAniList {
       characters: ({ search }) => named(C.CHARACTERS, search).map((c) => this.character(c)),
       staff: ({ search }) => named(C.STAFF, search).map((s) => this.staff(s)),
       studios: ({ search }) => named(C.STUDIOS, search).map((s) => this.studio(s)),
+      mediaList: ({ userId }) => cut([...this.entries.values()].filter(() => userId === C.ME.id).sort((a, b) => b.updatedAt - a.updatedAt)).map((e) => this.entryNode(e)),
       users: ({ search }) => named([C.ME, ...C.FRIENDS], search).map((u) => this.user(u)),
       followers: follows,
       following: follows,

@@ -305,7 +305,9 @@ fn show_mini(app: &AppHandle, icon: Option<Area>) -> tauri::Result<()> {
     let _ = window.is_visible();
     tray.mini_opening.store(false, Ordering::SeqCst);
     shown?;
-    app.emit_to(MINI, "mini-shown", ())
+    app.emit_to(MINI, "mini-shown", ())?;
+    // Its page looks for changes on AniList for every window.
+    app.emit_to(MAIN, "mini-shown", ())
 }
 
 fn paint(window: &WebviewWindow, color: Color) {
