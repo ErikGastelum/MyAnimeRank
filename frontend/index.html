@@ -8621,8 +8621,12 @@ H.cleanupProgress = (el)=>{
   if(!isNaN(n))saveCleanupProgress(it,n);
   el.value=el.defaultValue=it.progress;renderSoon();
 };
-// Escape drops a number typed but not saved yet.
-document.addEventListener('keydown',(e)=>{if(e.key==='Escape'&&e.target.dataset&&e.target.dataset.change==='cleanupProgress')e.target.value=e.target.defaultValue;},true);
+// Escape drops a number typed but not saved yet. What's there now may have come
+// in while it was typed (redrawAround leaves the field alone meanwhile).
+document.addEventListener('keydown',(e)=>{
+  const el=e.target;if(e.key!=='Escape'||!el.dataset||el.dataset.change!=='cleanupProgress')return;
+  const it=byId(+el.dataset.title);if(it)el.value=el.defaultValue=it.progress;
+},true);
 
 // The rows on screen: what's missing now, after those already here.
 function cleanupRows(found){
@@ -8660,9 +8664,11 @@ function cleanupView(){
           <input id="in-clean-${it.id}" type="number" inputmode="numeric" min="0" ${total!=null?`max="${total}" `:''}value="${it.progress}" data-title="${it.id}" data-change="cleanupProgress" aria-label="${unit==='episodes'?'Episodes watched':'Chapters read'} of ${esc(displayTitle(it))}" style="width:64px;height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 8px;text-align:right;font-family:inherit;font-size:var(--fs-body);color:var(--t1);outline:none;" />
           <span style="min-width:70px;">${total!=null?`/ ${total} `:''}${mt==='anime'?'eps':'ch'}</span></label>`;
     },
+    // The width as well: WebKit leaves a flex-basis out when it sizes the row, and
+    // Leave out would lie over the last field.
     // As on the title's page (watchDatesHtml). What isn't finished has no finish date to miss.
     dates:it=>{
-      const field=(label,key,act)=>{const u=unsavedDate(it,'',key);return `<div style="flex:0 0 150px;display:flex;">${dateField(it.id,label,u===undefined?it[key]:u,act,'')}</div>`;};
+      const field=(label,key,act)=>{const u=unsavedDate(it,'',key);return `<div style="flex:0 0 150px;width:150px;display:flex;">${dateField(it.id,label,u===undefined?it[key]:u,act,'')}</div>`;};
       return `<div style="display:flex;gap:10px;">${field('Started','started_at','setStartedAt')}${cleanupFinished(it)||it.completed_at?field('Finished','completed_at','setCompletedAt'):''}</div>`;
     },
   }[tab];

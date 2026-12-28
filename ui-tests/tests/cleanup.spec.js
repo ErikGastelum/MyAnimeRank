@@ -82,6 +82,25 @@ test('a number can be dropped with Escape, and never passes the last episode', a
   expect(anilist.entry(1007).status).toBe('DROPPED');
 });
 
+test('Escape shows a count that came in from AniList while typing', async ({ ui, page }) => {
+  await ui.open();
+  await openCleanup(ui);
+  await tab(page, 'Progress').click();
+  const field = row(page, 'Two Left Shoes').getByRole('spinbutton');
+  await field.click();
+  await page.keyboard.press('Control+a');
+  await page.keyboard.type('7');
+  await page.evaluate(() => {
+    /* global library, render */
+    library.find((x) => x.title === 'Two Left Shoes').progress = 5;
+    render();
+  });
+  await expect(field).toHaveValue('7');
+  await page.keyboard.press('Escape');
+  await expect(field).toHaveValue('5');
+  await expect(field).toBeFocused();
+});
+
 test('dates are typed in place, and the row stays until both are in', async ({ ui, page, anilist }) => {
   await ui.open();
   await openCleanup(ui);
