@@ -276,6 +276,10 @@ pub fn router(st: Shared) -> Router {
         .route("/media/{id}/franchise", get(media_franchise))
         .route("/library", get(get_library))
         .route("/library/status", put(put_statuses))
+        .route("/edits", get(get_edits))
+        .route("/edits/{id}", get(get_edit))
+        .route("/edits/{id}/undo", post(undo_edit))
+        .route("/edits/{id}/redo", post(redo_edit))
         .route("/library/add", post(add_titles))
         .route("/catalog/popular", get(catalog_popular))
         .route("/catalog/match", post(catalog_match))
@@ -1123,6 +1127,7 @@ fn apply_changes(st: &Shared, all: &[DuelChangeIn], cause: HistoryCause) -> ApiR
     }
     let mut applied = Vec::new();
     let mut skipped = Vec::new();
+    let mut edit = None;
     for (id, changes) in by_media {
         let Some(media) = st.db.get_media_by_id(id)? else {
             skipped.push(json!({"media_id": id, "reason": "not found"}));
@@ -1161,7 +1166,7 @@ fn apply_changes(st: &Shared, all: &[DuelChangeIn], cause: HistoryCause) -> ApiR
         // values as the only side unchanged and the two would never meet.
         let criteria_on_anilist = st.db.get_criteria_synced(id)?.is_some();
         let (overall, _) =
-            st.db.upsert_rating_as(id, &scores, cause)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
+            st.db.upsert_rating_in(id, &scores, cause, &mut edit)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
         let push = overall != r.overall || criteria_on_anilist;
         if push {
             sync::spawn_push_at(st, id, Priority::Background);
@@ -1274,14 +1279,15 @@ struct StatusesIn {
 /// PUT /library/status (bulk edit, PRD 4.48): one status for many titles,
 /// with the same checks and effects as PUT /media/{id}/status for each. A
 /// status that isn't valid for every one of them changes none. Answers with
-/// the titles that changed, as they are now.
+/// the titles that changed, as they are now, and with `edit`, their entry in
+/// the undo history.
 async fn put_statuses(State(st): State<Shared>, Body(body): Body<StatusesIn>) -> ApiResult {
     for &id in &body.ids {
         if let Some(m) = st.db.get_media_by_id(id)? {
             validate_status(&m.fields.media_type, &body.status)?;
         }
     }
-    let ids = st.db.update_statuses(&body.ids, &body.status)?;
+    let (ids, edit) = st.db.update_statuses(&body.ids, &body.status)?;
     let mut changed = Vec::new();
     for &id in &ids {
         if predict::STARTED.contains(&body.status.as_str()) {
@@ -1295,7 +1301,48 @@ async fn put_statuses(State(st): State<Shared>, Body(body): Body<StatusesIn>) ->
         }
     }
     sync::spawn_pushes(&st, ids);
-    ok(json!({"changed": changed}))
+    ok(json!({"changed": changed, "edit": edit}))
+}
+
+// --------------------------------------------------- undo history (4.53) ----
+
+const EDITS_PAGE: usize = 50;
+
+/// GET /edits?before=: your changes, newest first, from the one before that id.
+async fn get_edits(State(st): State<Shared>, q: Params) -> ApiResult {
+    ok(st.db.edits(optional_int(&q, "before")?, EDITS_PAGE)?)
+}
+
+/// GET /edits/{id}: one of them with every title it changed.
+async fn get_edit(State(st): State<Shared>, Id(id): Id) -> ApiResult {
+    found(st.db.edit(id)?, "change")
+}
+
+#[derive(Deserialize)]
+struct RevertIn {
+    /// Only these of its titles; all of them when left out.
+    #[serde(default)]
+    media_ids: Option<Vec<i64>>,
+}
+
+async fn undo_edit(State(st): State<Shared>, Id(id): Id, Body(body): Body<RevertIn>) -> ApiResult {
+    revert_edit(&st, id, false, body.media_ids.as_deref())
+}
+
+async fn redo_edit(State(st): State<Shared>, Id(id): Id, Body(body): Body<RevertIn>) -> ApiResult {
+    revert_edit(&st, id, true, body.media_ids.as_deref())
+}
+
+/// The old (or new) values as an edit made now: it goes to AniList as any
+/// other does (FR-24), guarded by FR-58.
+fn revert_edit(st: &Shared, id: i64, redo: bool, only: Option<&[i64]>) -> ApiResult {
+    let done = st.db.revert_edit(id, redo, only)?.ok_or_else(|| ApiError::new(404, "that change isn't in the history any more"))?;
+    match done.to_push[..] {
+        [one] => sync::spawn_push(st, one),
+        _ => sync::spawn_pushes(st, done.to_push.clone()),
+    }
+    let skipped: Vec<Value> = done.skipped.iter().map(|(id, why)| json!({"media_id": id, "why": why})).collect();
+    ok(json!({"changed": done.changed, "pushed": done.to_push, "skipped": skipped, "edit": st.db.edit(id)?}))
 }
 
 // ------------------------------------------------- add many titles (4.59) ----

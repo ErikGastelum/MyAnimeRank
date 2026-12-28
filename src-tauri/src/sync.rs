@@ -610,7 +610,11 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
     );
     let asking = st.db.get_criteria_conflict(local.id)?.is_some();
     let synced = st.db.get_criteria_synced(local.id)?;
-    let step = criteria_step(&local, entry.criteria.as_ref(), synced.as_ref(), asking);
+    let step = match st.db.rating_cleared_at(local.id)? {
+        // Taken back here, and its push hasn't cleared them there yet.
+        Some(_) => CriteriaStep::Leave,
+        None => criteria_step(&local, entry.criteria.as_ref(), synced.as_ref(), asking),
+    };
     match &step {
         CriteriaStep::Ask(remote) => st.db.save_criteria_conflict(local.id, remote)?,
         CriteriaStep::Agree(remote) => st.db.set_criteria_synced(local.id, remote)?,
@@ -1083,6 +1087,15 @@ async fn push_inner(
     let score = rating.and_then(|r| scoring::to_anilist_score(r.overall, format));
     let advanced = rating
         .and_then(|r| scoring::advanced_scores(&local.fields.media_type, r, &lookup.options, lookup.remote_advanced.as_ref()));
+    // PRD 4.53: scores taken back here go from AniList too, instead of just
+    // not being sent. `local` can be from before a rating saved since, which
+    // has its own push.
+    let own_scores = local.rating.as_ref().is_some_and(|r| r.source == "app");
+    let cleared_at = if own_scores || st.db.get_criteria_conflict(local.id)?.is_some() { None } else { st.db.rating_cleared_at(local.id)? };
+    let (score, advanced) = match &cleared_at {
+        Some(_) => (score.or(Some(0.0)), scoring::cleared_advanced_scores(&local.fields.media_type, &lookup.options, lookup.remote_advanced.as_ref())),
+        None => (score, advanced),
+    };
     let saved = anilist
         .push_list_entry(
             &auth.access_token,
@@ -1120,7 +1133,9 @@ async fn push_inner(
     }
     let entry_id = saved.id;
     // AniList now has exactly these criteria.
-    if let (Some(_), Some(r)) = (&advanced, rating) {
+    if let Some(at) = &cleared_at {
+        st.db.settle_cleared_rating(local.id, at)?;
+    } else if let (Some(_), Some(r)) = (&advanced, rating) {
         st.db.set_criteria_synced(local.id, &r.scores())?;
     }
     // A brand-new local-only entry gets its list entry id from its first push.

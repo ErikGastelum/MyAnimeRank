@@ -240,6 +240,9 @@ const api={
   matchTitles:(media_type,names,search)=>apiFetch('/catalog/match',{method:'POST',body:JSON.stringify({media_type,names,search})}),
   addTitles:(media_type,ids,status)=>apiFetch('/library/add',{method:'POST',body:JSON.stringify({media_type,ids,status})}),
   putStatuses:(ids,status)=>apiFetch('/library/status',{method:'PUT',body:JSON.stringify({ids,status})}).then(r=>{ids.forEach(id=>editSaved(id,'list'));return r;}),
+  getEdits:(before)=>apiFetch(`/edits${before?`?before=${before}`:''}`),
+  getEdit:(id)=>apiFetch(`/edits/${id}`),
+  revertEdit:(id,redo,media_ids)=>apiFetch(`/edits/${id}/${redo?'redo':'undo'}`,{method:'POST',body:JSON.stringify(media_ids?{media_ids}:{})}),
   getUnsent:()=>apiFetch('/sync/unsent'),
   putNotes:(id,notes,expected)=>pushes(id,()=>apiFetch(`/media/${id}/notes`,{method:'PUT',body:JSON.stringify({notes,expected})})),
   getRewatches:(id)=>apiFetch(`/media/${id}/rewatches`),
@@ -417,7 +420,7 @@ async function askAgain(cache,key,ask){
   cache[key]=got;
   if(state.view==='detail')render();
 }
-function invalidateInsights(){ _insights=null; _tasteMapGen++; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); if(state.view==='home')loadHome(); }
+function invalidateInsights(){ _insights=null; _tasteMapGen++; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); if(state.view==='home')loadHome(); if(state.view==='changes')loadChanges(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -632,7 +635,7 @@ function unsavedDatesHtml(it,n){
 // Left the page before the answer came: the bar at the bottom says so instead.
 function unsavedDatesElsewhere(){
   const here=state.view==='detail'&&state.detailTab==='details'&&state.current&&state.current.item.id;
-  return [..._unsavedDates].find(([,u])=>!u.hidden&&!u.dropped&&u.id!==here&&byId(u.id));
+  return [..._unsavedDates].find(([key,u])=>!u.hidden&&!u.dropped&&u.id!==here&&!(key===u.id+':'&&cleanupShows('dates',u.id))&&byId(u.id));
 }
 // A date field reports a change at every key: a year half typed is a date in
 // the year 202, and a part not filled in yet is no date at all. So a typed date
@@ -1071,6 +1074,7 @@ const state = {
   bulk:null,                 // bulk edit (PRD 4.48): {mt, ids: a Set, ask: the status being confirmed, busy, error}
   add:null,                  // Add many (PRD 4.59), see openAddMany
   bulkJob:null,              // the last bulk edit on its way to AniList, see followBulk
+  changesNote:null,changesMore:false, // Recent changes (PRD 4.53), see loadChanges
   palette:null,              // Ctrl+K (PRD 4.47): {q, sel, items}, sel the picked item's id
   profileSettingsOpen:false, pulling:false, backendUnreachable:false,
   // Backups (backlog 38), opened from Settings. backups: the /backups
@@ -1132,6 +1136,7 @@ const state = {
   reorder:null,              // drag to reorder (PRD 4.18): {mt, sort, movedId, phase, result, accept, applied, error}
   franchise:null,            // PRD 4.24/4.25 franchise view: {mediaId, title, from:{current,detailReturn,detailReturnTab}}
   backlog:null,              // PRD 4.22 rank your backlog: {mt, phase, data, pairs, idx, answers, flips, error, moved, confirmClear, lastRound}
+  cleanup:null,              // PRD 4.54 cleanup page: {mt, tab, rows, limit, skippedOpen, scroll}, see openCleanup
   guess:null,                // PRD 4.33 guess the community score: {mt, source, phase, titles, idx, value, guesses, live, best, newBest, error}
   duel:null,                 // PRD 4.13 This or That?: {mt, scope, phase, pairs, idx, answers, flips, result, accept, applied, error}
 };
@@ -1166,6 +1171,7 @@ async function quitAsked(round){
   answer(lostEdits().length||[..._unsavedDates.values()].some(u=>!u.hidden&&!u.dropped)?'failed':'saved');
 }
 function go(view){
+  if(state.view==='cleanup'){const sc=document.getElementById('main-scroll');state.cleanup.scroll=sc?sc.scrollTop:0;}
   state.view=view;closeLibMenus();state.detailMenuOpen=false;
   if((view==='friends'||view==='taste')&&!state.taste)state.taste={mediaType:state.mediaType==='manga'?'manga':'anime'};
   if(view==='home'){_homeNow=null;state.homeEdit=false;}
@@ -1178,6 +1184,7 @@ function go(view){
 function enterView(view){
   if(view==='home')loadHome();
   if(view==='lists')loadSmartLists();
+  if(view==='changes')loadChanges();
   if(view==='profile'){
     if(!_profileStats)loadProfileData();
     if(!_insights)loadInsights();
@@ -1185,6 +1192,8 @@ function enterView(view){
   }
   // A rating or status changed on a title opened from Stats drops them.
   if(view==='insights'&&!_insights)loadInsights();
+  // Where it was left, when Back leads here from a title.
+  if(view==='cleanup'&&state.cleanup.scroll){document.getElementById('main-scroll').scrollTop=state.cleanup.scroll;state.cleanup.scroll=0;}
   if(view==='feed'&&!_feedCache[state.feedType])loadFeed(state.feedType);
   if(view==='friends'){loadFriends();if(!_profileStats)loadProfileData();}
   if(view==='friends'||view==='taste')loadTaste(!!_taste);
@@ -1976,7 +1985,7 @@ H.disconnect = async ()=>{
   _profileStats=null;_profileFavorites=null;_personCache={};_studioCache={};_userCache={};
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;_together=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.together=null;state.friendError=null;state.friendInput='';
-  _swap=undefined;state.fduel=null;state.recommend=null;Object.assign(state.swap,{text:'',error:null,note:null});
+  _changes=null;_swap=undefined;state.fduel=null;state.recommend=null;Object.assign(state.swap,{text:'',error:null,note:null});
   state.bulk=null;state.add=null;state.lists=null;_smartLists=null;_smartSeq++;dropBulkJob();
   state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_tasteMaps={};_review={};_homeStats='';
   render();
@@ -2083,7 +2092,7 @@ H.reviewYear = (el)=>{
 // There is one of each of these pages at a time, so opening a second franchise,
 // comparison, person and so on takes the place of the first. This keeps the ones
 // there are now, with where each leads back to, and restorePages() puts them back.
-const PAGE_STATE=['franchise','season','seasonTab','fduel','lists',
+const PAGE_STATE=['franchise','season','seasonTab','fduel','cleanup','lists',
   'compare','compareReturn','compareReturnTab','compareReturnDetail','compareTab','compareSort','compareShowAll','compareScroll','compareOpen',
   'person','personStack','personReturn','personReturnTab','personFrom','studio','studioReturn','studioReturnTab','studioFrom','user','userReturn','userReturnTab','userFrom'];
 function keepPages(){return {...Object.fromEntries(PAGE_STATE.map(k=>[k,state[k]])),personStack:[...state.personStack]};}
@@ -2291,15 +2300,16 @@ H.startRatingChain = async ()=>{
 // Uses r.returnView (captured in openRating(), before state.view ever became
 // 'rating') rather than snapshotting state.detailReturn directly, so this is
 // correct even when rating was opened from somewhere other than Detail.
+const queueReturn=r=>r.season?'season':['cleanup','lists'].includes(r.returnView)?r.returnView:'library';
 H.cancelRating = ()=>{
-  // The unrated queue (FR-68) always goes back to the Library, even when an
+  // The unrated queue (FR-68) always goes back to where it started, even when an
   // older state.current is still around from a detail page opened earlier.
-  if(state.rating&&state.rating.queue){const to=state.rating.season?'season':state.rating.returnView==='lists'?'lists':'library';state.rating=null;go(to);return;}
+  if(state.rating&&state.rating.queue){const to=queueReturn(state.rating);state.rating=null;go(to);return;}
   if(state.rating&&state.rating.backTo==='compare'&&state.compare){state.rating=null;backToCompare();return;}
   const returnView=state.rating&&state.rating.returnView,returnTab=state.rating&&state.rating.returnTab;
   state.rating=null;
   if(state.current){openDetail(state.current);state.detailReturn=returnView;state.detailReturnTab=returnTab;}
-  else if(returnView==='season')backTo('season',returnTab);
+  else if(returnView==='season'||returnView==='cleanup')backTo(returnView,returnTab);
   else{go('library');}
 };
 // Fast path, same reasoning as setMenuOpen: Track/Dial are both already in the DOM
@@ -3277,7 +3287,7 @@ function screenKey(){
     taste:state.taste&&state.taste.mediaType,friends:state.taste&&state.taste.mediaType,
     guess:state.guess&&state.guess.idx+(state.guess.phase==='done'?'done':''),
     fduel:state.fduel&&state.fduel.key+state.fduel.phase+state.fduel.idx,
-    duel:state.duel&&state.duel.phase+state.duel.idx,backlog:state.backlog&&state.backlog.phase+state.backlog.idx,reorder:state.reorder&&state.reorder.phase}[v];
+    duel:state.duel&&state.duel.phase+state.duel.idx,backlog:state.backlog&&state.backlog.phase+state.backlog.idx,cleanup:state.cleanup&&state.cleanup.mt+state.cleanup.tab,reorder:state.reorder&&state.reorder.phase}[v];
   return `${state.connected}:${v}:${sub}`;
 }
 
@@ -3294,7 +3304,7 @@ root.addEventListener('focusout',(e)=>{if(e.target.type==='color'&&_heldRender)r
 // page in the same place.
 function redrawAround(field,html){
   const fresh=document.createElement('template');fresh.innerHTML=html;
-  const like=field.id?'#'+CSS.escape(field.id):`[data-change="${CSS.escape(field.dataset.change||'')}"][data-arg="${CSS.escape(field.dataset.arg||'')}"]`;
+  const like=field.id?'#'+CSS.escape(field.id):`[data-change="${CSS.escape(field.dataset.change||'')}"][data-arg="${CSS.escape(field.dataset.arg||'')}"]${field.dataset.title?`[data-title="${field.dataset.title}"]`:''}`;
   const next=fresh.content.querySelector(like);if(!next||next.disabled)return false;
   const path=(el,top)=>{const p=[];for(let n=el;n!==top;n=n.parentNode)p.unshift(n);return p;};
   const kept=path(field,screenEl),news=path(next,fresh.content);
@@ -3541,6 +3551,7 @@ function shell(){
     case 'detail': body=detailView(); break;
     case 'insights': body=insightsView(); break;
     case 'review': body=reviewView(); break;
+    case 'changes': body=changesView(); break;
     case 'season': body=seasonView(); break;
     case 'person': body=personView(); break;
     case 'studio': body=studioView(); break;
@@ -3556,6 +3567,7 @@ function shell(){
     case 'duel': body=duelView(); break;
     case 'guess': body=guessView(); break;
     case 'backlog': body=backlogView(); break;
+    case 'cleanup': body=cleanupView(); break;
     case 'reorder': body=reorderView(); break;
     case 'lists': body=listsView(); break;
     default: body=libraryView();
@@ -3830,12 +3842,13 @@ root.addEventListener('drop',(e)=>{
 // of This or That? (FR-94).
 function rankActions(mt){
   const items=library.filter(x=>x.media_type===mt),unrated=unratedQueue(mt).length,{done,left}=rateAllPass(mt);
-  const fresh=duelNewRatings(mt)>=DUEL_PROMPT_AFTER;
+  const fresh=duelNewRatings(mt)>=DUEL_PROMPT_AFTER,gaps=cleanupSummary(mt);
   return [
     unrated?{act:'startUnratedQueue',title:`Rate ${unrated} unrated`,sub:'Titles you started but never scored'}:null,
     items.filter(x=>x.rating).length>=2?{act:'openDuel',title:'This or That?',sub:fresh?'You have new ratings to check head to head':'Re-check your scores head to head',dot:fresh}:null,
     items.filter(x=>x.status==='planning').length>=2?{act:'openBacklog',title:'Rank your backlog',sub:`Which would you rather ${backlogVerb(mt)} next?`}:null,
     left.length?{act:'startRateAll',title:`Rate all ${mt}`,sub:done.length?`Carry on: ${done.length} of ${done.length+left.length} done`:'Go through every title, scored ones too'}:null,
+    gaps?{act:'openCleanup',title:`Clean up your ${mt}`,sub:gaps}:null,
   ].filter(Boolean);
 }
 function libraryView(){
@@ -4326,8 +4339,8 @@ function bulkDialog(){
 H.bulkApply = async ()=>{
   const b=state.bulk,ids=bulkItems().filter(x=>x.status!==b.ask).map(x=>x.id);
   b.busy=true;b.error=null;refreshModal('modal-bulk',bulkDialog);
-  let changed;
-  try{changed=(await api.putStatuses(ids,b.ask)).changed;}
+  let changed,edit;
+  try{({changed,edit}=await api.putStatuses(ids,b.ask));}
   catch(e){
     console.error('bulk status change failed:',e);
     b.busy=false;b.error="Couldn't save this, so nothing was changed. Try again.";if(state.bulk===b)refreshModal('modal-bulk',bulkDialog);return;
@@ -4335,21 +4348,22 @@ H.bulkApply = async ()=>{
   changed.forEach(r=>{const it=byId(r.id);if(it)Object.assign(it,r);outdate(_rewatches,r.id);});
   invalidateInsights();
   if(state.bulk===b)state.bulk=null; // not a selection started since
-  followBulk(changed.map(r=>r.id));render();
+  followBulk(changed.map(r=>r.id),edit);render();
   // The status it was opened from is gone, so the keyboard goes on from the line.
   const next=document.querySelector('#bulk-line [data-act]');
   if(next&&usesKeys())_dialogOpener=placeOf(next);
 };
 
-// How far AniList is with it: {ids, waiting, refused, conflicts, open, done}.
+// How far AniList is with it: {ids, waiting, refused, conflicts, open, done,
+// edit}, edit being the change its Undo takes back.
 // One line for all of them, so a second change adds to what's still on its way.
 let _bulkTimer=null;
 const BULK_POLL_MS=2000;
 const bulkMissed=(job)=>job.refused.length+job.conflicts.length;
-function followBulk(ids){
+function followBulk(ids,edit){
   const old=state.bulkJob,left=old?[...old.waiting,...old.refused.map(r=>r.id),...old.conflicts]:[];
   ids=[...new Set([...left,...ids])];if(!ids.length)return;
-  state.bulkJob={ids,waiting:ids,refused:[],conflicts:[],open:false,done:false};
+  state.bulkJob={ids,waiting:ids,refused:[],conflicts:[],open:false,done:false,edit:edit||null,note:''};
   clearTimeout(_bulkTimer);_bulkTimer=setTimeout(checkBulk,500);
 }
 function dropBulkJob(){clearTimeout(_bulkTimer);state.bulkJob=null;}
@@ -4415,10 +4429,12 @@ function bulkLine(){
   ].join(''):'';
   const text=wait?`${sent} of ${total} done. ${missed?`${nTitles(missed)} not taken. `:''}${job.signedOut?"AniList didn't accept your sign-in. The rest go out once you log in again.":'The rest go out on their own, also after a restart.'}`
     :missed?`${sent} of ${total} done. ${nTitles(missed)} didn't change there.`:`All ${total===1?'done':`${total} done`}.`;
+  const undo=job.edit?`<span data-act="${_reverting?'':'undoBulk'}" title="Set them back to what they were, here and on AniList" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:var(--fs-body);font-weight:700;color:var(--accent);white-space:nowrap;">${_reverting?'Undoing…':'Undo'}</span>`:'';
   return `<div id="bulk-line" role="status" style="padding:8px 24px 0;"><div style="box-shadow:0 12px 30px var(--shadow);background:var(--s1);border:1px solid color-mix(in srgb,var(${missed?'--warn':'--accent'}) 45%,var(--line));border-radius:10px;padding:11px 14px;">
     <div style="display:flex;align-items:center;gap:10px;">
       <span style="font-size:var(--fs-body);font-weight:700;white-space:nowrap;color:var(${missed||(wait&&job.signedOut)?'--warn':'--t1'});">${wait?job.signedOut?'Waiting for AniList':'Sending to AniList':'Sent to AniList'}</span>
-      <span style="flex:1;min-width:0;font-size:var(--fs-body);color:var(--t2);">${text}</span>
+      <span style="flex:1;min-width:0;font-size:var(--fs-body);color:var(--t2);">${job.note?esc(job.note)+' ':''}${text}</span>
+      ${undo}
       ${wait&&job.signedOut?'<span data-act="connect" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:var(--fs-body);font-weight:700;color:var(--warn);white-space:nowrap;">Log in again</span>':''}
       ${wait||missed?`<span data-act="toggleBulkLine" aria-expanded="${job.open}" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--accent);white-space:nowrap;">${job.open?'Hide titles':'Show titles'}</span>`:''}
       <span data-act="hideBulkLine" title="Dismiss" data-hover="color:var(--t1)" style="cursor:pointer;color:var(--t3);font-size:var(--fs-head);line-height:1;padding:0 2px;">&times;</span>
@@ -5316,7 +5332,8 @@ function profileView(){
         <div style="min-width:0;"><h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(username)}</h1>
         <div style="font-size:var(--fs-body);color:var(--t3);margin-top:5px;">${totals}</div></div>
       </div>
-      ${actBtn('Settings','openProfileSettings','',false,false,'Account, sync, backups, export and app settings')}
+      <div style="flex:0 0 auto;display:flex;gap:10px;">${actBtn('Recent changes','openChanges','',false,false,'What you changed lately, and undo')}
+      ${actBtn('Settings','openProfileSettings','',false,false,'Account, sync, backups, export and app settings')}</div>
     </div>
     <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;margin-bottom:30px;">
       ${profileCard('openInsights','Stats','See all',statsPreview())}
@@ -5889,7 +5906,7 @@ function queueSummaryView(){
     <div style="background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:32px;text-align:center;">
       <div style="font-weight:700;font-size:var(--fs-big);">${season?"That's this week's shows":all?`That's all your ${all}`:'Queue finished'}</div>
       <div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-body);color:var(--t2);margin-top:10px;">Rated ${rated}${all||season?` &middot; Kept ${kept}`:''} &middot; Skipped ${skipped}</div>
-      <div data-act="cancelRating" style="display:inline-block;margin-top:24px;padding:13px 26px;border-radius:11px;background:var(--accent);color:var(--on);cursor:pointer;font-weight:700;font-size:var(--fs-body);">${season?'Back to the season':state.rating.returnView==='lists'?'Back to the list':'Back to Library'}</div>
+      <div data-act="cancelRating" style="display:inline-block;margin-top:24px;padding:13px 26px;border-radius:11px;background:var(--accent);color:var(--on);cursor:pointer;font-weight:700;font-size:var(--fs-body);">${{season:'Back to the season',cleanup:'Back to the cleanup page',lists:'Back to the list',library:'Back to Library'}[queueReturn(state.rating)]}</div>
     </div>
   </div>`;
 }
@@ -6512,6 +6529,171 @@ screenEl.addEventListener('click',(e)=>{
   if(group.getAttribute('aria-pressed')==='true')openDetail({source:'lib',item:byId(+dot.dataset.mapId)});
   else H.pickTasteGroup(group);
 });
+
+/* ---- recent changes (PRD 4.53) ----
+   What you changed on your titles, newest first, each with a way back. An undo
+   is an edit like any other: it goes to AniList too, and never over something
+   newer, there or here. A bulk edit's line has the same Undo (bulkLine). */
+let _changes=null,_changesAsk=0; // {edits, more, all: id -> an opened one with every title}; false when the fetch failed
+const _changesOpen=new Set();
+let _changesFrom=null;
+H.openChanges = ()=>{
+  state.profileSettingsOpen=false;state.changesNote=null;_changesOpen.clear();
+  _changesFrom={view:state.view,tab:navTab()};go('changes');
+};
+H.backChanges = ()=>backTo(_changesFrom.view,_changesFrom.tab);
+// Read again as far down as it's shown.
+async function loadChanges(older){
+  const mine=++_changesAsk,had=_changes&&_changes.edits,last=had&&had.length?had[had.length-1].id:Infinity;
+  let got;
+  try{
+    await editsSaved();
+    got={edits:[],more:true,all:{}};
+    do{
+      const r=await api.getEdits(got.edits.length?got.edits[got.edits.length-1].id:null);
+      got.edits.push(...r.edits);got.more=r.has_more;
+    }while(got.more&&last!==Infinity&&(older?got.edits.length<=had.length:got.edits[got.edits.length-1].id>last));
+    const open=got.edits.filter(x=>_changesOpen.has(x.id));
+    (await Promise.all(open.map(x=>api.getEdit(x.id)))).forEach(x=>{got.all[x.id]=x;});
+  }catch(e){console.error('recent changes fetch failed:',e);got=_changes||false;if(_changes)state.changesNote="Couldn't read your latest changes. Open this page again to retry.";}
+  if(mine!==_changesAsk)return; // asked again since: that answer is newer
+  _changes=got;state.changesMore=false;
+  if(state.view==='changes')renderSoon();
+}
+H.moreChanges = ()=>{state.changesMore=true;render();loadChanges(true);};
+H.toggleChange = (el)=>{
+  const id=+el.dataset.arg;
+  if(_changesOpen.delete(id)){render();return;}
+  _changesOpen.add(id);render();loadChanges();
+};
+
+const CHANGE_BLOCKED={later:'Changed again later. Undo that first.',earlier:'The change before it is undone. Redo that first.',changed:"It's something else now, so this can't go back.",asked:"Pick which scores to keep first, yours or AniList's."};
+let _reverting=null; // `${edit id}:${title id, or nothing for all}`
+// Answers {changed, pushed, skipped, edit}, or null when it couldn't be done.
+async function revertEdit(id,redo,only){
+  if(_reverting)return null;
+  _reverting=`${id}:${only||''}`;render();
+  let r=null;
+  try{
+    await editsSaved(); // an edit still on its way belongs before it
+    _editsMade++; // what was read until now is old
+    r=await api.revertEdit(id,redo,only?[only]:null);
+    _editsMade++;
+    if(r.changed.length>10)await loadRealLibrary();
+    else{
+      for(const t of r.changed){
+        try{await takeTitle(t);}catch(e){console.error('reading an undone title failed:',e);}
+      }
+      await loadRerateDue();
+      invalidateInsights();
+    }
+  }catch(e){console.error('undo failed:',e);}
+  _reverting=null;
+  return r;
+}
+function revertNote(r,redo){
+  if(!r)return `Couldn't ${redo?'redo':'undo'} this. Try again.`;
+  const n=r.skipped.length;if(!n)return '';
+  const why=new Set(r.skipped.map(s=>s.why));
+  return `${r.changed.length?`${nTitles(r.changed.length)} ${redo?'redone':'undone'}. `:''}${nTitles(n)} left as ${n===1?'it is':'they are'}: ${why.size>1?'changed again since, or waiting for an answer about AniList.':CHANGE_BLOCKED[[...why][0]]}`;
+}
+async function revertChange(el,redo){
+  const [id,only]=el.dataset.arg.split(':').map(Number);
+  state.changesNote=null;
+  const r=await revertEdit(id,redo,only);
+  state.changesNote=revertNote(r,redo);
+  if(r&&r.pushed.length===1)watchPush(r.pushed[0]);
+  else if(r&&r.pushed.length)followBulk(r.pushed);
+  loadChanges();render();
+}
+H.undoChange = (el)=>revertChange(el,false);
+H.redoChange = (el)=>revertChange(el,true);
+H.undoBulk = async ()=>{
+  const job=state.bulkJob,id=job&&job.edit;if(!id||_reverting)return;
+  const r=await revertEdit(id,false);
+  if(r&&r.pushed.length)followBulk(r.pushed);
+  if(state.bulkJob){
+    // A bulk edit made meanwhile has its own Undo.
+    if(r&&state.bulkJob.edit===id)state.bulkJob.edit=null;
+    state.bulkJob.note=revertNote(r)||'Undone.';
+  }
+  render();
+};
+
+// What a change did to one title, in words.
+function changeWords(t){
+  const b=t.before,a=t.after,mt=t.media_type,has=k=>k in a,out=[];
+  const to=(name,x,y)=>out.push(`${name}${name?' ':''}${x} → ${y}`);
+  if(has('status'))to('',STATUS_LABEL[b.status]||b.status,STATUS_LABEL[a.status]||a.status);
+  if(has('progress'))to(mt==='manga'?'Chapter':'Episode',b.progress,a.progress);
+  if(has('rating')){
+    const x=b.rating,y=a.rating,keys=crits(mt).map(c=>c.key);
+    if(!x)out.push(`Scored ${fmtScore(y.overall)}`);
+    else if(!y)out.push(`Score ${fmtScore(x.overall)} removed`);
+    else if(fmtScore(x.overall)!==fmtScore(y.overall))to('Score',fmtScore(x.overall),fmtScore(y.overall));
+    else{
+      const moved=keys.filter(k=>x[k]!==y[k]);
+      if(moved.length)moved.forEach(k=>to(duelCritLabel(mt,k),fmtScore(x[k]),fmtScore(y[k])));
+      else out.push(`Score ${fmtScore(y.overall)} kept`);
+    }
+  }
+  if(has('repeat_count'))to(mt==='manga'?'Times reread':'Times rewatched',b.repeat_count,a.repeat_count);
+  const day=d=>d?fmtListDate(d):'none';
+  if(has('started_at'))to('Start date',day(b.started_at),day(a.started_at));
+  if(has('completed_at'))to('Finish date',day(b.completed_at),day(a.completed_at));
+  if(has('notes'))out.push(!b.notes?'Note added':!a.notes?'Note removed':'Note changed');
+  if(has('rewatches')&&!out.length)out.push(mt==='manga'?'Reread dates changed':'Rewatch dates changed');
+  return out.join(', ');
+}
+// The heading of a change to several titles.
+function changeHeading(x){
+  const n=nTitles(x.count),to=x.titles[0].after.status;
+  if(x.action==='status'&&to)return `${n} set to ${STATUS_LABEL[to]||to}`;
+  if(x.action==='duel')return `This or That changed the score of ${n}`;
+  if(x.action==='reorder')return `Reordering changed the score of ${n}`;
+  return `${n} changed`;
+}
+function changesView(){
+  const C=_changes;
+  const button=(id,only,redo,name)=>{const key=`${id}:${only||''}`,busy=!!_reverting;
+    return `<button ${busy?'aria-disabled="true"':''} data-act="${busy?'':redo?'redoChange':'undoChange'}" data-arg="${key}" aria-label="${redo?'Redo':'Undo'}: ${esc(name)}" ${busy?'':'data-hover="border-color:var(--accent);color:var(--t1)"'} style="flex:0 0 auto;min-width:64px;padding:8px 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);color:var(--t2);font-weight:600;font-size:var(--fs-small);cursor:${busy?'default':'pointer'};">${_reverting===key?'…':redo?'Redo':'Undo'}</button>`;};
+  // Undo and Redo of one title, or why there's neither.
+  const end=(id,only,t)=>t.blocked?'':button(id,only,t.undone,displayTitle(t));
+  const undone='<span style="flex:0 0 auto;padding:2px 8px;border-radius:999px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:600;color:var(--t3);">Undone</span>';
+  const line=(text,more)=>`<div style="font-size:var(--fs-small);color:var(--t3);margin-top:4px;line-height:1.45;${more||''}">${text}</div>`;
+  const title=(t,tag)=>`<div style="display:flex;align-items:center;gap:9px;min-width:0;"><span data-act="openDetail" data-arg="${t.media_id}" data-hover="color:var(--accent)" style="min-width:0;font-size:var(--fs-body);font-weight:600;color:var(--t1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;">${esc(displayTitle(t))}</span>${tag||''}</div>`;
+  const why=t=>t.blocked?line(CHANGE_BLOCKED[t.blocked]):'';
+  const words=t=>`<div style="font-size:var(--fs-body);color:var(--t2);margin-top:3px;line-height:1.45;">${esc(changeWords(t))}</div>`;
+  const row=(x)=>{
+    const when=`<span title="${esc(new Date(x.created_at).toLocaleString())}">${timeAgo(x.created_at)}</span>`;
+    const box=(pic,text,ends,below)=>`<div data-change-row="${x.id}" style="padding:12px 16px;border-top:1px solid var(--line2);"><div style="display:flex;align-items:center;gap:14px;">${pic}<div style="flex:1;min-width:0;">${text}</div>${ends}</div>${below||''}</div>`;
+    if(x.count===1){
+      const t=x.titles[0];
+      return box(titleThumb(t,38,54),title(t,t.undone?undone:'')+words(t)+line(when)+why(t),end(x.id,0,t));
+    }
+    const open=_changesOpen.has(x.id),full=C.all[x.id],rest=x.count-x.titles.length;
+    const pic=`<div style="flex:0 0 38px;width:38px;height:54px;position:relative;">${x.titles.slice(0,2).reverse().map((t,i,l)=>`<div style="position:absolute;left:${(l.length-1-i)*8}px;top:${(l.length-1-i)*8}px;">${titleThumb(t,30,44)}</div>`).join('')}</div>`;
+    const heading=changeHeading(x),all=x.undone===x.count;
+    const text=`<div style="display:flex;align-items:center;gap:9px;"><span style="font-size:var(--fs-body);font-weight:600;color:var(--t1);">${esc(heading)}</span>${all?undone:''}</div>
+      <div style="font-size:var(--fs-body);color:var(--t2);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.titles.map(displayTitle).join(', '))}${rest?` and ${rest} more`:''}</div>
+      ${line(`${when}${x.undone&&!all?` &nbsp;·&nbsp; ${x.undone} undone`:''}${!x.can_undo&&!x.can_redo?' &nbsp;·&nbsp; All of them changed again since':''} &nbsp;·&nbsp; <span data-act="toggleChange" data-arg="${x.id}" aria-expanded="${open}" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-weight:600;color:var(--accent);">${open?'Hide titles':'Show titles'}</span>`)}`;
+    const list=open?`<div id="change-${x.id}" data-keep-scroll style="max-height:340px;overflow-y:auto;margin:12px 0 2px 52px;background:var(--s2);border:1px solid var(--line2);border-radius:11px;">${full?full.titles.map((t,i)=>`<div style="display:flex;align-items:center;gap:12px;padding:9px 12px;${i?'border-top:1px solid var(--line2);':''}"><div style="flex:1;min-width:0;">${title(t,t.undone?undone:'')}${words(t)}${why(t)}</div>${end(x.id,t.media_id,t)}</div>`).join(''):`<div style="padding:12px;font-size:var(--fs-body);color:var(--t3);">Loading…</div>`}</div>`:'';
+    return box(pic,text,x.can_undo?button(x.id,0,false,heading):x.can_redo?button(x.id,0,true,heading):'',list);
+  };
+  const note=(msg)=>`<div style="padding:40px 24px;text-align:center;font-size:var(--fs-body);color:var(--t3);line-height:1.6;">${msg}</div>`;
+  const body=C===null?note('Loading…'):C===false?note("Couldn't load your recent changes. Open this page again to retry.")
+    :!C.edits.length?note('Nothing yet. Scores, statuses, progress, dates and notes you change show up here.')
+    :`<div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;overflow:hidden;"><div style="margin-top:-1px;">${C.edits.map(row).join('')}</div></div>
+      ${C.more?`<div style="display:flex;justify-content:center;margin-top:18px;">${actBtn(state.changesMore?'Loading…':'Show more','moreChanges','',false,state.changesMore)}</div>`:''}`;
+  return `<div id="bulk-top" style="position:sticky;top:0;z-index:5;max-width:900px;margin:0 auto;">${bulkLine()}</div>
+  <div style="padding:24px 24px 60px;max-width:900px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div style="display:flex;align-items:center;margin-bottom:24px;"><div data-act="backChanges" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>
+    <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Recent changes</h1>
+    <div style="font-size:var(--fs-body);color:var(--t3);margin:6px 0 20px;line-height:1.5;">What you changed in the last 90 days. Undoing one changes it back on AniList too.</div>
+    <div role="status" id="changes-note">${state.changesNote?`<div style="background:var(--s1);border:1px solid color-mix(in srgb,var(--warn) 45%,var(--line));border-radius:10px;padding:11px 14px;margin-bottom:16px;font-size:var(--fs-body);color:var(--t2);">${esc(state.changesNote)}</div>`:''}</div>
+    ${body}
+  </div>`;
+}
 
 /* ---- year in review (backlog idea 13) ---- */
 // A recap of one calendar year from the titles rated in this app that year.
@@ -8778,6 +8960,186 @@ function faceoffHtml(F){
     <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(460px,1fr));gap:14px;">${list.map(card).join('')}</div>`;
 }
 
+/* ============================================================= library cleanup (PRD 4.54) */
+// Your titles with no score, a missing date or missing progress, to fill in
+// from one page. It only lists what the library already has, and changes a
+// title only through what you type or press there, saved like the same edit on
+// the title's own page.
+const CLEANUP_TABS=[['scores','Scores'],['progress','Progress'],['dates','Dates']];
+const CLEANUP_PAGE=50;
+// What of this is missing, as the heading it's listed under; null when nothing is.
+const CLEANUP_GAPS={
+  scores:it=>it.rating||it.status==='planning'?null:'unrated',
+  // At 0, a title you're watching may just not have begun. Without a total,
+  // only 0 is known to be wrong.
+  progress:it=>{
+    const total=totalCount(it);
+    if(it.status==='completed')return (total?it.progress<total:!it.progress)?'completed':null;
+    return (it.status==='paused'||it.status==='dropped')&&!it.progress?'stopped':null;
+  },
+  // A part of a date, as AniList can have, is a date.
+  dates:it=>{
+    if(it.status==='planning')return null;
+    const start=!!it.started_at,end=!!it.completed_at||!cleanupFinished(it);
+    return start&&end?null:start||it.completed_at||!cleanupFinished(it)?'one':'none';
+  },
+};
+const CLEANUP_HEADS={
+  completed:['Completed, but not all the way','Marked as completed, with fewer counted than there are.'],
+  stopped:['Stopped, with nothing counted','Paused or dropped at 0. How far did you get?'],
+  one:['One date missing',''],
+  none:['No dates','Normal for titles finished before you kept track, or added as already completed. Fill in the ones you remember and leave out the rest.'],
+};
+const cleanupFinished=it=>it.status==='completed'||isRewatch(it.status);
+// Titles you said are fine as they are, by AniList id: a restored backup can
+// number titles anew. Each account has its own, kept on this computer.
+const cleanupKey=()=>'mar_cleanup_left:'+(state.username||'');
+function cleanupLeft(){
+  let v=null;try{v=JSON.parse(localStorage.getItem(cleanupKey())||'null');}catch(e){}
+  const ids=k=>new Set(v&&Array.isArray(v[k])?v[k]:[]);
+  return {progress:ids('progress'),dates:ids('dates'),scores:new Set()};
+}
+function leaveOut(tab,ids,out){
+  const left=cleanupLeft();
+  for(const id of ids){const it=byId(id);if(it)left[tab][out?'add':'delete'](it.anilist_id);}
+  try{localStorage.setItem(cleanupKey(),JSON.stringify({progress:[...left.progress],dates:[...left.dates]}));}
+  catch(e){console.error('keeping what was left out failed:',e);}
+}
+// The titles of one tab still missing something, and those left out.
+function cleanupFind(mt,tab,left=cleanupLeft()){
+  const gap=CLEANUP_GAPS[tab],all=(tab==='scores'?unratedQueue(mt):library.filter(x=>x.media_type===mt)
+    .sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at)))).filter(gap);
+  return {open:all.filter(x=>!left[tab].has(x.anilist_id)),left:all.filter(x=>left[tab].has(x.anilist_id))};
+}
+// For the Rank menu: null when nothing is missing. Dates are said last and
+// plainly, since having none is often right.
+function cleanupSummary(mt){
+  const left=cleanupLeft(),n=tab=>cleanupFind(mt,tab,left).open.length,scores=n('scores'),progress=n('progress'),dates=n('dates');
+  const parts=[scores?`${scores} without a score`:'',progress?`${progress} with progress missing`:'',dates?`${dates} without ${dates===1?'a date':'dates'}`:''].filter(Boolean);
+  return parts.join(', ')||null;
+}
+// Titles keep their places while you fill them in: a row that is done stays,
+// with a check, until the tab is opened again. rows: AniList id -> its heading.
+function openCleanupTab(tab){
+  const c=state.cleanup;
+  c.tab=tab;c.limit=CLEANUP_PAGE;c.skippedOpen=false;c.scroll=0;
+  c.rows=new Map();
+}
+H.openCleanup = (el)=>{
+  const mt=el.dataset.arg;
+  state.cleanup={mt};
+  openCleanupTab((CLEANUP_TABS.find(([k])=>cleanupFind(mt,k).open.length)||CLEANUP_TABS[0])[0]);
+  go('cleanup');
+};
+H.setCleanupTab = (el)=>{openCleanupTab(el.dataset.arg);render();};
+H.backCleanup = ()=>{state.mediaType=state.cleanup.mt;backTo('library');};
+H.cleanupMore = ()=>{state.cleanup.limit+=CLEANUP_PAGE;render();};
+H.cleanupRate = (el)=>{state.current=null;openRating([+el.dataset.arg]);};
+H.cleanupRateAll = ()=>{
+  const ids=unratedQueue(state.cleanup.mt).map(x=>x.id);if(!ids.length)return;
+  state.current=null;openRating(ids,{queue:{}});
+};
+H.cleanupLeave = (el)=>{const c=state.cleanup,ids=el.dataset.arg.split(',').map(Number);ids.map(byId).forEach(it=>it&&c.rows.delete(it.anilist_id));leaveOut(c.tab,ids,true);render();};
+H.cleanupReturn = (el)=>{leaveOut(state.cleanup.tab,el.dataset.arg.split(',').map(Number),false);render();};
+H.toggleCleanupLeft = ()=>{state.cleanup.skippedOpen=!state.cleanup.skippedOpen;render();};
+function saveCleanupProgress(it,n){
+  if(n===it.progress)return;
+  applyProgress(it,n);backgroundSync(it.id,()=>api.putProgress(it.id,it.progress));
+}
+H.cleanupAll = (el)=>{const it=byId(+el.dataset.arg);if(!it)return;saveCleanupProgress(it,totalCount(it));render();};
+// Redrawn later, so a click that left the field still counts.
+H.cleanupProgress = (el)=>{
+  const it=byId(+el.dataset.title);if(!it)return;
+  const n=parseInt(el.value,10);
+  if(!isNaN(n))saveCleanupProgress(it,n);
+  el.value=el.defaultValue=it.progress;renderSoon();
+};
+// Escape drops a number typed but not saved yet. What's there now may have come
+// in while it was typed (redrawAround leaves the field alone meanwhile).
+document.addEventListener('keydown',(e)=>{
+  const el=e.target;if(e.key!=='Escape'||!el.dataset||el.dataset.change!=='cleanupProgress')return;
+  const it=byId(+el.dataset.title);if(it)el.value=el.defaultValue=it.progress;
+},true);
+
+// The rows on screen: what's missing now, after those already here.
+function cleanupRows(found){
+  const c=state.cleanup,gap=CLEANUP_GAPS[c.tab];
+  for(const it of found.open)if(!c.rows.has(it.anilist_id))c.rows.set(it.anilist_id,gap(it));
+  const left=new Set(found.left),mine=new Map(library.map(x=>[x.anilist_id,x]));
+  return [...c.rows].map(([id,head])=>({it:mine.get(id),head})).filter(r=>r.it&&!left.has(r.it));
+}
+// Each heading's rows, up to the limit in all.
+function cleanupGroups(rows){
+  const {tab,limit}=state.cleanup;let room=limit;
+  return {scores:['unrated'],progress:['completed','stopped'],dates:['one','none']}[tab].map(head=>{
+    const all=rows.filter(r=>r.head===head).map(r=>r.it),shown=all.slice(0,room);room-=shown.length;
+    return {head,all,shown};
+  });
+}
+// Whether a title is on screen on this tab, with its own fields and messages.
+function cleanupShows(tab,id){
+  const c=state.cleanup;
+  return state.view==='cleanup'&&c.tab===tab&&cleanupGroups(cleanupRows(cleanupFind(c.mt,tab))).some(g=>g.shown.some(x=>x.id===id));
+}
+function cleanupView(){
+  const {mt,tab,limit,skippedOpen}=state.cleanup,left=cleanupLeft(),found=Object.fromEntries(CLEANUP_TABS.map(([k])=>[k,cleanupFind(mt,k,left)]));
+  const now=found[tab],rows=cleanupRows(now),unit=mt==='anime'?'episodes':'chapters';
+  const small=(act,arg,text,label)=>`<div data-act="${act}" data-arg="${arg}"${label?` aria-label="${esc(label)}"`:''} data-hover="color:var(--t1)" style="flex:0 0 auto;padding:8px 4px;font-size:var(--fs-small);font-weight:600;color:var(--t3);cursor:pointer;white-space:nowrap;">${text}</div>`;
+  const name=(it)=>`<div data-act="openDetail" data-arg="${it.id}" style="display:flex;align-items:center;gap:12px;flex:1 1 220px;min-width:0;cursor:pointer;">${titleThumb(it,32,45)}
+      <div style="min-width:0;"><div title="${esc(displayTitle(it))}" style="font-size:var(--fs-body);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(it))}</div>
+      <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;white-space:nowrap;">${esc(joinMeta([STATUS_LABEL[it.status],tab==='progress'?null:progressLabel(it),it.year]))}</div></div></div>`;
+  const fields={
+    scores:it=>actBtn('Rate','cleanupRate',it.id,false,false,`Rate ${displayTitle(it)}`),
+    progress:it=>{
+      const total=totalCount(it);
+      return `${total&&it.status==='completed'&&it.progress<total?actBtn(`${mt==='anime'?'Watched':'Read'} ${total===1?'it':'all '+total}`,'cleanupAll',it.id,false,false,`Set ${displayTitle(it)} to ${total} of ${total} ${unit}`):''}
+        <label style="display:flex;align-items:center;gap:8px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t3);white-space:nowrap;">
+          <input id="in-clean-${it.id}" type="number" inputmode="numeric" min="0" ${total!=null?`max="${total}" `:''}value="${it.progress}" data-title="${it.id}" data-change="cleanupProgress" aria-label="${unit==='episodes'?'Episodes watched':'Chapters read'} of ${esc(displayTitle(it))}" style="width:64px;height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 8px;text-align:right;font-family:inherit;font-size:var(--fs-body);color:var(--t1);outline:none;" />
+          <span style="min-width:70px;">${total!=null?`/ ${total} `:''}${mt==='anime'?'eps':'ch'}</span></label>`;
+    },
+    // The width as well: WebKit leaves a flex-basis out when it sizes the row, and
+    // Leave out would lie over the last field.
+    // As on the title's page (watchDatesHtml). What isn't finished has no finish date to miss.
+    dates:it=>{
+      const field=(label,key,act)=>{const u=unsavedDate(it,'',key);return `<div style="flex:0 0 150px;width:150px;display:flex;">${dateField(it.id,label,u===undefined?it[key]:u,act,'')}</div>`;};
+      return `<div style="display:flex;gap:10px;">${field('Started','started_at','setStartedAt')}${cleanupFinished(it)||it.completed_at?field('Finished','completed_at','setCompletedAt'):''}</div>`;
+    },
+  }[tab];
+  const row=(it)=>{
+    const done=!CLEANUP_GAPS[tab](it);
+    return `<div data-clean="${it.id}" style="border-top:1px solid var(--line2);padding:10px 0;">
+      <div style="display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;">${name(it)}
+        <div style="display:flex;align-items:center;gap:12px;margin-left:auto;">${tab==='scores'&&done?`<span style="font-family:'Overpass Mono',monospace;font-weight:700;color:var(--accent);">${fmtScore(it.rating&&it.rating.overall)}</span>`:fields(it)}
+          <div style="flex:0 0 ${tab==='scores'&&!done?0:64}px;display:flex;justify-content:flex-end;">${done?'<span style="font-size:var(--fs-small);font-weight:700;color:var(--good);">&#10003; Done</span>':tab==='scores'?'':small('cleanupLeave',it.id,'Leave out',`Leave out ${displayTitle(it)}`)}</div></div>
+      </div>${tab==='dates'?unsavedDatesHtml(it,''):''}</div>`;
+  };
+  const groups=cleanupGroups(rows).filter(g=>g.shown.length).map(({head,all,shown})=>{
+    const [title,sub]=CLEANUP_HEADS[head]||[],open=all.filter(CLEANUP_GAPS[tab]);
+    return `<section style="margin-top:24px;">${title?`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:10px;"><div><h2 style="font-size:var(--fs-head);font-weight:700;">${title}${open.length?` <span style="font-weight:600;color:var(--t3);">${open.length}</span>`:''}</h2>${sub?`<div style="font-size:var(--fs-small);color:var(--t3);margin-top:4px;line-height:1.5;">${sub}</div>`:''}</div>
+      ${head==='none'&&open.length>1?small('cleanupLeave',open.map(x=>x.id).join(),`Leave out all ${open.length}`):''}</div>`:''}${shown.map(row).join('')}</section>`;
+  }).join('');
+  const intro={
+    scores:now.open.length?`<div style="display:flex;align-items:center;justify-content:space-between;gap:16px;"><span>Titles you started but never scored.</span>${now.open.length>1?actBtn(`Rate all ${now.open.length}`,'cleanupRateAll','',true,false,'One after the other, and any of them can be skipped'):''}</div>`:'',
+    progress:'',dates:'',
+  }[tab];
+  const nothing={scores:`Every ${mt} you've started has a score.`,progress:`No ${mt} is missing its progress.`,dates:`No ${mt} is missing a date.`}[tab];
+  const skipped=now.left.length?`<div style="margin-top:28px;">
+    <div data-act="toggleCleanupLeft" aria-expanded="${skippedOpen}" data-hover="color:var(--t1)" style="display:inline-block;font-size:var(--fs-body);font-weight:600;color:var(--t3);cursor:pointer;">${skippedOpen?'Hide':'Show'} the ${now.left.length} left out</div>
+    ${skippedOpen?`<div style="margin-top:10px;">${now.left.slice(0,limit).map(it=>`<div style="display:flex;align-items:center;gap:16px;border-top:1px solid var(--line2);padding:10px 0;">${name(it)}${small('cleanupReturn',it.id,'Put back',`Put back ${displayTitle(it)}`)}</div>`).join('')}
+      ${now.left.length>1?small('cleanupReturn',now.left.map(x=>x.id).join(),`Put all ${now.left.length} back`):''}</div>`:''}</div>`:'';
+  const more=Math.max(rows.length,skippedOpen?now.left.length:0)-limit;
+  return `<div style="padding:24px 24px 60px;max-width:1000px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div data-act="backCleanup" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:var(--fs-body);color:var(--t2);margin-bottom:16px;"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>
+    <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Clean up your ${mt}</h1>
+    <div role="tablist" style="display:flex;gap:26px;border-bottom:1px solid var(--line);margin:12px 0 18px;">${CLEANUP_TABS.map(([k,lbl])=>{const on=k===tab,n=found[k].open.length;return `<div data-act="setCleanupTab" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${lbl}${n?` ${n}`:''}</div>`;}).join('')}</div>
+    ${intro?`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;">${intro}</div>`:''}
+    ${rows.length?'':`<div style="font-size:var(--fs-body);color:var(--t3);padding:24px 0;">${nothing}</div>`}
+    ${groups}
+    ${more>0?`<div style="display:flex;justify-content:center;margin-top:20px;">${actBtn(`Show ${Math.min(more,CLEANUP_PAGE)} more`,'cleanupMore','')}</div>`:''}
+    ${skipped}
+  </div>`;
+}
+
 /* ============================================================= rank your backlog (PRD 4.22) */
 // This or That for the Planning list: "which would you rather start next?".
 // The backend picks the pairs and keeps the order; nothing here touches a
@@ -9674,7 +10036,7 @@ const _focusedOn=new Map();
 let _focusPage=null,_openDialog=null,_dialogOpener=null;
 const _leftIn=new Map(); // a dialog with another one over it -> the place it was left at
 const sameAs=el=>[...root.querySelectorAll(el.id&&!/^(modal|menu)-/.test(el.id)?'#'+CSS.escape(el.id):
-  ['act','arg','kind','input','change','key'].filter(k=>el.dataset[k]!=null).map(k=>`[data-${k}="${CSS.escape(el.dataset[k])}"]`).join('')||el.tagName)].filter(n=>!n.matches('[id^="modal-"]'));
+  ['act','arg','kind','input','change','key','title'].filter(k=>el.dataset[k]!=null).map(k=>`[data-${k}="${CSS.escape(el.dataset[k])}"]`).join('')||el.tagName)].filter(n=>!n.matches('[id^="modal-"]'));
 function placeOf(el){
   const place=[];
   for(let n=el;n&&n!==root;n=n.parentElement&&n.parentElement.closest(CONTROLS))place.push({like:n.cloneNode(false),at:Math.max(0,sameAs(n).indexOf(n))});
@@ -9894,9 +10256,10 @@ function paletteCommands(){
     page('season','This season','seasonal ranking weekly',season('ranking')),
     page('airing','Airing calendar','next episode schedule upcoming',season('airing')),
     page('sequels','Sequels coming up','upcoming announced radar',season('sequels')),
+    page('changes','Recent changes','undo redo history revert mistake log edits',()=>{from('profile');H.openChanges();}),
     page('settings','Settings','preferences options tray theme disconnect log out',settings()),
     ...['anime','manga'].flatMap(mt=>[
-      ...rankActions(mt).map(a=>action(`${a.act}-${mt}`,a.title.includes(mt)?a.title:`${a.title} (${mt})`,`${mt} rate rank duel`,()=>{from('library',mt);H[a.act]({dataset:{arg:mt}});},a.sub)),
+      ...rankActions(mt).map(a=>action(`${a.act}-${mt}`,a.title.includes(mt)?a.title:`${a.title} (${mt})`,`${mt} rate rank duel${a.act==='openCleanup'?' cleanup missing score date progress':''}`,()=>{from('library',mt);H[a.act]({dataset:{arg:mt}});},a.sub)),
       library.some(x=>x.media_type===mt)?action('bulk-'+mt,`Select ${mt} to change their status`,'bulk edit many multiple several',()=>startBulk(mt)):null,
       page('smart-lists-'+mt,`Smart ${mt} lists`,'rules filter automatic custom list',()=>{from('library',mt);openSmart(mt);}),
       ...smartListsOf(mt).map(l=>page('smart-'+l.id,smartName(l),`smart list ${mt} rules`,()=>{from('library',mt);openSmart(mt,l.id);},`Smart ${mt} list`)),
@@ -9932,7 +10295,7 @@ function paletteOpenTitle(id){
   openDetail({source:'lib',item:it});
   if(before&&before.current.item.anilist_id!==it.anilist_id)state.detailReturn=before;
   // Back can't lead into a rating that was left, so it leads to where that began.
-  if(r){state.detailReturn=r.queue&&r.returnView!=='lists'?(r.season?'season':'library'):r.returnView;state.detailReturnTab=r.returnTab;}
+  if(r){state.detailReturn=r.queue?queueReturn(r):r.returnView;state.detailReturnTab=r.returnTab;}
 }
 function paletteItems(typed){
   const q=typed.trim(),commands=paletteCommands();

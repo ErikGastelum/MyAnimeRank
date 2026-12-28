@@ -12281,11 +12281,22 @@ async fn a_smart_list_that_makes_no_sense_isnt_saved() {
 
 #[test]
 fn an_older_library_gets_its_smart_lists_after_a_backup() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("library.db");
-    drop(Db::open(&path).unwrap());
-    rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE smart_list; PRAGMA user_version = 12;").unwrap();
-    let db = Db::open(&path).unwrap();
-    assert_eq!((kinds(&db.list_backups().unwrap()), user_version(&path)), (vec![Kind::Migration], db::SCHEMA_VERSION));
-    assert_eq!(db.smart_lists().unwrap(), vec![]);
+    // From before undo history (12), and from after it (13).
+    let before_undo = "DROP TABLE edit_title; DROP TABLE edit; DROP TABLE rating_cleared; ALTER TABLE rating_history DROP COLUMN account;";
+    for (version, undo) in [(12, before_undo), (13, "")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Db::open(&path).unwrap();
+        let id = db.insert_or_update_media(&fields(1, "anime"), Some("completed")).unwrap();
+        db.upsert_rating(id, &scores(8.0)).unwrap();
+        let before = db.get_media_by_id(id).unwrap();
+        drop(db);
+        let old = format!("DROP TABLE smart_list; {undo} PRAGMA user_version = {version};");
+        rusqlite::Connection::open(&path).unwrap().execute_batch(&old).unwrap();
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!((kinds(&db.list_backups().unwrap()), user_version(&path)), (vec![Kind::Migration], db::SCHEMA_VERSION), "from {version}");
+        assert_eq!((db.smart_lists().unwrap(), db.get_media_by_id(id).unwrap()), (vec![], before), "from {version}");
+        assert!(has_column(&path, "rating_history", "account"), "from {version}");
+    }
 }
