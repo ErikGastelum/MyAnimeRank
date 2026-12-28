@@ -75,6 +75,7 @@
   .add-row>.tick{position:relative;right:auto;top:auto;flex:0 0 20px;width:20px;height:20px;border-radius:6px}
   /* Clear of what stays at the top of the list meanwhile (keepBulkTop). */
   html[data-keys] #app #bulk-top~* :focus{scroll-margin:calc(var(--bulk-top,0px) + 12px) 12px 12px}
+  html[data-keys] #app #smart-bar~* :focus{scroll-margin:84px 12px 12px}
   .pal-row{display:flex;align-items:center;gap:12px;min-height:44px;padding:6px 12px;border-radius:9px;cursor:pointer}
   .pal-row:hover{background:var(--s2)}
   .pal-row[aria-selected="true"]{background:var(--s3)}
@@ -320,6 +321,9 @@ const api={
   getPrediction:(it,inLib)=>apiFetch(inLib?`/media/${it.id}/prediction`:`/media/by-anilist/${it.anilist_id}/prediction`),
   undoRating:(id)=>pushes(id,()=>apiFetch(`/media/${id}/rating/undo`,{method:'POST'}),'scores'),
   restoreRating:(id,historyId)=>pushes(id,()=>apiFetch(`/media/${id}/rating/restore`,{method:'POST',body:JSON.stringify({history_id:historyId})}),'scores'),
+  getSmartLists:()=>apiFetch('/smart-lists'),
+  saveSmartList:(id,list)=>apiFetch(id==null?'/smart-lists':`/smart-lists/${id}`,{method:id==null?'POST':'PUT',body:JSON.stringify(list)}),
+  deleteSmartList:(id)=>apiFetch(`/smart-lists/${id}`,{method:'DELETE'}),
   getBackups:()=>apiFetch('/backups'),
   createBackup:()=>apiFetch('/backups',{method:'POST'}),
   restoreBackup:(name)=>apiFetch(`/backups/${encodeURIComponent(name)}/restore`,{method:'POST'}).then(r=>{_notSaved.clear();return r;}),
@@ -1124,6 +1128,7 @@ const state = {
   // scrolled when a title was opened, so Back finds it as it was left.
   compareShowAll:{they:false,you:false}, compareScroll:0,
   compareOpen:null,          // FR-82: the one expanded title, "dis:<id>" / "agr:<id>" / "all:<id>"
+  lists:null,                // smart lists (PRD 4.55), see openSmart
   reorder:null,              // drag to reorder (PRD 4.18): {mt, sort, movedId, phase, result, accept, applied, error}
   franchise:null,            // PRD 4.24/4.25 franchise view: {mediaId, title, from:{current,detailReturn,detailReturnTab}}
   backlog:null,              // PRD 4.22 rank your backlog: {mt, phase, data, pairs, idx, answers, flips, error, moved, confirmClear, lastRound}
@@ -1172,6 +1177,7 @@ function go(view){
 // answer is in.
 function enterView(view){
   if(view==='home')loadHome();
+  if(view==='lists')loadSmartLists();
   if(view==='profile'){
     if(!_profileStats)loadProfileData();
     if(!_insights)loadInsights();
@@ -1971,7 +1977,7 @@ H.disconnect = async ()=>{
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;_together=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.together=null;state.friendError=null;state.friendInput='';
   _swap=undefined;state.fduel=null;state.recommend=null;Object.assign(state.swap,{text:'',error:null,note:null});
-  state.bulk=null;state.add=null;dropBulkJob();
+  state.bulk=null;state.add=null;state.lists=null;_smartLists=null;_smartSeq++;dropBulkJob();
   state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_tasteMaps={};_review={};_homeStats='';
   render();
 };
@@ -2077,7 +2083,7 @@ H.reviewYear = (el)=>{
 // There is one of each of these pages at a time, so opening a second franchise,
 // comparison, person and so on takes the place of the first. This keeps the ones
 // there are now, with where each leads back to, and restorePages() puts them back.
-const PAGE_STATE=['franchise','season','seasonTab','fduel',
+const PAGE_STATE=['franchise','season','seasonTab','fduel','lists',
   'compare','compareReturn','compareReturnTab','compareReturnDetail','compareTab','compareSort','compareShowAll','compareScroll','compareOpen',
   'person','personStack','personReturn','personReturnTab','personFrom','studio','studioReturn','studioReturnTab','studioFrom','user','userReturn','userReturnTab','userFrom'];
 function keepPages(){return {...Object.fromEntries(PAGE_STATE.map(k=>[k,state[k]])),personStack:[...state.personStack]};}
@@ -2288,7 +2294,7 @@ H.startRatingChain = async ()=>{
 H.cancelRating = ()=>{
   // The unrated queue (FR-68) always goes back to the Library, even when an
   // older state.current is still around from a detail page opened earlier.
-  if(state.rating&&state.rating.queue){const to=state.rating.season?'season':'library';state.rating=null;go(to);return;}
+  if(state.rating&&state.rating.queue){const to=state.rating.season?'season':state.rating.returnView==='lists'?'lists':'library';state.rating=null;go(to);return;}
   if(state.rating&&state.rating.backTo==='compare'&&state.compare){state.rating=null;backToCompare();return;}
   const returnView=state.rating&&state.rating.returnView,returnTab=state.rating&&state.rating.returnTab;
   state.rating=null;
@@ -3261,7 +3267,7 @@ function wireHover(container){
 let _screenKey=null;
 function screenKey(){
   const v=state.view;
-  const sub={library:state.mediaType,add:state.add&&state.add.mt+state.add.tab+!!addNow().done,home:state.homeEdit,detail:state.current&&state.current.item.anilist_id,
+  const sub={library:state.mediaType,lists:state.lists&&state.lists.mt+state.lists.id+!!state.lists.draft,add:state.add&&state.add.mt+state.add.tab+!!addNow().done,home:state.homeEdit,detail:state.current&&state.current.item.anilist_id,
     person:state.person&&state.person.favType+state.person.anilist_id,studio:state.studio&&state.studio.anilist_id,
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
     season:state.season&&state.season.pick&&state.season.pick.season+state.season.pick.year,
@@ -3551,6 +3557,7 @@ function shell(){
     case 'guess': body=guessView(); break;
     case 'backlog': body=backlogView(); break;
     case 'reorder': body=reorderView(); break;
+    case 'lists': body=listsView(); break;
     default: body=libraryView();
   }
   // The tab bar is drawn below the page but comes before it, so Tab reaches it
@@ -3613,6 +3620,7 @@ const HOME_SECTIONS=[
   {id:'airing',name:'Airing this week',about:"The next episodes of what you're watching.",body:homeAiring,link:['openSeason','airing','See all']},
   {id:'daily',name:'Daily duel',about:'One pair a day to compare, for anime and for manga.',body:homeDaily},
   {id:'backlog',name:'Next in your backlog',about:'The top of your Planning lists, in the order you ranked them.',body:homeBacklog},
+  {id:'lists',name:'Your smart lists',about:'The lists that fill themselves, and how many titles are in each.',body:homeSmart},
   {id:'rate',name:'Rate and rank',about:'Unrated titles, This or That? and the other ways to rank.',body:homeRate},
   {id:'sequels',name:'Sequels to what you rated',about:'Announced or just out.',body:homeSequels,link:['openSeason','sequels','See all']},
   {id:'top',name:'Your top titles',about:'Your five highest scores in anime and in manga.',body:homeTop},
@@ -3713,6 +3721,10 @@ function homeBacklog(){
       .sort((a,b)=>at(a)===at(b)?String(b.updated_at).localeCompare(String(a.updated_at)):at(a)-at(b)).slice(0,HOME_ROWS)
       .map(it=>homeTitleRow(it,Object.keys(ranks).length?ranks[it.id]||'':null,joinMeta([it.year,it.format?enumLabel(it.format):null,totalCount(it)!=null?countLabel(it):null])));
   },mt=>homeLink('openPickHome',mt,'Pick for me',`Pick a random ${mt} to ${backlogVerb(mt)} next`));
+}
+function homeSmart(){
+  return homePair(mt=>smartListsOf(mt).slice(0,HOME_ROWS).map(l=>homeRow('openSmartList',l.id,`<div style="flex:1;min-width:0;font-size:var(--fs-body);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(smartName(l))}</div><span style="flex:0 0 auto;font-size:var(--fs-small);color:var(--t3);">${smartMatches(mt,l.rules).length}</span>`)),
+  mt=>homeLink('openSmart',mt,'See all',`All your smart ${mt} lists`));
 }
 function homeTop(){
   return homePair(mt=>library.filter(x=>x.media_type===mt&&x.rating).sort((a,b)=>b.rating.overall-a.rating.overall).slice(0,HOME_ROWS)
@@ -3880,7 +3892,7 @@ function libraryView(){
   const bulk=state.bulk&&state.bulk.mt===mt?state.bulk:null;
   // Both rows sit on one grid, so each button lines up with the one below it.
   // The top row fills from the right: Manga has no This season.
-  const top=[mt==='anime'?btn('data-act="openSeason" title="Your season ranking, what airs next and the sequels coming up"','This season'):'',rankMenu,
+  const top=[mt==='anime'?btn('data-act="openSeason" title="Your season ranking, what airs next and the sequels coming up"','This season'):'',btn(`data-act="openSmart" data-arg="${mt}" title="Lists that fill themselves by rules you set"`,'Smart lists'),rankMenu,
     `<div data-act="openPick" data-arg="${mt}" title="Pick a random ${mt} to ${mt==='manga'?'read':'watch'} next" data-hover="filter:brightness(1.1)" style="height:40px;padding:0 15px;border-radius:10px;background:var(--accent);color:var(--on);display:flex;align-items:center;justify-content:center;cursor:pointer;font-weight:700;font-size:var(--fs-body);white-space:nowrap;">${mt==='manga'?'Pick a manga':'Pick an anime'}</div>`].filter(Boolean);
   const header=`<div style="max-width:1000px;margin:0 auto;padding:24px 24px 10px;animation:rk-fade .25s ease;">
     <div data-libhead style="display:grid;grid-template-columns:minmax(0,1fr) auto auto auto auto;gap:12px 8px;align-items:center;">
@@ -3975,7 +3987,8 @@ function libRow(it,rank){
   // order; only app-rated rows can be picked up, by the grip in the margin.
   // Bulk edit (PRD 4.48): the whole row ticks the title instead of opening it.
   const bulk=!!state.bulk&&state.bulk.mt===it.media_type,on=bulk&&state.bulk.ids.has(it.id);
-  const drag=!bulk&&reorderKey()&&reorderable(it);
+  const own=state.view==='library'; // its tab, where titles stand under their status and can be dragged
+  const drag=own&&!bulk&&reorderKey()&&reorderable(it);
   return `<div data-act="${bulk?'bulkPick':'openDetail'}" data-arg="${it.id}"${bulk?` role="checkbox" aria-checked="${on}" aria-label="${esc(displayTitle(it))}"`:''}${it.rating?` data-rank-id="${it.id}"`:''}${drag?' draggable="true"':''} data-hover="background:var(--s2)" style="position:relative;display:flex;align-items:center;gap:12px;padding:8px 4px 8px 26px;border-radius:10px;cursor:pointer;${on?'background:color-mix(in srgb,var(--accent) 10%,transparent);':''}">
     ${bulk?'<div class="tick"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>':''}
     ${drag?`<div data-grip title="Drag to move it in your ranking (or Alt+Up and Alt+Down, then Enter)" style="position:absolute;left:4px;top:50%;transform:translateY(-50%);width:18px;height:30px;display:flex;align-items:center;justify-content:center;color:var(--t4);cursor:grab;"><svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor"><circle cx="2.5" cy="3" r="1.4"/><circle cx="7.5" cy="3" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13" r="1.4"/><circle cx="7.5" cy="13" r="1.4"/></svg></div>`:''}
@@ -3987,6 +4000,7 @@ function libRow(it,rank){
       <div style="display:flex;align-items:center;gap:7px;margin-top:3px;">
         ${rank?`<span title="#${rank} in your ranked backlog" style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:5px;padding:2px 6px;">#${rank}</span>`:''}
         <span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">${esc(progressLabel(it))}</span>
+        ${own?'':`<span style="font-size:var(--fs-small);color:var(--t3);">${STATUS_LABEL[it.status]}</span>`}
         ${rep?`<span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t3);background:var(--s3);border-radius:5px;padding:2px 6px;">${repLabel}</span>`:''}
         ${it.push_rejected?`<span title="AniList refused the last change: ${esc(it.push_rejected)}" style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,transparent);border-radius:5px;padding:2px 6px;">AniList refused</span>`:''}
       </div>
@@ -3994,6 +4008,242 @@ function libRow(it,rank){
     ${it.rating?`<span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:7px;padding:4px 9px;flex:0 0 auto;">${fmtScore(it.rating.overall)}</span>`:''}
     ${done||bulk?'<div style="flex:0 0 30px;"></div>':`<div data-act="incProgress" data-arg="${it.id}" title="+1 progress" data-hover="border-color:var(--accent);color:var(--t1)" style="width:30px;height:30px;border-radius:8px;background:var(--s3);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t2);flex:0 0 auto;">+1</div>`}
   </div>`;
+}
+
+/* ---- smart lists (PRD 4.55) ----
+   A smart list is a name and rules, such as "unrated, up to 12 episodes", for
+   anime or for manga. The backend keeps those and nothing else: the titles are
+   worked out here, from the library as it is at each redraw, so a list never
+   needs refreshing. In the editor the same titles show below the rules while
+   they change. */
+let _smartLists=null,_smartFailed=false,_smartSeq=0; // every list, once loaded
+const SMART_SORTS=[['title','Title'],['score','Your score'],['average','AniList average'],['length','Shortest first'],['year','Newest first']];
+const SMART_LISTS=['statuses','formats','genres','not_genres','tags','not_tags'];
+const SMART_RANGES=['score','length','year','average'];
+const SMART_PREVIEW=30; // titles shown under the editor, which redraws with every key
+// A rule left alone is an empty list or null.
+function smartRules(r){
+  return {...Object.fromEntries(SMART_LISTS.map(k=>[k,[]])),rated:null,...Object.fromEntries(SMART_RANGES.flatMap(k=>[[k+'_min',null],[k+'_max',null]])),...r,sort:(r&&r.sort)||'title'};
+}
+const smartUnit=mt=>mt==='anime'?'episode':'chapter';
+const SMART_IDEAS={
+  anime:[['Unrated, under 13 episodes',{rated:false,length_max:12}],['Finished, not rated yet',{statuses:['completed'],rated:false}],
+    ['Short ones to start',{statuses:['planning'],length_max:12,sort:'length'}],['Well liked, still in Planning',{statuses:['planning'],average_min:8,sort:'average'}],['Your favorites',{score_min:9,sort:'score'}]],
+  manga:[['Unrated, under 50 chapters',{rated:false,length_max:49}],['Finished, not rated yet',{statuses:['completed'],rated:false}],
+    ['Short ones to start',{statuses:['planning'],length_max:30,sort:'length'}],['Well liked, still in Planning',{statuses:['planning'],average_min:8,sort:'average'}],['Your favorites',{score_min:9,sort:'score'}]],
+};
+async function loadSmartLists(again){
+  if(_smartLists&&!again)return;
+  const seq=++_smartSeq;_smartFailed=false;
+  try{const r=await api.getSmartLists();if(seq!==_smartSeq)return;_smartLists=r.lists.map(l=>({...l,rules:smartRules(l.rules)}));}
+  catch(e){if(seq!==_smartSeq)return;console.error('loading smart lists failed:',e);_smartFailed=true;}
+  if(state.view==='home'||state.view==='lists')renderSoon();
+}
+const smartListsOf=mt=>(_smartLists||[]).filter(l=>l.media_type===mt);
+const smartList=id=>(_smartLists||[]).find(l=>l.id===id);
+// Both ends count. A title whose value isn't known is only in when no end is set.
+const inRange=(v,min,max)=>(min==null&&max==null)||(v!=null&&(min==null||v>=min)&&(max==null||v<=max));
+function smartMatches(mt,r){
+  const range=(k,v)=>inRange(v,r[k+'_min'],r[k+'_max']),format=x=>(x.format||'').toUpperCase().replace(/ /g,'_');
+  const has=(all,none,have)=>all.every(v=>have.includes(v))&&!none.some(v=>have.includes(v));
+  const by={score:x=>x.rating?-x.rating.overall:null,average:x=>x.avg_score==null?null:-x.avg_score,length:totalCount,year:x=>x.year?-x.year:null}[r.sort]||(()=>null);
+  return library.filter(x=>x.media_type===mt
+      &&(!r.statuses.length||r.statuses.includes(x.status))
+      &&(r.rated==null||!!x.rating===r.rated)
+      &&(!r.formats.length||r.formats.includes(format(x)))
+      &&has(r.genres,r.not_genres,x.genres||[])&&has(r.tags,r.not_tags,x.tags||[])
+      &&range('score',x.rating?x.rating.overall:null)&&range('length',totalCount(x))&&range('year',x.year||null)&&range('average',x.avg_score))
+    .map(x=>({x,at:by(x),name:displayTitle(x)}))
+    .sort((a,b)=>a.at===b.at?a.name.localeCompare(b.name):a.at==null?1:b.at==null?-1:a.at-b.at).map(p=>p.x);
+}
+// The rules in words, '' without any.
+function smartWords(mt,r){
+  const list=(l,word)=>l.length<2?l.join(''):`${l.slice(0,-1).join(', ')} ${word} ${l.at(-1)}`;
+  const range=(k,most='up to ',least=' or more',show=String)=>{
+    const a=r[k+'_min'],b=r[k+'_max'];
+    return a==null&&b==null?'':a==null?most+show(b):b==null?show(a)+least:a===b?show(a):`${show(a)} to ${show(b)}`;
+  };
+  const score=range('score',undefined,undefined,fmtScore),length=range('length'),average=range('average',undefined,undefined,fmtScore),years=range('year','until ',' or later');
+  const words=[list(r.statuses.map(s=>STATUS_LABEL[s]),'or'),r.rated===false?'unrated':score?'scored '+score:r.rated?'rated':'',
+    length?`${length} ${smartUnit(mt)}${(r.length_max??r.length_min)===1?'':'s'}`:'',
+    list(r.formats.map(enumLabel),'or'),list([...r.genres,...r.tags],'and'),
+    r.not_genres.length+r.not_tags.length?'no '+list([...r.not_genres,...r.not_tags],'or'):'',
+    years?(/^\d+( to |$)/.test(years)?'from ':'')+years:'',average?average+' on AniList':''].filter(Boolean).join(', ');
+  return words&&words[0].toUpperCase()+words.slice(1);
+}
+const smartName=l=>l.name||smartWords(l.media_type,l.rules);
+const nOf=(n,mt)=>`${n} ${mt}`; // anime and manga have no plural
+
+// state.lists is the page: all lists of one media type, one of them (id), or
+// the editor (draft). `back` is the page that led here, and `direct` says it
+// led to one list, so Back skips the page with all of them.
+function openSmart(mt,id=null){
+  const s=state.lists,here=state.view==='lists'&&s;
+  state.bulk=null;
+  state.lists={mt,id,draft:null,busy:false,error:null,confirm:false,direct:id!=null&&!here,back:here?s.back:{view:state.view,tab:navTab()}};
+  go('lists');
+}
+H.openSmart = (el)=>{
+  const s=state.lists,mt=el.dataset.arg==='manga'?'manga':'anime';
+  // Rules half-way through are still there after a look at another tab.
+  if(s&&s.mt===mt&&s.draft&&smartChanged(s.draft)&&state.view!=='lists'){s.back={view:state.view,tab:navTab()};go('lists');return;}
+  openSmart(mt);
+};
+H.openSmartList = (el)=>{const l=smartList(+el.dataset.arg);if(l)openSmart(l.media_type,l.id);};
+H.smartBack = ()=>{
+  const s=state.lists;if(!s){backTo('library');return;}
+  if(s.id!=null&&!s.direct)openSmart(s.mt);
+  else backTo(s.back.view,s.back.tab);
+};
+H.smartRetry = ()=>{loadSmartLists(true);render();};
+
+/* the editor */
+const smartSaved=d=>JSON.stringify([d.name.trim(),d.rules]);
+const smartChanged=d=>smartSaved(d)!==d.was;
+function editSmart(name,rules){
+  const draft={name,rules:smartRules(JSON.parse(JSON.stringify(rules))),tagQuery:''};
+  draft.was=smartSaved(draft);
+  Object.assign(state.lists,{draft,error:null,confirm:false});render();
+}
+H.smartNew = (el)=>{
+  const mt=el.dataset.arg==='manga'?'manga':'anime';
+  if(state.view!=='lists'||state.lists.mt!==mt||state.lists.id!=null)openSmart(mt);
+  editSmart('',{});
+};
+H.smartIdea = (el)=>{const [name,rules]=SMART_IDEAS[state.lists.mt][+el.dataset.arg];editSmart(name,rules);};
+H.smartEdit = ()=>{const l=smartList(state.lists.id);if(l)editSmart(l.name,l.rules);};
+H.smartCancel = ()=>{if(state.lists.busy)return;Object.assign(state.lists,{draft:null,error:null});render();};
+// Every control changes the rules and draws the page again, titles and all.
+function smartRule(change){const s=state.lists;if(!s||!s.draft||s.busy)return;change(s.draft.rules,s.draft);s.error=null;render();}
+H.smartName = (el)=>smartRule((r,d)=>{d.name=el.value;});
+H.smartToggle = (el)=>smartRule(r=>{
+  const [k,v]=el.dataset.arg.split(':'),order=k==='statuses'?STATUS[state.lists.mt]:FORMAT_ORDER[state.lists.mt];
+  r[k]=order.filter(x=>x===v?!r[k].includes(v):r[k].includes(x));
+});
+H.smartRated = (el)=>smartRule(r=>{
+  r.rated={yes:true,no:false}[el.dataset.arg]??null;
+  if(r.rated===false)r.score_min=r.score_max=null;
+});
+H.smartSort = (el)=>smartRule(r=>{r.sort=el.dataset.arg;});
+// Has it, doesn't have it, either.
+const smartCycle=(k,v)=>smartRule((r,d)=>{
+  const no='not_'+k,was=r[k].includes(v)?'in':r[no].includes(v)?'out':'';
+  r[k]=r[k].filter(x=>x!==v);r[no]=r[no].filter(x=>x!==v);
+  if(!was){r[k].push(v);if(k==='tags')d.tagQuery='';}
+  if(was==='in')r[no].push(v);
+});
+H.smartGenre = (el)=>smartCycle('genres',el.dataset.arg);
+H.smartTag = (el)=>smartCycle('tags',el.dataset.arg);
+H.smartTagQuery = (el)=>smartRule((r,d)=>{d.tagQuery=el.value;});
+H.smartNum = (el)=>smartRule(r=>{
+  const k=el.dataset.key,v=el.value.trim()===''?NaN:Number(el.value);
+  r[k]=!Number.isFinite(v)||v<0?null:/^(score|average)/.test(k)?v:Math.min(Math.round(v),1e6);
+});
+H.smartSave = async ()=>{
+  const s=state.lists,d=s&&s.draft;
+  if(!d||s.busy||!smartWords(s.mt,d.rules))return;
+  s.busy=true;s.error=null;render();
+  try{
+    const saved=await api.saveSmartList(s.id,{media_type:s.mt,name:d.name.trim(),rules:d.rules});
+    saved.rules=smartRules(saved.rules);
+    _smartSeq++; // what's still loading was read before this
+    const at=(_smartLists||(_smartLists=[])).findIndex(l=>l.id===saved.id);
+    if(at<0)_smartLists.push(saved);else _smartLists[at]=saved;
+    s.id=saved.id;s.draft=null;
+  }catch(e){
+    console.error('saving a smart list failed:',e);
+    s.error=e.status===404?"This list isn't there any more.":`Couldn't save the list${e.detail?': '+e.detail:'.'}`;
+  }
+  s.busy=false;if(state.view==='lists')renderSoon();
+};
+H.smartDelete = async ()=>{
+  const s=state.lists;if(s.busy)return;
+  if(!s.confirm){s.confirm=true;s.error=null;render();return;}
+  s.busy=true;
+  try{
+    await api.deleteSmartList(s.id);
+    _smartSeq++;_smartLists=_smartLists.filter(l=>l.id!==s.id);
+    s.busy=false;
+    if(state.view==='lists'&&state.lists===s)openSmart(s.mt);
+  }catch(e){
+    console.error('deleting a smart list failed:',e);
+    s.busy=s.confirm=false;s.error="Couldn't delete the list. Try again in a moment.";
+    if(state.view==='lists')renderSoon();
+  }
+};
+H.smartKeep = ()=>{state.lists.confirm=false;render();};
+// Rates what's in the list and started: Planning titles have nothing to score yet.
+const smartToRate=items=>items.filter(x=>!x.rating&&x.status!=='planning').map(x=>x.id);
+H.smartRate = ()=>{
+  const l=smartList(state.lists.id),ids=l?smartToRate(smartMatches(l.media_type,l.rules)):[];
+  if(ids.length)openRating(ids,{queue:{}});
+};
+
+function listsView(){
+  const s=state.lists||(state.lists={mt:state.mediaType,id:null,draft:null,back:{view:'library'}}),{mt}=s,list=s.id!=null?smartList(s.id):null;
+  const back=(act,text)=>`<div data-act="${act}" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:var(--fs-small);color:var(--t2);margin-bottom:18px;"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>${text}</div>`;
+  const page=inner=>`<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">${inner}</div>`;
+  const head=(name,tools='')=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;"><h1 style="min-width:0;overflow-wrap:anywhere;font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">${esc(name)}</h1><div style="flex:0 0 auto;display:flex;align-items:center;gap:8px;">${tools}</div></div>`;
+  const line=(text,style='')=>`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;${style}">${text}</div>`;
+  const error=s.error?`<div role="alert" style="margin-top:12px;font-size:var(--fs-body);color:var(--bad);">${esc(s.error)}</div>`:'';
+  const rows=items=>`<div style="display:flex;flex-direction:column;gap:8px;">${items.map(x=>libRow(x)).join('')}</div>`;
+  if(s.draft)return page(smartEditor(s,head,line,error,rows));
+  if(list){
+    const items=smartMatches(mt,list.rules),rate=smartToRate(items).length;
+    const tools=s.confirm?`<span style="font-size:var(--fs-body);color:var(--t2);">Delete this list? Its titles stay.</span>${actBtn('Delete it','smartDelete','')}${actBtn('Keep it','smartKeep','')}`
+      :`${rate?actBtn(`Rate ${rate} unrated`,'smartRate','',true):''}${actBtn('Edit','smartEdit','')}${actBtn('Delete','smartDelete','')}`;
+    return page(`${back('smartBack',s.direct?'Back':`Smart ${mt} lists`)}${head(smartName(list),tools)}
+      ${line(joinMeta([list.name?esc(smartWords(mt,list.rules)):null,nOf(items.length,mt)]),'margin:6px 0 18px;')}${error}
+      ${items.length?rows(items):upcomingNote(`No ${mt} in your library match right now. They show up here as soon as they do.`)}`);
+  }
+  const top=back('smartBack','Back')+head(`Smart ${mt} lists`,_smartLists?actBtn('New list','smartNew',mt,true):'')+line(`Set the rules once, and a list always shows the ${mt} in your library that match them.`,'margin:6px 0 20px;');
+  if(!_smartLists)return page(top+(_smartFailed?upcomingNote(`Couldn't load your lists.<div style="display:flex;margin-top:16px;">${actBtn('Try again','smartRetry','')}</div>`):syncingBlock('Loading your lists…')));
+  const lists=smartListsOf(mt),had=new Set(lists.map(l=>JSON.stringify(smartRules(l.rules))));
+  const row=(act,arg,name,words,items,end='')=>`<div data-act="${act}" data-arg="${arg}" data-hover="border-color:var(--accent)" style="display:flex;align-items:center;gap:16px;padding:14px 16px;background:var(--s1);border:1px solid var(--line);border-radius:14px;cursor:pointer;">
+      <div style="flex:1;min-width:0;"><h3 style="font-size:var(--fs-body);font-weight:700;overflow-wrap:anywhere;">${esc(name)}</h3>${words?`<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;line-height:1.45;overflow-wrap:anywhere;">${esc(words)}</div>`:''}</div>
+      ${items.length?`<div aria-hidden="true" style="flex:0 0 auto;display:flex;gap:4px;">${items.slice(0,4).map(x=>titleThumb(x,28,40)).join('')}</div>`:''}
+      <span style="flex:0 0 auto;min-width:78px;text-align:right;font-size:var(--fs-small);color:var(--t2);">${nOf(items.length,mt)}</span>${end}</div>`;
+  const stack=inner=>`<div style="display:flex;flex-direction:column;gap:10px;">${inner}</div>`;
+  const ideas=SMART_IDEAS[mt].map(([name,r],i)=>({name,r:smartRules(r),i})).filter(x=>!had.has(JSON.stringify(x.r)));
+  return page(top+(lists.length?stack(lists.map(l=>row('openSmartList',l.id,smartName(l),l.name?smartWords(mt,l.rules):'',smartMatches(mt,l.rules))).join(''))
+      :line('No lists yet. Start from an idea below, or make your own.'))
+    +(ideas.length?`<h2 style="font-size:var(--fs-head);font-weight:700;margin:28px 0 12px;">Ideas</h2>${stack(ideas.map(x=>row('smartIdea',x.i,x.name,smartWords(mt,x.r),smartMatches(mt,x.r))).join(''))}`:''));
+}
+function smartEditor(s,head,line,error,rows){
+  const {mt,draft:d}=s,r=d.rules,mine=library.filter(x=>x.media_type===mt),items=smartMatches(mt,r),words=smartWords(mt,r);
+  const chip=(act,arg,text,on,attrs='')=>`<div data-act="${act}" data-arg="${esc(arg)}" ${attrs||`aria-pressed="${!!on}"`} style="padding:6px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-small);font-weight:600;white-space:nowrap;background:${on?'color-mix(in srgb,var(--accent) 16%,transparent)':'var(--s2)'};color:${on?'var(--accent)':'var(--t2)'};border:1px solid ${on?'color-mix(in srgb,var(--accent) 40%,transparent)':'var(--line)'};">${text}</div>`;
+  const pick=(act,opts,now)=>opts.map(([k,l])=>chip(act,k,l,k===now)).join('');
+  // What it must have reads "+ Drama", what it can't have "− Drama" struck through.
+  const tri=(act,k,v)=>r[k].includes(v)?chip(act,v,`+ ${esc(v)}`,true,`aria-label="${esc(v)}: must have it"`)
+    :r['not_'+k].includes(v)?`<div data-act="${act}" data-arg="${esc(v)}" aria-label="${esc(v)}: must not have it" style="padding:6px 11px;border-radius:8px;cursor:pointer;font-size:var(--fs-small);font-weight:600;white-space:nowrap;background:var(--s3);color:var(--t2);border:1px dashed var(--t3);">− <span style="text-decoration:line-through;">${esc(v)}</span></div>`
+    :chip(act,v,esc(v),false,`aria-label="${esc(v)}: doesn't matter"`);
+  const num=(k,label,ph,attrs)=>`<input id="in-smart-${k}" type="number" data-input="smartNum" data-key="${k}" data-enter="smartSave" aria-label="${label}, ${ph==='From'?'from':'up to'}" value="${r[k]??''}" placeholder="${ph}" ${attrs} style="width:84px;height:34px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 10px;font-size:var(--fs-small);color:var(--t1);outline:none;" />`;
+  const range=(k,label,attrs)=>`<div style="display:flex;align-items:center;gap:8px;">${num(k+'_min',label,'From',attrs)}<span style="font-size:var(--fs-small);color:var(--t3);">to</span>${num(k+'_max',label,'To',attrs)}</div>`;
+  const field=(label,inner,hint)=>`<div role="group" aria-label="${label}" style="display:grid;grid-template-columns:130px minmax(0,1fr);gap:4px 16px;padding:12px 0;border-top:1px solid var(--line2);"><div style="padding-top:7px;font-size:var(--fs-small);font-weight:600;color:var(--t3);">${label}</div>
+      <div><div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">${inner}</div>${hint?`<div style="font-size:var(--fs-small);color:var(--t3);margin-top:6px;line-height:1.45;">${hint}</div>`:''}</div></div>`;
+  const names=k=>[...new Set([...mine.flatMap(x=>x[k]||[]),...r[k],...r['not_'+k]])].sort((a,b)=>a.localeCompare(b));
+  const q=d.tagQuery.trim().toLowerCase(),tagsOn=[...r.tags,...r.not_tags],tags=names('tags');
+  const hits=q?tags.filter(t=>!tagsOn.includes(t)&&t.toLowerCase().includes(q)).slice(0,12):[];
+  const unit=smartUnit(mt),go=words&&!s.busy;
+  const bar=`<div id="smart-bar" style="position:sticky;top:0;z-index:5;padding:8px 0;">
+    <div style="display:flex;align-items:center;gap:8px;background:var(--s1);border:1px solid color-mix(in srgb,var(--accent) 55%,var(--line));border-radius:12px;padding:10px 12px;box-shadow:0 12px 30px var(--shadow);">
+      <div role="status" style="flex:1;min-width:0;font-size:var(--fs-body);"><span style="font-weight:700;">${words?`${nOf(items.length,mt)} match`:'Pick at least one rule'}</span>${words?`<div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(words)}</div>`:''}</div>
+      ${actBtn('Cancel','smartCancel','')}<div data-act="${go?'smartSave':''}" ${go?'data-hover="filter:brightness(1.1)"':'aria-disabled="true"'} style="flex:0 0 auto;padding:9px 16px;border-radius:9px;background:var(--accent);color:var(--on);font-weight:700;font-size:var(--fs-small);cursor:${go?'pointer':'default'};${go?'':'opacity:.5;'}">${s.busy?'Saving…':'Save list'}</div>
+    </div></div>`;
+  return `${head(s.id!=null?'Edit smart list':`New smart ${mt} list`)}${bar}${error}
+    <div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:14px 18px 6px;margin:8px 0 22px;">
+      <input id="in-smartName" data-input="smartName" data-enter="smartSave" maxlength="60" aria-label="Name" value="${esc(d.name)}" placeholder="${words?esc(words):'Name (optional)'}" style="width:100%;height:40px;background:var(--s2);border:1px solid var(--line);border-radius:10px;padding:0 14px;margin-bottom:14px;font-size:var(--fs-body);color:var(--t1);outline:none;" />
+      ${field('Status',STATUS[mt].map(x=>chip('smartToggle','statuses:'+x,STATUS_LABEL[x],r.statuses.includes(x))).join(''))}
+      ${field('Your score',pick('smartRated',[['any','Any'],['no','Unrated'],['yes','Rated']],r.rated==null?'any':r.rated?'yes':'no')+(r.rated===false?'':`<span style="width:8px;"></span>${range('score','Your score','min="1" max="10" step="0.5"')}`))}
+      ${field(mt==='anime'?'Episodes':'Chapters',range('length',mt==='anime'?'Episodes':'Chapters','min="0" step="1"'),`The whole ${mt==='anime'?'show':'manga'}, not your progress. A title without a known ${unit} count is left out.`)}
+      ${field('Format',FORMAT_ORDER[mt].map(x=>chip('smartToggle','formats:'+x,esc(enumLabel(x)),r.formats.includes(x))).join(''))}
+      ${field('Genres',names('genres').map(g=>tri('smartGenre','genres',g)).join(''),'Click once for genres it must have, twice for ones it must not have.')}
+      ${field('Tags',`${tagsOn.map(t=>tri('smartTag','tags',t)).join('')}<input id="in-smartTag" data-input="smartTagQuery" value="${esc(d.tagQuery)}" placeholder="Search tags" aria-label="Search tags" style="width:180px;height:34px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 10px;font-size:var(--fs-small);color:var(--t1);outline:none;" />${hits.map(t=>tri('smartTag','tags',t)).join('')}`,q&&!hits.length?`None of your ${mt} has a tag like that.`:'')}
+      ${field('Year',range('year','Year','min="1900" max="2100" step="1"'))}
+      ${field('AniList average',range('average','AniList average','min="0" max="10" step="0.1"'),'Out of 10.')}
+      ${field('Order',pick('smartSort',SMART_SORTS,r.sort))}
+    </div>
+    ${!words?'':items.length?rows(items.slice(0,SMART_PREVIEW))+(items.length>SMART_PREVIEW?line(`And ${items.length-SMART_PREVIEW} more. Save the list to see them all.`,'margin-top:14px;'):''):upcomingNote(`No ${mt} in your library match these rules.`)}`;
 }
 
 /* ---- bulk edit (PRD 4.48) ----
@@ -5373,6 +5623,7 @@ H.confirmRestore = async ()=>{
     state.backupNotice='Library restored. Your previous library was saved as "Before restore".';
     invalidateInsights();
     state.bulk=null;dropBulkJob(); // a restore sends nothing
+    _smartLists=null;state.lists=state.view==='lists'?{...state.lists,id:null,draft:null}:null;loadSmartLists(); // the lists are the backup's too
     await loadRealLibrary();
   }catch(e){ console.error('restore failed:',e); state.backupError=`Restore failed${e.detail?': '+e.detail:'.'} Your library wasn't changed.`; }
   state.backupBusy=null;render();
@@ -5631,7 +5882,7 @@ function queueSummaryView(){
     <div style="background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:32px;text-align:center;">
       <div style="font-weight:700;font-size:var(--fs-big);">${season?"That's this week's shows":all?`That's all your ${all}`:'Queue finished'}</div>
       <div style="font-family:'Overpass Mono',monospace;font-size:var(--fs-body);color:var(--t2);margin-top:10px;">Rated ${rated}${all||season?` &middot; Kept ${kept}`:''} &middot; Skipped ${skipped}</div>
-      <div data-act="cancelRating" style="display:inline-block;margin-top:24px;padding:13px 26px;border-radius:11px;background:var(--accent);color:var(--on);cursor:pointer;font-weight:700;font-size:var(--fs-body);">${season?'Back to the season':'Back to Library'}</div>
+      <div data-act="cancelRating" style="display:inline-block;margin-top:24px;padding:13px 26px;border-radius:11px;background:var(--accent);color:var(--on);cursor:pointer;font-weight:700;font-size:var(--fs-body);">${season?'Back to the season':state.rating.returnView==='lists'?'Back to the list':'Back to Library'}</div>
     </div>
   </div>`;
 }
@@ -9640,6 +9891,9 @@ function paletteCommands(){
     ...['anime','manga'].flatMap(mt=>[
       ...rankActions(mt).map(a=>action(`${a.act}-${mt}`,a.title.includes(mt)?a.title:`${a.title} (${mt})`,`${mt} rate rank duel`,()=>{from('library',mt);H[a.act]({dataset:{arg:mt}});},a.sub)),
       library.some(x=>x.media_type===mt)?action('bulk-'+mt,`Select ${mt} to change their status`,'bulk edit many multiple several',()=>startBulk(mt)):null,
+      page('smart-lists-'+mt,`Smart ${mt} lists`,'rules filter automatic custom list',()=>{from('library',mt);openSmart(mt);}),
+      ...smartListsOf(mt).map(l=>page('smart-'+l.id,smartName(l),`smart list ${mt} rules`,()=>{from('library',mt);openSmart(mt,l.id);},`Smart ${mt} list`)),
+      action('smart-new-'+mt,`New smart ${mt} list`,'rules filter automatic custom create make',()=>{from('library',mt);H.smartNew({dataset:{arg:mt}});}),
       action('pick-'+mt,`Pick ${mt==='anime'?'an anime':'a manga'}`,'random choose watch read next',()=>H.openPick({dataset:{arg:mt}})),
     ]),
     action('customize-home','Customize Home','arrange move hide sections layout widgets',()=>{H.nav({dataset:{arg:'home'}});state.homeEdit=true;render();}),
@@ -9671,7 +9925,7 @@ function paletteOpenTitle(id){
   openDetail({source:'lib',item:it});
   if(before&&before.current.item.anilist_id!==it.anilist_id)state.detailReturn=before;
   // Back can't lead into a rating that was left, so it leads to where that began.
-  if(r){state.detailReturn=r.queue?(r.season?'season':'library'):r.returnView;state.detailReturnTab=r.returnTab;}
+  if(r){state.detailReturn=r.queue&&r.returnView!=='lists'?(r.season?'season':'library'):r.returnView;state.detailReturnTab=r.returnTab;}
 }
 function paletteItems(typed){
   const q=typed.trim(),commands=paletteCommands();
@@ -9883,6 +10137,7 @@ async function pullThenLoadLibrary(){
   listsRead();
   await loadRealLibrary();
   addFinished(finished);
+  loadSmartLists();
   checkUpcoming();
   // Ask about differing criteria once per session, without waiting for the
   // user to find them under Settings.

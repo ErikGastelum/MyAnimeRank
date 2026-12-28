@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 
 use crate::friend_codes::{Pick, Question, Title};
 use crate::predict::{FriendSignal, NoPrediction, Prediction};
+use crate::smart_list::Rules;
 
 pub type DbResult<T> = rusqlite::Result<T>;
 
@@ -30,7 +31,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 14;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -350,6 +351,16 @@ CREATE TABLE IF NOT EXISTS recommendation (
     note TEXT NOT NULL DEFAULT '',
     received_at TEXT NOT NULL,
     UNIQUE (friend_name, anilist_id)
+);
+
+-- Smart lists (backlog idea 63): a name and rules (JSON, smart_list::Rules).
+-- Which titles match is worked out when a list is shown, never stored. An
+-- empty name shows the rules in words instead.
+CREATE TABLE IF NOT EXISTS smart_list (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_type TEXT NOT NULL CHECK (media_type IN ('anime','manga')),
+    name TEXT NOT NULL,
+    rules TEXT NOT NULL
 );
 ";
 
@@ -687,6 +698,19 @@ fn row_to_recommendation(r: &Row) -> DbResult<Recommendation> {
         note: r.get(4)?,
         received_at: r.get(5)?,
     })
+}
+
+/// A saved smart list (PRD 4.55).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SmartList {
+    pub id: i64,
+    pub media_type: String,
+    pub name: String,
+    pub rules: Rules,
+}
+
+fn row_to_smart_list(r: &Row) -> DbResult<SmartList> {
+    Ok(SmartList { id: r.get(0)?, media_type: r.get(1)?, name: r.get(2)?, rules: from_text(r, 3)?.unwrap_or_default() })
 }
 
 fn to_text<T: Serialize + ?Sized>(v: &T) -> String {
@@ -2799,6 +2823,39 @@ impl Db {
 
     pub fn delete_recommendation(&self, id: i64) -> DbResult<bool> {
         Ok(self.conn().execute("DELETE FROM recommendation WHERE id = ?", [id])? > 0)
+    }
+
+    // -------------------------------------------------------- smart lists ----
+
+    /// In the order they were made.
+    pub fn smart_lists(&self) -> DbResult<Vec<SmartList>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id, media_type, name, rules FROM smart_list ORDER BY id")?;
+        let lists = stmt.query_map([], row_to_smart_list)?.collect();
+        lists
+    }
+
+    pub fn add_smart_list(&self, media_type: &str, name: &str, rules: &Rules) -> DbResult<SmartList> {
+        self.conn().query_row(
+            "INSERT INTO smart_list (media_type, name, rules) VALUES (?, ?, ?) RETURNING id, media_type, name, rules",
+            params![media_type, name, to_text(rules)],
+            row_to_smart_list,
+        )
+    }
+
+    /// None when there's no such list of that media type.
+    pub fn update_smart_list(&self, id: i64, media_type: &str, name: &str, rules: &Rules) -> DbResult<Option<SmartList>> {
+        self.conn()
+            .query_row(
+                "UPDATE smart_list SET name = ?, rules = ? WHERE id = ? AND media_type = ? RETURNING id, media_type, name, rules",
+                params![name, to_text(rules), id, media_type],
+                row_to_smart_list,
+            )
+            .optional()
+    }
+
+    pub fn delete_smart_list(&self, id: i64) -> DbResult<bool> {
+        Ok(self.conn().execute("DELETE FROM smart_list WHERE id = ?", [id])? > 0)
     }
 
     // ------------------------------------------------------- this or that ----

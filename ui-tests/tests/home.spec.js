@@ -2,7 +2,9 @@
 
 const { test, expect } = require('../lib/test');
 
-const ALL = ['now', 'airing', 'daily', 'backlog', 'rate', 'sequels', 'top', 'stats'];
+const ALL = ['now', 'airing', 'daily', 'backlog', 'lists', 'rate', 'sequels', 'top', 'stats'];
+// Without a smart list, its section has nothing to show.
+const filled = (ids) => ids.filter((id) => id !== 'lists');
 const shown = (page) => page.locator('[data-home]').evaluateAll((els) => els.map((el) => el.dataset.home));
 const listed = (page) => page.locator('[data-home-row]').evaluateAll((els) => els.map((el) => el.dataset.homeRow));
 const section = (page, id) => page.locator(`[data-home="${id}"]`);
@@ -11,7 +13,7 @@ const saveLayout = (page, layout) => page.addInitScript((v) => { if (!sessionSto
 test('the app opens on Home with every section', async ({ ui, page }) => {
   await ui.openHome();
   await expect(page.getByRole('heading', { name: 'Home', exact: true })).toBeVisible();
-  await expect.poll(() => shown(page)).toEqual(ALL);
+  await expect.poll(() => shown(page)).toEqual(filled(ALL));
   await expect(ui.act('homeReset')).toHaveCount(0);
 });
 
@@ -23,19 +25,19 @@ test('sections move and hide, and stay that way', async ({ ui, page }) => {
   await ui.act('homeMove', 'top:-1').click();
   await ui.act('homeMove', 'now:-1').click({ force: true }); // first already: stays
   await ui.act('homeToggle', 'daily').click();
-  const order = ['now', 'airing', 'daily', 'backlog', 'top', 'rate', 'sequels', 'stats'];
+  const order = ['now', 'airing', 'daily', 'backlog', 'lists', 'top', 'rate', 'sequels', 'stats'];
   expect(await listed(page)).toEqual(order);
   await ui.act('homeCustomize').click();
   const without = order.filter((id) => id !== 'daily');
-  await expect.poll(() => shown(page)).toEqual(without);
+  await expect.poll(() => shown(page)).toEqual(filled(without));
   await ui.reloadHome();
-  await expect.poll(() => shown(page)).toEqual(without);
+  await expect.poll(() => shown(page)).toEqual(filled(without));
 
   // Shown again, it's back in its place.
   await ui.act('homeCustomize').click();
   await ui.act('homeToggle', 'daily').click();
   await ui.act('homeCustomize').click();
-  await expect.poll(() => shown(page)).toEqual(order);
+  await expect.poll(() => shown(page)).toEqual(filled(order));
 
   await ui.act('homeCustomize').click();
   await ui.act('homeReset').click();
@@ -49,9 +51,9 @@ test('a section can be dragged down and up', async ({ ui, page }) => {
   await ui.act('homeCustomize').click();
   const row = (id) => page.locator(`[data-home-row="${id}"]`);
   await row('now').dragTo(row('backlog'), { targetPosition: { x: 200, y: 50 } });
-  await expect.poll(() => listed(page)).toEqual(['airing', 'daily', 'backlog', 'now', 'rate', 'sequels', 'top', 'stats']);
+  await expect.poll(() => listed(page)).toEqual(['airing', 'daily', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top', 'stats']);
   await row('stats').dragTo(row('airing'), { targetPosition: { x: 200, y: 5 } });
-  await expect.poll(() => listed(page)).toEqual(['stats', 'airing', 'daily', 'backlog', 'now', 'rate', 'sequels', 'top']);
+  await expect.poll(() => listed(page)).toEqual(['stats', 'airing', 'daily', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top']);
   await expect(page.locator('[data-drop-mark]')).toHaveCount(0);
   await expect(row('stats')).toHaveCSS('opacity', '1');
 });
@@ -86,7 +88,7 @@ test('arranging works from the keyboard and keeps the focus', async ({ ui, page 
   for (let i = 0; i < ALL.length + 1; i++) await page.keyboard.press('Enter');
   expect((await listed(page)).at(-1)).toBe('now');
   await expect(down).toBeFocused();
-  await expect(down).toHaveAccessibleName('Move Continue watching and reading down, now 8 of 8');
+  await expect(down).toHaveAccessibleName('Move Continue watching and reading down, now 9 of 9');
   await ui.act('homeToggle', 'now').focus();
   await page.keyboard.press('Space');
   await expect(ui.act('homeToggle', 'now')).toHaveAccessibleName('Show Continue watching and reading');
@@ -103,7 +105,7 @@ for (const broken of ['not json', 'null', '[]', '{"order":3,"hidden":{}}']) {
   test(`a layout that can't be read falls back to the original: ${broken}`, async ({ ui, page }) => {
     await saveLayout(page, broken);
     await ui.openHome();
-    await expect.poll(() => shown(page)).toEqual(ALL);
+    await expect.poll(() => shown(page)).toEqual(filled(ALL));
   });
 }
 
@@ -373,5 +375,5 @@ test('Ctrl+K opens Home, and Customize from any page', async ({ ui, page }) => {
   expect(await listed(page)).toEqual(ALL);
   // The Home tab leads back to the page itself.
   await ui.nav('home');
-  await expect.poll(() => shown(page)).toEqual(ALL);
+  await expect.poll(() => shown(page)).toEqual(filled(ALL));
 });

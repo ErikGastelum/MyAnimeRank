@@ -59,6 +59,9 @@ hides the ones you don't want.
 **Select** on the Anime and Manga tabs changes the status of many titles at once.
 It says how many before it does, and names any title AniList didn't take.
 
+**Smart lists** on the Anime and Manga tabs fill themselves: set rules such as
+"unrated, up to 12 episodes" once, and the list always shows what matches.
+
 **Duels & recs** on the Social tab is for friends who use the app too: answer the
 same This or That questions and compare, or recommend a title with a note. Each
 is a message to copy into any chat, which your friend pastes into their app.
@@ -153,7 +156,7 @@ cargo clippy --all-targets     # lint; kept warning-free
 
 The UI tests open the app's pages in a real browser and click through them:
 every page, rating, This or That, sync conflicts, notes, themes, settings, the
-keyboard, the command palette, bulk edit and adding many titles.
+keyboard, the command palette, bulk edit, smart lists and adding many titles.
 Each test starts the real app (`--serve`) on a new, empty library with its own
 fake AniList, so they never touch your library or anyone's AniList account.
 They need Node 22.13 or newer.

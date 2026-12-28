@@ -12220,3 +12220,71 @@ async fn a_failed_check_changes_nothing_and_the_next_one_catches_up() {
     lists.lock().unwrap().remove(&2);
     assert_eq!(sync::check(&st).await.unwrap().unwrap()["finished"], json!([local_id(&st, 1)]));
 }
+
+// ------------------------------------------------- smart lists (PRD 4.55) ----
+
+#[tokio::test]
+async fn smart_lists_are_kept_edited_and_deleted_without_asking_anilist() {
+    let fake = code_anilist().await;
+    let st = app_of(&fake, "Erik", (42, "Aiko"), &[]);
+    mine(&st, 1, "anime", "completed", None, &["Action"]);
+    let before = st.db.get_media_by_anilist_id(1).unwrap();
+    assert_eq!(call(&st, "GET", "/smart-lists", None).await, (200, json!({"lists": []})));
+
+    let short = json!({"media_type": "anime", "name": "  Short ones ", "rules": {"rated": false, "length_max": 12}});
+    let (status, made) = call(&st, "POST", "/smart-lists", Some(short)).await;
+    assert_eq!((status, &made["name"], &made["rules"]["rated"], &made["rules"]["length_max"]), (200, &json!("Short ones"), &json!(false), &json!(12)), "{made}");
+    // Without a name the page shows the rules in words.
+    let (status, manga) = call(&st, "POST", "/smart-lists", Some(json!({"media_type": "manga", "rules": {"statuses": ["reading"], "sort": "length"}}))).await;
+    assert_eq!((status, &manga["name"]), (200, &json!("")), "{manga}");
+    assert_eq!(call(&st, "GET", "/smart-lists", None).await.1["lists"], json!([made, manga]));
+
+    let path = format!("/smart-lists/{}", made["id"]);
+    let edit = |media_type: &str| Some(json!({"media_type": media_type, "name": "Movies", "rules": {"formats": ["MOVIE"]}}));
+    let (status, edited) = call(&st, "PUT", &path, edit("anime")).await;
+    assert_eq!((status, &edited["id"], &edited["name"], &edited["rules"]["rated"]), (200, &made["id"], &json!("Movies"), &Value::Null), "{edited}");
+    // An anime list stays one.
+    assert_eq!(call(&st, "PUT", &path, edit("manga")).await.0, 404);
+
+    assert_eq!(call(&st, "DELETE", &path, None).await.0, 200);
+    assert_eq!(call(&st, "DELETE", &path, None).await.0, 404);
+    assert_eq!(call(&st, "PUT", &path, edit("anime")).await.0, 404);
+    assert_eq!(call(&st, "GET", "/smart-lists", None).await.1["lists"], json!([manga]));
+    assert_eq!((fake.calls().len(), st.db.get_media_by_anilist_id(1).unwrap(), st.db.queued_pushes().unwrap()), (0, before, vec![]));
+}
+
+#[tokio::test]
+async fn a_smart_list_that_makes_no_sense_isnt_saved() {
+    let fake = code_anilist().await;
+    let st = app_of(&fake, "Erik", (42, "Aiko"), &[]);
+    let long = "é".repeat(61);
+    for (why, media_type, name, rules) in [
+        ("no rules", "anime", "All", json!({})),
+        ("only an order", "anime", "All", json!({"sort": "score"})),
+        ("a manga status", "anime", "x", json!({"statuses": ["reading"]})),
+        ("no such order", "anime", "x", json!({"rated": true, "sort": "luck"})),
+        ("a score on unrated titles", "anime", "x", json!({"rated": false, "score_min": 8})),
+        ("an empty genre", "anime", "x", json!({"genres": [""]})),
+        ("words for a number", "anime", "x", json!({"length_max": "twelve"})),
+        ("a long name", "anime", &long, json!({"rated": true})),
+    ] {
+        let body = json!({"media_type": media_type, "name": name, "rules": rules});
+        assert_eq!(call(&st, "POST", "/smart-lists", Some(body)).await.0, 422, "{why}");
+    }
+    let body = json!({"media_type": "novel", "name": "x", "rules": {"rated": true}});
+    assert_eq!(call(&st, "POST", "/smart-lists", Some(body)).await.0, 400);
+    let body = json!({"media_type": "anime", "name": "é".repeat(60), "rules": {"rated": true}});
+    assert_eq!(call(&st, "POST", "/smart-lists", Some(body)).await.0, 200);
+    assert_eq!(st.db.smart_lists().unwrap().len(), 1);
+}
+
+#[test]
+fn an_older_library_gets_its_smart_lists_after_a_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    drop(Db::open(&path).unwrap());
+    rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE smart_list; PRAGMA user_version = 12;").unwrap();
+    let db = Db::open(&path).unwrap();
+    assert_eq!((kinds(&db.list_backups().unwrap()), user_version(&path)), (vec![Kind::Migration], db::SCHEMA_VERSION));
+    assert_eq!(db.smart_lists().unwrap(), vec![]);
+}
