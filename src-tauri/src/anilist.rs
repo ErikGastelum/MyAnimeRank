@@ -365,9 +365,9 @@ impl AniList {
     }
 
     /// `search`, for finding the title a typed name means.
-    pub async fn search_catalog(&self, query: &str, media_type: &str) -> AlResult<Vec<CatalogTitle>> {
+    pub async fn search_catalog(&self, query: &str, media_type: &str, most: usize) -> AlResult<Vec<CatalogTitle>> {
         let q = format!(
-            "query ($q: String, $type: MediaType) {{ Page(page: 1, perPage: 10) {{
+            "query ($q: String, $type: MediaType) {{ Page(page: 1, perPage: {most}) {{
                media(search: $q, type: $type, format_not_in: [MUSIC], sort: SEARCH_MATCH) {{ {CATALOG_FIELDS} }} }} }}"
         );
         let data = self.graphql(&q, Some(json!({"q": query, "type": al_type(media_type)})), None, 15).await?;

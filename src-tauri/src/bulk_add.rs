@@ -16,6 +16,10 @@ pub const PER_PAGE: usize = 50;
 /// a search of its own: AniList takes 30 requests a minute.
 pub const KNOWN_PAGES: usize = 10;
 const MAX_OTHERS: usize = 5;
+/// How near a name has to be to be offered for one AniList doesn't find
+/// (`Catalog::nearest`), and to be taken without searching any further.
+const NEAR: f64 = 0.6;
+pub const VERY_NEAR: f64 = 0.85;
 
 /// A title as the names are compared with it: everything it's also called.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -235,6 +239,84 @@ impl Catalog {
     }
 }
 
+impl Catalog {
+    /// The titles most like a name AniList's search finds nothing for: one
+    /// with a wrong word or a typing mistake. Never sure. Also says how near
+    /// the best one is, 1 at most.
+    pub fn nearest(&self, typed: &str) -> Option<(Found, f64)> {
+        let typed = words(typed);
+        let score = |i: usize| self.names[i].0.iter().map(|n| likeness(&typed, &n.words)).fold(0.0, f64::max);
+        let mut near: Vec<(usize, f64)> = (0..self.len()).map(|i| (i, score(i))).filter(|(_, s)| *s >= NEAR).collect();
+        near.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let top = near.first()?.1;
+        // Of a few about as near, such as its seasons, the best known.
+        let popularity = |i: usize| self.titles[i].popularity;
+        let known = |within: f64| near.iter().filter(|(_, s)| *s >= top - within).map(|(i, _)| *i).max_by_key(|&i| popularity(i));
+        // And as in `find`, a famous title rather than an obscure one that
+        // has its nickname.
+        let (first, famous) = (known(0.05)?, known(0.2)?);
+        let best = if popularity(famous) > popularity(first) * 10 { famous } else { first };
+        let others = near.iter().map(|(i, _)| *i).filter(|&i| i != best).take(MAX_OTHERS).collect();
+        Some((Found { best, sure: false, others }, top))
+    }
+}
+
+/// How much of `typed` is in `name`, and a little of how much of `name` is in
+/// `typed`, from 0 to 1. Long words say more than short ones.
+fn likeness(typed: &[String], name: &[String]) -> f64 {
+    let covered = |these: &[String], by: &[String]| {
+        let (mut found, mut total) = (0.0, 0.0);
+        for w in these {
+            let len = w.chars().count() as f64;
+            total += len;
+            found += len * by.iter().map(|b| same_word(w, b)).fold(0.0, f64::max);
+        }
+        if total == 0.0 { 0.0 } else { found / total }
+    };
+    // Or the same but for the spaces: "Kong Ming" for "Kongming".
+    let whole = same_word(&typed.concat(), &name.concat());
+    whole.max(0.8 * covered(typed, name) + 0.2 * covered(name, typed))
+}
+
+/// 1 for the same word, a little less for one mistyped, 0 for another.
+fn same_word(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let longest = a.len().max(b.len());
+    // One letter wrong in five or so. Numbers and short words are exact.
+    let allowed = longest / 4;
+    if allowed == 0 || a.len().abs_diff(b.len()) > allowed || a.iter().chain(&b).any(|c| c.is_numeric()) {
+        return 0.0;
+    }
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let change = corner + usize::from(x != y);
+            corner = row[j + 1];
+            row[j + 1] = change.min(row[j] + 1).min(corner + 1);
+        }
+    }
+    let wrong = row[b.len()];
+    if wrong > allowed { 0.0 } else { 1.0 - wrong as f64 / longest as f64 }
+}
+
+/// What to search for when AniList finds nothing for the whole name: it needs
+/// every word to be right, so each half on its own. Words that have an
+/// apostrophe, typed or not, are left out, as "whats" doesn't find "What's".
+pub fn parts(typed: &str) -> Vec<String> {
+    const SHORTENED: &str = " whats thats its lets hes shes theres heres whos cant dont wont didnt doesnt isnt arent wasnt couldnt \
+        wouldnt shouldnt havent hasnt im ive ill id youre youve youll theyre ";
+    let all: Vec<&str> = typed.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| !w.is_empty()).collect();
+    let right = |w: &&str| !w.contains(['\'', '’', '`']) && !SHORTENED.contains(&format!(" {} ", w.to_lowercase()));
+    let kept: Vec<&str> = all.iter().copied().filter(right).collect();
+    let (first, last) = kept.split_at(kept.len() / 2);
+    [last, first].into_iter().map(|half| half.join(" ")).filter(|half| half.chars().count() > 2 && half != typed.trim()).collect()
+}
+
 /// The names of a list as titles are compared with them.
 pub struct Typed(HashSet<String>);
 
@@ -344,6 +426,29 @@ mod tests {
         assert_eq!((found.best, found.sure), (9, false));
         assert_eq!(pick("bleach"), None);
         assert_eq!(pick("?!"), None);
+    }
+
+    #[test]
+    fn a_name_typed_wrong_is_offered_but_never_sure() {
+        let mut all = catalog();
+        all.push(title("Goblin", "So What's Wrong with Getting Reborn as a Goblin?", &[], 10_000));
+        all.push(title("Goblin Slayer", "GOBLIN SLAYER", &[], 400_000));
+        let near = |typed: &str| among(&all).nearest(typed).map(|(f, _)| (all[f.best].fields.title_english.clone().unwrap(), f.sure));
+        for (typed, want) in [
+            ("so whats wrong with being reborn as a goblin", "So What's Wrong with Getting Reborn as a Goblin?"),
+            ("atack on titan", "Attack on Titan"),
+            ("neon genisis evangellion", "Neon Genesis Evangelion"),
+            ("mob psyco 100", "Mob Psycho 100"),
+            ("demon slyer", "Demon Slayer: Kimetsu no Yaiba"),
+            ("gob lin slayr", "GOBLIN SLAYER"),
+        ] {
+            assert_eq!(near(typed), Some((want.into(), false)), "{typed}");
+        }
+        assert_eq!(near("no such show"), None);
+        assert_eq!(near("?!"), None);
+        assert_eq!(parts("so whats wrong with being reborn as a goblin"), ["reborn as a goblin", "so wrong with being"]);
+        assert_eq!(parts("Komi can't communicate"), ["communicate", "Komi"]);
+        assert_eq!(parts("Bleech"), Vec::<String>::new());
     }
 
     #[test]

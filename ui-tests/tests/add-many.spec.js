@@ -118,10 +118,20 @@ test('a title ticked while others are being added stays ticked', async ({ ui, pa
 
 test('a name that was not found can be searched for by hand', async ({ ui, page }) => {
   await openAddMany(ui);
-  await paste(ui, 'Whale of Tin');
+  await paste(ui, 'No Such Show');
   await ui.act('addByHand').click();
-  await expect(page.locator('#in-addQuery')).toHaveValue('Whale of Tin');
-  await expect(page.getByText('No anime match “Whale of Tin”.')).toBeVisible();
+  await expect(page.locator('#in-addQuery')).toHaveValue('No Such Show');
+  await expect(page.getByText('No anime match “No Such Show”.')).toBeVisible();
+});
+
+test('a name with a wrong word is offered, unticked, for you to check', async ({ ui }) => {
+  await openAddMany(ui);
+  await paste(ui, 'Whale of Tin\nLantren Keepers');
+  await expect(section(ui, 'Check these first (2)')).toContainText('you wrote “Whale of Tin”');
+  await expect(box(ui, 'Tin Whale')).not.toBeChecked();
+  await expect(box(ui, 'Lantern Keepers')).not.toBeChecked();
+  await box(ui, 'Tin Whale').click();
+  await expect(bar(ui)).toContainText('1 ticked');
 });
 
 test('goes on to rate what was added', async ({ ui, page }) => {
