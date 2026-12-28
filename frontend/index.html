@@ -3461,9 +3461,10 @@ function bottomNav(){
      body   its HTML, or '' to leave it out while there's nothing to show
      load   optional: fetches what body needs, when Home opens and after every
             edit, so it should do nothing when that's there already
-     link   optional: [action, argument, text] beside the heading */
+     link   optional: [action, argument, text] beside the heading
+     tools  optional: other HTML there, '' for none */
 const HOME_SECTIONS=[
-  {id:'now',name:'Continue watching and reading',about:"Everything you're in the middle of, with +1.",body:homeNow},
+  {id:'now',name:'Continue watching and reading',about:"Everything you're in the middle of, with +1. Anime and manga each have their own list.",body:homeNow,tools:homeNowSwitch},
   {id:'airing',name:'Airing this week',about:"The next episodes of what you're watching.",body:homeAiring,link:['openSeason','airing','See all']},
   {id:'daily',name:'Daily duel',about:'One pair a day to compare, for anime and for manga.',body:homeDaily},
   {id:'backlog',name:'Next in your backlog',about:'The top of your Planning lists, in the order you ranked them.',body:homeBacklog},
@@ -3501,7 +3502,7 @@ function homeView(){
   const shown=homeShown(),sections=shown.map(s=>[s,s.body()]).filter(([,body])=>body);
   if(!sections.length)return page(customize,upcomingNote(shown.length?'None of the sections on this page has anything to show right now.':'Every section is hidden. Press Customize to bring some back.'));
   return page(customize,sections.map(([s,body])=>`<section data-home="${s.id}" aria-labelledby="home-${s.id}" style="margin-bottom:30px;">
-    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:12px;"><h2 id="home-${s.id}" style="font-size:var(--fs-head);font-weight:700;">${s.name}</h2>${s.link?homeLink(...s.link):''}</div>
+    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:12px;"><h2 id="home-${s.id}" style="font-size:var(--fs-head);font-weight:700;">${s.name}</h2>${s.link?homeLink(...s.link):''}${s.tools?s.tools():''}</div>
     ${body}
   </section>`).join(''));
 }
@@ -3511,13 +3512,26 @@ const homeLink=(act,arg,text,tip)=>`<span data-act="${act}" data-arg="${arg}"${t
 // In the order they had when the page opened: +1 updates a title, and moving
 // it to the front would put another one under the next click.
 let _homeNow=null;
+const inProgress=x=>/^(re)?(watching|reading)$/.test(x.status);
+const homeNowTypes=()=>MEDIA_SEG.filter(([mt])=>library.some(x=>x.media_type===mt&&inProgress(x)));
+// The one picked last, on this computer, or the other while that has nothing.
+function homeNowType(){
+  let mt=null;
+  try{mt=localStorage.getItem('mar_home_now');}catch(e){}
+  const types=homeNowTypes().map(([k])=>k);
+  return types.includes(mt)?mt:types[0];
+}
+// Only when there are both to switch between.
+function homeNowSwitch(){const types=homeNowTypes();return types.length>1?segSwitch('homeNowType',types,homeNowType()):'';}
+H.homeNowType = (el)=>{try{localStorage.setItem('mar_home_now',el.dataset.arg);}catch(e){console.error('saving the Home switch failed:',e);}render();};
 function homeNow(){
-  const items=library.filter(x=>/^(re)?(watching|reading)$/.test(x.status)).sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at)));
+  const mt=homeNowType();
+  let items=library.filter(inProgress).sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at)));
   if(!_homeNow)_homeNow=items.map(x=>x.id);
   const at=x=>_homeNow.indexOf(x.id); // -1, first, for one started since
-  items.sort((a,b)=>at(a)-at(b));
+  items=items.filter(x=>x.media_type===mt).sort((a,b)=>at(a)-at(b));
   if(!items.length)return '';
-  return `<div data-shelf="home-now" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:10px;">${items.map(it=>{
+  return `<div data-shelf="home-now:${mt}" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:10px;">${items.map(it=>{
     const total=totalCount(it),name=displayTitle(it);
     return `<div style="flex:0 0 120px;width:120px;min-width:0;">
       ${realCover(it,`data-act="openDetail" data-arg="${it.id}" title="${esc(name)}"`,'')}
