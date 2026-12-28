@@ -1350,7 +1350,7 @@ async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> A
         let known = (1..=bulk_add::KNOWN_PAGES).filter_map(|page| st.cache.get(&popular_key(&body.media_type, page)));
         let known = known.flat_map(|page| serde_json::from_value::<Vec<CatalogTitle>>(page).unwrap_or_default());
         for name in &body.names {
-            let titles = st.anilist.at(Priority::Normal).search_catalog(&bulk_add::search_text(name), &body.media_type, 10).await?;
+            let titles = st.anilist.at(Priority::Normal).search_catalog(&bulk_add::search_text(name), &body.media_type, false).await?;
             titles.into_iter().for_each(|t| catalog.add(t));
         }
         searched = catalog.len();
@@ -1407,7 +1407,7 @@ async fn nearest(st: &Shared, catalog: &mut Catalog, name: &str, media_type: &st
         if catalog.nearest(name).is_some_and(|(_, how)| how >= bulk_add::VERY_NEAR) {
             break;
         }
-        let titles = st.anilist.at(Priority::Normal).search_catalog(&part, media_type, 25).await?;
+        let titles = st.anilist.at(Priority::Normal).search_catalog(&part, media_type, true).await?;
         titles.into_iter().for_each(|t| catalog.add(t));
     }
     Ok(catalog.nearest(name).map(|(found, _)| found))

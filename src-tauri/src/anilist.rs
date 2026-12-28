@@ -364,11 +364,14 @@ impl AniList {
             .collect()
     }
 
-    /// `search`, for finding the title a typed name means.
-    pub async fn search_catalog(&self, query: &str, media_type: &str, most: usize) -> AlResult<Vec<CatalogTitle>> {
+    /// `search`, for finding the title a typed name means. With `part`, the
+    /// query is only part of the name: more titles, and no adult ones, which
+    /// nobody asked for.
+    pub async fn search_catalog(&self, query: &str, media_type: &str, part: bool) -> AlResult<Vec<CatalogTitle>> {
+        let (most, adult) = if part { (25, "isAdult: false, ") } else { (10, "") };
         let q = format!(
             "query ($q: String, $type: MediaType) {{ Page(page: 1, perPage: {most}) {{
-               media(search: $q, type: $type, format_not_in: [MUSIC], sort: SEARCH_MATCH) {{ {CATALOG_FIELDS} }} }} }}"
+               media(search: $q, type: $type, {adult}format_not_in: [MUSIC], sort: SEARCH_MATCH) {{ {CATALOG_FIELDS} }} }} }}"
         );
         let data = self.graphql(&q, Some(json!({"q": query, "type": al_type(media_type)})), None, 15).await?;
         map_catalog(&data["Page"]["media"])

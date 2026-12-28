@@ -11754,16 +11754,24 @@ async fn a_date_set_on_anilist_before_the_clearing_save_stays() {
 /// offered.
 #[tokio::test]
 async fn a_name_with_a_wrong_word_is_searched_by_its_halves() {
-    let fake = fake_anilist(|_, v| {
-        let mut goblin = media_node(7, "ANIME");
-        goblin["title"]["english"] = json!("So What's Wrong with Getting Reborn as a Goblin?");
-        let found = if v["q"] == "reborn as a goblin" { vec![goblin] } else { vec![] };
+    let fake = fake_anilist(|q, v| {
+        let named = |id: i64, name: &str| {
+            let mut m = media_node(id, "ANIME");
+            m["title"]["english"] = json!(name);
+            m
+        };
+        let found = match v["q"].as_str() {
+            Some("reborn as a goblin") => vec![named(7, "So What's Wrong with Getting Reborn as a Goblin?")],
+            // An adult title, which AniList leaves out only when asked to.
+            Some("Breaking") if !q.contains("isAdult: false") => vec![named(8, "Breaking Bed")],
+            _ => vec![],
+        };
         (200, json!({"data": {"Page": {"media": found}}}), None)
     })
     .await;
     let st = state_with(&fake);
     login(&st);
-    for (name, found, asked) in [("so whats wrong with being reborn as a goblin", json!(7), 2), ("there is no such show", Value::Null, 3)] {
+    for (name, found, asked) in [("so whats wrong with being reborn as a goblin", json!(7), 2), ("there is no such show", Value::Null, 3), ("Breaking Bad", Value::Null, 3)] {
         let before = fake.calls().len();
         let (code, b) = call(&st, "POST", "/catalog/match", Some(json!({"media_type": "anime", "names": [name], "search": true}))).await;
         let r = &b["results"][0];
