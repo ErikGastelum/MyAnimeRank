@@ -219,6 +219,7 @@ pub fn router(st: Shared) -> Router {
     let protected = Router::new()
         .route("/auth/score-format/confirm", post(confirm_score_format))
         .route("/search", get(search_media))
+        .route("/search/near", get(search_near))
         .route("/media", post(import_media))
         .route("/media/{id}", get(get_media).delete(delete_media))
         .route("/media/by-anilist/{id}", get(get_media_by_anilist))
@@ -391,6 +392,27 @@ async fn search_media(State(st): State<Shared>, q: Params) -> ApiResult {
         return Err(ApiError::new(400, "type must be 'anime' or 'manga'"));
     }
     let results = st.anilist.search(query, media_type).await?;
+    ok(json!({"results": results, "q": query}))
+}
+
+/// GET /search/near: the titles most like a search that found nothing, the
+/// nearest first. Three requests at most, one of them for the whole titles,
+/// as adding one keeps what the page has of it. One more, once a day, when no
+/// popular titles have been read yet: a name of one word has no halves.
+async fn search_near(State(st): State<Shared>, q: Params) -> ApiResult {
+    let query = required(&q, "q")?;
+    let media_type = required(&q, "type")?;
+    check_media_type(Some(media_type), "type")?;
+    let mut catalog = Catalog::default();
+    let mut known = known_titles(&st, media_type);
+    if known.is_empty() {
+        known = popular_titles(&st, media_type, 1).await?;
+    }
+    known.into_iter().for_each(|t| catalog.add(t));
+    let near = nearest(&st, &mut catalog, query, media_type).await?;
+    let ids: Vec<i64> = near.iter().flat_map(|f| [f.best].into_iter().chain(f.others.iter().copied())).map(|i| catalog.title(i).fields.anilist_id).collect();
+    let mut results = if ids.is_empty() { vec![] } else { st.anilist.at(Priority::Normal).get_by_ids(&ids).await? };
+    results.sort_by_key(|t| ids.iter().position(|id| *id == t.anilist_id));
     ok(json!({"results": results, "q": query}))
 }
 
@@ -1398,8 +1420,6 @@ async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> A
     let mut searched = 0;
     let mut unchecked = HashSet::new();
     if body.search {
-        let known = (1..=bulk_add::KNOWN_PAGES).filter_map(|page| st.cache.get(&popular_key(&body.media_type, page)));
-        let known = known.flat_map(|page| serde_json::from_value::<Vec<CatalogTitle>>(page).unwrap_or_default());
         for name in &body.names {
             let titles = st.anilist.at(Priority::Normal).search_catalog(&bulk_add::search_text(name), &body.media_type, false).await?;
             titles.into_iter().for_each(|t| catalog.add(t));
@@ -1407,7 +1427,7 @@ async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> A
         searched = catalog.len();
         // A search for "Evangelion" can leave the series out, so the popular
         // titles already here count too.
-        known.for_each(|t| catalog.add(t));
+        known_titles(&st, &body.media_type).into_iter().for_each(|t| catalog.add(t));
         if let (0, Some(name)) = (searched, body.names.first()) {
             let near = nearest(&st, &mut catalog, name, &body.media_type).await?;
             return ok(json!({"results": [matched(&catalog, name, near, false)]}));
@@ -1439,6 +1459,12 @@ async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> A
         })
         .collect();
     ok(json!({"results": results}))
+}
+
+/// The popular titles already read from AniList.
+fn known_titles(st: &Shared, media_type: &str) -> Vec<CatalogTitle> {
+    let pages = (1..=bulk_add::KNOWN_PAGES).filter_map(|page| st.cache.get(&popular_key(media_type, page)));
+    pages.flat_map(|page| serde_json::from_value::<Vec<CatalogTitle>>(page).unwrap_or_default()).collect()
 }
 
 fn matched(catalog: &Catalog, name: &str, found: Option<Found>, unchecked: bool) -> Value {

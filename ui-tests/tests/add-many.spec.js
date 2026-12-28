@@ -134,6 +134,51 @@ test('a name with a wrong word is offered, unticked, for you to check', async ({
   await expect(bar(ui)).toContainText('1 ticked');
 });
 
+test('the search box offers the closest titles, and says so', async ({ ui, page, anilist }) => {
+  await openAddMany(ui);
+  await page.locator('#in-addQuery').fill('Whale of Tin');
+  await expect(page.locator('.near-note')).toContainText('Nothing matches “Whale of Tin” exactly');
+  await expect(box(ui, 'Tin Whale')).not.toBeChecked();
+  await expect(bar(ui)).toContainText('Tick titles to add');
+  await box(ui, 'Tin Whale').click();
+  await expect(bar(ui)).toContainText('1 ticked');
+  // Typing on, only what it ends with is looked up, and a real match has no note.
+  anilist.requests.length = 0;
+  await page.locator('#in-addQuery').fill('');
+  await page.locator('#in-addQuery').pressSequentially('zzz whale of lantern', { delay: 60 });
+  await page.locator('#in-addQuery').fill('tin whale');
+  await expect(box(ui, 'Tin Whale')).toBeChecked();
+  await expect(page.locator('.near-note')).toHaveCount(0);
+  expect(anilist.requests.filter((r) => r.includes('SEARCH_MATCH')).length).toBe(1);
+});
+
+test('a search goes on while you search the other type', async ({ ui, page }) => {
+  await openAddMany(ui);
+  await page.locator('#in-addQuery').fill('Whale of Tin');
+  // Its first search is over, and the closest titles aren't there yet.
+  await page.waitForResponse((r) => r.url().includes('/search?'));
+  await ui.act('setAddType', 'manga').click();
+  await page.locator('#in-addQuery').fill('undertow');
+  await expect(box(ui, 'Undertow')).toBeVisible();
+  await ui.act('setAddType', 'anime').click();
+  await expect(page.locator('.near-note')).toContainText('Whale of Tin');
+  await expect(box(ui, 'Tin Whale')).toBeVisible();
+  // The same before the first one is even sent.
+  await page.locator('#in-addQuery').fill('lantern');
+  await ui.act('setAddType', 'manga').click();
+  await page.locator('#in-addQuery').fill('under');
+  await ui.act('setAddType', 'anime').click();
+  await expect(box(ui, 'Lantern Keepers')).toBeVisible();
+});
+
+test("says so when the closest titles can't be looked up", async ({ ui, page }) => {
+  ui.expectError(/failed|50\d/);
+  await openAddMany(ui);
+  await page.route('**/search/near?*', (route) => route.fulfill({ status: 502, json: { detail: 'AniList is down' } }));
+  await page.locator('#in-addQuery').fill('Whale of Tin');
+  await expect(page.getByText("Couldn't reach AniList. Try again shortly.")).toBeVisible();
+});
+
 test('goes on to rate what was added', async ({ ui, page }) => {
   await openAddMany(ui);
   await box(ui, 'Lantern Keepers').click();
