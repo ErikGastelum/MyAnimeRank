@@ -63,6 +63,9 @@ It says how many before it does, and names any title AniList didn't take.
 same This or That questions and compare, or recommend a title with a note. Each
 is a message to copy into any chat, which your friend pastes into their app.
 
+**Clean up** in the Rank menu lists titles with no score, missing progress or missing
+dates, to fill in from one page. It never fills in anything itself.
+
 Everything works from the keyboard too: Tab to move, Enter or Space to press,
 the arrows within a list or menu, Escape to close. Ctrl+K (Cmd+K on a Mac)
 opens a search box over any page: type to jump to a title of yours, a page or an
@@ -153,7 +156,8 @@ cargo clippy --all-targets     # lint; kept warning-free
 
 The UI tests open the app's pages in a real browser and click through them:
 every page, rating, This or That, sync conflicts, notes, themes, settings, the
-keyboard, the command palette, bulk edit, adding many titles and undo.
+keyboard, the command palette, bulk edit, adding many titles, the cleanup page
+and undo.
 Each test starts the real app (`--serve`) on a new, empty library with its own
 fake AniList, so they never touch your library or anyone's AniList account.
 They need Node 22.13 or newer.

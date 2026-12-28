@@ -704,6 +704,21 @@ A list of what you changed on your titles, each entry with Undo (backlog idea 68
 | FR-296 | **After a bulk edit.** The line that follows a bulk edit (FR-256) has Undo for it, and then follows the undo the same way. The line is on Recent changes too. |
 | FR-297 | **Backups and accounts.** The log is part of the library, so restoring a backup brings back the log it had. |
 
+## 4.54 Library Cleanup
+
+Backlog idea 69. One page per media type for what your library is missing: scores, progress and dates. It reads only the library and saves through the same endpoints as a title's own page. No endpoint or schema change.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-298 | **Where.** "Clean up your anime" (or manga) in that tab's Rank menu (FR-207), Home's "Rate and rank" and the command palette (4.47), with how many titles are missing what. It isn't there when nothing is. The page has three tabs, Scores, Progress and Dates, each with its count, and opens on the first that has something. |
+| FR-299 | **Nothing by itself.** The page never fills in or suggests a value, and no button fills in more than one title. A title changes only by what you type or press in its row, saved and sent to AniList like the same edit on its own page (FR-24, FR-326). |
+| FR-300 | **Scores.** The titles "Rate N unrated" walks through (FR-68). "Rate all N" starts that same queue, which leads back here, and Rate on a row rates one title. Titles with only an overall from AniList count as scored; Rate all (FR-191) puts those first. |
+| FR-301 | **Progress.** Completed titles counted short of their total, or at 0 when AniList has no total, and paused or dropped titles at 0. Each has a number to type; a completed one also has "Watched all 12" ("Read all 40"). A title you're watching at 0 isn't listed: it may not have begun. The status never changes from here. |
+| FR-302 | **Dates.** A start date for everything but Planning, and a finish date for what you finished, rewatches included. A date AniList has only in part, such as a year, isn't missing. Titles with one of the two come first; those with neither are under "No dates", which says that this is normal for titles finished before you kept track or added as already completed (FR-332). The fields and their messages are the title page's (FR-181). |
+| FR-303 | **Leave out.** Progress and Dates have "Leave out" on each title, and "No dates" has it for all of them at once. What's left out is no longer listed or counted; "Show the N left out" brings titles back, one or all. Kept on this computer, per AniList account, and not part of a library backup. |
+| FR-304 | **Rows stay put.** A row that has everything stays where it is with a check, so a typing mistake can still be put right, until the tab is opened again. |
+| FR-305 | **Long lists.** 50 titles at a time, most recently updated first. A title opens its page, and Back finds the list scrolled as it was. |
+
 ## 4.56 Watch Together
 
 The titles on your Planning list that are on a friend's Planning list too (backlog idea 85), so there's something ready the next time you watch or read with someone. The math is in `src-tauri/src/together.rs`. It reads only your library and friends' stored lists (4.12): no list is fetched for it, and nothing it computes is stored or pushed. One new endpoint, no schema change.
@@ -2065,6 +2080,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M48 | Desktop widget (4.51, FR-266 to FR-269, backlog idea 90): the next episode and what you're watching in a small window on the desktop; no endpoint or schema change. |
 | M49 | Detailed taste profile and taste map (4.52, FR-270 to FR-277, backlog idea 78): a fuller Taste tab whose rows open to their titles, and your titles grouped by similarity; GET /taste-map and `taste_detail` on GET /insights, no schema change. |
 | M50 | Recent changes and undo (4.53, FR-290 to FR-297, backlog idea 68): a list of what you changed with Undo and Redo for each, a whole bulk edit included, here and on AniList; GET /edits, GET /edits/{id}, POST /edits/{id}/undo and /redo, the `edit`, `edit_title` and `rating_cleared` tables (schema version 13). |
+| M51 | Library cleanup (4.54, FR-298 to FR-305, backlog idea 69): one page for missing scores, progress and dates, reached from the Rank menu; UI only. |
 | M53 | Watch together (4.56, FR-314 to FR-317, backlog idea 85): a Social page of the titles on both your Planning list and a friend's; GET /friends/together, no schema change. |
 | M54 | Friend duel (4.57, FR-318 to FR-321, backlog idea 86): the same This or That pairs answered by two friends, passed between their apps as a code in a message; the `friend_duel` table (schema version 12). |
 | M55 | Recommend to a friend (4.58, FR-322 to FR-325, backlog idea 87): a title and a note as a code, listed for the friend and added only when they choose; the `recommendation` table (schema version 12). |
