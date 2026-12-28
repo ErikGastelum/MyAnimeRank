@@ -1347,18 +1347,19 @@ async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> A
     let mut searched = 0;
     let mut unchecked = HashSet::new();
     if body.search {
+        let known = (1..=bulk_add::KNOWN_PAGES).filter_map(|page| st.cache.get(&popular_key(&body.media_type, page)));
+        let known = known.flat_map(|page| serde_json::from_value::<Vec<CatalogTitle>>(page).unwrap_or_default());
         for name in &body.names {
-            let titles = st.anilist.at(Priority::Normal).search_catalog(&bulk_add::search_text(name), &body.media_type).await?;
+            let titles = st.anilist.at(Priority::Normal).search_catalog(&bulk_add::search_text(name), &body.media_type, false).await?;
             titles.into_iter().for_each(|t| catalog.add(t));
         }
         searched = catalog.len();
         // A search for "Evangelion" can leave the series out, so the popular
-        // titles already here count too, when it found anything at all.
-        if searched > 0 {
-            let known = (1..=bulk_add::KNOWN_PAGES).filter_map(|page| st.cache.get(&popular_key(&body.media_type, page)));
-            for t in known.flat_map(|page| serde_json::from_value::<Vec<CatalogTitle>>(page).unwrap_or_default()) {
-                catalog.add(t);
-            }
+        // titles already here count too.
+        known.for_each(|t| catalog.add(t));
+        if let (0, Some(name)) = (searched, body.names.first()) {
+            let near = nearest(&st, &mut catalog, name, &body.media_type).await?;
+            return ok(json!({"results": [matched(&catalog, name, near, false)]}));
         }
     } else {
         // Never more requests than searching for each name would take.
@@ -1381,19 +1382,35 @@ async fn catalog_match(State(st): State<Shared>, Body(body): Body<MatchIn>) -> A
         .names
         .iter()
         .zip(found)
-        .map(|(name, found)| match found {
-            Some(f) => {
-                let best = catalog.title(f.best);
-                let unchecked = f.sure && unchecked.contains(&best.fields.anilist_id);
-                json!({
-                    "name": name, "match": best.brief(), "sure": f.sure && !unchecked, "unchecked": unchecked,
-                    "others": f.others.iter().map(|&i| catalog.title(i).brief()).collect::<Vec<_>>(),
-                })
-            }
-            None => json!({"name": name, "match": null, "sure": false, "unchecked": false, "others": []}),
+        .map(|(name, found)| {
+            let unchecked = found.as_ref().is_some_and(|f| f.sure && unchecked.contains(&catalog.title(f.best).fields.anilist_id));
+            matched(&catalog, name, found, unchecked)
         })
         .collect();
     ok(json!({"results": results}))
+}
+
+fn matched(catalog: &Catalog, name: &str, found: Option<Found>, unchecked: bool) -> Value {
+    match found {
+        Some(f) => json!({
+            "name": name, "match": catalog.title(f.best).brief(), "sure": f.sure && !unchecked, "unchecked": unchecked,
+            "others": f.others.iter().map(|&i| catalog.title(i).brief()).collect::<Vec<_>>(),
+        }),
+        None => json!({"name": name, "match": null, "sure": false, "unchecked": false, "others": []}),
+    }
+}
+
+/// For a name AniList finds nothing for: what's most like it among the
+/// popular titles in `catalog`, and else in a search for each half of it.
+async fn nearest(st: &Shared, catalog: &mut Catalog, name: &str, media_type: &str) -> Result<Option<Found>, ApiError> {
+    for part in bulk_add::parts(name) {
+        if catalog.nearest(name).is_some_and(|(_, how)| how >= bulk_add::VERY_NEAR) {
+            break;
+        }
+        let titles = st.anilist.at(Priority::Normal).search_catalog(&part, media_type, true).await?;
+        titles.into_iter().for_each(|t| catalog.add(t));
+    }
+    Ok(catalog.nearest(name).map(|(found, _)| found))
 }
 
 /// Every name looked up in `catalog`, on a thread of its own: 500 of them

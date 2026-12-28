@@ -11749,6 +11749,37 @@ async fn a_date_set_on_anilist_before_the_clearing_save_stays() {
     }
 }
 
+/// AniList's search finds nothing when a word is wrong or misses its
+/// apostrophe: then each half of the name is tried, and the answer is only
+/// offered.
+#[tokio::test]
+async fn a_name_with_a_wrong_word_is_searched_by_its_halves() {
+    let fake = fake_anilist(|q, v| {
+        let named = |id: i64, name: &str| {
+            let mut m = media_node(id, "ANIME");
+            m["title"]["english"] = json!(name);
+            m
+        };
+        let found = match v["q"].as_str() {
+            Some("reborn as a goblin") => vec![named(7, "So What's Wrong with Getting Reborn as a Goblin?")],
+            // An adult title, which AniList leaves out only when asked to.
+            Some("Breaking") if !q.contains("isAdult: false") => vec![named(8, "Breaking Bed")],
+            _ => vec![],
+        };
+        (200, json!({"data": {"Page": {"media": found}}}), None)
+    })
+    .await;
+    let st = state_with(&fake);
+    login(&st);
+    for (name, found, asked) in [("so whats wrong with being reborn as a goblin", json!(7), 2), ("there is no such show", Value::Null, 3), ("Breaking Bad", Value::Null, 3)] {
+        let before = fake.calls().len();
+        let (code, b) = call(&st, "POST", "/catalog/match", Some(json!({"media_type": "anime", "names": [name], "search": true}))).await;
+        let r = &b["results"][0];
+        assert_eq!((code, &r["match"]["anilist_id"], &r["sure"]), (200, &found, &json!(false)), "{b}");
+        assert_eq!(fake.calls().len() - before, asked, "{name}");
+    }
+}
+
 /// Another account signs in while the titles are being read from AniList:
 /// they aren't put on its queue. Logged out and in again as the same one, they
 /// are added and sent.
