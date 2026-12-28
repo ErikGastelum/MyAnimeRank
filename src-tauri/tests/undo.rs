@@ -467,3 +467,212 @@ async fn another_accounts_scores_are_not_cleared() {
     st.db.save_auth("other", None, 2, "other", Some("POINT_10_DECIMAL")).unwrap();
     assert_eq!(st.db.rating_cleared_at(id).unwrap(), None);
 }
+
+fn blocks(log: &[Value]) -> Vec<Option<&str>> {
+    log.iter().map(|e| e["titles"][0]["blocked"].as_str()).collect()
+}
+
+/// Dates typed for a rewatch are only kept here. The change that made room for
+/// them doesn't mention them, so it can't take them with it.
+#[tokio::test]
+async fn rewatch_dates_are_not_lost_with_the_count_they_belong_to() {
+    let (_list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    put(&st, id, "repeat", json!({"repeat_count": 1})).await;
+    put(&st, id, "rewatches", json!({"number": 1, "started_at": "2024-05-01", "finished_at": "2024-06-01"})).await;
+    let with_dates = shape(&title(&st, 1), &st);
+    let log = edits(&st).await;
+    assert_eq!(blocks(&log), [None, Some("later")]);
+    let b = revert(&st, &log[1], "undo").await;
+    assert_eq!((&b["changed"], &b["skipped"][0]["why"], shape(&title(&st, 1), &st)), (&json!([]), &json!("later"), with_dates.clone()));
+
+    // In turn, both ways: the dates can't go in before there's a rewatch.
+    revert(&st, &log[0], "undo").await;
+    revert(&st, &log[1], "undo").await;
+    assert_eq!(blocks(&edits(&st).await), [Some("earlier"), None]);
+    assert_eq!(revert(&st, &log[0], "redo").await["changed"], json!([]));
+    revert(&st, &log[1], "redo").await;
+    revert(&st, &log[0], "redo").await;
+    assert_eq!(shape(&title(&st, 1), &st), with_dates);
+
+    // Nor those of a rewatch that was only started.
+    put(&st, id, "progress", json!({"progress": 12})).await;
+    put(&st, id, "status", json!({"status": "rewatching"})).await;
+    put(&st, id, "rewatches", json!({"number": 2, "started_at": "2025-05-01", "finished_at": null})).await;
+    assert_eq!(blocks(&edits(&st).await)[..2], [None, Some("later")]);
+}
+
+/// The same value again isn't the same change: undoing the first of them would
+/// go past the others.
+#[tokio::test]
+async fn a_value_set_again_later_is_undone_in_turn() {
+    let (list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    for p in [4, 5, 4] {
+        put(&st, id, "progress", json!({"progress": p})).await;
+    }
+    assert_eq!(blocks(&edits(&st).await), [None, Some("later"), Some("later")]);
+    for v in [7.0, 8.0, 7.0] {
+        put(&st, id, "rating", scores(v)).await;
+    }
+    assert_eq!(blocks(&edits(&st).await)[..3], [None, Some("later"), Some("later")]);
+    let log = edits(&st).await;
+    for e in &log {
+        assert_eq!(revert(&st, e, "undo").await["changed"], json!([id]));
+    }
+    assert_eq!((title(&st, 1).progress, title(&st, 1).rating), (3, None));
+    for e in log.iter().rev() {
+        assert_eq!(revert(&st, e, "redo").await["changed"], json!([id]));
+    }
+    assert_eq!((title(&st, 1).progress, title(&st, 1).rating.unwrap().overall), (4, 7.0));
+
+    // A later one that AniList has gone over can't be undone first, so nobody is told to.
+    sent(&st).await;
+    list.edit(1, json!({"progress": 9}));
+    sync::check(&st).await.unwrap().unwrap();
+    let log = edits(&st).await;
+    assert!(log.iter().filter(|e| e["action"] == "progress").all(|e| e["titles"][0]["blocked"] == "changed"));
+}
+
+/// An undone score is as old as it was, and as far behind the rewatches: it
+/// stays in its year's review, and a re-rate it was due comes back.
+#[tokio::test]
+async fn a_score_put_back_keeps_its_date_and_its_rewatch() {
+    for by_score_history in [false, true] {
+        let (_list, st) = app([1]).await;
+        let id = title(&st, 1).id;
+        put(&st, id, "rating", scores(7.0)).await;
+        let first = title(&st, 1).rating.unwrap().updated_at;
+        put(&st, id, "repeat", json!({"repeat_count": 1})).await;
+        assert_eq!(st.db.rerate_due().unwrap().len(), 1);
+        put(&st, id, "rating", scores(9.0)).await;
+        let second = title(&st, 1).rating.unwrap().updated_at;
+        assert_eq!(st.db.rerate_due().unwrap().len(), 0);
+        let log = edits(&st).await;
+        // Back, forward and back again: the score history's undo does both ways.
+        for (how, at, due) in [("undo", &first, 1), ("redo", &second, 0), ("undo", &first, 1)] {
+            if by_score_history {
+                assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/undo"), Value::Null).await.0, 200);
+            } else {
+                revert(&st, &log[0], how).await;
+            }
+            assert_eq!((&title(&st, 1).rating.unwrap().updated_at, st.db.rerate_due().unwrap().len()), (at, due), "{how}");
+        }
+    }
+
+    // A first score taken back and put back is a first score, of its own day.
+    let (_list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    put(&st, id, "rating", scores(7.0)).await;
+    let history = || async { call(&st, "GET", &format!("/media/{id}/rating/history"), Value::Null).await.1["history"][0].clone() };
+    let (was, log) = (history().await, edits(&st).await);
+    revert(&st, &log[0], "undo").await;
+    revert(&st, &log[0], "redo").await;
+    let is = history().await;
+    assert_eq!((&is["changed_at"], &is["cause"]), (&was["changed_at"], &was["cause"]));
+    assert_eq!(json!(title(&st, 1).rating.unwrap().updated_at), was["changed_at"]);
+}
+
+/// A score from AniList counts for the year the title was finished there
+/// (Year in Review), also after a rescore of it was undone.
+#[tokio::test]
+async fn a_pulled_score_put_back_stays_in_the_year_it_was_finished() {
+    for by_score_history in [false, true] {
+        let (list, st) = app([1]).await;
+        let id = title(&st, 1).id;
+        list.edit(1, json!({"score": 7.3, "status": "COMPLETED", "progress": 12, "completedAt": {"year": 2021, "month": 5, "day": 4}}));
+        sync::pull(&st).await.unwrap();
+        let total = |year: i32| st.db.get_year_review(year, 2026).unwrap()["anime"]["count"].clone();
+        assert_eq!(total(2021), json!(1));
+        put(&st, id, "rating", scores(9.0)).await;
+        assert_eq!(total(2021), json!(0));
+        if by_score_history {
+            call(&st, "POST", &format!("/media/{id}/rating/undo"), Value::Null).await;
+        } else {
+            undo(&st).await;
+        }
+        assert_eq!(total(2021), json!(1));
+    }
+}
+
+/// Taking a first score back empties the score history. Not when AniList's
+/// scores are in it, which the entry says nothing about.
+#[tokio::test]
+async fn a_first_score_stays_when_the_history_has_anilists_scores() {
+    let (_list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    put(&st, id, "rating", scores(7.0)).await;
+    for v in [8.0, 7.0] {
+        let s = Scores { story: v, characters: v, animation: v, audio: v, enjoyment: v };
+        st.db.set_criteria_from_anilist(id, &s).unwrap();
+    }
+    assert_eq!(blocks(&edits(&st).await), [Some("changed")]);
+}
+
+/// Whatever was changed before it, in whatever order: an undo or a redo that's
+/// offered changes what its entry names and nothing else, and the other one
+/// takes it right back.
+#[tokio::test]
+async fn no_undo_touches_what_its_entry_does_not_name() {
+    let (_list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    let mut seed: u64 = 7;
+    let mut pick = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let fields = |st: &Shared| {
+        let m = title(st, 1);
+        let rating = m.rating.map(|r| json!([r.story, r.overall, r.source, r.updated_at]));
+        // Those with dates: it lists every rewatch counted.
+        let log: Vec<Value> = json!(st.db.rewatch_log(id).unwrap()).as_array().unwrap().iter()
+            .map(|r| json!([r["number"], r["started_at"], r["finished_at"]]))
+            .filter(|r| r[1] != Value::Null || r[2] != Value::Null)
+            .collect();
+        json!({"status": m.status, "progress": m.progress, "repeat_count": m.repeat_count, "started_at": m.dates.started_at,
+            "completed_at": m.dates.completed_at, "notes": m.notes, "rating": rating, "rewatches": log, "due": st.db.rerate_due().unwrap().len()})
+    };
+    let mut reverted = 0;
+    for _ in 0..600 {
+        let day = |n: u64| format!("2024-0{}-01", n + 1);
+        match pick(9) {
+            0 => drop(st.db.update_status(id, ["watching", "rewatching", "completed", "paused"][pick(4) as usize]).unwrap()),
+            1 => drop(st.db.update_progress(id, [0, 5, 12][pick(3) as usize]).unwrap()),
+            2 => drop(st.db.update_repeat_count(id, pick(4) as i64).unwrap()),
+            3 => drop(st.db.set_rewatch_dates(id, 1 + pick(3) as i64, Some(&day(pick(3))), Some(&day(3 + pick(3))))),
+            4 => drop(st.db.set_dates(id, &ListDates { started_at: Some(day(pick(3))), completed_at: Some(day(3 + pick(3))) }).unwrap()),
+            5 => put(&st, id, "rating", scores(6.0 + pick(3) as f64)).await,
+            _ => {
+                // One of the last few, whether it can be or not.
+                let log = edits(&st).await;
+                if log.is_empty() {
+                    continue;
+                }
+                let e = &log[pick(log.len().min(8) as u64) as usize];
+                let t = &e["titles"][0];
+                let (how, back) = if t["undone"] == true { ("redo", "undo") } else { ("undo", "redo") };
+                let was = fields(&st);
+                let b = revert(&st, e, how).await;
+                assert_eq!(b["changed"].as_array().unwrap().len(), t["blocked"].is_null() as usize, "{how} {t}");
+                let is = fields(&st);
+                for (k, v) in was.as_object().unwrap() {
+                    // Whether a re-rate is due goes by all three.
+                    let named = match k.as_str() {
+                        "due" => ["rating", "repeat_count", "status"].iter().any(|k| t["after"].get(k).is_some()),
+                        k => t["after"].get(k).is_some(),
+                    };
+                    assert!(named || is[k] == *v, "{how} of {t} changed {k}: {v} to {}", is[k]);
+                }
+                if t["blocked"].is_null() {
+                    revert(&st, e, back).await;
+                    assert_eq!(fields(&st), was, "{how} and {back} of {t}");
+                    reverted += 1;
+                    if pick(2) == 0 {
+                        revert(&st, e, how).await;
+                    }
+                }
+            }
+        }
+    }
+    assert!(reverted > 50, "{reverted}");
+}

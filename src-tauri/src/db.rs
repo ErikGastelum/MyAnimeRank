@@ -1225,7 +1225,7 @@ impl Db {
         // FR-23/FR-24: score changes bump the same media.updated_at that
         // status/progress changes bump, so they're pushable too.
         tx.execute("UPDATE media SET updated_at = ? WHERE id = ?", params![now, media_id])?;
-        record_history(&tx, media_id, cause, None, &now)?;
+        record_history(&tx, media_id, cause, None, None, &now)?;
         edits::unmark_cleared(&tx, media_id)?;
         edits::record(&tx, cause.as_str(), media_id, before, edit)?;
         tx.commit()?;
@@ -1906,7 +1906,7 @@ impl Db {
                     params![media_id, seed, seed, seed, audio, seed, score, ts],
                 )?;
             }
-            record_history(tx, media_id, cause, None, ts)?;
+            record_history(tx, media_id, cause, None, None, ts)?;
         }
         Ok(())
     }
@@ -1939,7 +1939,7 @@ impl Db {
                 enjoyment = ?6, overall = ?7, updated_at = ?8, source = 'app'",
             params![media_id, c.story, c.characters, c.animation, audio, c.enjoyment, overall, ts],
         )?;
-        record_history(tx, media_id, cause, None, ts)?;
+        record_history(tx, media_id, cause, None, None, ts)?;
         // Both sides agree now: whatever was asked about this title is settled.
         tx.execute("DELETE FROM criteria_conflict WHERE media_id = ?", [media_id])?;
         edits::unmark_cleared(tx, media_id)?;
@@ -2260,16 +2260,25 @@ impl Db {
             return Ok(RestoreOutcome::Unchanged(current));
         }
         let now = now_iso();
+        // When these scores were given, not when they were put back: an undo's
+        // own snapshot leads to the one it went back to.
+        let rated_at: String = tx.query_row(
+            "WITH RECURSIVE origin (id) AS (
+                 SELECT ?1 UNION SELECT h.restored_from FROM origin o JOIN rating_history h ON h.id = o.id WHERE h.restored_from IS NOT NULL)
+             SELECT h.changed_at FROM origin o JOIN rating_history h ON h.id = o.id ORDER BY h.id LIMIT 1",
+            [snap.id],
+            |r| r.get(0),
+        )?;
         tx.execute(
             "INSERT INTO rating (media_id, story, characters, animation, audio, enjoyment, overall, updated_at, source)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(media_id) DO UPDATE SET story = ?2, characters = ?3, animation = ?4, audio = ?5,
                 enjoyment = ?6, overall = ?7, updated_at = ?8, source = ?9",
-            params![media_id, snap.story, snap.characters, snap.animation, snap.audio, snap.enjoyment, snap.overall, now, snap.source],
+            params![media_id, snap.story, snap.characters, snap.animation, snap.audio, snap.enjoyment, snap.overall, rated_at, snap.source],
         )?;
         tx.execute("UPDATE media SET updated_at = ? WHERE id = ?", params![now, media_id])?;
         edits::follow_source(tx, media_id, was_app, &snap.source, &now)?;
-        record_history(tx, media_id, HistoryCause::Undo, Some(snap.id), &now)?;
+        record_history(tx, media_id, HistoryCause::Undo, Some(snap.id), Some(snap.repeat_count), &now)?;
         let rating = Self::rating_for(tx, media_id)?.expect("rating was just written");
         Ok(RestoreOutcome::Restored(rating))
     }
@@ -3161,8 +3170,10 @@ impl Db {
         let pulled: HashSet<i64> = {
             let conn = self.conn();
             let mut stmt = conn.prepare(
-                "SELECT h.media_id FROM rating_history h
-                 WHERE h.id = (SELECT MAX(id) FROM rating_history WHERE media_id = h.media_id) AND h.cause = 'pull'",
+                "WITH RECURSIVE latest (id) AS (
+                     SELECT MAX(id) FROM rating_history GROUP BY media_id
+                     UNION SELECT h.restored_from FROM latest l JOIN rating_history h ON h.id = l.id WHERE h.restored_from IS NOT NULL)
+                 SELECT h.media_id FROM latest l JOIN rating_history h ON h.id = l.id WHERE h.cause = 'pull'",
             )?;
             let ids = stmt.query_map([], |r| r.get(0))?.collect::<DbResult<HashSet<i64>>>()?;
             ids
@@ -4154,7 +4165,9 @@ impl Snapshot {
 /// Records the title's rating as it is now, unless it's the same as the
 /// latest snapshot (a Pull that rewrote the same values, say). Call it in
 /// the transaction that wrote the rating, after the write.
-pub(crate) fn record_history(conn: &Connection, media_id: i64, cause: HistoryCause, restored_from: Option<i64>, ts: &str) -> DbResult<bool> {
+/// `repeat_count` is the rewatch the scores were given after: the current one
+/// when None, an older one when they are put back.
+pub(crate) fn record_history(conn: &Connection, media_id: i64, cause: HistoryCause, restored_from: Option<i64>, repeat_count: Option<i64>, ts: &str) -> DbResult<bool> {
     let Some(rating) = Db::rating_for(conn, media_id)? else { return Ok(false) };
     let last = conn
         .query_row("SELECT * FROM rating_history WHERE media_id = ? ORDER BY id DESC LIMIT 1", [media_id], row_to_snapshot)
@@ -4164,7 +4177,7 @@ pub(crate) fn record_history(conn: &Connection, media_id: i64, cause: HistoryCau
     }
     conn.execute(
         "INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, restored_from, changed_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, repeat_count, ?10, ?11 FROM media WHERE id = ?1",
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?12, repeat_count), ?10, ?11 FROM media WHERE id = ?1",
         params![
             media_id,
             rating.story,
@@ -4176,7 +4189,8 @@ pub(crate) fn record_history(conn: &Connection, media_id: i64, cause: HistoryCau
             rating.source,
             cause.as_str(),
             restored_from,
-            ts
+            ts,
+            repeat_count
         ],
     )?;
     Ok(true)

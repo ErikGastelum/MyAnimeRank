@@ -6302,7 +6302,7 @@ H.toggleChange = (el)=>{
   _changesOpen.add(id);render();loadChanges();
 };
 
-const CHANGE_BLOCKED={later:'Changed again later. Undo that first.',changed:"It's something else now, so this can't go back.",asked:"Pick which scores to keep first, yours or AniList's."};
+const CHANGE_BLOCKED={later:'Changed again later. Undo that first.',earlier:'The change before it is undone. Redo that first.',changed:"It's something else now, so this can't go back.",asked:"Pick which scores to keep first, yours or AniList's."};
 let _reverting=null; // `${edit id}:${title id, or nothing for all}`
 // Answers {changed, pushed, skipped, edit}, or null when it couldn't be done.
 async function revertEdit(id,redo,only){

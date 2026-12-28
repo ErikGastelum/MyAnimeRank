@@ -48,16 +48,37 @@ pub fn state(conn: &Connection, media_id: i64) -> DbResult<Option<State>> {
     let rating = Db::rating_for(conn, media_id)?.map(|r| {
         json!({
             "story": r.story, "characters": r.characters, "animation": r.animation, "audio": r.audio,
-            "enjoyment": r.enjoyment, "overall": r.overall, "source": r.source,
+            "enjoyment": r.enjoyment, "overall": r.overall, "source": r.source, "rated_at": r.updated_at,
         })
     });
-    state.insert("rating".into(), json!(rating));
+    if let Some(mut rating) = rating {
+        // Which score history entry it is, and the rewatch it was made after.
+        let made = conn
+            .query_row("SELECT id, repeat_count FROM rating_history WHERE media_id = ? ORDER BY id DESC LIMIT 1", [media_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()?;
+        rating["history_id"] = json!(made.map(|m| m.0));
+        rating["rated_repeat"] = json!(made.map(|m| m.1));
+        state.insert("rating".into(), rating);
+    } else {
+        state.insert("rating".into(), Value::Null);
+    }
     let mut stmt = conn.prepare_cached("SELECT number, started_at, finished_at FROM rewatch WHERE media_id = ? ORDER BY number")?;
     let rewatches = stmt
         .query_map([media_id], |r| Ok(json!([r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?])))?
         .collect::<DbResult<Vec<Value>>>()?;
     state.insert("rewatches".into(), Value::Array(rewatches));
     Ok(Some(state))
+}
+
+/// Whether two values of a field are the same. For a rating that's the scores:
+/// when they were given isn't a change of its own.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a.as_object(), b.as_object()) {
+        (Some(a), Some(b)) => a.iter().all(|(k, v)| matches!(k.as_str(), "rated_at" | "history_id" | "rated_repeat") || b.get(k) == Some(v)),
+        _ => a == b,
+    }
 }
 
 /// Logs what an edit did to a title, given how it was `before`: nothing when
@@ -67,7 +88,7 @@ pub fn state(conn: &Connection, media_id: i64) -> DbResult<Option<State>> {
 pub fn record(conn: &Connection, action: &str, media_id: i64, before: Option<State>, edit: &mut Option<i64>) -> DbResult<()> {
     let (Some(before), Some(after)) = (before, state(conn, media_id)?) else { return Ok(()) };
     let (before, after): (State, State) = {
-        let moved: Vec<&String> = after.keys().filter(|k| before[*k] != after[*k]).collect();
+        let moved: Vec<&String> = after.keys().filter(|k| !same(&before[*k], &after[*k])).collect();
         let only = |s: &State| moved.iter().map(|k| (k.to_string(), s[*k].clone())).collect();
         (only(&before), only(&after))
     };
@@ -190,25 +211,80 @@ fn titles_of(conn: &Connection, edit_id: i64) -> DbResult<Vec<Changed>> {
     Ok(titles)
 }
 
-/// - `later`: a change further up the log wrote the same thing since; that one
-///   has to be undone first.
+/// Why a title of an edit can't be taken back (or put back) right now:
+/// - `later`: a change further up the log wrote the same thing since, or
+///   something that would be lost with it; that one has to be undone first.
+/// - `earlier`: it builds on a change before it that is undone; that one has
+///   to be put back first.
 /// - `changed`: it's no longer what this edit left, by AniList or otherwise.
 /// - `asked`: which scores to keep, yours or AniList's, is an open question.
 fn blocked(conn: &Connection, t: &Changed) -> DbResult<Option<&'static str>> {
     let Some(now) = state(conn, t.media_id)? else { return Ok(Some("changed")) };
-    let left = if t.undone { &t.before } else { &t.after };
-    let moved: Vec<&String> = left.iter().filter(|(k, v)| now.get(*k) != Some(v)).map(|(k, _)| k).collect();
-    if !moved.is_empty() {
-        let mut stmt = conn.prepare_cached("SELECT after FROM edit_title WHERE media_id = ? AND edit_id > ? AND undone = 0")?;
-        let later = stmt.query_map([t.media_id, t.edit_id], |r| Ok(parse(r.get(0)?)))?.collect::<DbResult<Vec<_>>>()?;
-        let by_later = later.iter().any(|after| moved.iter().any(|k| after.contains_key(*k)));
-        return Ok(Some(if by_later { "later" } else { "changed" }));
+    let (left, to) = if t.undone { (&t.before, &t.after) } else { (&t.after, &t.before) };
+    let mut keys: Vec<&str> = left.iter().filter(|(k, v)| !now.get(*k).is_some_and(|n| same(n, v))).map(|(k, _)| k.as_str()).collect();
+    let mut stands = keys.is_empty();
+    if stands && drops_rewatches(&now, to) {
+        keys = vec!["rewatches", "repeat_count", "status"];
+        stands = false;
+    }
+    if stands {
+        keys = left.keys().map(String::as_str).collect();
+    }
+    // The newest later change of each of these that stands. It can only be
+    // undone first while it still is what it left itself.
+    let (mut newer, mut first) = (false, false);
+    let mut open = keys.clone();
+    let mut stmt = conn.prepare_cached("SELECT after FROM edit_title WHERE media_id = ? AND edit_id > ? AND undone = 0 ORDER BY edit_id DESC")?;
+    let mut rows = stmt.query([t.media_id, t.edit_id])?;
+    while let (false, Some(row)) = (open.is_empty() || first, rows.next()?) {
+        let after = parse(row.get(0)?);
+        open.retain(|k| {
+            let Some(v) = after.get(*k) else { return true };
+            newer = true;
+            first |= now.get(*k).is_some_and(|n| same(n, v));
+            false
+        });
+    }
+    if first {
+        return Ok(Some("later"));
+    }
+    if !stands || newer {
+        let mut stmt = conn.prepare_cached("SELECT after FROM edit_title WHERE media_id = ? AND edit_id < ? AND undone = 1")?;
+        let mut rows = stmt.query([t.media_id, t.edit_id])?;
+        while let (true, Some(row)) = (t.undone, rows.next()?) {
+            let after = parse(row.get(0)?);
+            if keys.iter().any(|k| after.contains_key(*k)) {
+                return Ok(Some("earlier"));
+            }
+        }
+        return Ok(Some("changed"));
     }
     if left.contains_key("rating") {
+        // Taking a first score back empties the score history, which can hold
+        // scores from AniList that no entry here knows of.
+        let foreign = "SELECT 1 FROM rating_history WHERE media_id = ? AND cause IN ('pull', 'conflict') LIMIT 1";
+        if to["rating"].is_null() && conn.query_row(foreign, [t.media_id], |_| Ok(())).optional()?.is_some() {
+            return Ok(Some("changed"));
+        }
         let asked = conn.query_row("SELECT 1 FROM criteria_conflict WHERE media_id = ?", [t.media_id], |_| Ok(())).optional()?;
         return Ok(asked.map(|_| "asked"));
     }
     Ok(None)
+}
+
+/// Whether going from `now` to `to` would drop the dates of a rewatch (see
+/// `db::prune_rewatches`) without the edit saying so.
+fn drops_rewatches(now: &State, to: &State) -> bool {
+    let kept = |of: &dyn Fn(&str) -> Value| {
+        of("repeat_count").as_i64().unwrap_or(0) + matches!(of("status").as_str(), Some("rewatching" | "rereading")) as i64
+    };
+    let had = kept(&|k| now[k].clone());
+    let left = kept(&|k| to.get(k).unwrap_or(&now[k]).clone());
+    let numbers = |log: &Value| log.as_array().into_iter().flatten().filter_map(|r| r[0].as_i64()).collect::<Vec<_>>();
+    match to.get("rewatches") {
+        Some(log) => numbers(log).into_iter().any(|n| n > left),
+        None => numbers(&now["rewatches"]).into_iter().any(|n| n > left && n <= had),
+    }
 }
 
 /// How many titles an entry in the list names; `Db::edit` has them all.
@@ -287,7 +363,14 @@ impl Db {
                 done.skipped.push((t.media_id, why));
                 continue;
             }
-            let to = if redo { &t.after } else { &t.before };
+            let (to, left, side) = if redo { (&t.after, &t.before, "before") } else { (&t.before, &t.after, "after") };
+            // The same scores can have been saved again since, which dates them
+            // later: that date is what the way back leads to.
+            if let Some(now) = state(&tx, t.media_id)?.filter(|_| left.contains_key("rating")) {
+                let mut left = left.clone();
+                left.insert("rating".into(), now["rating"].clone());
+                tx.execute(&format!("UPDATE edit_title SET {side} = ? WHERE edit_id = ? AND media_id = ?"), params![text(&left), id, t.media_id])?;
+            }
             write(&tx, t.media_id, to, &now)?;
             tx.execute("UPDATE edit_title SET undone = ? WHERE edit_id = ? AND media_id = ?", params![!redo, id, t.media_id])?;
             done.changed.push(t.media_id);
@@ -364,15 +447,22 @@ fn write_rating(tx: &Connection, media_id: i64, r: &Value, now: &str) -> DbResul
     }
     let score = |k: &str| r[k].as_f64();
     let source = r["source"].as_str().unwrap_or("app");
+    // The scores are as old as they were: Year in Review goes by that date.
+    let rated_at = r["rated_at"].as_str().unwrap_or(now);
     tx.execute(
         "INSERT INTO rating (media_id, story, characters, animation, audio, enjoyment, overall, updated_at, source)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(media_id) DO UPDATE SET story = ?2, characters = ?3, animation = ?4, audio = ?5,
             enjoyment = ?6, overall = ?7, updated_at = ?8, source = ?9",
-        params![media_id, score("story"), score("characters"), score("animation"), score("audio"), score("enjoyment"), score("overall"), now, source],
+        params![media_id, score("story"), score("characters"), score("animation"), score("audio"), score("enjoyment"), score("overall"), rated_at, source],
     )?;
     follow_source(tx, media_id, was_app, source, now)?;
-    crate::db::record_history(tx, media_id, HistoryCause::Undo, None, now)?;
+    let any = |sql: &str, id: i64| tx.query_row(sql, [id], |r| r.get::<_, i64>(0)).optional();
+    let from = r["history_id"].as_i64().map(|id| any("SELECT id FROM rating_history WHERE id = ?", id)).transpose()?.flatten();
+    let first = any("SELECT id FROM rating_history WHERE media_id = ? LIMIT 1", media_id)?.is_none();
+    // A first score put back is a first score again.
+    let (cause, at) = if first { (HistoryCause::Rating, rated_at) } else { (HistoryCause::Undo, now) };
+    crate::db::record_history(tx, media_id, cause, from, r["rated_repeat"].as_i64(), at)?;
     Ok(())
 }
 
