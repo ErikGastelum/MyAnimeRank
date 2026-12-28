@@ -12055,24 +12055,76 @@ async fn our_own_saves_are_no_news_to_a_check() {
 }
 
 /// A backup is restored to undo something: a check only brings in what's new
-/// since, and leaves the rest to the next Pull.
+/// since, and leaves the rest to the next Pull. The title AniList changed last
+/// is no exception, nor one changed here, nor when both lists are read.
 #[tokio::test]
 async fn a_check_does_not_undo_a_restored_backup() {
-    let lists = lists_of(vec![list_node(1, "ANIME", T0, 0.0), list_node(2, "ANIME", T0, 0.0)]);
+    let count = sync::CHECK_ENTRIES as i64 + 5;
+    let mut entries = vec![list_node(1, "ANIME", T0, 0.0), list_node(2, "MANGA", T0 + 5, 0.0), list_node(3, "ANIME", T0, 0.0)];
+    entries.extend((10..10 + count).map(|i| list_node(i, "ANIME", T0, 0.0)));
+    let lists = lists_of(entries);
     let fake = account(lists.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let st = state_at(&fake, &dir.path().join("library.db"));
     login(&st);
     sync::pull(&st).await.unwrap();
+    let progress = |id| st.db.get_media_by_anilist_id(id).unwrap().unwrap().progress;
     let backup = st.db.backup(Kind::Manual).unwrap();
+
     log_elsewhere(&lists, 1, "CURRENT", 9, T0 + 100);
     log_elsewhere(&lists, 2, "CURRENT", 9, T0 + 200);
     sync::check(&st).await.unwrap().unwrap();
+    let three = local_id(&st, 3);
+    assert_eq!(call(&st, "PUT", &format!("/media/{three}/progress"), Some(json!({"progress": 9}))).await.0, 200);
+    wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
+    assert_eq!((progress(1), progress(2), progress(3)), (9, 9, 9));
+
     st.db.restore_backup(backup.file_name().unwrap().to_str().unwrap()).unwrap();
-    log_elsewhere(&lists, 2, "CURRENT", 10, T0 + 300);
+    assert!(sync::check(&st).await.unwrap().is_none());
+    assert_eq!((progress(1), progress(2), progress(3)), (3, 3, 3));
+
+    for i in 10..10 + count {
+        log_elsewhere(&lists, i, "CURRENT", 7, T0 + 1000 + i);
+    }
+    assert_eq!(sync::check(&st).await.unwrap().unwrap()["changed"].as_array().unwrap().len(), count as usize);
+    assert_eq!((progress(1), progress(2), progress(3)), (3, 3, 3));
+    // A new change is news again.
+    log_elsewhere(&lists, 2, "CURRENT", 10, T0 + 9000);
     sync::check(&st).await.unwrap().unwrap();
-    let progress = |id| st.db.get_media_by_anilist_id(id).unwrap().unwrap().progress;
     assert_eq!((progress(1), progress(2)), (3, 10));
+}
+
+/// AniList has taken the first +1, whose push still waits for the answer, and
+/// the second is queued behind it. Reading both lists then, in a check after a
+/// failed launch Pull or in a Pull, is no reason for a conflict either.
+#[tokio::test]
+async fn reading_both_lists_leaves_a_title_that_is_being_pushed() {
+    for pull in [false, true] {
+        let lists = lists_of(vec![list_node(1, "ANIME", T0, 0.0)]);
+        let fake = account(lists.clone()).await;
+        let st = state_with(&fake);
+        login(&st);
+        sync::pull(&st).await.unwrap();
+        *st.lists_read.lock().unwrap() = None;
+        let id = local_id(&st, 1);
+        let first = sync::push_lock(&st, id).await;
+        st.db.update_progress(id, 5).unwrap();
+        st.db.queue_push(id).unwrap();
+        log_elsewhere(&lists, 1, "CURRENT", 4, T0 + 100);
+        if pull {
+            assert_eq!(sync::pull(&st).await.unwrap()["conflicts"], json!([]));
+        } else {
+            assert!(sync::check(&st).await.unwrap().is_none());
+        }
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!((m.progress, m.pending_conflict, st.db.queued_pushes().unwrap()), (5, false, vec![id]), "pull: {pull}");
+        // The first push records its save, and the second goes out.
+        st.db.set_synced(id, &db::now_iso(), Some(&chrono::DateTime::from_timestamp(T0 + 100, 0).unwrap().to_rfc3339())).unwrap();
+        drop(first);
+        sync::retry_pushes(&st, Duration::from_millis(1)).await;
+        assert_eq!(lists.lock().unwrap()[&1]["progress"], 5, "pull: {pull}");
+        assert!(!st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+    }
 }
 
 #[tokio::test]

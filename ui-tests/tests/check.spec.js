@@ -46,6 +46,20 @@ test('going back and forth asks once, a little later', async ({ ui, page, anilis
   await expect.poll(() => checks(anilist)).toBe(1);
 });
 
+test('opening the mini-player checks while this window is in the tray', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await page.evaluate(() => {
+    /* global cameBack */
+    Object.defineProperty(document, 'hidden', { value: true });
+    _checkedAt = 1;
+    document.dispatchEvent(new Event('visibilitychange')); // going there is no reason
+  });
+  await ui.settle();
+  expect(checks(anilist)).toBe(0);
+  await page.evaluate(() => { cameBack(); });
+  await expect.poll(() => checks(anilist)).toBe(1);
+});
+
 test('a show finished elsewhere asks to be rated, also after a restart', async ({ ui, page, anilist }) => {
   const bar = page.locator('#finished-bar');
   await ui.open();

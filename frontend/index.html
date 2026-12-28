@@ -1334,12 +1334,13 @@ const CHECK_EVERY_MS=5*60*1000,CHECK_GAP_MS=30*1000;
 let _checkTimer=null,_checkedAt=0,_checkingLists=false;
 function checkListsIn(ms){clearTimeout(_checkTimer);_checkTimer=setTimeout(checkLists,ms);}
 function listsRead(){_checkedAt=Date.now();checkListsIn(CHECK_EVERY_MS);} // by a Pull or a check
+// Or opened the mini-player, with this window perhaps still in the tray.
 // Going back and forth asks once per CHECK_GAP_MS, the last time included.
 function cameBack(){
-  if(_checkedAt&&!document.hidden)checkListsIn(Math.min(CHECK_GAP_MS,Math.max(0,_checkedAt+CHECK_GAP_MS-Date.now())));
+  if(_checkedAt)checkListsIn(Math.min(CHECK_GAP_MS,Math.max(0,_checkedAt+CHECK_GAP_MS-Date.now())));
 }
 window.addEventListener('focus',cameBack);
-document.addEventListener('visibilitychange',cameBack);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)cameBack();});
 async function checkLists(){
   listsRead();
   if(!state.connected||state.booting||state.pulling||_checkingLists||(loginExpiry()||{}).expired)return;
