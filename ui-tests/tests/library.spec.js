@@ -96,6 +96,33 @@ test('Search and Discover offer the closest titles for a name with a wrong word'
   await expect(page.locator('.near-note')).toHaveCount(0);
 });
 
+test('the Search page keeps its own results when Discover is searched', async ({ ui, page }) => {
+  await ui.open();
+  await ui.act('openSearch').click();
+  await page.locator('#in-query').fill('tin whale');
+  await expect(ui.act('openImport', 1023)).toBeVisible();
+  await ui.nav('discover');
+  await ui.act('openDiscoverSearch').click();
+  await page.locator('#in-dquery').fill('lantrn keepers');
+  await expect(page.locator('.near-note')).toBeVisible();
+  // Added from the dialog, it's the dialog's title.
+  await ui.act('openImport', 1022).click();
+  await expect(ui.act('confirmAdd')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await ui.nav('anime');
+  await ui.act('openSearch').click();
+  await expect(page.getByText('1 catalog results')).toBeVisible();
+  await expect(ui.act('openImport', 1023)).toBeVisible();
+  await expect(ui.act('openImport', 1022)).toHaveCount(0);
+  await expect(page.locator('.near-note')).toHaveCount(0);
+  // Opened from Manga, the same words are looked up among manga.
+  await ui.nav('manga');
+  await ui.act('openSearch').click();
+  await expect(ui.act('openImport', 1023)).toHaveCount(0);
+  await expect(page.getByText('no titles match "tin whale"')).toBeVisible();
+});
+
 test('adds a title found on AniList, then removes it', async ({ ui, page, anilist }) => {
   await ui.open();
   await ui.act('openSearch').click();

@@ -152,6 +152,33 @@ test('the search box offers the closest titles, and says so', async ({ ui, page,
   expect(anilist.requests.filter((r) => r.includes('SEARCH_MATCH')).length).toBe(1);
 });
 
+test('a search goes on while you search the other type', async ({ ui, page }) => {
+  await openAddMany(ui);
+  await page.locator('#in-addQuery').fill('Whale of Tin');
+  // Its first search is over, and the closest titles aren't there yet.
+  await page.waitForResponse((r) => r.url().includes('/search?'));
+  await ui.act('setAddType', 'manga').click();
+  await page.locator('#in-addQuery').fill('undertow');
+  await expect(box(ui, 'Undertow')).toBeVisible();
+  await ui.act('setAddType', 'anime').click();
+  await expect(page.locator('.near-note')).toContainText('Whale of Tin');
+  await expect(box(ui, 'Tin Whale')).toBeVisible();
+  // The same before the first one is even sent.
+  await page.locator('#in-addQuery').fill('lantern');
+  await ui.act('setAddType', 'manga').click();
+  await page.locator('#in-addQuery').fill('under');
+  await ui.act('setAddType', 'anime').click();
+  await expect(box(ui, 'Lantern Keepers')).toBeVisible();
+});
+
+test("says so when the closest titles can't be looked up", async ({ ui, page }) => {
+  ui.expectError(/failed|50\d/);
+  await openAddMany(ui);
+  await page.route('**/search/near?*', (route) => route.fulfill({ status: 502, json: { detail: 'AniList is down' } }));
+  await page.locator('#in-addQuery').fill('Whale of Tin');
+  await expect(page.getByText("Couldn't reach AniList. Try again shortly.")).toBeVisible();
+});
+
 test('goes on to rate what was added', async ({ ui, page }) => {
   await openAddMany(ui);
   await box(ui, 'Lantern Keepers').click();
