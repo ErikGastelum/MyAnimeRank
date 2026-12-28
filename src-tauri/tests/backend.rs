@@ -5384,6 +5384,7 @@ async fn a_stepper_rating_from_an_old_build_that_differs_from_anilist_is_asked_a
         assert_eq!(criteria_of(&st, 101).2, "anilist");
         let (s, _) = call(&st, "PUT", &format!("/media/{id}/rating"), Some(json!({"story": 8.5, "characters": 8.0, "animation": 8.0, "audio": 7.0, "enjoyment": 8.0}))).await;
         assert_eq!(s, 200);
+        wait_for(|| st.db.queued_pushes().unwrap().is_empty()).await;
         let synced = chrono::Utc::now();
         st.db.set_last_synced(id, &synced.to_rfc3339()).unwrap();
         assert_eq!(st.db.get_criteria_synced(id).unwrap(), None, "the old build never compared criteria");
@@ -12155,6 +12156,51 @@ async fn reading_both_lists_leaves_a_title_that_is_being_pushed() {
         sync::retry_pushes(&st, Duration::from_millis(1)).await;
         assert_eq!(lists.lock().unwrap()[&1]["progress"], 5, "pull: {pull}");
         assert!(!st.db.get_media_by_id(id).unwrap().unwrap().pending_conflict);
+    }
+}
+
+/// A Pull reads the lists, waits for a save that's on its way, and only then
+/// gets to the title: what it read is from before that save, also when both
+/// fall in the same second on AniList's clock.
+#[tokio::test]
+async fn a_pull_never_takes_back_what_was_saved_while_it_waited() {
+    for save_at in [T0, T0 + 50] {
+        let fake = fake_anilist(|q, v| {
+            let entries = if q.contains("MediaListCollection") && v["type"] == "ANIME" {
+                vec![advanced_node(1, "ANIME", T0, 7.9, anilist_enjoyment_7_5())]
+            } else {
+                vec![]
+            };
+            (200, collection_with(entries, "POINT_10_DECIMAL", true), None)
+        })
+        .await;
+        let st = state_with(&fake);
+        login(&st);
+        sync::pull(&st).await.unwrap();
+        let id = local_id(&st, 1);
+        let push = sync::push_lock(&st, id).await;
+        let mine = scores(3.0);
+        let edit = db::ListDates { started_at: Some("2026-01-02".into()), completed_at: None };
+        let pull = tokio::spawn({
+            let st = st.clone();
+            async move { sync::pull(&st).await.unwrap() }
+        });
+        wait_for(|| fake.calls_containing("MediaListCollection").len() >= 3).await;
+        tokio::time::sleep(Duration::from_millis(100)).await; // it has the list now
+        st.db.upsert_rating(id, &mine).unwrap();
+        st.db.update_progress(id, 6).unwrap();
+        st.db.set_dates(id, &edit).unwrap();
+        st.db.take_notes(id, "mine", None).unwrap();
+        // The save goes through, and is recorded as a push does.
+        let at = chrono::DateTime::from_timestamp(save_at, 0).unwrap().to_rfc3339();
+        st.db.set_criteria_synced(id, &mine).unwrap();
+        st.db.set_synced(id, &db::now_iso(), Some(&at)).unwrap();
+        drop(push);
+        let got = pull.await.unwrap();
+        assert_eq!((&got["updated"], &got["conflicts"], &got["criteria_conflicts"]), (&json!(0), &json!([]), &json!([])));
+        let m = st.db.get_media_by_id(id).unwrap().unwrap();
+        assert_eq!((m.rating.unwrap().scores(), m.progress, m.dates, m.notes.as_str()), (mine, 6, edit, "mine"), "saved at {save_at}");
+        assert_eq!(m.remote_synced_at.as_deref(), Some(at.as_str()));
     }
 }
 

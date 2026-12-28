@@ -181,6 +181,7 @@ async fn pull_lists(st: &Shared, auth: &crate::db::Auth, check: Option<Check>) -
     let now = now_iso();
     let anilist = st.anilist.at(Priority::Normal);
     for media_type in ["anime", "manga"] {
+        let asked_at = now_iso();
         let entries = anilist
             .get_media_list_collection(&auth.access_token, auth.anilist_user_id, media_type)
             .await?;
@@ -191,7 +192,12 @@ async fn pull_lists(st: &Shared, auth: &crate::db::Auth, check: Option<Check>) -
             read_to = entries.iter().fold(None, |to, e| latest(to, e.updated_at.clone()));
         }
         let wait = if check.is_some() { Duration::ZERO } else { PULL_WAITS_FOR_PUSHES };
-        let ctx = PullContext { now: &now, format: auth.score_format.as_deref(), wait_until: tokio::time::Instant::now() + wait };
+        let ctx = PullContext {
+            now: &now,
+            asked_at: &asked_at,
+            format: auth.score_format.as_deref(),
+            wait_until: tokio::time::Instant::now() + wait,
+        };
         for entry in entries {
             take_entry(st, auth, &entry, &ctx, check, &mut got).await;
         }
@@ -245,6 +251,14 @@ async fn try_entry(st: &Shared, auth: &crate::db::Auth, entry: &ListEntry, ctx: 
         None => None,
     };
     same_account(st, auth)?; // it may have waited
+    // As it is now that no push of it is running.
+    let local = local.map(|l| self::local(st, l.id)).transpose()?;
+    if let Some(local) = local.as_ref().filter(|l| from_before_our_save(l, entry, ctx)) {
+        if local.pending_conflict && check.is_none() {
+            got.add(Pulled::Conflict(conflict_entry(local, Some(entry)))); // still to be listed
+        }
+        return Ok(false);
+    }
     if let Some(check) = check {
         match &local {
             // Deleted here while AniList was answering, it would come back.
@@ -254,7 +268,6 @@ async fn try_entry(st: &Shared, auth: &crate::db::Auth, entry: &ListEntry, ctx: 
                 if st.db.push_queued_at(local.id)?.is_some() {
                     return Ok(false);
                 }
-                let local = self::local(st, local.id)?;
                 let moved = matches!(
                     detect_conflict_on_both_clocks(
                         local.updated_at.as_deref(),
@@ -281,6 +294,16 @@ async fn try_entry(st: &Shared, auth: &crate::db::Auth, entry: &ListEntry, ctx: 
     }
     got.add(pulled);
     Ok(true)
+}
+
+/// Whether the entry can be from before a save of ours that has gone through
+/// since. Applying it could take back what was just saved, a rating for one,
+/// whose criteria are compared by value and not by time. updatedAt alone won't
+/// do: it counts whole seconds, and two saves can share one. Should it hold a
+/// change made after our save, the next look finds it.
+fn from_before_our_save(local: &Media, entry: &ListEntry, ctx: &PullContext) -> bool {
+    let after = |a: Option<&str>, b: Option<&str>| a.zip(b).is_some_and(|(a, b)| crate::db::ts_after(a, b));
+    after(local.last_synced_at.as_deref(), Some(ctx.asked_at)) || after(local.remote_synced_at.as_deref(), entry.updated_at.as_deref())
 }
 
 /// What has been read of this account's lists. Kept while the app runs, so
@@ -379,6 +402,7 @@ async fn check_all(st: &Shared, auth: &crate::db::Auth) -> SyncResult<Got> {
 
 async fn check_latest(st: &Shared, auth: &crate::db::Auth, read_to: Option<String>) -> SyncResult<Got> {
     let deletions = st.deletions.load(Ordering::SeqCst);
+    let asked_at = now_iso();
     let entries = st
         .anilist
         .at(Priority::Normal)
@@ -395,7 +419,12 @@ async fn check_latest(st: &Shared, auth: &crate::db::Auth, read_to: Option<Strin
         got = check_all(st, auth).await?;
     } else {
         let now = now_iso();
-        let ctx = PullContext { now: &now, format: auth.score_format.as_deref(), wait_until: tokio::time::Instant::now() };
+        let ctx = PullContext {
+            now: &now,
+            asked_at: &asked_at,
+            format: auth.score_format.as_deref(),
+            wait_until: tokio::time::Instant::now(),
+        };
         for entry in &entries {
             take_entry(st, auth, entry, &ctx, Some(Check { deletions, whole: false }), &mut got).await;
         }
@@ -408,6 +437,8 @@ async fn check_latest(st: &Shared, auth: &crate::db::Auth, read_to: Option<Strin
 
 struct PullContext<'a> {
     now: &'a str,
+    /// When AniList was asked for these entries, by our clock.
+    asked_at: &'a str,
     /// How long a title's running push is waited for.
     wait_until: tokio::time::Instant,
     format: Option<&'a str>,
