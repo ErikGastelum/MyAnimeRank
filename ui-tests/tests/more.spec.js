@@ -38,14 +38,72 @@ test('hides a sequel, brings it back and plans it', async ({ ui, page, anilist }
   await expect.poll(() => anilist.entry(1020)?.status).toBe('PLANNING');
 });
 
-test('picks something to watch from Planning', async ({ ui, page }) => {
-  await ui.open();
-  await ui.act('openPick', 'anime').click();
-  // It opens with a pick already made, then holds the next one back 2 seconds.
-  await expect(page.locator('#pick-reroll')).toHaveText('Reroll');
-  await ui.act('setPickSource', 'planning').click();
-  await expect(page.locator('#modal-pick')).toContainText(/Winter Cartographers|The Umbrella Court|Rooftop Astronomers|Dust Mote Opera/);
-});
+// The Planning titles in the fake AniList's lists.
+const PICKS = {
+  anime: /Winter Cartographers|The Umbrella Court|Rooftop Astronomers|Dust Mote Opera/,
+  manga: /Cinder Alphabet|Pale Orchard/,
+};
+
+/** Every source a pick was asked for, in order. */
+function sources(page) {
+  const asked = [];
+  page.on('request', (r) => { if (r.url().endsWith('/pick')) asked.push(r.postDataJSON().source); });
+  return asked;
+}
+
+for (const type of ['anime', 'manga']) {
+  test(`picks ${type} from Planning on Home, and from the rest after a switch`, async ({ ui, page }) => {
+    await ui.open();
+    const asked = sources(page);
+    const modal = page.locator('#modal-pick');
+    await ui.nav('home');
+    await ui.act('openPickHome', type).click();
+    await expect(modal).toContainText(PICKS[type]);
+    await expect(modal).toContainText('on your Planning list');
+    // Right away, with Reroll still counting down: the old title goes and the new pick comes by itself.
+    await ui.act('setPickSource', 'not_planning').click();
+    await expect(modal).not.toContainText(PICKS[type]);
+    await expect(ui.act('pickAdd')).toHaveText('Add to Planning');
+    expect(asked).toEqual(['planning', 'not_planning']);
+  });
+
+  test(`Home opens the ${type} picker On Planning and leaves the tab's own source alone`, async ({ ui, page }) => {
+    await ui.open();
+    const asked = sources(page);
+    const reroll = page.locator('#pick-reroll');
+    await ui.nav(type);
+    await ui.act('openPick', type).click();
+    await expect(reroll).toHaveText('Reroll');
+    await ui.act('closePick').first().click({ position: { x: 5, y: 5 } });
+    await ui.nav('home');
+    await ui.act('openPickHome', type).click();
+    await expect(reroll).toHaveText('Reroll');
+    await ui.act('closePick').first().click({ position: { x: 5, y: 5 } });
+    await ui.nav(type);
+    await ui.act('openPick', type).click();
+    await expect(page.locator('#modal-pick')).toContainText('that aren’t in your library');
+    await expect.poll(() => asked).toEqual(['not_planning', 'planning', 'not_planning']);
+  });
+
+  test(`switching the ${type} source mid-pick drops the answer for the old one`, async ({ ui, page }) => {
+    await ui.open();
+    const asked = sources(page);
+    let release;
+    const held = new Promise((ok) => { release = ok; });
+    await page.route('**/pick', async (route) => {
+      if (route.request().postDataJSON().source === 'planning') await held;
+      await route.continue();
+    });
+    await ui.nav('home');
+    await ui.act('openPickHome', type).click();
+    await expect(page.locator('#pick-reroll')).toHaveText('Picking…');
+    await ui.act('setPickSource', 'not_planning').click();
+    release();
+    await expect(ui.act('pickAdd')).toHaveText('Add to Planning');
+    await expect(page.locator('#modal-pick')).not.toContainText(PICKS[type]);
+    expect(asked).toEqual(['planning', 'not_planning']);
+  });
+}
 
 test('plays the year wrap through to the share image', async ({ ui, page }) => {
   await ui.open();

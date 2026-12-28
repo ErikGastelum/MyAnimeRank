@@ -1021,7 +1021,12 @@ function loadPickPrefs(mt){
   }
   return p;
 }
-function savePickPrefs(){ try{ localStorage.setItem(pickPrefsKey(state.pickType),JSON.stringify(state.pick)); }catch(e){} }
+// Opened from Home the picker starts On Planning, whatever the tab's own picker
+// was left on: that source is this visit's only, so it isn't what gets saved.
+function savePickPrefs(){
+  const p=state.pickFromHome?{...state.pick,source:loadPickPrefs(state.pickType).source}:state.pick;
+  try{ localStorage.setItem(pickPrefsKey(state.pickType),JSON.stringify(p)); }catch(e){}
+}
 
 /* ============================================================= state */
 const state = {
@@ -1047,6 +1052,8 @@ const state = {
   // pick an anime (FR-84): pick holds the remembered source + filters
   pickOpen:false, pickJustOpened:false, pickBusy:false, pickError:null, pickResult:null, pickTagQuery:'',
   pickType:'anime',           // PRD 4.28: which media type the picker is for
+  pickFromHome:false,        // opened from Home: starts On Planning (savePickPrefs)
+  pickQueued:false,          // a pick asked for while one couldn't run: it runs as soon as it can
   pick:loadPickPrefs('anime'),
   homeEdit:false,            // Home (PRD 4.50) shows its sections as a list to arrange
   bulk:null,                 // bulk edit (PRD 4.48): {mt, ids: a Set, ask: the status being confirmed, busy, error}
@@ -1655,7 +1662,10 @@ function pickCooldown(){
   _pickTimer=setInterval(()=>{
     const n=document.getElementById('pick-reroll');
     if(n)n.outerHTML=rerollButton();
-    if(pickWaitMs()<=0||!state.pickOpen){clearInterval(_pickTimer);_pickTimer=null;}
+    if(pickWaitMs()<=0||!state.pickOpen){
+      clearInterval(_pickTimer);_pickTimer=null;
+      if(state.pickQueued&&state.pickOpen)runPick();
+    }
   },250);
 }
 function pickFilters(p,mt){
@@ -1691,12 +1701,15 @@ async function loadPickOptions(){
   catch(e){ console.error('pick options failed:',e); _pickOptionsError=pickErrorText(e,'Couldn’t load AniList’s genres and tags.'); }
   if(state.pickOpen)render();
 }
+function pickKey(){return JSON.stringify([state.pickType,state.pick.source,pickFilters(state.pick,state.pickType),pickBacklogTop()]);}
+// Asked for while a pick runs or the limiter holds the next one back, it waits
+// its turn: dropping it would leave the old source's title under the new one.
 async function runPick(){
-  if(state.pickBusy)return;
-  if(pickWaitMs()>0){render();pickCooldown();return;}
-  const mt=state.pickType, p=state.pick, filters=pickFilters(p,mt), top=pickBacklogTop(), key=JSON.stringify([mt,p.source,filters,top]);
+  if(state.pickBusy||pickWaitMs()>0){state.pickQueued=true;render();if(!state.pickBusy)pickCooldown();return;}
+  state.pickQueued=false;
+  const mt=state.pickType, p=state.pick, source=p.source, filters=pickFilters(p,mt), top=pickBacklogTop(), key=pickKey();
   const seen=_pickSeen[key]||(_pickSeen[key]={ids:[],size:null});
-  const ask=()=>api.pick({media_type:mt,source:p.source,roll:Math.random(),exclude:seen.ids,filters,...(seen.size?{size:seen.size}:{}),...(top?{backlog_top:true}:{})});
+  const ask=()=>api.pick({media_type:mt,source,roll:Math.random(),exclude:seen.ids,filters,...(seen.size?{size:seen.size}:{}),...(top?{backlog_top:true}:{})});
   // The server rejects these too; catching them here keeps the wording plain.
   const backwards=[['year','The start year “From”','“To”'],['popularity','Minimum members','maximum members'],['episodes','Minimum episodes','maximum episodes'],['chapters','Minimum chapters','maximum chapters']]
     .find(([k])=>filters[k+'_min']!=null&&filters[k+'_max']!=null&&filters[k+'_min']>filters[k+'_max']);
@@ -1704,23 +1717,31 @@ async function runPick(){
     :filters.score_min!=null&&(filters.score_min<1||filters.score_min>10)?'The minimum score has to be between 1 and 10.':null;
   if(problem){state.pickError=problem;render();return;}
   state.pickBusy=true;state.pickError=null;render();
+  // The source or media type can change while it runs: its answer isn't theirs.
+  const stale=()=>mt!==state.pickType||state.pick.source!==source;
   try{
     const resp=await ask();
     _pickReadyAt=Date.now()+(resp.wait_ms||0);
-    // Nothing left but titles already shown: one click is one pick, so say
-    // so and let the next pick start over.
-    const usedUp=!resp.result&&resp.exhausted?seen.ids.length:0;
-    if(usedUp){seen.ids=[];seen.size=null;}
-    else seen.size=resp.size;
-    if(resp.result)seen.ids.push(resp.result.anilist_id);
-    // Everything that matched: what's left (pool, this pick included) plus what was shown before.
-    const total=resp.result?resp.pool+seen.ids.length-1:0;
-    state.pickResult={mt,item:resp.result,total,exact:resp.pool_exact,capped:!resp.pool_exact&&resp.pool>=5000,source:p.source,top,usedUp,fresh:true,
-      nextUpFor:resp.next_up_for,blocked:resp.blocked};
+    if(!stale()){
+      // Nothing left but titles already shown: one click is one pick, so say
+      // so and let the next pick start over.
+      const usedUp=!resp.result&&resp.exhausted?seen.ids.length:0;
+      if(usedUp){seen.ids=[];seen.size=null;}
+      else seen.size=resp.size;
+      if(resp.result)seen.ids.push(resp.result.anilist_id);
+      // Everything that matched: what's left (pool, this pick included) plus what was shown before.
+      const total=resp.result?resp.pool+seen.ids.length-1:0;
+      state.pickResult={mt,item:resp.result,total,exact:resp.pool_exact,capped:!resp.pool_exact&&resp.pool>=5000,source,top,usedUp,fresh:true,
+        nextUpFor:resp.next_up_for,blocked:resp.blocked};
+      if(pickKey()===key)state.pickQueued=false; // switched away and back: this is that pick
+    }
   }catch(e){
     // Not yet: nothing was sent; the button counts down the limiter's wait.
-    if(e&&e.status===429&&e.body&&e.body.wait_ms!=null)_pickReadyAt=Date.now()+e.body.wait_ms;
-    else{
+    if(e&&e.status===429&&e.body&&e.body.wait_ms!=null){
+      _pickReadyAt=Date.now()+e.body.wait_ms;
+      if(!state.pickResult)state.pickQueued=true;
+    }
+    else if(!stale()){
       console.error('pick failed:',e);
       state.pickError=pickErrorText(e,'Something went wrong picking a title. Try again.');
     }
@@ -1737,20 +1758,25 @@ function pickLibItem(r){return r?library.find(x=>x.anilist_id===r.anilist_id):nu
 const PICK_BACKLOG_TOP=10;
 function pickRankedCount(){return Object.keys(backlogRanks(state.pickType)).length;}
 function pickBacklogTop(){return state.pick.source==='planning'&&state.pick.backlogTop&&pickRankedCount()>0;}
-H.togglePickBacklogTop=()=>{if(state.pickBusy)return;state.pick.backlogTop=!state.pick.backlogTop;savePickPrefs();runPick();};
-H.openPick = (el)=>{
+H.togglePickBacklogTop=()=>{if(state.pickBusy)return;state.pickResult=null;state.pick.backlogTop=!state.pick.backlogTop;savePickPrefs();runPick();};
+H.openPick = (el,fromHome)=>{
   const mt=el&&el.dataset.arg==='manga'?'manga':'anime';
   // Each media type keeps its own filters; the last result belongs to the type it was picked for.
   if(mt!==state.pickType){state.pickType=mt;state.pick=loadPickPrefs(mt);state.pickResult=null;state.pickError=null;state.pickTagQuery='';}
+  state.pickFromHome=fromHome===true;
+  const source=state.pickFromHome?'planning':loadPickPrefs(mt).source;
+  if(source!==state.pick.source){state.pick.source=source;state.pickResult=null;state.pickError=null;}
   loadBacklogOrder(mt,true);
   state.pickOpen=true;state.pickJustOpened=true;loadPickOptions();render();state.pickJustOpened=false;
   if(!state.pickResult)runPick();
   else if(pickWaitMs()>0)pickCooldown();
 };
-H.closePick = ()=>{state.pickOpen=false;render();};
+H.openPickHome = (el)=>H.openPick(el,true);
+H.closePick = ()=>{state.pickOpen=false;state.pickQueued=false;render();};
 H.setPickSource = (el)=>{
-  if(state.pickBusy||state.pick.source===el.dataset.arg)return;
-  state.pick.source=el.dataset.arg;savePickPrefs();runPick();
+  if(state.pick.source===el.dataset.arg)return;
+  state.pickFromHome=false; // chosen by hand, so remembered
+  state.pick.source=el.dataset.arg;state.pickResult=null;state.pickError=null;savePickPrefs();runPick();
 };
 function setPick(fn){fn(state.pick);savePickPrefs();render();}
 // Genres cycle off -> include -> exclude -> off.
@@ -1784,7 +1810,7 @@ H.resetPickFilters = ()=>{
   state.pick=Object.assign(pickDefaults(),{source:state.pick.source});state.pickTagQuery='';savePickPrefs();
   if(state.pickResult&&!state.pickResult.item)runPick();else render();
 };
-H.reroll = ()=>runPick();
+H.reroll = ()=>{if(!state.pickBusy&&pickWaitMs()<=0)runPick();};
 async function pickToLibrary(status){
   const r=state.pickResult&&state.pickResult.item;
   if(!r||state.pickBusy)return;
@@ -3567,7 +3593,7 @@ function homeBacklog(){
     return library.filter(x=>x.media_type===mt&&x.status==='planning')
       .sort((a,b)=>at(a)===at(b)?String(b.updated_at).localeCompare(String(a.updated_at)):at(a)-at(b)).slice(0,HOME_ROWS)
       .map(it=>homeTitleRow(it,Object.keys(ranks).length?ranks[it.id]||'':null,joinMeta([it.year,it.format?enumLabel(it.format):null,totalCount(it)!=null?countLabel(it):null])));
-  },mt=>homeLink('openPick',mt,'Pick for me',`Pick a random ${mt} to ${backlogVerb(mt)} next`));
+  },mt=>homeLink('openPickHome',mt,'Pick for me',`Pick a random ${mt} to ${backlogVerb(mt)} next`));
 }
 function homeTop(){
   return homePair(mt=>library.filter(x=>x.media_type===mt&&x.rating).sort((a,b)=>b.rating.overall-a.rating.overall).slice(0,HOME_ROWS)
@@ -4522,6 +4548,7 @@ function pickModal(){
   const msg=(html)=>`<div style="background:var(--s2);border:1px solid var(--line2);border-radius:14px;padding:26px 22px;text-align:center;color:var(--t3);font-size:var(--fs-body);line-height:1.6;">${html}</div>`;
   let result;
   if(!res&&busy)result=msg('<span style="font-family:\'Overpass Mono\',monospace;font-size:var(--fs-small);color:var(--t4);">Picking…</span>');
+  else if(!res&&state.pickQueued)result=msg('Your pick is up next. AniList limits how often the app can ask.');
   else if(!res)result=msg('Set any filters you like, then pick.');
   else if(!r&&res.usedUp)result=msg(`<div style="font-weight:700;color:var(--t1);margin-bottom:6px;">You’ve seen all ${res.usedUp} ${res.usedUp===1?'match':'matches'} for these filters</div>
       Pick again to start over from the top.`);
