@@ -20,6 +20,7 @@ use rusqlite::{named_params, params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::edits;
 use crate::friend_codes::{Pick, Question, Title};
 use crate::predict::{FriendSignal, NoPrediction, Prediction};
 
@@ -30,7 +31,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -182,7 +183,8 @@ CREATE TABLE IF NOT EXISTS rating_history (
     cause TEXT NOT NULL,
     repeat_count INTEGER NOT NULL DEFAULT 0,
     restored_from INTEGER,
-    changed_at TEXT NOT NULL
+    changed_at TEXT NOT NULL,
+    account INTEGER
 );
 CREATE INDEX IF NOT EXISTS rating_history_media ON rating_history (media_id, id);
 CREATE INDEX IF NOT EXISTS rating_history_changed ON rating_history (changed_at);
@@ -350,6 +352,34 @@ CREATE TABLE IF NOT EXISTS recommendation (
     note TEXT NOT NULL DEFAULT '',
     received_at TEXT NOT NULL,
     UNIQUE (friend_name, anilist_id)
+);
+
+-- Undo history (backlog idea 68, edits.rs): one `edit` for each change you
+-- made, and in `edit_title` what it changed for each title: the values before
+-- and after as JSON, only of what differs. `undone` titles can be put back.
+CREATE TABLE IF NOT EXISTS edit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    account INTEGER
+);
+CREATE INDEX IF NOT EXISTS edit_created ON edit (created_at);
+CREATE TABLE IF NOT EXISTS edit_title (
+    edit_id INTEGER NOT NULL REFERENCES edit(id) ON DELETE CASCADE,
+    media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    before TEXT NOT NULL,
+    after TEXT NOT NULL,
+    undone INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (edit_id, media_id)
+);
+CREATE INDEX IF NOT EXISTS edit_title_media ON edit_title (media_id, edit_id);
+
+-- Titles whose own scores were taken back here while AniList may still have
+-- them. The next push clears them there; until then a Pull doesn't bring them
+-- back.
+CREATE TABLE IF NOT EXISTS rating_cleared (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    cleared_at TEXT NOT NULL
 );
 ";
 
@@ -1012,6 +1042,7 @@ impl Db {
         // belong to another moment of the library, so none survive a
         // restore: nothing is sent to AniList on its behalf.
         conn.execute("DELETE FROM push_queue", [])?;
+        conn.execute("DELETE FROM rating_cleared", [])?;
         log::info!("library restored from {}", src.display());
         Ok(())
     }
@@ -1032,11 +1063,14 @@ impl Db {
     pub fn insert_or_update_media(&self, f: &MediaFields, status: Option<&str>) -> DbResult<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let new = tx.query_row("SELECT 1 FROM media WHERE anilist_id = ?", [f.anilist_id], |_| Ok(())).optional()?.is_none();
+        let had: Option<i64> = tx.query_row("SELECT id FROM media WHERE anilist_id = ?", [f.anilist_id], |r| r.get(0)).optional()?;
+        let new = had.is_none();
+        let before = had.map(|id| edits::state(&tx, id)).transpose()?.flatten();
         let id = Self::upsert_media(&tx, f, status)?;
         if let Some(status) = status.filter(|s| !(new && *s == "completed")) {
             stamp_status_dates(&tx, id, status)?;
         }
+        edits::record(&tx, "status", id, before, &mut None)?;
         tx.commit()?;
         Ok(id)
     }
@@ -1118,7 +1152,7 @@ impl Db {
         Ok(conn.last_insert_rowid())
     }
 
-    fn rating_for(conn: &Connection, media_id: i64) -> DbResult<Option<Rating>> {
+    pub(crate) fn rating_for(conn: &Connection, media_id: i64) -> DbResult<Option<Rating>> {
         conn.query_row("SELECT * FROM rating WHERE media_id = ?", [media_id], row_to_rating)
             .optional()
     }
@@ -1162,12 +1196,19 @@ impl Db {
 
     /// `upsert_rating`, recorded in the score history under `cause`.
     pub fn upsert_rating_as(&self, media_id: i64, scores: &Scores, cause: HistoryCause) -> DbResult<Option<(f64, String)>> {
+        self.upsert_rating_in(media_id, scores, cause, &mut None)
+    }
+
+    /// `upsert_rating_as` for one title of several: `edit` is their entry in
+    /// the undo history, which the first one makes.
+    pub fn upsert_rating_in(&self, media_id: i64, scores: &Scores, cause: HistoryCause, edit: &mut Option<i64>) -> DbResult<Option<(f64, String)>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let media_type: Option<String> = tx
             .query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))
             .optional()?;
         let Some(media_type) = media_type else { return Ok(None) };
+        let before = edits::state(&tx, media_id)?;
         let overall = compute_overall(&media_type, scores);
         let audio = if media_type == "anime" { scores.audio } else { 0.0 };
         let now = now_iso();
@@ -1186,7 +1227,9 @@ impl Db {
         // FR-23/FR-24: score changes bump the same media.updated_at that
         // status/progress changes bump, so they're pushable too.
         tx.execute("UPDATE media SET updated_at = ? WHERE id = ?", params![now, media_id])?;
-        record_history(&tx, media_id, cause, None, &now)?;
+        record_history(&tx, media_id, cause, None, None, &now)?;
+        edits::unmark_cleared(&tx, media_id)?;
+        edits::record(&tx, cause.as_str(), media_id, before, edit)?;
         tx.commit()?;
         Ok(Some((overall, media_type)))
     }
@@ -1194,6 +1237,7 @@ impl Db {
     pub fn update_status(&self, media_id: i64, status: &str) -> DbResult<Option<String>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let before = edits::state(&tx, media_id)?;
         let n = tx.execute(
             "UPDATE media SET status = ?, updated_at = ? WHERE id = ?",
             params![status, now_iso(), media_id],
@@ -1203,6 +1247,7 @@ impl Db {
         }
         stamp_status_dates(&tx, media_id, status)?;
         prune_rewatches(&tx, media_id)?;
+        edits::record(&tx, "status", media_id, before, &mut None)?;
         tx.commit()?;
         Ok(Some(status.to_string()))
     }
@@ -1212,14 +1257,16 @@ impl Db {
     /// or none does. Starting a rewatch sets the progress back to 0 (FR-56).
     /// Every changed title is on the push queue when this returns, so closing
     /// the app before they've all gone out loses none. A title that's gone,
-    /// or has the status already, is left out. Returns the changed ones.
-    pub fn update_statuses(&self, ids: &[i64], status: &str) -> DbResult<Vec<i64>> {
+    /// or has the status already, is left out. Returns the changed
+    /// ones, and their entry in the undo history.
+    pub fn update_statuses(&self, ids: &[i64], status: &str) -> DbResult<(Vec<i64>, Option<i64>)> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let now = now_iso();
         let rewatch = matches!(status, "rewatching" | "rereading");
-        let mut changed = Vec::new();
+        let (mut changed, mut edit) = (Vec::new(), None);
         for &id in ids {
+            let before = edits::state(&tx, id)?;
             let n = tx.execute(
                 "UPDATE media SET status = ?1, progress = CASE WHEN ?2 THEN 0 ELSE progress END, updated_at = ?3
                  WHERE id = ?4 AND status <> ?1",
@@ -1230,11 +1277,12 @@ impl Db {
             }
             stamp_status_dates(&tx, id, status)?;
             prune_rewatches(&tx, id)?;
+            edits::record(&tx, "status", id, before, &mut edit)?;
             tx.execute("INSERT OR REPLACE INTO push_queue (media_id, queued_at) VALUES (?, ?)", params![id, now])?;
             changed.push(id);
         }
         tx.commit()?;
-        Ok(changed)
+        Ok((changed, edit))
     }
 
     /// FR-53 auto-complete + FR-57 null-total exception: clamp only when a
@@ -1286,6 +1334,7 @@ impl Db {
         }
         let mut conn = conn;
         let tx = conn.transaction()?;
+        let before = edits::state(&tx, media_id)?;
         tx.execute(
             "UPDATE media SET progress = ?, status = ?, repeat_count = ?, updated_at = ? WHERE id = ?",
             params![p, status, repeat_count, now_iso(), media_id],
@@ -1307,17 +1356,22 @@ impl Db {
             )?;
         }
         prune_rewatches(&tx, media_id)?;
+        edits::record(&tx, "progress", media_id, before, &mut None)?;
         tx.commit()?;
         Ok(Some(p))
     }
 
     pub fn update_repeat_count(&self, media_id: i64, repeat_count: i64) -> DbResult<Option<i64>> {
-        let conn = self.conn();
-        let n = conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let before = edits::state(&tx, media_id)?;
+        let n = tx.execute(
             "UPDATE media SET repeat_count = ?, updated_at = ? WHERE id = ?",
             params![repeat_count, now_iso(), media_id],
         )?;
-        prune_rewatches(&conn, media_id)?;
+        prune_rewatches(&tx, media_id)?;
+        edits::record(&tx, "repeat", media_id, before, &mut None)?;
+        tx.commit()?;
         Ok((n > 0).then_some(repeat_count))
     }
 
@@ -1328,16 +1382,20 @@ impl Db {
     /// like status does. Ok(None) = no such media; Ok(Some(false)) = nothing
     /// changed.
     pub fn set_dates(&self, media_id: i64, dates: &ListDates) -> DbResult<Option<bool>> {
-        let conn = self.conn();
-        let n = conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let before = edits::state(&tx, media_id)?;
+        let n = tx.execute(
             "UPDATE media SET started_at = ?1, completed_at = ?2, updated_at = ?3
              WHERE id = ?4 AND (started_at IS NOT ?1 OR completed_at IS NOT ?2)",
             params![dates.started_at, dates.completed_at, now_iso(), media_id],
         )?;
         if n > 0 {
+            edits::record(&tx, "dates", media_id, before, &mut None)?;
+            tx.commit()?;
             return Ok(Some(true));
         }
-        let exists = conn.query_row("SELECT 1 FROM media WHERE id = ?", [media_id], |_| Ok(())).optional()?.is_some();
+        let exists = tx.query_row("SELECT 1 FROM media WHERE id = ?", [media_id], |_| Ok(())).optional()?.is_some();
         Ok(exists.then_some(false))
     }
 
@@ -1367,8 +1425,9 @@ impl Db {
     /// overwritten unseen. A change is a local edit: it bumps updated_at and
     /// pushes like status does.
     pub fn set_notes(&self, media_id: i64, notes: &str, expected: &str) -> DbResult<NotesEdit> {
-        let conn = self.conn();
-        let current: Option<String> = conn.query_row("SELECT notes FROM media WHERE id = ?", [media_id], |r| r.get(0)).optional()?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let current: Option<String> = tx.query_row("SELECT notes FROM media WHERE id = ?", [media_id], |r| r.get(0)).optional()?;
         let Some(current) = current else { return Ok(NotesEdit::NoMedia) };
         if current == notes {
             return Ok(NotesEdit::Unchanged);
@@ -1376,7 +1435,10 @@ impl Db {
         if current != expected {
             return Ok(NotesEdit::Changed(current));
         }
-        conn.execute("UPDATE media SET notes = ?, updated_at = ? WHERE id = ?", params![notes, now_iso(), media_id])?;
+        let before = edits::state(&tx, media_id)?;
+        tx.execute("UPDATE media SET notes = ?, updated_at = ? WHERE id = ?", params![notes, now_iso(), media_id])?;
+        edits::record(&tx, "notes", media_id, before, &mut None)?;
+        tx.commit()?;
         Ok(NotesEdit::Saved)
     }
 
@@ -1475,17 +1537,21 @@ impl Db {
     /// Backlog idea 36: sets one rewatch's dates (None clears one). Local
     /// only: AniList has no rewatch dates, so nothing is pushed.
     pub fn set_rewatch_dates(&self, media_id: i64, number: i64, started_at: Option<&str>, finished_at: Option<&str>) -> DbResult<RewatchEdit> {
-        let conn = self.conn();
-        let Some(log) = Self::rewatch_log_in(&conn, media_id)? else { return Ok(RewatchEdit::NoMedia) };
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let Some(log) = Self::rewatch_log_in(&tx, media_id)? else { return Ok(RewatchEdit::NoMedia) };
         if !log.iter().any(|e| e.number == number) {
             return Ok(RewatchEdit::NoSuchRewatch);
         }
-        conn.execute(
+        let before = edits::state(&tx, media_id)?;
+        tx.execute(
             "INSERT INTO rewatch (media_id, number, started_at, finished_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(media_id, number) DO UPDATE SET started_at = excluded.started_at, finished_at = excluded.finished_at",
             params![media_id, number, started_at, finished_at],
         )?;
-        let log = Self::rewatch_log_in(&conn, media_id)?.unwrap_or_default();
+        edits::record(&tx, "rewatch", media_id, before, &mut None)?;
+        let log = Self::rewatch_log_in(&tx, media_id)?.unwrap_or_default();
+        tx.commit()?;
         Ok(log.into_iter().find(|e| e.number == number).map_or(RewatchEdit::NoSuchRewatch, RewatchEdit::Saved))
     }
 
@@ -1815,6 +1881,7 @@ impl Db {
             params![status, progress, repeat_count, dates.started_at, dates.completed_at, ts, ts, media_id],
         )?;
         prune_rewatches(tx, media_id)?;
+        edits::unmark_cleared(tx, media_id)?;
         if let Some(c) = criteria {
             return Self::write_anilist_criteria(tx, media_id, c, ts, cause);
         }
@@ -1841,7 +1908,7 @@ impl Db {
                     params![media_id, seed, seed, seed, audio, seed, score, ts],
                 )?;
             }
-            record_history(tx, media_id, cause, None, ts)?;
+            record_history(tx, media_id, cause, None, None, ts)?;
         }
         Ok(())
     }
@@ -1874,9 +1941,10 @@ impl Db {
                 enjoyment = ?6, overall = ?7, updated_at = ?8, source = 'app'",
             params![media_id, c.story, c.characters, c.animation, audio, c.enjoyment, overall, ts],
         )?;
-        record_history(tx, media_id, cause, None, ts)?;
+        record_history(tx, media_id, cause, None, None, ts)?;
         // Both sides agree now: whatever was asked about this title is settled.
         tx.execute("DELETE FROM criteria_conflict WHERE media_id = ?", [media_id])?;
+        edits::unmark_cleared(tx, media_id)?;
         Self::write_criteria_synced(tx, media_id, c)
     }
 
@@ -2121,15 +2189,17 @@ impl Db {
     // ----------------------------------------------------- score history ----
 
     /// Backlog idea 4: every snapshot of this title's rating, newest first,
-    /// each with what moved since the one before it. None when the title
-    /// isn't in the library; an empty list when it was never rated.
+    /// each with what moved since the one before it. Only those made under
+    /// this AniList account: another person's scores aren't for going back to.
+    /// None when the title isn't in the library; an empty list when it was
+    /// never rated.
     pub fn rating_history(&self, media_id: i64) -> DbResult<Option<Vec<HistoryEntry>>> {
         let conn = self.conn();
         let media_type: Option<String> = conn
             .query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))
             .optional()?;
         let Some(media_type) = media_type else { return Ok(None) };
-        let mut stmt = conn.prepare("SELECT * FROM rating_history WHERE media_id = ? ORDER BY id")?;
+        let mut stmt = conn.prepare(&format!("SELECT * FROM rating_history WHERE media_id = ? AND account IS {OWN} ORDER BY id"))?;
         let snaps = stmt.query_map([media_id], row_to_snapshot)?.collect::<DbResult<Vec<_>>>()?;
         let mut out: Vec<HistoryEntry> = Vec::with_capacity(snaps.len());
         let mut prev: Option<&Snapshot> = None;
@@ -2153,10 +2223,16 @@ impl Db {
             return Ok(RestoreOutcome::NoMedia);
         }
         let snap = tx
-            .query_row("SELECT * FROM rating_history WHERE id = ? AND media_id = ?", params![history_id, media_id], row_to_snapshot)
+            .query_row(
+                &format!("SELECT * FROM rating_history WHERE id = ? AND media_id = ? AND account IS {OWN}"),
+                params![history_id, media_id],
+                row_to_snapshot,
+            )
             .optional()?;
         let Some(snap) = snap else { return Ok(RestoreOutcome::NoSnapshot) };
+        let before = edits::state(&tx, media_id)?;
         let outcome = Self::write_snapshot(&tx, media_id, &snap)?;
+        edits::record(&tx, "restore", media_id, before, &mut None)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -2170,35 +2246,48 @@ impl Db {
         if !exists {
             return Ok(RestoreOutcome::NoMedia);
         }
-        let snap = tx
-            .query_row(
-                "SELECT * FROM rating_history WHERE media_id = ? ORDER BY id DESC LIMIT 1 OFFSET 1",
-                [media_id],
-                row_to_snapshot,
-            )
-            .optional()?;
+        let own = tx
+            .prepare(&format!("SELECT * FROM rating_history WHERE media_id = ? AND account IS {OWN} ORDER BY id DESC LIMIT 2"))?
+            .query_map([media_id], row_to_snapshot)?
+            .collect::<DbResult<Vec<_>>>()?;
+        // The newest one is the rating as it is, unless another account's
+        // came after it: then that is what's undone.
+        let current = Self::rating_for(&tx, media_id)?;
+        let snap = own.into_iter().find(|s| !current.as_ref().is_some_and(|r| s.same_as(r)));
         let Some(snap) = snap else { return Ok(RestoreOutcome::NoSnapshot) };
+        let before = edits::state(&tx, media_id)?;
         let outcome = Self::write_snapshot(&tx, media_id, &snap)?;
+        edits::record(&tx, "restore", media_id, before, &mut None)?;
         tx.commit()?;
         Ok(outcome)
     }
 
     fn write_snapshot(tx: &Connection, media_id: i64, snap: &Snapshot) -> DbResult<RestoreOutcome> {
-        if let Some(current) = Self::rating_for(tx, media_id)? {
-            if snap.same_as(&current) {
-                return Ok(RestoreOutcome::Unchanged(current));
-            }
+        let current = Self::rating_for(tx, media_id)?;
+        let was_app = current.as_ref().is_some_and(|r| r.source == "app");
+        if let Some(current) = current.filter(|r| snap.same_as(r)) {
+            return Ok(RestoreOutcome::Unchanged(current));
         }
         let now = now_iso();
+        // When these scores were given, not when they were put back: an undo's
+        // own snapshot leads to the one it went back to.
+        let rated_at: String = tx.query_row(
+            "WITH RECURSIVE origin (id) AS (
+                 SELECT ?1 UNION SELECT h.restored_from FROM origin o JOIN rating_history h ON h.id = o.id WHERE h.restored_from IS NOT NULL)
+             SELECT h.changed_at FROM origin o JOIN rating_history h ON h.id = o.id ORDER BY h.id LIMIT 1",
+            [snap.id],
+            |r| r.get(0),
+        )?;
         tx.execute(
             "INSERT INTO rating (media_id, story, characters, animation, audio, enjoyment, overall, updated_at, source)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(media_id) DO UPDATE SET story = ?2, characters = ?3, animation = ?4, audio = ?5,
                 enjoyment = ?6, overall = ?7, updated_at = ?8, source = ?9",
-            params![media_id, snap.story, snap.characters, snap.animation, snap.audio, snap.enjoyment, snap.overall, now, snap.source],
+            params![media_id, snap.story, snap.characters, snap.animation, snap.audio, snap.enjoyment, snap.overall, rated_at, snap.source],
         )?;
         tx.execute("UPDATE media SET updated_at = ? WHERE id = ?", params![now, media_id])?;
-        record_history(tx, media_id, HistoryCause::Undo, Some(snap.id), &now)?;
+        edits::follow_source(tx, media_id, was_app, &snap.source, &now)?;
+        record_history(tx, media_id, HistoryCause::Undo, Some(snap.id), Some(snap.repeat_count), &now)?;
         let rating = Self::rating_for(tx, media_id)?.expect("rating was just written");
         Ok(RestoreOutcome::Restored(rating))
     }
@@ -3090,8 +3179,10 @@ impl Db {
         let pulled: HashSet<i64> = {
             let conn = self.conn();
             let mut stmt = conn.prepare(
-                "SELECT h.media_id FROM rating_history h
-                 WHERE h.id = (SELECT MAX(id) FROM rating_history WHERE media_id = h.media_id) AND h.cause = 'pull'",
+                "WITH RECURSIVE latest (id) AS (
+                     SELECT MAX(id) FROM rating_history GROUP BY media_id
+                     UNION SELECT h.restored_from FROM latest l JOIN rating_history h ON h.id = l.id WHERE h.restored_from IS NOT NULL)
+                 SELECT h.media_id FROM latest l JOIN rating_history h ON h.id = l.id WHERE h.cause = 'pull'",
             )?;
             let ids = stmt.query_map([], |r| r.get(0))?.collect::<DbResult<HashSet<i64>>>()?;
             ids
@@ -3277,7 +3368,7 @@ fn stamp_status_dates(conn: &Connection, media_id: i64, status: &str) -> DbResul
 /// Backlog idea 36: the rewatch log only holds rewatches that happened (up
 /// to the rewatch count) and the one under way. Lowering the count, or
 /// leaving Rewatching before it's done, drops the dates past that.
-fn prune_rewatches(conn: &Connection, media_id: i64) -> DbResult<()> {
+pub(crate) fn prune_rewatches(conn: &Connection, media_id: i64) -> DbResult<()> {
     conn.execute(
         "DELETE FROM rewatch WHERE media_id = ?1 AND number > (
              SELECT repeat_count + CASE WHEN status IN ('rewatching', 'rereading') THEN 1 ELSE 0 END FROM media WHERE id = ?1)",
@@ -3294,14 +3385,28 @@ fn migrate(conn: &Connection) -> DbResult<()> {
     migrate_rating_source(conn)?;
     migrate_friend_table(conn)?;
     migrate_comparison_margin(conn)?;
+    let account = sync_account(conn)?;
+    let unclaimed = add_account_columns(conn)?;
     seed_rating_history(conn)?;
     adopt_account(conn)?;
+    if unclaimed {
+        // Scores from before this was kept: the account the library synced
+        // with until now is as close as can be known.
+        conn.execute(&format!("UPDATE rating_history SET account = COALESCE(?, {OWN}) WHERE account IS NULL"), [account])?;
+    }
+    edits::prune(conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
     Ok(())
 }
+
+/// SQL for the AniList user the library syncs with, NULL when it has never been
+/// known. A score snapshot or a change made (`edits`) keeps it as `account`,
+/// and only goes back for the same one: compare with IS. It stays after logging
+/// out, so what's changed until the next sign-in belongs to the last account.
+pub(crate) const OWN: &str = "(SELECT anilist_user_id FROM sync_account WHERE id = 1)";
 
 fn sync_account(conn: &Connection) -> DbResult<Option<i64>> {
     conn.query_row("SELECT anilist_user_id FROM sync_account WHERE id = 1", [], |r| r.get(0)).optional()
@@ -3320,6 +3425,7 @@ fn switch_account(conn: &Connection, anilist_user_id: i64) -> DbResult<()> {
     )?;
     conn.execute("DELETE FROM criteria_synced", [])?;
     conn.execute("DELETE FROM criteria_conflict", [])?;
+    conn.execute("DELETE FROM rating_cleared", [])?;
     let dropped = conn.execute("DELETE FROM push_queue", [])?;
     conn.execute(
         "INSERT INTO sync_account (id, anilist_user_id) VALUES (1, ?1)
@@ -3349,6 +3455,20 @@ fn adopt_account(conn: &Connection) -> DbResult<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// Whose a score snapshot is. True when it wasn't kept until now.
+fn add_account_columns(conn: &Connection) -> DbResult<bool> {
+    let mut added = false;
+    for table in ["edit", "rating_history"] {
+        let has: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = 'account'", [table], |r| r.get(0))?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN account INTEGER"))?;
+            log::info!("migrated: added {table}.account");
+            added = table == "rating_history";
+        }
+    }
+    Ok(added)
 }
 
 /// CREATE TABLE IF NOT EXISTS is a no-op on an existing table, so an older
@@ -4081,17 +4201,25 @@ impl Snapshot {
 /// Records the title's rating as it is now, unless it's the same as the
 /// latest snapshot (a Pull that rewrote the same values, say). Call it in
 /// the transaction that wrote the rating, after the write.
-fn record_history(conn: &Connection, media_id: i64, cause: HistoryCause, restored_from: Option<i64>, ts: &str) -> DbResult<bool> {
+/// `repeat_count` is the rewatch the scores were given after: the current one
+/// when None, an older one when they are put back.
+pub(crate) fn record_history(conn: &Connection, media_id: i64, cause: HistoryCause, restored_from: Option<i64>, repeat_count: Option<i64>, ts: &str) -> DbResult<bool> {
     let Some(rating) = Db::rating_for(conn, media_id)? else { return Ok(false) };
     let last = conn
-        .query_row("SELECT * FROM rating_history WHERE media_id = ? ORDER BY id DESC LIMIT 1", [media_id], row_to_snapshot)
+        .query_row(
+            &format!("SELECT *, account IS {OWN} AS own FROM rating_history WHERE media_id = ? ORDER BY id DESC LIMIT 1"),
+            [media_id],
+            |r| Ok((row_to_snapshot(r)?, r.get::<_, bool>("own")?)),
+        )
         .optional()?;
-    if last.is_some_and(|s| s.same_as(&rating)) {
+    if last.is_some_and(|(s, own)| own && s.same_as(&rating)) {
         return Ok(false);
     }
     conn.execute(
-        "INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, restored_from, changed_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, repeat_count, ?10, ?11 FROM media WHERE id = ?1",
+        &format!(
+            "INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, restored_from, changed_at, account)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?12, repeat_count), ?10, ?11, {OWN} FROM media WHERE id = ?1"
+        ),
         params![
             media_id,
             rating.story,
@@ -4103,7 +4231,8 @@ fn record_history(conn: &Connection, media_id: i64, cause: HistoryCause, restore
             rating.source,
             cause.as_str(),
             restored_from,
-            ts
+            ts,
+            repeat_count
         ],
     )?;
     Ok(true)
@@ -4114,11 +4243,11 @@ fn record_history(conn: &Connection, media_id: i64, cause: HistoryCause, restore
 /// is every rating there is. Later opens find nothing to do.
 fn seed_rating_history(conn: &Connection) -> DbResult<()> {
     let n = conn.execute(
-        "INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, changed_at)
-         SELECT r.media_id, r.story, r.characters, r.animation, r.audio, r.enjoyment, r.overall, r.source, 'baseline', m.repeat_count, r.updated_at
+        &format!("INSERT INTO rating_history (media_id, story, characters, animation, audio, enjoyment, overall, source, cause, repeat_count, changed_at, account)
+         SELECT r.media_id, r.story, r.characters, r.animation, r.audio, r.enjoyment, r.overall, r.source, 'baseline', m.repeat_count, r.updated_at, {OWN}
          FROM rating r JOIN media m ON m.id = r.media_id
          WHERE NOT EXISTS (SELECT 1 FROM rating_history h WHERE h.media_id = r.media_id)
-         ORDER BY r.media_id",
+         ORDER BY r.media_id"),
         [],
     )?;
     if n > 0 {

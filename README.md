@@ -156,7 +156,8 @@ cargo clippy --all-targets     # lint; kept warning-free
 
 The UI tests open the app's pages in a real browser and click through them:
 every page, rating, This or That, sync conflicts, notes, themes, settings, the
-keyboard, the command palette, bulk edit, adding many titles and the cleanup page.
+keyboard, the command palette, bulk edit, adding many titles, the cleanup page
+and undo.
 Each test starts the real app (`--serve`) on a new, empty library with its own
 fake AniList, so they never touch your library or anyone's AniList account.
 They need Node 22.13 or newer.

@@ -278,7 +278,7 @@ Backlog idea 4. Every score change is recorded, so each title has a timeline ("S
 | FR-96 | Every write to a title's rating records a snapshot of the whole rating (every criterion, overall, source) in `rating_history` (§5), in the same transaction as the write: the rating stepper and Rate Series (cause `rating`), This or That's applied suggestions (`duel`), a Pull or import taking AniList's score or advanced scores (`pull`), picking AniList's side of a sync or criteria conflict (`conflict`), undo/restore (`undo`), and drag to reorder's applied suggestions (`reorder`, FR-124). A write that leaves every value and the source as the latest snapshot has them records nothing, so a Pull that finds no change adds no row. |
 | FR-97 | Ratings that existed before score history get one `baseline` snapshot on the first open, dated by the rating's own updated_at, so their first real change has a "before". Deleting a title deletes its history. |
 | FR-98 | The title's Detail page has a "Score history" link under the category scores that opens the list, newest first: the date, what moved since the snapshot before (each criterion and the overall, old → new, green up / red down), what wrote it (Rated, This or That, Reordered, From AniList, Took AniList's, Restored to <date and time>, Before history), and "After rewatch" when the rewatch count went up since the snapshot before. Five rows show; "Show all N changes" expands. |
-| FR-99 | "Undo last change" puts the rating back to the snapshot before the newest one; each older row has "Restore" to put back that snapshot. Either is a local edit: the values (source included, so a rating copied from AniList stays copied with AniList's exact overall) are written, media.updated_at moves, it pushes like any rating change (FR-24, through the guarded push), and the restore is itself recorded, so undoing twice redoes. Restoring the values the rating already has writes nothing. |
+| FR-99 | "Undo last change" puts the rating back to the snapshot before the newest one; each older row has "Restore" to put back that snapshot. Either is a local edit: the values (source included, so a rating copied from AniList stays copied with AniList's exact overall) are written, media.updated_at moves, it pushes like any rating change (FR-24, through the guarded push), and the restore is itself recorded, so undoing twice redoes. The scores keep the date they were first given (Year in Review goes by it). Only scores made under the AniList account that's signed in are listed and can be put back (FR-297). Restoring the values the rating already has writes nothing. |
 | FR-100 | `GET /history/changes?from=&to=` reports how each title's overall moved in the window: the overall just before it, the latest inside it, the delta, and how many changes fell inside; biggest rise first, titles first rated inside the window last. Year in Review's risers are the rows with a positive delta. (Shipped in the score history PR, 2026-12.) |
 
 ## 4.17 Local Backup & Restore
@@ -689,6 +689,21 @@ The Taste tab said which category moves your scores and listed averages. It now 
 | FR-276 | **Command palette.** "Taste map" opens it (4.47). |
 | FR-277 | **Back to Stats.** Stats loads again when an edit on a title opened from it made it stale; before, it stayed on "Loading stats…". |
 
+## 4.53 Recent Changes and Undo
+
+A list of what you changed on your titles, each entry with Undo (backlog idea 68). Score history (4.16) still has a title's scores on its own page; this covers every kind of change, and many titles at once. The log and the undo are in `src-tauri/src/edits.rs`. New tables `edit`, `edit_title` and `rating_cleared` (schema version 13).
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-290 | **What's listed.** Every change you make to a title in the library: status, progress, times rewatched, start and finish dates, notes, rewatch dates and scores, from any page, the mini-player and the widget too. One action is one entry, however many titles it changed: a bulk edit (4.48), This or That, a reorder. Starting a rewatch and the progress it resets are one entry. Entries are kept 90 days. Not listed: what a Pull or a check brings in, answered sync conflicts, and adding or deleting a title. |
+| FR-291 | **The page.** "Recent changes", opened from Profile or the command palette (4.47), lists them newest first, 50 at a time: cover, title, what it changed ("Watching → Paused", "Episode 3 → 4"), when, and Undo. An entry with several titles says how many and opens to all of them, each with its own Undo. |
+| FR-292 | **Undo and Redo.** Undo puts back everything the entry changed on the title, such as the finish date that came with Completed. The entry stays, marked Undone, with Redo. An undo isn't an entry of its own. A score put back keeps the date it was given, so it stays in that year's review, and a re-rate that was due after a rewatch (FR-150) is due again. |
+| FR-293 | **Never over something newer.** A title is only undone while everything the entry changed is still as the entry left it. The same holds for what would be lost along with it, such as dates typed for a rewatch when the change that counted it is undone. Otherwise it's left alone and the page says why: a later change has to be undone first (also when it set the same value again), an earlier one has to be redone first, it's something else now (changed on AniList, for one), or a question about whose scores to keep, yours or AniList's, is open. Undoing a bulk edit does the titles it can and says how many it left. |
+| FR-294 | **AniList.** An undo is an edit made now: it's on the saved push queue (FR-26) before the answer comes, goes to AniList in the background, and is checked for a change made there first (FR-58). A Pull or a check meanwhile leaves the titles still waiting alone, so it can't bring the undone values back. |
+| FR-295 | **Taking back a first score.** The title is unrated again and its score history is empty. It isn't offered when the history has scores from AniList. AniList gets score 0, and 0 in the categories this app fills in, so the next Pull doesn't bring the scores back. |
+| FR-296 | **After a bulk edit.** The line that follows a bulk edit (FR-256) has Undo for it, and then follows the undo the same way. The line is on Recent changes too. |
+| FR-297 | **Backups and accounts.** The log is part of the library, so restoring a backup brings back the log it had. An entry belongs to the AniList account the library was in step with when it was made, which is the last one signed in if nobody was. Under another account it's neither listed nor undone or redone, so one person's old values never reach another's list; signing in to its own account again brings it back, except on titles the other account changed since. The score history's Undo and Restore (FR-99) keep to the account's own scores in the same way. Scores from before version 13 count as the account's the library last synced with. |
+
 ## 4.54 Library Cleanup
 
 Backlog idea 69. One page per media type for what your library is missing: scores, progress and dates. It reads only the library and saves through the same endpoints as a title's own page. No endpoint or schema change.
@@ -926,6 +941,7 @@ FR-96/FR-97. One snapshot per recorded change, oldest first by id. Created on op
 | repeat_count | INTEGER | media.repeat_count at that moment; an increase from the snapshot before means "after rewatch" |
 | restored_from | INTEGER | For 'undo': the snapshot it went back to; NULL otherwise |
 | changed_at | TEXT | ISO timestamp (UTC); a baseline carries the rating's own updated_at. Indexed for date windows |
+| account | INTEGER | The AniList user the library was in step with (FR-297), NULL when none was known. Added on open if missing, schema version 13 |
 
 ## prediction
 
@@ -1009,9 +1025,19 @@ FR-324. Recommendations you received. Created on open if missing; schema version
 | note | TEXT | Up to 280 characters, '' without one |
 | received_at | TEXT | ISO timestamp (UTC) |
 
+## edit, edit_title and rating_cleared
+
+FR-290 to FR-295. Created on open if missing; schema version 13. Entries older than 90 days are dropped.
+
+| **Table** | **Columns** |
+| --- | --- |
+| edit | id (PK, in the order they were made), account (the AniList user it was made under, NULL when none was known), action ('status', 'progress', 'repeat', 'dates', 'notes', 'rewatch', 'rating', 'duel', 'reorder', 'restore'), created_at |
+| edit_title | edit_id, media_id (both ON DELETE CASCADE), before and after (JSON, only the fields the edit changed), undone |
+| rating_cleared | media_id (PK), cleared_at: scores taken back here that AniList may still have; gone once it has let go of them or the title is rated again |
+
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 12: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 13: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`, 13 `edit`, `edit_title`, `rating_cleared` and `rating_history.account`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -1057,7 +1083,7 @@ Response: { "status": string, "started_at": string|null, "completed_at": string|
 
 ```
 Body: { "ids": [number], "status": string }  // bulk edit (4.48). 422, and nothing changes, unless the status is valid for every title
-Response: { "changed": [ { "id": number, "status": string, "progress": number, "updated_at": string, "started_at": string|null, "completed_at": string|null } ] }
+Response: { "changed": [ { "id": number, "status": string, "progress": number, "updated_at": string, "started_at": string|null, "completed_at": string|null } ], "edit": number|null }  // edit: for its Undo (4.53)
 // Titles that are gone or have the status already are left out. Rewatching and Rereading set progress to 0. The changed ones are queued and pushed in the background.
 ```
 
@@ -1664,6 +1690,18 @@ POST /library/add    { media_type, ids: [anilist_id], status }
 // PRD 4.59. 422 for more than 500, an unknown status, or rewatching/rereading. 502 when AniList can't be reached, 409 when another account signed in meanwhile: nothing was added.
 ```
 
+## GET /edits, GET /edits/{id} and POST /edits/{id}/undo or /redo
+
+```
+GET  /edits?before=     ->  { edits: [ Edit ], has_more: boolean }     // newest first, 50 a page, older than the edit `before`
+GET  /edits/{id}        ->  Edit                                       // with all its titles; 404 when it's gone
+POST /edits/{id}/undo   { media_ids?: [number] }                       // only these of its titles, or all
+     ->  { changed: [id], pushed: [id], skipped: [ { media_id, why } ], edit: Edit }          // /redo is the same
+Edit:  { id, action, created_at, count, undone, can_undo, can_redo,    // numbers of titles
+         titles: [ { media_id, anilist_id, media_type, title, title_english, cover_url, before, after, undone, blocked } ] }   // the first 3 in the list
+// PRD 4.53. blocked and why: "later" | "earlier" | "changed" | "asked" (FR-293), blocked null when it can be undone (or redone).
+```
+
 ## GET /media/by-anilist/{anilist_id}/friend-scores
 
 ```
@@ -2042,6 +2080,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M47 | Home (4.50, FR-262 to FR-265, backlog idea 89): a first tab of sections to move and hide, and the page the app opens on; UI only. |
 | M48 | Desktop widget (4.51, FR-266 to FR-269, backlog idea 90): the next episode and what you're watching in a small window on the desktop; no endpoint or schema change. |
 | M49 | Detailed taste profile and taste map (4.52, FR-270 to FR-277, backlog idea 78): a fuller Taste tab whose rows open to their titles, and your titles grouped by similarity; GET /taste-map and `taste_detail` on GET /insights, no schema change. |
+| M50 | Recent changes and undo (4.53, FR-290 to FR-297, backlog idea 68): a list of what you changed with Undo and Redo for each, a whole bulk edit included, here and on AniList; GET /edits, GET /edits/{id}, POST /edits/{id}/undo and /redo, the `edit`, `edit_title` and `rating_cleared` tables (schema version 13). |
 | M51 | Library cleanup (4.54, FR-298 to FR-305, backlog idea 69): one page for missing scores, progress and dates, reached from the Rank menu; UI only. |
 | M53 | Watch together (4.56, FR-314 to FR-317, backlog idea 85): a Social page of the titles on both your Planning list and a friend's; GET /friends/together, no schema change. |
 | M54 | Friend duel (4.57, FR-318 to FR-321, backlog idea 86): the same This or That pairs answered by two friends, passed between their apps as a code in a message; the `friend_duel` table (schema version 12). |
