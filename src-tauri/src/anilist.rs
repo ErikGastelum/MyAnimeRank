@@ -122,6 +122,9 @@ pub struct ListEntry {
     /// name (scoring::criteria_from_advanced); None when AniList has no
     /// complete set for this entry.
     pub criteria: Option<Scores>,
+    /// Whether this list has advanced scores at all, so that none in
+    /// `criteria` means the entry has none.
+    pub keeps_criteria: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2251,6 +2254,7 @@ fn full_list_entry(e: &Value, media_type: &str, options: &ListOptions) -> AlResu
         updated_at: state.updated_at,
         media: map_media(&e["media"])?,
         criteria,
+        keeps_criteria: scoring::keeps_criteria(media_type, options),
     })
 }
 

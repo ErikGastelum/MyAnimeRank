@@ -20,6 +20,7 @@ use rusqlite::{named_params, params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::anilist::ListEntry;
 use crate::edits;
 use crate::friend_codes::{Pick, Question, Title};
 use crate::predict::{FriendSignal, NoPrediction, Prediction};
@@ -1862,27 +1863,57 @@ impl Db {
         criteria: Option<&Scores>,
         ts: &str,
     ) -> DbResult<()> {
-        self.apply_remote_entry_as(media_id, status, progress, repeat_count, dates, score, criteria, ts, HistoryCause::Pull)
-    }
-
-    /// `apply_remote_entry`, recorded in the score history under `cause`
-    /// (Conflict when the user picked AniList's side of a sync conflict).
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_remote_entry_as(
-        &self,
-        media_id: i64,
-        status: &str,
-        progress: i64,
-        repeat_count: i64,
-        dates: &ListDates,
-        score: Option<f64>,
-        criteria: Option<&Scores>,
-        ts: &str,
-        cause: HistoryCause,
-    ) -> DbResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        Self::apply_remote(&tx, media_id, status, progress, repeat_count, dates, score, criteria, ts, cause)?;
+        Self::apply_remote(&tx, media_id, status, progress, repeat_count, dates, score, criteria, ts, HistoryCause::Pull)?;
+        tx.commit()
+    }
+
+    /// The user picked AniList's side of a sync conflict (FR-23): the title
+    /// becomes what it is there, and what AniList has empty is empty here too,
+    /// the score included, or the next edit would send this app's old one.
+    /// `score` is the entry's, as this app keeps it (`sync::remote_score`).
+    /// What it replaces is in the undo history (PRD 4.53), and the score
+    /// history stays.
+    pub fn take_anilist_side(&self, media_id: i64, entry: &ListEntry, score: Option<f64>, ts: &str) -> DbResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let before = edits::state(&tx, media_id)?;
+        let score = score.filter(|s| *s != 0.0); // AniList's 0 is "no score"
+        // A score removed on AniList can leave its criteria there. Ones this
+        // app had anyway say nothing new: they're let go, not taken, and stay
+        // the agreed ones, so a Pull leaves them too (`sync::criteria_step`).
+        // Any others are a rating this app doesn't have, and are taken.
+        let media_type: String = tx.query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))?;
+        let real = Self::rating_for(&tx, media_id)?.filter(|r| r.source == "app").map(|r| r.scores());
+        let synced = Self::criteria_synced(&tx, media_id)?;
+        let same = |to: &Option<Scores>| to.as_ref().zip(entry.criteria.as_ref()).is_some_and(|(a, b)| crate::scoring::same_criteria(&media_type, a, b));
+        let let_go = if score.is_none() { same(&real) || same(&synced) } else { real.is_none() && same(&synced) };
+        let criteria = entry.criteria.as_ref().filter(|_| !let_go);
+        if criteria.is_none() {
+            // Without a score there, there's none here. And criteria behind
+            // another score than AniList's aren't AniList's: where it could
+            // have some and doesn't, they're copied from its score again.
+            let dropped = tx.execute(
+                "DELETE FROM rating WHERE media_id = ?1 AND (?2 IS NULL OR (?3 AND overall <> ?2))",
+                params![media_id, score, entry.keeps_criteria],
+            )?;
+            if dropped > 0 || score.is_none() {
+                tx.execute("DELETE FROM criteria_synced WHERE media_id = ?", [media_id])?;
+                tx.execute("DELETE FROM criteria_conflict WHERE media_id = ?", [media_id])?;
+            }
+        }
+        Self::apply_remote(
+            &tx, media_id, &entry.status, entry.progress, entry.repeat_count, &entry.dates, score, criteria, ts, HistoryCause::Conflict,
+        )?;
+        if let Some(left) = entry.criteria.as_ref().filter(|_| let_go) {
+            Self::write_criteria_synced(&tx, media_id, left)?;
+        }
+        tx.execute(
+            "UPDATE media SET notes = ?1, notes_synced = ?1, notes_conflict = NULL, remote_synced_at = ?2, pending_conflict = 0 WHERE id = ?3",
+            params![entry.notes, entry.updated_at, media_id],
+        )?;
+        edits::record(&tx, HistoryCause::Conflict.as_str(), media_id, before, &mut None)?;
         tx.commit()
     }
 
@@ -2055,8 +2086,11 @@ impl Db {
 
     /// The criteria this app and AniList last agreed on (see criteria_synced).
     pub fn get_criteria_synced(&self, media_id: i64) -> DbResult<Option<Scores>> {
-        self.conn()
-            .query_row(
+        Self::criteria_synced(&self.conn(), media_id)
+    }
+
+    fn criteria_synced(conn: &Connection, media_id: i64) -> DbResult<Option<Scores>> {
+        conn.query_row(
                 "SELECT story, characters, animation, audio, enjoyment FROM criteria_synced WHERE media_id = ?",
                 [media_id],
                 |r| Ok(Scores { story: r.get(0)?, characters: r.get(1)?, animation: r.get(2)?, audio: r.get(3)?, enjoyment: r.get(4)? }),
@@ -2319,7 +2353,8 @@ impl Db {
     /// How each title's overall moved over [from, to): titles whose rating
     /// changed at least once in the window (baseline snapshots don't count),
     /// with the overall just before the window (None: first rated inside
-    /// it) and the latest one inside it. Sorted by the biggest rise first;
+    /// it) and the latest one inside it. Titles with no score now aren't
+    /// listed. Sorted by the biggest rise first;
     /// titles first rated in the window come last. `from`/`to` compare as
     /// the stored UTC ISO-8601 text, so a bare date like "2026-01-01" works.
     /// Year in Review's "biggest risers" is this with delta > 0.
@@ -2328,6 +2363,7 @@ impl Db {
             let conn = self.conn();
             let mut stmt = conn.prepare(
                 "SELECT h.media_id, h.overall, h.cause, h.changed_at FROM rating_history h JOIN media m ON m.id = h.media_id
+                 JOIN rating r ON r.media_id = m.id
                  WHERE h.changed_at < ?1 AND (?2 IS NULL OR m.media_type = ?2) ORDER BY h.media_id, h.id",
             )?;
             let rows = stmt.query_map(params![to, media_type], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
@@ -3216,6 +3252,7 @@ impl Db {
             let conn = self.conn();
             let mut stmt = conn.prepare(
                 "SELECT h.media_id, h.changed_at, h.overall FROM rating_history h JOIN media m ON m.id = h.media_id
+                 JOIN rating r ON r.media_id = m.id
                  WHERE m.media_type = 'anime' AND m.year = ?1 ORDER BY h.id",
             )?;
             let rows = stmt.query_map([season.year], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;

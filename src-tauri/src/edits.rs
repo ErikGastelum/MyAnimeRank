@@ -4,7 +4,7 @@
 //! Every write that is an edit of yours reads the title before (`state`) and
 //! logs what differs after (`record`), in its own transaction. One action is
 //! one `edit`, however many titles it changed. What a Pull or a check brings
-//! in from AniList isn't logged.
+//! in from AniList isn't logged; picking AniList's side of a conflict is.
 //!
 //! An undo writes the old values as an edit made now, so it goes to AniList
 //! through the same queue and the same look at the entry first (FR-58) as any
@@ -31,7 +31,8 @@ const REWATCH_START: Duration = Duration::seconds(10);
 /// Everything about a title an edit can change, by name.
 pub type State = Map<String, Value>;
 
-/// None when there is no such title.
+/// None when there is no such title. An unrated title can have a score history
+/// (`Db::take_anilist_side`); `HISTORY` says how far it goes, for `record`.
 pub fn state(conn: &Connection, media_id: i64) -> DbResult<Option<State>> {
     let row = conn
         .query_row(
@@ -68,6 +69,7 @@ pub fn state(conn: &Connection, media_id: i64) -> DbResult<Option<State>> {
         state.insert("rating".into(), rating);
     } else {
         state.insert("rating".into(), Value::Null);
+        state.insert(HISTORY.into(), json!(last_history(conn, media_id)?));
     }
     let mut stmt = conn.prepare_cached("SELECT number, started_at, finished_at FROM rewatch WHERE media_id = ? ORDER BY number")?;
     let rewatches = stmt
@@ -77,11 +79,19 @@ pub fn state(conn: &Connection, media_id: i64) -> DbResult<Option<State>> {
     Ok(Some(state))
 }
 
+/// Not a field: in the state of an unrated title, and then in the rating it
+/// got, the newest score history entry from before that.
+const HISTORY: &str = "history_before";
+
+fn last_history(conn: &Connection, media_id: i64) -> DbResult<Option<i64>> {
+    conn.query_row("SELECT MAX(id) FROM rating_history WHERE media_id = ?", [media_id], |r| r.get(0))
+}
+
 /// Whether two values of a field are the same. For a rating that's the scores:
 /// when they were given isn't a change of its own.
 fn same(a: &Value, b: &Value) -> bool {
     match (a.as_object(), b.as_object()) {
-        (Some(a), Some(b)) => a.iter().all(|(k, v)| matches!(k.as_str(), "rated_at" | "history_id" | "rated_repeat") || b.get(k) == Some(v)),
+        (Some(a), Some(b)) => a.iter().all(|(k, v)| matches!(k.as_str(), "rated_at" | "history_id" | "rated_repeat" | HISTORY) || b.get(k) == Some(v)),
         _ => a == b,
     }
 }
@@ -91,7 +101,11 @@ fn same(a: &Value, b: &Value) -> bool {
 /// action already has, for one that changes several titles; the first of them
 /// makes it. Call it in the transaction that made the change, after it.
 pub fn record(conn: &Connection, action: &str, media_id: i64, before: Option<State>, edit: &mut Option<i64>) -> DbResult<()> {
-    let (Some(before), Some(after)) = (before, state(conn, media_id)?) else { return Ok(()) };
+    let (Some(mut before), Some(mut after)) = (before, state(conn, media_id)?) else { return Ok(()) };
+    after.remove(HISTORY);
+    if let (Some(kept), Some(Value::Object(rating))) = (before.remove(HISTORY), after.get_mut("rating")) {
+        rating.insert(HISTORY.into(), kept);
+    }
     let (before, after): (State, State) = {
         let moved: Vec<&String> = after.keys().filter(|k| !same(&before[*k], &after[*k])).collect();
         let only = |s: &State| moved.iter().map(|k| (k.to_string(), s[*k].clone())).collect();
@@ -276,10 +290,11 @@ fn blocked(conn: &Connection, t: &Changed) -> DbResult<Option<&'static str>> {
         return Ok(Some("changed"));
     }
     if left.contains_key("rating") {
-        // Taking a first score back empties the score history, which can hold
-        // scores from AniList that no entry here knows of.
-        let foreign = "SELECT 1 FROM rating_history WHERE media_id = ? AND cause IN ('pull', 'conflict') LIMIT 1";
-        if to["rating"].is_null() && conn.query_row(foreign, [t.media_id], |_| Ok(())).optional()?.is_some() {
+        // Taking a first score back drops the score history since, which can
+        // hold scores from AniList that no entry here knows of.
+        let foreign = "SELECT 1 FROM rating_history WHERE media_id = ? AND id > ? AND id IS NOT ? AND cause IN ('pull', 'conflict') LIMIT 1";
+        let (kept, own) = (left["rating"][HISTORY].as_i64().unwrap_or(0), left["rating"]["history_id"].as_i64());
+        if to["rating"].is_null() && !t.undone && conn.query_row(foreign, params![t.media_id, kept, own], |_| Ok(())).optional()?.is_some() {
             return Ok(Some("changed"));
         }
         let asked = conn.query_row("SELECT 1 FROM criteria_conflict WHERE media_id = ?", [t.media_id], |_| Ok(())).optional()?;
@@ -372,6 +387,9 @@ impl Db {
         if titles.is_empty() {
             return Ok(None);
         }
+        // Taking back "Use AniList's" on a title without a score here: AniList's
+        // stays there, as with "Keep this app's". It was never this app's.
+        let theirs = !redo && tx.query_row("SELECT action = 'conflict' FROM edit WHERE id = ?", [id], |r| r.get(0))?;
         let mut done = Reverted::default();
         let now = now_iso();
         for t in titles.iter().filter(|t| t.undone == redo && only.is_none_or(|ids| ids.contains(&t.media_id))) {
@@ -384,10 +402,24 @@ impl Db {
             // later: that date is what the way back leads to.
             if let Some(now) = state(&tx, t.media_id)?.filter(|_| left.contains_key("rating")) {
                 let mut left = left.clone();
-                left.insert("rating".into(), now["rating"].clone());
+                let mut rating = now["rating"].clone();
+                if let (Some(rating), Some(kept)) = (rating.as_object_mut(), left["rating"].get(HISTORY)) {
+                    rating.insert(HISTORY.into(), kept.clone());
+                }
+                left.insert("rating".into(), rating);
                 tx.execute(&format!("UPDATE edit_title SET {side} = ? WHERE edit_id = ? AND media_id = ?"), params![text(&left), id, t.media_id])?;
             }
+            // A first score taken back takes the score history since with it:
+            // the title wasn't rated, as far as your stats go. Putting back
+            // that AniList had no score leaves it: those were real scores.
+            if !redo && to.get("rating").is_some_and(Value::is_null) {
+                let kept = left["rating"][HISTORY].as_i64().unwrap_or(0);
+                tx.execute("DELETE FROM rating_history WHERE media_id = ? AND id > ?", [t.media_id, kept])?;
+            }
             write(&tx, t.media_id, to, &now)?;
+            if theirs && to.get("rating").is_some_and(Value::is_null) {
+                unmark_cleared(&tx, t.media_id)?;
+            }
             tx.execute("UPDATE edit_title SET undone = ? WHERE edit_id = ? AND media_id = ?", params![!redo, id, t.media_id])?;
             done.changed.push(t.media_id);
             if to.keys().any(|k| k != "rewatches") {
@@ -452,13 +484,12 @@ fn write(tx: &Connection, media_id: i64, to: &State, now: &str) -> DbResult<()> 
     crate::db::prune_rewatches(tx, media_id)
 }
 
-/// Null takes the rating away, and its history with it: the title was never
-/// rated, as far as your stats go. The log still has the scores.
+/// Null takes the rating away. The log still has the scores.
 fn write_rating(tx: &Connection, media_id: i64, r: &Value, now: &str) -> DbResult<()> {
-    let was_app = Db::rating_for(tx, media_id)?.is_some_and(|r| r.source == "app");
+    let was = Db::rating_for(tx, media_id)?;
+    let was_app = was.as_ref().is_some_and(|r| r.source == "app");
     if r.is_null() {
         tx.execute("DELETE FROM rating WHERE media_id = ?", [media_id])?;
-        tx.execute("DELETE FROM rating_history WHERE media_id = ?", [media_id])?;
         return mark_cleared(tx, media_id, now);
     }
     let score = |k: &str| r[k].as_f64();
@@ -475,8 +506,8 @@ fn write_rating(tx: &Connection, media_id: i64, r: &Value, now: &str) -> DbResul
     follow_source(tx, media_id, was_app, source, now)?;
     let any = |sql: &str, id: i64| tx.query_row(sql, [id], |r| r.get::<_, i64>(0)).optional();
     let from = r["history_id"].as_i64().map(|id| any("SELECT id FROM rating_history WHERE id = ?", id)).transpose()?.flatten();
-    let first = any("SELECT id FROM rating_history WHERE media_id = ? LIMIT 1", media_id)?.is_none();
     // A first score put back is a first score again.
+    let first = was.is_none() && from.is_none();
     let (cause, at) = if first { (HistoryCause::Rating, rated_at) } else { (HistoryCause::Undo, now) };
     crate::db::record_history(tx, media_id, cause, from, r["rated_repeat"].as_i64(), at)?;
     Ok(())

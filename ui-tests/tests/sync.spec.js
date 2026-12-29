@@ -174,3 +174,39 @@ test('Pull lists every rating that differs, and answering one leaves the rest', 
   await ui.openTitle(second === 1003 ? 'Clockwork Orchard' : 'Moth Parade');
   await expect(ui.act('editCurrent')).toHaveText('Your score 9.0');
 });
+
+test("using AniList's side with no score there takes the score away, and it can be put back", async ({ ui, page, anilist }) => {
+  await ui.open();
+  const { advanced, score } = anilist.entry(1003);
+  await ui.openTitle('Clockwork Orchard');
+  await ui.act('toggleStatusEditor').click();
+  anilist.edit(1003, { score: 0, advanced: advanced.map(() => 0), notes: 'from the site' });
+  await ui.act('setStatus', 'paused').click();
+  await ui.act('openConflicts', undefined, page.locator('#sync-warning')).click();
+  await ui.isOpen('#modal-conflict');
+  await expect(page.locator('#modal-conflict')).toContainText('Score: none');
+  await ui.act('resolveConflict', 'remote').click();
+  await ui.isClosed('#modal-conflict');
+  await expect(ui.act('toggleStatusEditor')).toHaveText('Completed');
+  await ui.act('toggleScoreHistory').click();
+  await expect(page.locator('#main-scroll')).toContainText('No score now.');
+  await expect(ui.act('undoHistory')).toHaveCount(0);
+  await ui.settle();
+
+  // The next edit sends nothing of the old score.
+  await ui.act('toggleStatusEditor').click();
+  await ui.act('setStatus', 'dropped').click();
+  await expect.poll(() => anilist.entry(1003).status).toBe('DROPPED');
+  expect(anilist.entry(1003).score).toBe(0);
+
+  await ui.nav('profile');
+  await ui.act('openChanges').click();
+  const rows = page.locator('[data-change-row]');
+  await expect(rows.nth(1)).toContainText(`Score ${score.toFixed(1)} removed`);
+  await expect(rows.nth(1)).toContainText("Used AniList's in a sync conflict");
+  await rows.nth(0).getByRole('button', { name: /^Undo/ }).click();
+  await expect(rows.nth(0)).toContainText('Undone');
+  await ui.settle();
+  await rows.nth(1).getByRole('button', { name: /^Undo/ }).click();
+  await expect.poll(() => anilist.entry(1003)).toMatchObject({ score, advanced, status: 'PAUSED' });
+});
