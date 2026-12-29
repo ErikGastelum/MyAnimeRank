@@ -129,6 +129,11 @@ fn takes_advanced_scores(format: &str) -> bool {
     matches!(format, "POINT_100" | "POINT_10_DECIMAL")
 }
 
+/// Whether an account's list of this media type has advanced scores.
+pub fn keeps_criteria(media_type: &str, options: &ListOptions) -> bool {
+    options.for_type(media_type).enabled && options.score_format.as_deref().is_some_and(takes_advanced_scores)
+}
+
 /// `SaveMediaListEntry.advancedScores`: one value per category of the
 /// account's list, in AniList's order, each app criterion placed BY NAME.
 /// A category no criterion maps to keeps `remote`'s value (what AniList

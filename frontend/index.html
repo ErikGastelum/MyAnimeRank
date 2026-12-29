@@ -747,16 +747,17 @@ function scoreHistoryHtml(it){
           ${e.after_rewatch?`<span style="font-size:var(--fs-small);color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);border-radius:5px;padding:2px 7px;">After rewatch</span>`:''}
         </div>
       </div>
-      <div style="flex:0 0 auto;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:${i===0?'var(--accent)':'var(--t3)'};">${fmtScore(e.overall)}</div>
-      ${i===0?`<div style="flex:0 0 62px;font-size:var(--fs-small);color:var(--t4);text-align:right;">Current</div>`
+      <div style="flex:0 0 auto;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:${i===0&&it.rating?'var(--accent)':'var(--t3)'};">${fmtScore(e.overall)}</div>
+      ${i===0&&it.rating?`<div style="flex:0 0 62px;font-size:var(--fs-small);color:var(--t4);text-align:right;">Current</div>`
         :`<div data-act="${busy?'':'restoreHistory'}" data-arg="${e.id}" title="Put these scores back" data-hover="color:var(--t1)" style="flex:0 0 62px;text-align:right;font-size:var(--fs-small);font-weight:600;color:var(--accent);cursor:${busy?'default':'pointer'};opacity:${busy?'.5':'1'};">Restore</div>`}
     </div>`;
   return `${toggle}<div style="margin-top:14px;">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
       <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);">Score history</div>
-      ${h.length>1?actBtn(busy?'Working…':'Undo last change','undoHistory','',false,busy,'Go back to the scores before the latest change'):''}
+      ${h.length>1&&it.rating?actBtn(busy?'Working…':'Undo last change','undoHistory','',false,busy,'Go back to the scores before the latest change'):''}
     </div>
     ${state.historyError&&!busy?`<div style="font-size:var(--fs-small);color:var(--bad);margin:6px 0;">${esc(state.historyError)}</div>`:''}
+    ${it.rating?'':`<div style="font-size:var(--fs-small);color:var(--t3);margin:2px 0 6px;">No score now. Restore puts one of these back, here and on AniList.</div>`}
     <div>${rows.map(row).join('')}</div>
     ${h.length>5?`<div data-act="toggleHistoryAll" data-hover="color:var(--t1)" style="margin-top:10px;font-size:var(--fs-small);font-weight:600;color:var(--t3);cursor:pointer;">${all?'Show fewer':`Show all ${h.length} changes`}</div>`:''}
   </div>`;
@@ -6698,7 +6699,7 @@ function changesView(){
     const box=(pic,text,ends,below)=>`<div data-change-row="${x.id}" style="padding:12px 16px;border-top:1px solid var(--line2);"><div style="display:flex;align-items:center;gap:14px;">${pic}<div style="flex:1;min-width:0;">${text}</div>${ends}</div>${below||''}</div>`;
     if(x.count===1){
       const t=x.titles[0];
-      return box(titleThumb(t,38,54),title(t,t.undone?undone:'')+words(t)+line(when)+why(t),end(x.id,0,t));
+      return box(titleThumb(t,38,54),title(t,t.undone?undone:'')+words(t)+line(when+(x.action==='conflict'?" &nbsp;·&nbsp; Used AniList's in a sync conflict":''))+why(t),end(x.id,0,t));
     }
     const open=_changesOpen.has(x.id),full=C.all[x.id],rest=x.count-x.titles.length;
     const pic=`<div style="flex:0 0 38px;width:38px;height:54px;position:relative;">${x.titles.slice(0,2).reverse().map((t,i,l)=>`<div style="position:absolute;left:${(l.length-1-i)*8}px;top:${(l.length-1-i)*8}px;">${titleThumb(t,30,44)}</div>`).join('')}</div>`;

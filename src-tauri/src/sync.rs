@@ -610,10 +610,12 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
     );
     let asking = st.db.get_criteria_conflict(local.id)?.is_some();
     let synced = st.db.get_criteria_synced(local.id)?;
+    let queued = st.db.push_queued_at(local.id)?.is_some();
     let step = match st.db.rating_cleared_at(local.id)? {
-        // Taken back here, and its push hasn't cleared them there yet.
-        Some(_) => CriteriaStep::Leave,
-        None => criteria_step(&local, entry.criteria.as_ref(), synced.as_ref(), asking),
+        // Taken back here, and its push hasn't cleared them there yet. A score
+        // given there since is a new one.
+        Some(_) if queued || outcome != SyncOutcome::Remote || entry.score.unwrap_or(0.0) == 0.0 => CriteriaStep::Leave,
+        _ => criteria_step(&local, entry.criteria.as_ref(), synced.as_ref(), asking),
     };
     match &step {
         CriteriaStep::Ask(remote) => st.db.save_criteria_conflict(local.id, remote)?,
@@ -627,7 +629,6 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
     // then there's nothing to ask. A queued one that matches is our own save,
     // with the app closed before it could record the sync (see
     // push_guarded_locked). Likewise one never synced with this account.
-    let queued = st.db.push_queued_at(local.id)?.is_some();
     let criteria_agree = match (&entry.criteria, &step) {
         (Some(_), step) => matches!(step, CriteriaStep::Agree(_)),
         // No complete set on AniList: a queued push still sends ours, but
@@ -849,22 +850,8 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
             .ok_or_else(|| SyncError::NotFound("remote entry not found".into()))?;
         same_account(st, &auth)?;
         let score = remote_score(&local, remote.score, auth.score_format.as_deref());
-        // The user chose AniList's side, its criteria included.
-        st.db.apply_remote_entry_as(
-            media_id,
-            &remote.status,
-            remote.progress,
-            remote.repeat_count,
-            &remote.dates,
-            score,
-            remote.criteria.as_ref(),
-            &now,
-            HistoryCause::Conflict,
-        )?;
-        st.db.take_notes(media_id, &remote.notes, None)?;
-        st.db.set_synced(media_id, &now, remote.updated_at.as_deref())?;
+        st.db.take_anilist_side(media_id, &remote, score, &now)?;
         saw_own(st, &auth, local.fields.anilist_id, remote.updated_at.as_deref());
-        st.db.set_pending_conflict(media_id, false)?;
         return Ok(json!({"status": remote.status, "progress": remote.progress}));
     }
     // Queued before the flag goes: at every moment one of the two keeps a

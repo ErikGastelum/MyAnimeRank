@@ -632,16 +632,23 @@ async fn no_undo_touches_what_its_entry_does_not_name() {
         json!({"status": m.status, "progress": m.progress, "repeat_count": m.repeat_count, "started_at": m.dates.started_at,
             "completed_at": m.dates.completed_at, "notes": m.notes, "rating": rating, "rewatches": log, "due": st.db.rerate_due().unwrap().len()})
     };
+    let theirs = st.anilist.get_media_list_collection("test-token", 1, "anime").await.unwrap().remove(0);
     let mut reverted = 0;
     for _ in 0..600 {
         let day = |n: u64| format!("2024-0{}-01", n + 1);
-        match pick(9) {
+        match pick(10) {
             0 => drop(st.db.update_status(id, ["watching", "rewatching", "completed", "paused"][pick(4) as usize]).unwrap()),
             1 => drop(st.db.update_progress(id, [0, 5, 12][pick(3) as usize]).unwrap()),
             2 => drop(st.db.update_repeat_count(id, pick(4) as i64).unwrap()),
             3 => drop(st.db.set_rewatch_dates(id, 1 + pick(3) as i64, Some(&day(pick(3))), Some(&day(3 + pick(3))))),
             4 => drop(st.db.set_dates(id, &ListDates { started_at: Some(day(pick(3))), completed_at: Some(day(3 + pick(3))) }).unwrap()),
             5 => put(&st, id, "rating", scores(6.0 + pick(3) as f64)).await,
+            6 => {
+                let v = pick(4) as f64;
+                let mut entry = theirs.clone();
+                (entry.progress, entry.score) = (pick(4) as i64, Some(if v > 0.0 { v + 5.0 } else { v }));
+                st.db.take_anilist_side(id, &entry, entry.score, &myanimerank_lib::db::now_iso()).unwrap();
+            }
             _ => {
                 // One of the last few, whether it can be or not.
                 let log = edits(&st).await;
@@ -771,4 +778,164 @@ fn older_score_history_belongs_to_the_account_it_synced_with() {
     assert_eq!(db.rating_history(id).unwrap().unwrap().len(), 0);
     drop(db);
     assert_eq!(Db::open(&path).unwrap().rating_history(id).unwrap().unwrap().len(), 0, "not claimed on the next start either");
+}
+
+/// Changes both sides of title 1 and picks AniList's.
+async fn use_anilists(list: &List, st: &Shared, there: Value) -> Value {
+    let id = title(st, 1).id;
+    let down = |v: bool| *list.down.lock().unwrap() = v;
+    down(true);
+    put(st, id, "status", json!({"status": "paused"})).await;
+    put(st, id, "notes", json!({"notes": "mine, longer", "expected": title(st, 1).notes})).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    down(false);
+    list.edit(1, there);
+    assert_eq!(sync::pull(st).await.unwrap()["conflicts"].as_array().unwrap().len(), 1);
+    let was = shape(&title(st, 1), st);
+    let (code, b) = call(st, "POST", &format!("/sync/resolve/{id}"), json!({"winner": "remote"})).await;
+    assert_eq!(code, 200, "{b}");
+    was
+}
+
+/// Everything AniList has empty is empty here after "Use AniList's", and the
+/// next edit sends none of what was here. All of it can be put back.
+#[tokio::test]
+async fn using_anilists_side_takes_what_is_empty_there_too() {
+    let empty = json!({"year": null, "month": null, "day": null});
+    let nothing = json!({"score": 0.0, "advancedScores": [0.0, 0.0, 0.0, 0.0, 0.0], "notes": null, "startedAt": empty, "completedAt": empty, "progress": 7});
+    // AniList can also keep the criteria of a score that was removed there.
+    let left_behind = json!({"score": 0.0, "notes": null, "startedAt": empty, "completedAt": empty, "progress": 7});
+    for there in [nothing, left_behind] {
+        let (list, st) = app([1]).await;
+        let id = title(&st, 1).id;
+        for v in [3.0, 4.0] {
+            put(&st, id, "rating", scores(v)).await;
+        }
+        put(&st, id, "notes", json!({"notes": "mine", "expected": ""})).await;
+        put(&st, id, "dates", json!({"started_at": "2023-01-02", "completed_at": "2024-01-02"})).await;
+        sent(&st).await;
+        let was = use_anilists(&list, &st, there).await;
+        let m = title(&st, 1);
+        let unrated = || (title(&st, 1).rating, list.get(1, "score"));
+        assert_eq!((m.progress, m.dates, m.notes.as_str(), m.pending_conflict), (7, ListDates::default(), "", false));
+        assert_eq!(unrated(), (None, json!(0.0)));
+
+        // Nothing comes back by a Pull, also after another change there.
+        sync::pull(&st).await.unwrap();
+        list.edit(1, json!({"repeat": 1}));
+        sync::pull(&st).await.unwrap();
+        sync::pull(&st).await.unwrap();
+        assert_eq!((title(&st, 1).repeat_count, unrated()), (1, (None, json!(0.0))));
+        list.edit(1, json!({"repeat": 0}));
+        sync::pull(&st).await.unwrap();
+        put(&st, id, "progress", json!({"progress": 8})).await;
+        sent(&st).await;
+        assert_eq!((list.get(1, "progress"), unrated(), list.get(1, "notes")), (json!(8), (None, json!(0.0)), Value::Null));
+        assert_eq!(list.get(1, "advancedScores")["Story"], json!(0.0));
+        sync::pull(&st).await.unwrap();
+        assert_eq!(unrated(), (None, json!(0.0)));
+        // No score, so none in the year's changes; the score history has them.
+        assert_eq!(st.db.score_changes("2000", "3000", None).unwrap().len(), 0);
+        let history = || async { call(&st, "GET", &format!("/media/{id}/rating/history"), Value::Null).await.1["history"].as_array().unwrap().len() };
+        assert_eq!(history().await, 2);
+
+        undo(&st).await; // the progress
+        sent(&st).await;
+        let log = edits(&st).await;
+        assert_eq!((&log[1]["action"], &log[1]["can_undo"]), (&json!("conflict"), &json!(1)));
+        for _ in 0..2 {
+            revert(&st, &log[1], "undo").await;
+            sent(&st).await;
+            assert_eq!((shape(&title(&st, 1), &st), history().await), (was.clone(), 2));
+            assert_eq!((list.get(1, "score"), list.get(1, "advancedScores")["Story"].clone(), list.get(1, "notes")), (json!(4.0), json!(4.0), json!("mine, longer")));
+            revert(&st, &log[1], "redo").await;
+            sent(&st).await;
+            assert_eq!((unrated(), list.get(1, "advancedScores")["Story"].clone(), history().await), ((None, json!(0.0)), json!(0.0), 2));
+        }
+        // Or just the score, from its history.
+        assert_eq!(call(&st, "POST", &format!("/media/{id}/rating/undo"), Value::Null).await.1["rating"]["overall"], json!(4.0));
+        sent(&st).await;
+        assert_eq!((list.get(1, "score"), list.get(1, "progress"), history().await), (json!(4.0), json!(7), 2));
+    }
+}
+
+/// A new score after that is a first score: taken back, it leaves the scores
+/// from before in the history, the same one given again included.
+#[tokio::test]
+async fn a_score_given_after_using_anilists_none_is_undone_on_its_own() {
+    for v in [4.0, 9.0] {
+        let (list, st) = app([1]).await;
+        let id = title(&st, 1).id;
+        put(&st, id, "rating", scores(4.0)).await;
+        sent(&st).await;
+        let was = use_anilists(&list, &st, json!({"score": 0.0, "advancedScores": [0.0, 0.0, 0.0, 0.0, 0.0]})).await;
+        put(&st, id, "rating", scores(v)).await;
+        let rated = title(&st, 1).rating;
+        let overalls = || async {
+            let b = call(&st, "GET", &format!("/media/{id}/rating/history"), Value::Null).await.1;
+            b["history"].as_array().unwrap().iter().map(|h| h["overall"].as_f64().unwrap()).collect::<Vec<_>>()
+        };
+        let both = overalls().await;
+        let log = edits(&st).await;
+        for _ in 0..2 {
+            revert(&st, &log[0], "undo").await;
+            assert_eq!((title(&st, 1).rating, overalls().await), (None, vec![4.0]));
+            revert(&st, &log[0], "redo").await;
+            assert_eq!((title(&st, 1).rating, overalls().await), (rated.clone(), both.clone()));
+        }
+        revert(&st, &log[0], "undo").await;
+        revert(&st, &log[1], "undo").await;
+        assert_eq!((shape(&title(&st, 1), &st), overalls().await), (was, vec![4.0]));
+        sent(&st).await;
+        assert_eq!(list.get(1, "score"), json!(4.0));
+    }
+}
+
+/// AniList has a score but no criteria: the ones here belong to another score,
+/// so they aren't sent with it. With the same score they stay.
+#[tokio::test]
+async fn using_anilists_score_never_sends_criteria_of_another_one() {
+    for (there, kept) in [(8.0, false), (4.0, true)] {
+        let (list, st) = app([1]).await;
+        let id = title(&st, 1).id;
+        put(&st, id, "rating", scores(4.0)).await;
+        sent(&st).await;
+        let was = use_anilists(&list, &st, json!({"score": there, "advancedScores": [0.0, 0.0, 0.0, 0.0, 0.0], "progress": 7})).await;
+        let r = title(&st, 1).rating.unwrap();
+        assert_eq!((r.overall, r.story, r.source.as_str()), (there, there, if kept { "app" } else { "anilist" }));
+        put(&st, id, "progress", json!({"progress": 8})).await;
+        sent(&st).await;
+        assert_eq!((list.get(1, "score"), list.get(1, "advancedScores")["Story"].clone()), (json!(there), json!(if kept { 4.0 } else { 0.0 })));
+        undo(&st).await;
+        let log = edits(&st).await;
+        revert(&st, &log[1], "undo").await;
+        sent(&st).await;
+        assert_eq!((shape(&title(&st, 1), &st), list.get(1, "score")), (was, json!(4.0)));
+    }
+}
+
+/// Scored on AniList after its "no score" was taken here: that comes in, also
+/// with criteria left there from before.
+#[tokio::test]
+async fn a_score_given_on_anilist_after_its_none_was_taken_comes_in() {
+    let (list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    put(&st, id, "rating", scores(4.0)).await;
+    sent(&st).await;
+    use_anilists(&list, &st, json!({"score": 0.0})).await;
+    list.edit(1, json!({"score": 9.0, "advancedScores": [9.0, 9.0, 9.0, 9.0, 9.0]}));
+    sync::pull(&st).await.unwrap();
+    assert_eq!(title(&st, 1).rating.unwrap().overall, 9.0);
+}
+
+/// An ordinary Pull still keeps a score that was removed on AniList.
+#[tokio::test]
+async fn a_pull_keeps_a_score_removed_on_anilist() {
+    let (list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    put(&st, id, "rating", scores(4.0)).await;
+    sent(&st).await;
+    list.edit(1, json!({"score": 0.0, "advancedScores": [0.0, 0.0, 0.0, 0.0, 0.0], "progress": 7}));
+    sync::pull(&st).await.unwrap();
+    assert_eq!((title(&st, 1).progress, title(&st, 1).rating.unwrap().overall), (7, 4.0));
 }
