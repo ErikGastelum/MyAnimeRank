@@ -30,8 +30,13 @@ pub const RISERS_N: usize = 5;
 /// A "hot take" is at least this far from the community average (0-10 scale).
 const HOT_TAKE_MIN_DELTA: f64 = 1.0;
 
-/// The local calendar year an RFC 3339 timestamp falls in.
+/// The local calendar year an RFC 3339 timestamp falls in. A finish date can be
+/// a year alone ("2019", see `Db::date_pulled_ratings`): that year, with no
+/// month for `local_month` to count it in.
 pub fn local_year(ts: &str) -> Option<i32> {
+    if ts.len() == 4 {
+        return ts.parse().ok();
+    }
     DateTime::parse_from_rfc3339(ts).ok().map(|t| t.with_timezone(&Local).year())
 }
 

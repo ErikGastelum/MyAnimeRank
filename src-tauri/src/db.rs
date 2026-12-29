@@ -3230,7 +3230,8 @@ impl Db {
     /// Year in Review and the Anime Wrap: a rating whose latest change came from AniList (a Pull,
     /// or the import that first brought the title in) is dated by when you
     /// finished the title on AniList, since when it was pulled says nothing
-    /// about when you rated it. Without a finish date to the month, by
+    /// about when you rated it. A finish date that is only a year stays one: the
+    /// rating counts in that year, in no month. Without a finish date, by
     /// AniList's last update of the entry. Only these in-memory copies change.
     fn date_pulled_ratings(&self, rated: &mut [Media]) -> DbResult<()> {
         let pulled: HashSet<i64> = {
@@ -3245,7 +3246,7 @@ impl Db {
             ids
         };
         for m in rated.iter_mut().filter(|m| pulled.contains(&m.id)) {
-            let when = m.dates.completed_at.as_deref().and_then(list_date_timestamp).or_else(|| m.remote_synced_at.clone());
+            let when = m.dates.completed_at.as_deref().and_then(|d| if d.len() == 4 { Some(d.to_string()) } else { list_date_timestamp(d) }).or_else(|| m.remote_synced_at.clone());
             if let (Some(when), Some(r)) = (when, m.rating.as_mut()) {
                 r.updated_at = when;
             }
