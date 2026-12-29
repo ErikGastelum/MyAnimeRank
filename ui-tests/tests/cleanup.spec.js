@@ -141,11 +141,11 @@ test('a finish before the start is refused on its own row', async ({ ui, page, a
   expect(anilist.entry(1006).completedAt).toEqual(NONE);
 });
 
-test('titles left out stay out, and can come back', async ({ ui, page, anilist }) => {
+test('dates you don\'t remember stay out, and can come back', async ({ ui, page, anilist }) => {
   await ui.open();
   await openCleanup(ui);
   await tab(page, 'Dates').click();
-  await page.getByText('Leave out all 2').click();
+  await page.getByText("I don't remember these 2").click();
   expect(await listed(page)).toEqual(['Last Train to Hoshimi']);
   await ui.act('cleanupLeave').click();
   await expect(page.locator('#main-scroll')).toContainText('No anime is missing a date.');
@@ -155,10 +155,10 @@ test('titles left out stay out, and can come back', async ({ ui, page, anilist }
   await expect(ui.act('openCleanup')).not.toContainText('dates');
   await ui.act('openCleanup').click();
   await tab(page, 'Dates').click();
-  await page.getByText('Show the 3 left out').click();
+  await page.getByText("Show the 3 you don't remember").click();
   await page.getByRole('button', { name: 'Put back Moth Parade' }).click();
   expect(await listed(page)).toEqual(['Moth Parade']);
-  await expect(page.locator('#main-scroll')).toContainText('Hide the 2 left out');
+  await expect(page.locator('#main-scroll')).toContainText("Hide the 2 you don't remember");
   expect(anilist.saved).toEqual([]);
 });
 
@@ -232,4 +232,46 @@ test('manga counts chapters, and every theme is readable', async ({ ui, page, an
   }
   await ui.act('backCleanup').click();
   await expect(page.getByRole('heading', { name: 'Your Manga' })).toBeVisible();
+});
+
+test('progress you leave out keeps its own words', async ({ ui, page }) => {
+  await ui.open();
+  await openCleanup(ui);
+  await tab(page, 'Progress').click();
+  await row(page, 'Two Left Shoes').getByRole('button', { name: 'Leave out Two Left Shoes' }).click();
+  await expect(page.locator('#main-scroll')).toContainText('Show the 1 left out');
+});
+
+test('just a year, or a month and a year, is enough', async ({ ui, page, anilist }) => {
+  await ui.open();
+  await openCleanup(ui);
+  await tab(page, 'Dates').click();
+  const moth = row(page, 'Moth Parade');
+  await moth.getByText('I only remember the month or year').click();
+  await expect(moth.getByLabel('Started, month')).toBeFocused();
+  // The other rows keep their calendars.
+  await expect(row(page, 'Salt and Thunder').locator('input[type="date"]')).toHaveCount(2);
+  await moth.getByLabel('Started, year').fill('2019');
+  await page.keyboard.press('Tab');
+  await expect.poll(() => anilist.entry(1005).startedAt).toEqual(date(2019, null, null));
+  await moth.getByLabel('Finished, year').fill('2020');
+  await moth.getByLabel('Finished, month').selectOption('03');
+  await expect.poll(() => anilist.entry(1005).completedAt).toEqual(date(2020, 3, null));
+  await ui.settle();
+  await expect(moth).toContainText('Done');
+
+  // One whole date stays one; only the missing one is switched.
+  const train = row(page, 'Last Train to Hoshimi');
+  await train.getByText('I only remember the month or year').click();
+  await expect(train.locator('[data-change="setStartedAt"]')).toHaveValue('2024-02-03');
+  await train.getByLabel('Finished, year').fill('2023');
+  await page.keyboard.press('Enter');
+  ui.expectError(/422|date save failed/);
+  await expect(train).toContainText("Not saved: the start date can't be after the finish date.");
+  await train.getByLabel('Finished, year').fill('2024');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => anilist.entry(1006)).toMatchObject({ startedAt: date(2024, 2, 3), completedAt: date(2024, null, null) });
+  await ui.settle();
+  await isSound(ui);
+  await isReadable(ui);
 });

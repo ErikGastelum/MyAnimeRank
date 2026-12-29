@@ -611,8 +611,8 @@ test.describe('a save finishing', () => {
     for (const [day, before, midway] of [['11', 0, 0], ['12', 400, 0], ['13', 0, 400]]) {
       await finish.focus();
       await page.keyboard.type(`07${day}2024`);
-      await page.keyboard.press('Tab');
-      await page.keyboard.press('Tab');
+      // Past the calendar button and "I only remember the month or year".
+      for (let i = 0; i < 3; i++) await page.keyboard.press('Tab');
       await page.waitForTimeout(before);
       await expect(again).toBeFocused();
       await page.keyboard.type(`08${day}`);

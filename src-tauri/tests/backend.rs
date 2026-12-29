@@ -5063,6 +5063,17 @@ async fn pull_reads_renamed_categories_and_review_and_wrap_date_them_by_finish_d
     assert_eq!(review["years"], json!([now, 2024]));
     assert_eq!(st.db.get_year_review(now, now).unwrap()["total"], 0);
 
+    // Only the year is known: it counts in that year, in no month, however
+    // late AniList's entry was last updated.
+    st.db.set_dates(m.id, &db::ListDates { started_at: None, completed_at: Some("2019".into()) }).unwrap();
+    let review = st.db.get_year_review(2019, now).unwrap();
+    assert_eq!(review["total"], 1, "{review}");
+    assert_eq!(review["by_month"], json!(vec![0; 12]));
+    assert_eq!(review["years"], json!([now, 2019]));
+    assert_eq!(st.db.get_wrap(2019, None, &[]).unwrap()["total"], 1);
+    st.db.set_dates(m.id, &db::ListDates { started_at: None, completed_at: Some("2024-03".into()) }).unwrap();
+    assert_eq!(st.db.get_year_review(2024, now).unwrap()["by_month"][2], 1);
+
     // Rated here afterwards: dated by that rating again.
     st.db.upsert_rating(m.id, &Scores { story: 7.0, characters: 7.0, animation: 7.0, audio: 7.0, enjoyment: 7.0 }).unwrap();
     assert_eq!(st.db.get_wrap(2024, None, &[]).unwrap()["total"], 0);
@@ -9077,6 +9088,14 @@ async fn date_routes_validate_and_only_title_dates_push() {
     st.db.unqueue_push(id).unwrap();
     // The same dates again change nothing and push nothing.
     assert_eq!(put(json!({"started_at": "2026-05-01"})).await.1["changed"], false);
+
+    // Part of a date is enough, and is only checked against that part.
+    for body in [json!({"started_at": "2026", "completed_at": "2026-05-20"}), json!({"started_at": "2026-05-20", "completed_at": "2026-05"}), json!({"started_at": null, "completed_at": "2019"})] {
+        let (s, b) = put(body.clone()).await;
+        assert_eq!((s, &b["started_at"], &b["completed_at"]), (200, &body["started_at"], &body["completed_at"]));
+    }
+    assert_eq!(put(json!({"started_at": "2020", "completed_at": "2019-12"})).await.0, 422);
+    drop(sync::push_lock(&st, id).await);
 
     // The rewatch log, local only.
     st.db.update_repeat_count(id, 1).unwrap();

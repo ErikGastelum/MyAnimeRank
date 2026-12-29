@@ -543,15 +543,69 @@ function fmtListDate(d){
   return day?dt.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'}):dt.toLocaleDateString(undefined,{year:'numeric',month:'short'});
 }
 const isFullDate=d=>!!d&&/^\d{4}-\d{2}-\d{2}$/.test(d);
-// A date field: the picker holds a full date; a partial date from AniList
-// shows beside an empty picker until a full one is picked. The field names its
-// title, so a date is never saved on another one that opened meanwhile.
+// A date field: the picker holds a full date, and a date known only in part has
+// a month and a year instead (roughDateField). The field names its title, so a
+// date is never saved on another one that opened meanwhile.
 function dateField(id,label,value,act,arg,off){
+  if(!off&&isRough(id,arg,act,value))return roughDateField(id,label,value,act,arg);
   return `<label style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
-    <span style="font-size:var(--fs-small);color:var(--t4);">${label}${value&&!isFullDate(value)?` &middot; <span title="AniList only has part of this date" style="color:var(--t3);">${esc(fmtListDate(value))}</span>`:''}</span>
+    <span style="font-size:var(--fs-small);color:var(--t4);">${label}${value&&!isFullDate(value)?` &middot; <span title="Only part of this date is known" style="color:var(--t3);">${esc(fmtListDate(value))}</span>`:''}</span>
     <input type="date" data-title="${id}" data-change="${act}" data-arg="${arg}" value="${isFullDate(value)?value:''}" max="${new Date().toISOString().slice(0,10)}" ${off?'disabled':''} style="height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 8px;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t1);outline:none;min-width:0;" />
   </label>`;
 }
+// "I only remember the month or year": the same date as a month, which can stay
+// empty, and a year. Kept as "2026-03" or "2026", the way AniList has them.
+// _rough is what was chosen for a field ("title:rewatch:action"); until then a
+// date known only in part shows this way. A month without a year isn't a date
+// yet, so it waits in _roughMonths.
+const _rough=new Map(),_roughMonths=new Map();
+const isRough=(id,n,act,value)=>{const chosen=_rough.get(`${id}:${n}:${act}`);return chosen===undefined?!!value&&!isFullDate(value):chosen;};
+function roughDateField(id,label,value,act,arg){
+  const key=`${id}:${arg}:${act}`,[y,m]=(value||'').split('-'),month=m||(!y&&_roughMonths.get(key))||'';
+  const box="height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;font-size:var(--fs-small);color:var(--t1);outline:none;";
+  const of=(part)=>`data-change="setRoughDate" data-title="${id}" data-arg="${key}" id="in-rough${part}-${key.replace(/:/g,'-')}" aria-label="${label}, ${part}"`;
+  const months=[...Array(12)].map((_,i)=>{const v=String(i+1).padStart(2,'0');return `<option value="${v}"${v===month?' selected':''} style="background:var(--s1);color:var(--t1);">${new Date(2000,i,1).toLocaleDateString(undefined,{month:'short'})}</option>`;}).join('');
+  return `<div data-rough="${key}" data-value="${value||''}" style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
+    <span style="font-size:var(--fs-small);color:var(--t4);">${label}${isFullDate(value)?` &middot; <span style="color:var(--t3);">${esc(fmtListDate(value))}</span>`:''}</span>
+    <div style="display:flex;gap:6px;">
+      <div style="position:relative;flex:1 1 0;min-width:0;"><select ${of('month')} style="${box}width:100%;padding:0 20px 0 8px;font-family:inherit;cursor:pointer;"><option value="" style="background:var(--s1);color:var(--t1);">Month</option>${months}</select>
+        <svg width="10" height="10" viewBox="0 0 24 24" style="position:absolute;right:7px;top:11px;pointer-events:none;"><path d="M6 9l6 6 6-6" stroke="var(--t3)" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+      <input ${of('year')} type="text" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="Year" value="${y||''}" style="${box}flex:0 0 60px;width:60px;padding:0 8px;font-family:'Overpass Mono',monospace;" />
+    </div>
+  </div>`;
+}
+// The start and finish of a title, or of one rewatch, with the way to switch
+// between whole dates and a month or year. fields: [label, value, action, off].
+// A whole date stays one when the other is switched.
+function dateFields(id,arg,fields,width){
+  const on=fields.filter(f=>!f[3]),exact=on.filter(([,v,act])=>!isRough(id,arg,act,v)),empty=exact.filter(([,v])=>!isFullDate(v));
+  const rough=empty.length||exact.length===on.length,to=(empty.length?empty:on).map(f=>f[2]);
+  return `<div><div style="display:flex;gap:10px;">${fields.map(([label,v,act,off])=>width?`<div style="flex:0 0 ${width}px;width:${width}px;display:flex;">${dateField(id,label,v,act,arg,off)}</div>`:dateField(id,label,v,act,arg,off)).join('')}</div>
+    <div style="margin-top:6px;"><span data-act="${rough?'roughDates':'exactDates'}" data-title="${id}" data-arg="${arg}" data-fields="${to.join()}" data-hover="color:var(--t1)" style="font-size:var(--fs-small);color:var(--t3);cursor:pointer;">${rough?'I only remember the month or year':`Pick the exact date${on.length>1?'s':''}`}</span></div></div>`;
+}
+function switchDates(el,rough){
+  const {title,arg,fields}=el.dataset,acts=fields.split(',');
+  for(const act of acts){_rough.set(`${title}:${arg}:${act}`,rough);_roughMonths.delete(`${title}:${arg}:${act}`);}
+  render();
+  const first=rough?document.getElementById(`in-roughmonth-${title}-${arg}-${acts[0]}`):screenEl.querySelector(`[data-change="${acts[0]}"][data-title="${title}"][data-arg="${arg}"]`);
+  if(first)first.focus();
+}
+function setRoughDate(el){
+  const box=el.closest('[data-rough]'),key=box.dataset.rough,[id,n,act]=key.split(':'),month=box.querySelector('select').value,year=box.querySelector('input');
+  const y=year.value.trim();
+  if(y&&!(/^\d{4}$/.test(y)&&+y>=1900&&+y<=new Date().getFullYear())){year.value=year.defaultValue;if(year._behind)renderSoon();return;}
+  _rough.set(key,true);
+  if(!y&&month)_roughMonths.set(key,month);else _roughMonths.delete(key);
+  const value=y&&month?`${y}-${month}`:y;
+  year.value=year.defaultValue=y;
+  if(value===box.dataset.value)return;
+  box.dataset.value=value;
+  saveDates(+id,n,{[DATE_FIELDS[act]]:value||null});
+}
+// Escape puts back a year typed but not saved yet, as in a date field.
+document.addEventListener('keydown',(e)=>{
+  const el=e.target;if(e.key==='Escape'&&el.tagName==='INPUT'&&el.dataset.change==='setRoughDate'){el.value=el.defaultValue;if(el._behind)renderSoon();}
+},true);
 // What the overall did around one rewatch (ties into backlog idea 5).
 function rewatchRerateNote(it,e){
   const b=e.overall_before,a=e.overall_after;
@@ -575,11 +629,11 @@ function watchDatesHtml(it){
         ${e.in_progress?`<span style="font-size:var(--fs-small);color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);border-radius:5px;padding:2px 7px;">Now</span>`:''}
         ${rewatchRerateNote(it,e)}
       </div>
-      <div style="display:flex;gap:10px;">${dateField(it.id,'Started',shown(e.number,e,'started_at'),'setRewatchStart',e.number)}${dateField(it.id,'Finished',shown(e.number,e,'finished_at'),'setRewatchEnd',e.number,e.in_progress)}</div>${unsavedDatesHtml(it,e.number)}
+      ${dateFields(it.id,e.number,[['Started',shown(e.number,e,'started_at'),'setRewatchStart'],['Finished',shown(e.number,e,'finished_at'),'setRewatchEnd',e.in_progress]])}${unsavedDatesHtml(it,e.number)}
     </div>`).join(''):'';
   return `<div id="watch-dates" style="background:var(--s1);border:1px solid var(--line);border-radius:13px;padding:18px;">
     <div style="font-size:var(--fs-head);font-weight:700;color:var(--t1);margin-bottom:12px;">Dates</div>
-    <div style="display:flex;gap:10px;">${dateField(it.id,'Started',shown('',it,'started_at'),'setStartedAt','')}${dateField(it.id,'Finished',shown('',it,'completed_at'),'setCompletedAt','')}</div>
+    ${dateFields(it.id,'',[['Started',shown('',it,'started_at'),'setStartedAt'],['Finished',shown('',it,'completed_at'),'setCompletedAt']])}
     ${unsavedDatesHtml(it,'')}${[..._unsavedDates.keys()].map(k=>k.split(':')).filter(([id,n])=>+id===it.id&&n&&!(log||[]).some(e=>e.number===+n)).map(([,n])=>unsavedDatesHtml(it,n)).join('')}
     ${Array.isArray(log)&&log.length?`<div style="font-size:var(--fs-small);color:var(--t4);margin:16px 0 2px;">${W} log</div>${rows}`
       :log===false?`<div style="font-size:var(--fs-small);color:var(--t4);margin-top:12px;">Couldn't load the ${w} log.</div>`:''}
@@ -2248,6 +2302,9 @@ H.undoHistory=()=>{const it=state.current&&state.current.item;if(it)restoreHisto
 H.restoreHistory=(el)=>{const it=state.current&&state.current.item;if(it)restoreHistory(it.id,+el.dataset.arg);};
 // Dates and rewatch log on Detail (watchDatesHtml).
 for(const act in DATE_FIELDS)H[act]=setDate;
+H.setRoughDate=setRoughDate;
+H.roughDates=(el)=>switchDates(el,true);
+H.exactDates=(el)=>switchDates(el,false);
 H.retryDates=(el)=>{const [id,n]=el.dataset.arg.split(':');saveDates(+id,n,{});};
 H.dropDates=(el)=>{
   // Kept, marked, until any try still running is over; see saveDates.
@@ -3324,6 +3381,7 @@ const isMidMove=()=>!!_keyMove&&_keyMove.isConnected&&screenKey()===_screenKey;
 // Nor may one shut the browser's own color window (the theme maker).
 const isPickingColor=()=>!!state.themeMaker&&!!document.activeElement&&document.activeElement.type==='color';
 root.addEventListener('focusout',(e)=>{if(e.target.type==='color'&&_heldRender)renderSoon();}); // not under the click that took the focus
+const KEPT_FIELD='input[type="date"],input[type="number"],[data-change="setRoughDate"]';
 // A date or number field can't be redrawn while it has the focus: what's typed
 // so far, and which part of the date you're on, can't be put back into a new
 // one. So the page is redrawn around it. False when the field isn't on the new
@@ -3344,6 +3402,8 @@ function redrawAround(field,html){
     n.before(...all.slice(0,at));n.after(...all.slice(at+1));
     if(n!==field)for(const a of m.attributes)n.setAttribute(a.name,a.value);
   });
+  // A list of months may be open, which a new one in its place would shut.
+  if(field.tagName==='SELECT'){if(field.value!==next.value)field.value=next.value;return true;}
   const typing=_typedDate?_typedDate.el===field:field.value!==field.defaultValue||field.validity.badInput;
   // Even the same defaultValue again would wipe a half-typed date.
   if(typing)field._behind=field.defaultValue!==next.defaultValue;
@@ -3363,7 +3423,7 @@ function render(){
   // Another page, such as a title that was slow to open, takes the field being
   // typed in away. That counts as leaving it, so what was typed is saved first.
   const left=document.activeElement;
-  if(left&&screenKey()!==_screenKey&&screenEl.contains(left)&&left.matches('input[type="date"],input[type="number"]'))left.blur();
+  if(left&&screenKey()!==_screenKey&&screenEl.contains(left)&&left.matches(KEPT_FIELD))left.blur();
   // preserve focus + caret for inputs across re-render
   const act=document.activeElement;
   const focusId=act&&act.id&&/^in-/.test(act.id)?act.id:null;
@@ -3378,7 +3438,7 @@ function render(){
   if(samePage)screenEl.querySelectorAll('[data-shelf]').forEach(n=>{shelves[n.dataset.shelf]=n.scrollLeft;});
   if(samePage)screenEl.querySelectorAll('[data-keep-scroll]').forEach(n=>{kept[n.id]=n.scrollTop;});
 
-  const html=view(),around=samePage&&act&&screenEl.contains(act)&&act.matches('input[type="date"],input[type="number"]')&&redrawAround(act,html);
+  const html=view(),around=samePage&&act&&screenEl.contains(act)&&act.matches(KEPT_FIELD)&&redrawAround(act,html);
   if(!around){
     // The same when only the field goes, such as a rewatch's.
     if(_typedDate&&screenEl.contains(_typedDate.el))finishDate(true);
@@ -9018,7 +9078,7 @@ const CLEANUP_HEADS={
   completed:['Completed, but not all the way','Marked as completed, with fewer counted than there are.'],
   stopped:['Stopped, with nothing counted','Paused or dropped at 0. How far did you get?'],
   one:['One date missing',''],
-  none:['No dates','Normal for titles finished before you kept track, or added as already completed. Fill in the ones you remember and leave out the rest.'],
+  none:['No dates','Normal for titles finished before you kept track, or added as already completed. Fill in the ones you remember, even if it\'s just the year. For the rest, press "I don\'t remember".'],
 };
 const cleanupFinished=it=>it.status==='completed'||isRewatch(it.status);
 // Titles you said are fine as they are, by AniList id: a restored backup can
@@ -9127,26 +9187,27 @@ function cleanupView(){
           <input id="in-clean-${it.id}" type="number" inputmode="numeric" min="0" ${total!=null?`max="${total}" `:''}value="${it.progress}" data-title="${it.id}" data-change="cleanupProgress" aria-label="${unit==='episodes'?'Episodes watched':'Chapters read'} of ${esc(displayTitle(it))}" style="width:64px;height:32px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 8px;text-align:right;font-family:inherit;font-size:var(--fs-body);color:var(--t1);outline:none;" />
           <span style="min-width:70px;">${total!=null?`/ ${total} `:''}${mt==='anime'?'eps':'ch'}</span></label>`;
     },
-    // The width as well: WebKit leaves a flex-basis out when it sizes the row, and
-    // Leave out would lie over the last field.
     // As on the title's page (watchDatesHtml). What isn't finished has no finish date to miss.
     dates:it=>{
-      const field=(label,key,act)=>{const u=unsavedDate(it,'',key);return `<div style="flex:0 0 150px;width:150px;display:flex;">${dateField(it.id,label,u===undefined?it[key]:u,act,'')}</div>`;};
-      return `<div style="display:flex;gap:10px;">${field('Started','started_at','setStartedAt')}${cleanupFinished(it)||it.completed_at?field('Finished','completed_at','setCompletedAt'):''}</div>`;
+      const field=(label,key,act)=>{const u=unsavedDate(it,'',key);return [label,u===undefined?it[key]:u,act];};
+      return dateFields(it.id,'',[field('Started','started_at','setStartedAt'),...(cleanupFinished(it)||it.completed_at?[field('Finished','completed_at','setCompletedAt')]:[])],150);
     },
   }[tab];
+  // The widths of the fields and this are set beside their flex-basis: WebKit
+  // leaves a basis out when it sizes the row, and they would lie over each other.
+  const leave=tab==='dates'?"I don't remember":'Leave out',side=tab==='dates'?120:72;
   const row=(it)=>{
-    const done=!CLEANUP_GAPS[tab](it);
+    const done=!CLEANUP_GAPS[tab](it),end=tab==='scores'&&!done?0:side;
     return `<div data-clean="${it.id}" style="border-top:1px solid var(--line2);padding:10px 0;">
       <div style="display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;">${name(it)}
         <div style="display:flex;align-items:center;gap:12px;margin-left:auto;">${tab==='scores'&&done?`<span style="font-family:'Overpass Mono',monospace;font-weight:700;color:var(--accent);">${fmtScore(it.rating&&it.rating.overall)}</span>`:fields(it)}
-          <div style="flex:0 0 ${tab==='scores'&&!done?0:64}px;display:flex;justify-content:flex-end;">${done?'<span style="font-size:var(--fs-small);font-weight:700;color:var(--good);">&#10003; Done</span>':tab==='scores'?'':small('cleanupLeave',it.id,'Leave out',`Leave out ${displayTitle(it)}`)}</div></div>
+          <div style="flex:0 0 ${end}px;width:${end}px;display:flex;justify-content:flex-end;">${done?'<span style="font-size:var(--fs-small);font-weight:700;color:var(--good);">&#10003; Done</span>':tab==='scores'?'':small('cleanupLeave',it.id,leave,`${leave}${tab==='dates'?':':''} ${displayTitle(it)}`)}</div></div>
       </div>${tab==='dates'?unsavedDatesHtml(it,''):''}</div>`;
   };
   const groups=cleanupGroups(rows).filter(g=>g.shown.length).map(({head,all,shown})=>{
     const [title,sub]=CLEANUP_HEADS[head]||[],open=all.filter(CLEANUP_GAPS[tab]);
     return `<section style="margin-top:24px;">${title?`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:10px;"><div><h2 style="font-size:var(--fs-head);font-weight:700;">${title}${open.length?` <span style="font-weight:600;color:var(--t3);">${open.length}</span>`:''}</h2>${sub?`<div style="font-size:var(--fs-small);color:var(--t3);margin-top:4px;line-height:1.5;">${sub}</div>`:''}</div>
-      ${head==='none'&&open.length>1?small('cleanupLeave',open.map(x=>x.id).join(),`Leave out all ${open.length}`):''}</div>`:''}${shown.map(row).join('')}</section>`;
+      ${head==='none'&&open.length>1?small('cleanupLeave',open.map(x=>x.id).join(),`I don't remember these ${open.length}`):''}</div>`:''}${shown.map(row).join('')}</section>`;
   }).join('');
   const intro={
     scores:now.open.length?`<div style="display:flex;align-items:center;justify-content:space-between;gap:16px;"><span>Titles you started but never scored.</span>${now.open.length>1?actBtn(`Rate all ${now.open.length}`,'cleanupRateAll','',true,false,'One after the other, and any of them can be skipped'):''}</div>`:'',
@@ -9154,7 +9215,7 @@ function cleanupView(){
   }[tab];
   const nothing={scores:`Every ${mt} you've started has a score.`,progress:`No ${mt} is missing its progress.`,dates:`No ${mt} is missing a date.`}[tab];
   const skipped=now.left.length?`<div style="margin-top:28px;">
-    <div data-act="toggleCleanupLeft" aria-expanded="${skippedOpen}" data-hover="color:var(--t1)" style="display:inline-block;font-size:var(--fs-body);font-weight:600;color:var(--t3);cursor:pointer;">${skippedOpen?'Hide':'Show'} the ${now.left.length} left out</div>
+    <div data-act="toggleCleanupLeft" aria-expanded="${skippedOpen}" data-hover="color:var(--t1)" style="display:inline-block;font-size:var(--fs-body);font-weight:600;color:var(--t3);cursor:pointer;">${skippedOpen?'Hide':'Show'} the ${now.left.length} ${tab==='dates'?"you don't remember":'left out'}</div>
     ${skippedOpen?`<div style="margin-top:10px;">${now.left.slice(0,limit).map(it=>`<div style="display:flex;align-items:center;gap:16px;border-top:1px solid var(--line2);padding:10px 0;">${name(it)}${small('cleanupReturn',it.id,'Put back',`Put back ${displayTitle(it)}`)}</div>`).join('')}
       ${now.left.length>1?small('cleanupReturn',now.left.map(x=>x.id).join(),`Put all ${now.left.length} back`):''}</div>`:''}</div>`:'';
   const more=Math.max(rows.length,skippedOpen?now.left.length:0)-limit;
