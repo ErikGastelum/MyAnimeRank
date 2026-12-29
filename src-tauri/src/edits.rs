@@ -387,6 +387,9 @@ impl Db {
         if titles.is_empty() {
             return Ok(None);
         }
+        // Taking back "Use AniList's" on a title without a score here: AniList's
+        // stays there, as with "Keep this app's". It was never this app's.
+        let theirs = !redo && tx.query_row("SELECT action = 'conflict' FROM edit WHERE id = ?", [id], |r| r.get(0))?;
         let mut done = Reverted::default();
         let now = now_iso();
         for t in titles.iter().filter(|t| t.undone == redo && only.is_none_or(|ids| ids.contains(&t.media_id))) {
@@ -414,6 +417,9 @@ impl Db {
                 tx.execute("DELETE FROM rating_history WHERE media_id = ? AND id > ?", [t.media_id, kept])?;
             }
             write(&tx, t.media_id, to, &now)?;
+            if theirs && to.get("rating").is_some_and(Value::is_null) {
+                unmark_cleared(&tx, t.media_id)?;
+            }
             tx.execute("UPDATE edit_title SET undone = ? WHERE edit_id = ? AND media_id = ?", params![!redo, id, t.media_id])?;
             done.changed.push(t.media_id);
             if to.keys().any(|k| k != "rewatches") {
@@ -520,9 +526,7 @@ pub fn follow_source(tx: &Connection, media_id: i64, was_app: bool, source: &str
     }
 }
 
-/// AniList may still have scores for a title that has none here: the next push
-/// clears them there.
-pub fn mark_cleared(tx: &Connection, media_id: i64, now: &str) -> DbResult<()> {
+fn mark_cleared(tx: &Connection, media_id: i64, now: &str) -> DbResult<()> {
     tx.execute("INSERT OR REPLACE INTO rating_cleared (media_id, cleared_at) VALUES (?, ?)", params![media_id, now])?;
     Ok(())
 }

@@ -805,7 +805,7 @@ async fn using_anilists_side_takes_what_is_empty_there_too() {
     let nothing = json!({"score": 0.0, "advancedScores": [0.0, 0.0, 0.0, 0.0, 0.0], "notes": null, "startedAt": empty, "completedAt": empty, "progress": 7});
     // AniList can also keep the criteria of a score that was removed there.
     let left_behind = json!({"score": 0.0, "notes": null, "startedAt": empty, "completedAt": empty, "progress": 7});
-    for there in [nothing, left_behind] {
+    for (there, left) in [(nothing, 0.0), (left_behind, 4.0)] {
         let (list, st) = app([1]).await;
         let id = title(&st, 1).id;
         for v in [3.0, 4.0] {
@@ -831,7 +831,7 @@ async fn using_anilists_side_takes_what_is_empty_there_too() {
         put(&st, id, "progress", json!({"progress": 8})).await;
         sent(&st).await;
         assert_eq!((list.get(1, "progress"), unrated(), list.get(1, "notes")), (json!(8), (None, json!(0.0)), Value::Null));
-        assert_eq!(list.get(1, "advancedScores")["Story"], json!(0.0));
+        assert_eq!(list.get(1, "advancedScores")["Story"], json!(left), "not this app's to clear");
         sync::pull(&st).await.unwrap();
         assert_eq!(unrated(), (None, json!(0.0)));
         // No score, so none in the year's changes; the score history has them.
@@ -926,6 +926,64 @@ async fn a_score_given_on_anilist_after_its_none_was_taken_comes_in() {
     list.edit(1, json!({"score": 9.0, "advancedScores": [9.0, 9.0, 9.0, 9.0, 9.0]}));
     sync::pull(&st).await.unwrap();
     assert_eq!(title(&st, 1).rating.unwrap().overall, 9.0);
+
+    // Only the overall, by a Pull or as the answer to another conflict.
+    for conflict in [false, true] {
+        let (list, st) = app([1]).await;
+        let id = title(&st, 1).id;
+        put(&st, id, "rating", scores(4.0)).await;
+        sent(&st).await;
+        use_anilists(&list, &st, json!({"score": 0.0})).await;
+        if conflict {
+            use_anilists(&list, &st, json!({"score": 9.0})).await;
+        } else {
+            list.edit(1, json!({"score": 9.0}));
+        }
+        for progress in [5, 6] {
+            sync::pull(&st).await.unwrap();
+            assert_eq!(title(&st, 1).rating.unwrap().overall, 9.0);
+            put(&st, id, "progress", json!({"progress": progress})).await;
+            sent(&st).await;
+            assert_eq!((list.get(1, "score"), list.get(1, "advancedScores")["Story"].clone()), (json!(9.0), json!(4.0)));
+        }
+    }
+}
+
+/// Criteria AniList has without an overall, which this app never had: they're
+/// the rating, as in a Pull, and never cleared there.
+#[tokio::test]
+async fn criteria_only_anilist_has_are_taken_not_cleared() {
+    for rated in [false, true] {
+        let (list, st) = app([1]).await;
+        let id = title(&st, 1).id;
+        if rated {
+            put(&st, id, "rating", scores(4.0)).await;
+            sent(&st).await;
+        }
+        list.edit(1, json!({"score": 0.0, "advancedScores": [8.0, 8.0, 8.0, 8.0, 8.0]}));
+        put(&st, id, "progress", json!({"progress": 5})).await;
+        for _ in 0..100 {
+            if title(&st, 1).pending_conflict { break }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (code, b) = call(&st, "POST", &format!("/sync/resolve/{id}"), json!({"winner": "remote"})).await;
+        assert_eq!(code, 200, "{b}");
+        assert_eq!(title(&st, 1).rating.unwrap().overall, 8.0);
+        if !rated {
+            // Undone, it's unrated here and AniList keeps them, also later.
+            let log = edits(&st).await;
+            revert(&st, &log[0], "undo").await;
+            sent(&st).await;
+            sync::pull(&st).await.unwrap();
+            assert_eq!((title(&st, 1).rating, list.get(1, "advancedScores")["Story"].clone()), (None, json!(8.0)));
+            revert(&st, &log[0], "redo").await;
+            sent(&st).await;
+            assert_eq!(title(&st, 1).rating.unwrap().overall, 8.0);
+        }
+        put(&st, id, "progress", json!({"progress": 6})).await;
+        sent(&st).await;
+        assert_eq!(list.get(1, "advancedScores")["Story"], json!(8.0));
+    }
 }
 
 /// An ordinary Pull still keeps a score that was removed on AniList.

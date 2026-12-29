@@ -1880,7 +1880,16 @@ impl Db {
         let tx = conn.transaction()?;
         let before = edits::state(&tx, media_id)?;
         let score = score.filter(|s| *s != 0.0); // AniList's 0 is "no score"
-        let criteria = entry.criteria.as_ref().filter(|_| score.is_some());
+        // A score removed on AniList can leave its criteria there. Ones this
+        // app had anyway say nothing new: they're let go, not taken, and stay
+        // the agreed ones, so a Pull leaves them too (`sync::criteria_step`).
+        // Any others are a rating this app doesn't have, and are taken.
+        let media_type: String = tx.query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))?;
+        let real = Self::rating_for(&tx, media_id)?.filter(|r| r.source == "app").map(|r| r.scores());
+        let synced = Self::criteria_synced(&tx, media_id)?;
+        let same = |to: &Option<Scores>| to.as_ref().zip(entry.criteria.as_ref()).is_some_and(|(a, b)| crate::scoring::same_criteria(&media_type, a, b));
+        let let_go = if score.is_none() { same(&real) || same(&synced) } else { real.is_none() && same(&synced) };
+        let criteria = entry.criteria.as_ref().filter(|_| !let_go);
         if criteria.is_none() {
             // Without a score there, there's none here. And criteria behind
             // another score than AniList's aren't AniList's: where it could
@@ -1897,10 +1906,8 @@ impl Db {
         Self::apply_remote(
             &tx, media_id, &entry.status, entry.progress, entry.repeat_count, &entry.dates, score, criteria, ts, HistoryCause::Conflict,
         )?;
-        if score.is_none() && entry.criteria.is_some() {
-            // Criteria left behind when the score was removed there. A Pull
-            // would make a rating of them again.
-            edits::mark_cleared(&tx, media_id, ts)?;
+        if let Some(left) = entry.criteria.as_ref().filter(|_| let_go) {
+            Self::write_criteria_synced(&tx, media_id, left)?;
         }
         tx.execute(
             "UPDATE media SET notes = ?1, notes_synced = ?1, notes_conflict = NULL, remote_synced_at = ?2, pending_conflict = 0 WHERE id = ?3",
@@ -1929,12 +1936,12 @@ impl Db {
             params![status, progress, repeat_count, dates.started_at, dates.completed_at, ts, ts, media_id],
         )?;
         prune_rewatches(tx, media_id)?;
+        edits::unmark_cleared(tx, media_id)?;
         if let Some(c) = criteria {
             return Self::write_anilist_criteria(tx, media_id, c, ts, cause);
         }
         // AniList's 0 means "no score entered", not a real rating.
         if let Some(score) = score.filter(|s| *s != 0.0) {
-            edits::unmark_cleared(tx, media_id)?;
             let exists: bool = tx
                 .query_row("SELECT 1 FROM rating WHERE media_id = ?", [media_id], |_| Ok(()))
                 .optional()?
@@ -2079,8 +2086,11 @@ impl Db {
 
     /// The criteria this app and AniList last agreed on (see criteria_synced).
     pub fn get_criteria_synced(&self, media_id: i64) -> DbResult<Option<Scores>> {
-        self.conn()
-            .query_row(
+        Self::criteria_synced(&self.conn(), media_id)
+    }
+
+    fn criteria_synced(conn: &Connection, media_id: i64) -> DbResult<Option<Scores>> {
+        conn.query_row(
                 "SELECT story, characters, animation, audio, enjoyment FROM criteria_synced WHERE media_id = ?",
                 [media_id],
                 |r| Ok(Scores { story: r.get(0)?, characters: r.get(1)?, animation: r.get(2)?, audio: r.get(3)?, enjoyment: r.get(4)? }),
