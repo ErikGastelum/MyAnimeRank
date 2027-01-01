@@ -581,8 +581,11 @@ function roughDateField(id,label,value,act,arg){
 function dateFields(id,arg,fields,width){
   const on=fields.filter(f=>!f[3]),exact=on.filter(([,v,act])=>!isRough(id,arg,act,v)),rough=exact.length>0;
   const to=rough?exact:on,first=to.find(([,v])=>!isFullDate(v))||to[0]; // first: gets the focus
+  // Under the switch, not in its place: a double click on it would drop the day.
+  const cuts=on.some(([,v,act])=>isFullDate(v)&&isRough(id,arg,act,v))?`
+    <div style="display:flex;gap:10px;margin-top:4px;">${fields.map(([label,v,act,off])=>`<div style="${width?`flex:0 0 ${width}px;width:${width}px;`:'flex:1;min-width:0;'}">${!off&&isFullDate(v)&&isRough(id,arg,act,v)?`<span data-act="cutDate" data-arg="${id}:${arg}:${act}" aria-label="${label}: save as ${esc(fmtListDate(v.slice(0,7)))}" data-hover="color:var(--t1)" style="font-size:var(--fs-small);font-weight:600;color:var(--accent);cursor:pointer;">Save as ${esc(fmtListDate(v.slice(0,7)))}</span>`:''}</div>`).join('')}</div>`:'';
   return `<div><div style="display:flex;gap:10px;">${fields.map(([label,v,act,off])=>width?`<div style="flex:0 0 ${width}px;width:${width}px;display:flex;">${dateField(id,label,v,act,arg,off)}</div>`:dateField(id,label,v,act,arg,off)).join('')}</div>
-    <div style="margin-top:6px;"><span data-act="${rough?'roughDates':'exactDates'}" data-title="${id}" data-arg="${arg}" data-fields="${to.map(f=>f[2]).join()}" data-first="${first[2]}" data-hover="color:var(--t1)" style="font-size:var(--fs-small);color:var(--t3);cursor:pointer;">${rough?'I only remember the month or year':`Pick the exact date${on.length>1?'s':''}`}</span></div></div>`;
+    <div style="margin-top:6px;"><span data-act="${rough?'roughDates':'exactDates'}" data-title="${id}" data-arg="${arg}" data-fields="${to.map(f=>f[2]).join()}" data-first="${first[2]}" data-hover="color:var(--t1)" style="font-size:var(--fs-small);color:var(--t3);cursor:pointer;">${rough?'I only remember the month or year':`Pick the exact date${on.length>1?'s':''}`}</span></div>${cuts}</div>`;
 }
 function switchDates(el,rough){
   const {title,arg,fields,first:act0}=el.dataset;
@@ -602,6 +605,15 @@ function setRoughDate(el){
   if(value===box.dataset.value)return;
   box.dataset.value=value;
   saveDates(+id,n,{[DATE_FIELDS[act]]:value||null});
+}
+// "Save as Dec 2026": the fields of a whole date already say its month and year,
+// so there's nothing to change in them to drop the day.
+function cutDate(el){
+  const key=el.dataset.arg,[id,n,act]=key.split(':'),value=screenEl.querySelector(`[data-rough="${key}"]`).dataset.value;
+  if(!isFullDate(value))return; // a month or year picked just before is on its way
+  saveDates(+id,n,{[DATE_FIELDS[act]]:value.slice(0,7)});
+  render();
+  const month=document.getElementById(`in-roughmonth-${key.replace(/:/g,'-')}`);if(month)month.focus();
 }
 // Escape puts back a year typed but not saved yet, as in a date field.
 document.addEventListener('keydown',(e)=>{
@@ -2304,6 +2316,7 @@ H.restoreHistory=(el)=>{const it=state.current&&state.current.item;if(it)restore
 // Dates and rewatch log on Detail (watchDatesHtml).
 for(const act in DATE_FIELDS)H[act]=setDate;
 H.setRoughDate=setRoughDate;
+H.cutDate=cutDate;
 H.roughDates=(el)=>switchDates(el,true);
 H.exactDates=(el)=>switchDates(el,false);
 H.retryDates=(el)=>{const [id,n]=el.dataset.arg.split(':');saveDates(+id,n,{});};
