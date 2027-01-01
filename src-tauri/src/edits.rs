@@ -20,7 +20,7 @@ use chrono::{Duration, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
-use crate::db::{now_iso, ts_after, Db, DbResult, HistoryCause, OWN};
+use crate::db::{now_iso, ts_after, Db, DbResult, HistoryCause, ScoreCheck, OWN};
 
 /// How long a change stays in the log.
 pub const KEPT_DAYS: i64 = 90;
@@ -76,12 +76,18 @@ pub fn state(conn: &Connection, media_id: i64) -> DbResult<Option<State>> {
         .query_map([media_id], |r| Ok(json!([r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?])))?
         .collect::<DbResult<Vec<Value>>>()?;
     state.insert("rewatches".into(), Value::Array(rewatches));
+    let asked = crate::db::score_check(conn, media_id)?;
+    state.insert(SCORE_CHECK.into(), json!(asked));
     Ok(Some(state))
 }
 
 /// Not a field: in the state of an unrated title, and then in the rating it
 /// got, the newest score history entry from before that.
 const HISTORY: &str = "history_before";
+
+/// In the state of a title, which of two overalls is right while that's asked
+/// (`db::score_check`).
+const SCORE_CHECK: &str = "score_check";
 
 fn last_history(conn: &Connection, media_id: i64) -> DbResult<Option<i64>> {
     conn.query_row("SELECT MAX(id) FROM rating_history WHERE media_id = ?", [media_id], |r| r.get(0))
@@ -322,6 +328,11 @@ fn blocked(conn: &Connection, t: &Changed) -> DbResult<Option<&'static str>> {
         }
         return Ok(Some("changed"));
     }
+    // Asking again is about the rating it was about.
+    let about = to.get(SCORE_CHECK).filter(|q| q.is_object() && !left.contains_key("rating"));
+    if about.is_some_and(|q| q["here"] != now["rating"]["overall"]) {
+        return Ok(Some("changed"));
+    }
     if left.contains_key("rating") {
         // Taking a first score back drops the score history since, which can
         // hold scores from AniList that no entry here knows of.
@@ -514,8 +525,13 @@ fn write(tx: &Connection, media_id: i64, to: &State, now: &str) -> DbResult<()> 
                 }
             }
             "rating" => write_rating(tx, media_id, value, now)?,
+            SCORE_CHECK => {}
             other => log::error!("undo history: nothing is called {other}"),
         }
+    }
+    // After the rating, as any new one settles it.
+    if let Some(asked) = to.get(SCORE_CHECK) {
+        crate::db::set_score_check(tx, media_id, asked["here"].as_f64().zip(asked["anilist"].as_f64()).map(|(here, anilist)| ScoreCheck { here, anilist }))?;
     }
     crate::db::prune_rewatches(tx, media_id)
 }

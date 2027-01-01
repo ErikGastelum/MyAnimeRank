@@ -33,7 +33,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -387,6 +387,15 @@ CREATE INDEX IF NOT EXISTS edit_title_media ON edit_title (media_id, edit_id);
 -- Titles whose own scores were taken back here while AniList may still have
 -- them. The next push clears them there; until then a Pull doesn't bring them
 -- back.
+-- PRD 4.54: titles whose overall came in as the mean of AniList's criteria,
+-- from before a Pull kept AniList's own overall. `here` is that mean, `anilist`
+-- what AniList has. A question for the user, gone with any new rating.
+CREATE TABLE IF NOT EXISTS score_check (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    here REAL NOT NULL,
+    anilist REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS rating_cleared (
     media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
     cleared_at TEXT NOT NULL
@@ -540,6 +549,16 @@ pub struct Media {
     #[serde(skip)]
     pub notes_synced: Option<String>,
     pub rating: Option<Rating>,
+    /// While it's an open question whether its overall or AniList's is right.
+    pub score_check: Option<ScoreCheck>,
+}
+
+/// Two overalls for the same criteria, of which one is right.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ScoreCheck {
+    /// The one in this app: the criteria's mean.
+    pub here: f64,
+    pub anilist: f64,
 }
 
 /// Backlog idea 36: a list entry's start and finish dates, as AniList's
@@ -944,6 +963,7 @@ fn row_to_media(row: &Row) -> DbResult<Media> {
         notes: row.get("notes")?,
         notes_synced: row.get("notes_synced")?,
         rating: None,
+        score_check: None,
     })
 }
 
@@ -1198,6 +1218,7 @@ impl Db {
             return Ok(None);
         };
         media.rating = Self::rating_for(&conn, media.id)?;
+        media.score_check = score_check(&conn, media.id)?;
         Ok(Some(media))
     }
 
@@ -1263,6 +1284,8 @@ impl Db {
         tx.execute("UPDATE media SET updated_at = ? WHERE id = ?", params![now, media_id])?;
         record_history(&tx, media_id, cause, None, None, &now)?;
         edits::unmark_cleared(&tx, media_id)?;
+        // Saving the same scores again says they're right.
+        set_score_check(&tx, media_id, None)?;
         edits::record(&tx, cause.as_str(), media_id, before, edit)?;
         tx.commit()?;
         Ok(Some((overall, media_type)))
@@ -2030,6 +2053,85 @@ impl Db {
         Self::write_criteria_synced(tx, media_id, c)
     }
 
+    /// What AniList has as the overall (`anilist`, None for none), with these
+    /// criteria, was just read and isn't part of this title's rating. Keeps
+    /// `score_check` true, and with `settled` (nothing changed on either side
+    /// since they last agreed) finds the titles that belong there: taken from
+    /// AniList, with the same criteria, and an overall that is only their mean.
+    /// One you rated, or that is off by rounding, doesn't. Returns whether
+    /// the question changed.
+    pub fn check_score(&self, media_id: i64, anilist: Option<f64>, criteria: Option<&Scores>, settled: bool) -> DbResult<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let Some(rating) = Self::rating_for(&tx, media_id)?.filter(|r| r.source == "app") else { return Ok(false) };
+        let open = score_check(&tx, media_id)?;
+        let off = |a: f64, b: f64| (a - b).abs() > 0.15;
+        let now = match (open, anilist, criteria) {
+            (Some(_), None, _) => None,
+            // A score format without criteria rounds the overall too.
+            (Some(was), _, None) => Some(was),
+            (Some(was), Some(anilist), _) => off(was.here, anilist).then_some(ScoreCheck { anilist, ..was }),
+            (None, Some(there), Some(criteria)) if settled && off(rating.overall, there) => {
+                let media_type: String = tx.query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))?;
+                let mine = rating.scores();
+                let same = criteria_for(&media_type).iter().all(|k| same_value(mine.get(k), criteria.get(k)));
+                let taken = tx
+                    .query_row(
+                        &format!(
+                            "SELECT cause IN ('pull', 'conflict', 'baseline') FROM rating_history
+                             WHERE media_id = ? AND account IS {OWN} ORDER BY id DESC LIMIT 1"
+                        ),
+                        [media_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                (same && taken && same_value(rating.overall, compute_overall(&media_type, &mine))).then_some(ScoreCheck { here: rating.overall, anilist: there })
+            }
+            _ => None,
+        };
+        if now == open {
+            return Ok(false);
+        }
+        set_score_check(&tx, media_id, now)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The user's answers to `score_check`, as one change in the undo history:
+    /// AniList's overall goes here next to the criteria, or the one here stays
+    /// and goes to AniList. `titles` are ids with AniList's overall as it was
+    /// shown; one that's another by now is left alone. Returns the titles that
+    /// were settled and the change's id.
+    pub fn settle_scores(&self, titles: &[(i64, f64)], anilists: bool) -> DbResult<(Vec<i64>, Option<i64>)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let (now, mut done, mut edit) = (now_iso(), Vec::new(), None);
+        for &(media_id, shown) in titles {
+            let Some(asked) = score_check(&tx, media_id)?.filter(|q| same_value(q.anilist, shown)) else { continue };
+            let before = edits::state(&tx, media_id)?;
+            if anilists {
+                // What the Pull should have brought in, so it's as old as that:
+                // neither a new rating nor one that rose, in Year in Review.
+                tx.execute("UPDATE rating SET overall = ? WHERE media_id = ?", params![asked.anilist, media_id])?;
+                let (at, repeat): (String, i64) = tx.query_row(
+                    "SELECT r.updated_at, h.repeat_count FROM rating r JOIN rating_history h ON h.media_id = r.media_id
+                     WHERE r.media_id = ? ORDER BY h.id DESC LIMIT 1",
+                    [media_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                record_history(&tx, media_id, HistoryCause::Pull, None, Some(repeat), &at)?;
+            } else {
+                tx.execute("UPDATE media SET updated_at = ? WHERE id = ?", params![now, media_id])?;
+            }
+            set_score_check(&tx, media_id, None)?;
+            edits::record(&tx, "score_check", media_id, before, &mut edit)?;
+            done.push(media_id);
+        }
+        tx.commit()?;
+        Ok((done, edit))
+    }
+
     /// Pull found AniList criteria that differ from this title's real local
     /// ones and couldn't tell which side changed. Replaces an earlier finding.
     pub fn save_criteria_conflict(&self, media_id: i64, anilist: &Scores, overall: Option<f64>) -> DbResult<()> {
@@ -2165,6 +2267,7 @@ impl Db {
             .collect::<DbResult<Vec<Media>>>()?;
         for m in rows.iter_mut() {
             m.rating = Self::rating_for(&conn, m.id)?;
+            m.score_check = score_check(&conn, m.id)?;
         }
         Ok(rows)
     }
@@ -3555,6 +3658,7 @@ fn switch_account(conn: &Connection, anilist_user_id: i64) -> DbResult<()> {
     conn.execute("DELETE FROM criteria_synced", [])?;
     conn.execute("DELETE FROM criteria_conflict", [])?;
     conn.execute("DELETE FROM rating_cleared", [])?;
+    conn.execute("DELETE FROM score_check", [])?;
     let dropped = conn.execute("DELETE FROM push_queue", [])?;
     conn.execute(
         "INSERT INTO sync_account (id, anilist_user_id) VALUES (1, ?1)
@@ -4392,7 +4496,28 @@ pub(crate) fn record_history(conn: &Connection, media_id: i64, cause: HistoryCau
             repeat_count
         ],
     )?;
+    set_score_check(conn, media_id, None)?;
     Ok(true)
+}
+
+/// The overall here and AniList's, while it's an open question which is right.
+pub(crate) fn score_check(conn: &Connection, media_id: i64) -> DbResult<Option<ScoreCheck>> {
+    conn.prepare_cached(
+        "SELECT c.here, c.anilist FROM score_check c JOIN rating r ON r.media_id = c.media_id
+         WHERE c.media_id = ? AND r.source = 'app' AND abs(r.overall - c.here) < 1e-6",
+    )?
+    .query_row([media_id], |r| Ok(ScoreCheck { here: r.get(0)?, anilist: r.get(1)? }))
+    .optional()
+}
+
+pub(crate) fn set_score_check(conn: &Connection, media_id: i64, asked: Option<ScoreCheck>) -> DbResult<()> {
+    match asked {
+        Some(ScoreCheck { here, anilist }) => {
+            conn.execute("INSERT OR REPLACE INTO score_check (media_id, here, anilist) VALUES (?, ?, ?)", params![media_id, here, anilist])?
+        }
+        None => conn.execute("DELETE FROM score_check WHERE media_id = ?", [media_id])?,
+    };
+    Ok(())
 }
 
 /// Every rating without any history gets one 'baseline' snapshot, dated by

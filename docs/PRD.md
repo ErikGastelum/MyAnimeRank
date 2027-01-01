@@ -706,18 +706,22 @@ A list of what you changed on your titles, each entry with Undo (backlog idea 68
 
 ## 4.54 Library Cleanup
 
-Backlog idea 69. One page per media type for what your library is missing: scores, progress and dates. It reads only the library and saves through the same endpoints as a title's own page. No endpoint or schema change.
+Backlog idea 69. One page per media type for what your library is missing: scores, progress and dates. It reads only the library and saves through the same endpoints as a title's own page. "Check scores" (FR-380 to FR-383) is the exception: it has an endpoint (`POST /sync/scores`) and a table (`score_check`, schema version 19) of its own.
 
 | **ID** | **Requirement** |
 | --- | --- |
-| FR-298 | **Where.** "Clean up your anime" (or manga) in that tab's Rank menu (FR-207), Home's "Rate and rank" and the command palette (4.47), with how many titles are missing what. It isn't there when nothing is. The page has three tabs, Scores, Progress and Dates, each with its count, and opens on the first that has something. |
-| FR-299 | **Nothing by itself.** The page never fills in or suggests a value, and no button fills in more than one title. A title changes only by what you type or press in its row, saved and sent to AniList like the same edit on its own page (FR-24, FR-326). |
+| FR-298 | **Where.** "Clean up your anime" (or manga) in that tab's Rank menu (FR-207), Home's "Rate and rank" and the command palette (4.47), with how many titles are missing what. It isn't there when nothing is. The page has three tabs, Scores, Progress and Dates, each with its count, and opens on the first that has something. "Check scores" comes before them while there are any (FR-380). |
+| FR-299 | **Nothing by itself.** The page never fills in or suggests a value, and no button fills in more than one title ("Use AniList's for all", FR-381, picks between two scores that are already there). A title changes only by what you type or press in its row, saved and sent to AniList like the same edit on its own page (FR-24, FR-326). |
 | FR-300 | **Scores.** The titles "Rate N unrated" walks through (FR-68). "Rate all N" starts that same queue, which leads back here, and Rate on a row rates one title. Titles with only an overall from AniList count as scored; Rate all (FR-191) puts those first. |
 | FR-301 | **Progress.** Completed titles counted short of their total, or at 0 when AniList has no total, and paused or dropped titles at 0. Each has a number to type; a completed one also has "Watched all 12" ("Read all 40"). A title you're watching at 0 isn't listed: it may not have begun. The status never changes from here. |
 | FR-302 | **Dates.** A start date for everything but Planning, and a finish date for what you finished, rewatches included. A date AniList has only in part, such as a year, isn't missing. Titles with one of the two come first; those with neither are under "No dates", which says that this is normal for titles finished before you kept track or added as already completed (FR-332). The fields and their messages are the title page's, a month or year alone included (FR-184). |
 | FR-303 | **Leave out.** Progress has "Leave out" on each title, and Dates has "I don't remember"; "No dates" has it for all of them at once. Those titles are no longer listed or counted, and nothing about them changes, here or on AniList; "Show the N left out" (on Dates, "Show the N you don't remember") brings them back, one or all. Kept on this computer, per AniList account, and not part of a library backup. |
 | FR-304 | **Rows stay put.** A row that has everything stays where it is with a check, so a typing mistake can still be put right, until the tab is opened again. |
 | FR-305 | **Long lists.** 50 titles at a time, most recently updated first. A title opens its page, and Back finds the list scrolled as it was. |
+| FR-380 | **Check scores.** Titles whose overall came in wrong: until FR-25 kept AniList's own overall, a Pull (or "Use AniList's") worked it out from the categories, so a 9 over categories of 4 came in as 4. Every Pull, and a check that reads the whole lists (4.60), finds them: nothing changed on either side since they last synced, the same criteria on both, an overall here that is exactly their mean, and another one on AniList, where the score here was last set by AniList and not by you. A difference of 0.1 is rounding. A title with a push waiting or refused, or an open conflict, is looked at again once that's over. |
+| FR-381 | **Picking.** Each row has both scores as buttons, "This app 4.0" and "AniList 9.0", and "Use AniList's for all N" answers every one in that media type. AniList's goes here next to the criteria, dated as the old one was, so it's neither a new rating nor a rise in Year in Review. This app's stays and is sent to AniList. If AniList has another score by then than the one shown, the title is left alone and the page says so. Saving a new rating, or the same one again, settles it too, as does changing the score on AniList. |
+| FR-382 | **Until it's picked,** AniList keeps its own: any other edit of the title sends AniList's overall along, not the one in question, and a Pull that brings in another change leaves the score here as it is. |
+| FR-383 | **Undo.** On the row, and in Recent changes (4.53), where one press of "for all" is one change. It goes back to before the answer: the score here, AniList's there, and the title on the list. |
 
 ## 4.55 Smart Lists
 
@@ -1097,9 +1101,13 @@ FR-290 to FR-295. Created on open if missing; schema version 13. Entries older t
 
 | **Table** | **Columns** |
 | --- | --- |
-| edit | id (PK, in the order they were made), account (the AniList user it was made under, NULL when none was known), action ('status', 'progress', 'repeat', 'dates', 'notes', 'rewatch', 'rating', 'duel', 'reorder', 'restore', 'conflict'), created_at |
+| edit | id (PK, in the order they were made), account (the AniList user it was made under, NULL when none was known), action ('status', 'progress', 'repeat', 'dates', 'notes', 'rewatch', 'rating', 'duel', 'reorder', 'restore', 'conflict', 'score_check'), created_at |
 | edit_title | edit_id, media_id (both ON DELETE CASCADE), before and after (JSON, only the fields the edit changed), undone, active_before (the title's `active_at` before it, FR-364; added in schema version 18) |
 | rating_cleared | media_id (PK), cleared_at: scores taken back here that AniList may still have; gone once it has let go of them or the title is rated again |
+
+## score_check
+
+FR-380 to FR-383. media_id (PK, ON DELETE CASCADE), here (the overall in this app, the mean of its criteria), anilist (AniList's own). Created on open if missing; schema version 19. A row goes with any new rating, with the answer, and with another AniList account.
 
 ## smart_list
 
@@ -1114,7 +1122,7 @@ FR-306 to FR-313. Created on open if missing; schema version 14.
 
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 18: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`, 13 `edit`, `edit_title`, `rating_cleared` and `rating_history.account`, 14 `smart_list`, 15 `criteria_conflict.overall`, 18 `media.active_at` and `kept_at`, `airing.ended_on` and `edit_title.active_before`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 19: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`, 13 `edit`, `edit_title`, `rating_cleared` and `rating_history.account`, 14 `smart_list`, 15 `criteria_conflict.overall`, 18 `media.active_at` and `kept_at`, `airing.ended_on` and `edit_title.active_before`, 19 `score_check`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -1324,6 +1332,14 @@ Response: { "status": string, "progress": number }
 ```
 Response: { "conflicts": [ { media_id, title, local: {status,progress,updated_at,started_at,completed_at,notes,score}, remote: {status,progress,updatedAt,started_at,completed_at,notes,score} } ] }
 // Same shape as sync/pull's conflicts array (FR-58) — entries where an automatic push was skipped due to detected divergence. POST /sync/resolve/{media_id} resolves these identically to Pull-surfaced conflicts.
+```
+
+## POST /sync/scores
+
+```
+Body: { "titles": [ { id, anilist } ], "winner": "local" | "anilist" }
+Response: { "changed": number[], "pushed": number[], "edit": number | null }
+// FR-381. anilist is AniList's overall as it was shown: a title where it's another one by now, or that isn't asked about, is left out of changed. edit is the answer's entry in the undo history. A title's score_check ({ here, anilist } or null) is part of GET /library and GET /media/{id}.
 ```
 
 ## POST /sync/push/{media_id}

@@ -270,6 +270,7 @@ const api={
   getPendingConflicts:()=>apiFetch('/sync/pending-conflicts'),
   resolveConflict:(mediaId,winner)=>apiFetch(`/sync/resolve/${mediaId}`,{method:'POST',body:JSON.stringify({winner})}),
   resolveCriteria:(mediaId,winner)=>apiFetch(`/sync/criteria-conflicts/${mediaId}`,{method:'POST',body:JSON.stringify({winner})}),
+  settleScores:(titles,winner)=>apiFetch('/sync/scores',{method:'POST',body:JSON.stringify({titles,winner})}),
   getFeed:(type)=>apiFetch(`/feed?type=${type}`),
   getCommunity:(mediaId)=>lookup(`/media/${mediaId}/community`),
   getCommunityByAnilist:(anilistId)=>lookup(`/media/by-anilist/${anilistId}/community`),
@@ -3160,7 +3161,7 @@ async function commitRating(){
   const wasDue=rerateDue(it);
   const rating={story:r.scores.story,characters:r.scores.characters,animation:r.scores.animation||0,audio:mt==='anime'?(r.scores.audio||0):0,enjoyment:r.scores.enjoyment,source:'app'};
   rating.overall=computeOverall(mt,rating); // optimistic local value -- mirrors the server's exact formula (ported in M3)
-  it.rating=rating;it.updated_at=new Date().toISOString();
+  it.rating=rating;it.score_check=null;it.updated_at=new Date().toISOString();
   try{
     const resp=await api.putRating(it.id,rating);
     rating.overall=resp.overall; // FR-9: server-computed value is authoritative
@@ -6893,6 +6894,7 @@ function changeWords(t){
       else out.push(`Score ${fmtScore(y.overall)} kept`);
     }
   }
+  if(has('score_check')&&!has('rating')&&b.score_check)out.push(`Kept ${fmtScore(b.score_check.here)}, not AniList's ${fmtScore(b.score_check.anilist)}`);
   if(has('repeat_count'))to(mt==='manga'?'Times reread':'Times rewatched',b.repeat_count,a.repeat_count);
   const day=d=>d?fmtListDate(d):'none';
   if(has('started_at'))to('Start date',day(b.started_at),day(a.started_at));
@@ -6905,6 +6907,7 @@ function changeWords(t){
 function changeHeading(x){
   const n=nTitles(x.count),to=x.titles[0].after.status;
   if(x.action==='status'&&to)return `${n} set to ${STATUS_LABEL[to]||to}`;
+  if(x.action==='score_check')return `AniList's score used for ${n}`;
   if(x.action==='duel')return `This or That changed the score of ${n}`;
   if(x.action==='reorder')return `Reordering changed the score of ${n}`;
   return `${n} changed`;
@@ -6925,7 +6928,7 @@ function changesView(){
     const box=(pic,text,ends,below)=>`<div data-change-row="${x.id}" style="padding:12px 16px;border-top:1px solid var(--line2);"><div style="display:flex;align-items:center;gap:14px;">${pic}<div style="flex:1;min-width:0;">${text}</div>${ends}</div>${below||''}</div>`;
     if(x.count===1){
       const t=x.titles[0];
-      return box(titleThumb(t,38,54),title(t,t.undone?undone:'')+words(t)+line(when+(x.action==='conflict'?" &nbsp;·&nbsp; Used AniList's in a sync conflict":''))+why(t),end(x.id,0,t));
+      return box(titleThumb(t,38,54),title(t,t.undone?undone:'')+words(t)+line(when+(x.action==='conflict'?" &nbsp;·&nbsp; Used AniList's in a sync conflict":x.action==='score_check'&&t.after.rating?" &nbsp;·&nbsp; Used AniList's score":''))+why(t),end(x.id,0,t));
     }
     const open=_changesOpen.has(x.id),full=C.all[x.id],rest=x.count-x.titles.length;
     const pic=`<div style="flex:0 0 38px;width:38px;height:54px;position:relative;">${x.titles.slice(0,2).reverse().map((t,i,l)=>`<div style="position:absolute;left:${(l.length-1-i)*8}px;top:${(l.length-1-i)*8}px;">${titleThumb(t,30,44)}</div>`).join('')}</div>`;
@@ -9603,13 +9606,15 @@ function faceoffHtml(F){
 
 /* ============================================================= library cleanup (PRD 4.54) */
 // Your titles with no score, a missing date or missing progress, to fill in
-// from one page. It only lists what the library already has, and changes a
+// from one page, and those whose score came in wrong. It only lists what the library already has, and changes a
 // title only through what you type or press there, saved like the same edit on
 // the title's own page.
-const CLEANUP_TABS=[['scores','Scores'],['progress','Progress'],['dates','Dates']];
+const CLEANUP_TABS=[['check','Check scores'],['scores','Scores'],['progress','Progress'],['dates','Dates']];
 const CLEANUP_PAGE=50;
 // What of this is missing, as the heading it's listed under; null when nothing is.
 const CLEANUP_GAPS={
+  // Which of two scores is right (Db::check_score). A new one here settles it.
+  check:it=>it.score_check&&it.rating&&fmtScore(it.rating.overall)===fmtScore(it.score_check.here)?'check':null,
   scores:it=>it.rating||it.status==='planning'?null:'unrated',
   // At 0, a title you're watching may just not have begun. Without a total,
   // only 0 is known to be wrong.
@@ -9626,6 +9631,7 @@ const CLEANUP_GAPS={
   },
 };
 const CLEANUP_HEADS={
+  check:['Two scores for one title','An older version of the app could miss the score you had set on AniList, and worked one out from your categories instead. Pick the right one. Until you do, AniList keeps its own.'],
   completed:['Completed, but not all the way','Marked as completed, with fewer counted than there are.'],
   stopped:['Stopped, with nothing counted','Paused or dropped at 0. How far did you get?'],
   one:['One date missing',''],
@@ -9638,7 +9644,7 @@ const cleanupKey=()=>'mar_cleanup_left:'+(state.username||'');
 function cleanupLeft(){
   let v=null;try{v=JSON.parse(localStorage.getItem(cleanupKey())||'null');}catch(e){}
   const ids=k=>new Set(v&&Array.isArray(v[k])?v[k]:[]);
-  return {progress:ids('progress'),dates:ids('dates'),scores:new Set()};
+  return {progress:ids('progress'),dates:ids('dates'),scores:new Set(),check:new Set()};
 }
 function leaveOut(tab,ids,out){
   const left=cleanupLeft();
@@ -9655,8 +9661,8 @@ function cleanupFind(mt,tab,left=cleanupLeft()){
 // For the Rank menu: null when nothing is missing. Dates are said last and
 // plainly, since having none is often right.
 function cleanupSummary(mt){
-  const left=cleanupLeft(),n=tab=>cleanupFind(mt,tab,left).open.length,scores=n('scores'),progress=n('progress'),dates=n('dates');
-  const parts=[scores?`${scores} without a score`:'',progress?`${progress} with progress missing`:'',dates?`${dates} without ${dates===1?'a date':'dates'}`:''].filter(Boolean);
+  const left=cleanupLeft(),n=tab=>cleanupFind(mt,tab,left).open.length,check=n('check'),scores=n('scores'),progress=n('progress'),dates=n('dates');
+  const parts=[check?`${check} score${check===1?'':'s'} to check`:'',scores?`${scores} without a score`:'',progress?`${progress} with progress missing`:'',dates?`${dates} without ${dates===1?'a date':'dates'}`:''].filter(Boolean);
   return parts.join(', ')||null;
 }
 // Titles keep their places while you fill them in: a row that is done stays,
@@ -9664,7 +9670,7 @@ function cleanupSummary(mt){
 function openCleanupTab(tab){
   const c=state.cleanup;
   c.tab=tab;c.limit=CLEANUP_PAGE;c.skippedOpen=false;c.scroll=0;
-  c.rows=new Map();
+  c.rows=new Map();c.settled=new Map();c.note='';
 }
 H.openCleanup = (el)=>{
   const mt=el.dataset.arg;
@@ -9683,6 +9689,41 @@ H.cleanupRateAll = ()=>{
 H.cleanupLeave = (el)=>{const c=state.cleanup,ids=el.dataset.arg.split(',').map(Number);ids.map(byId).forEach(it=>it&&c.rows.delete(it.anilist_id));leaveOut(c.tab,ids,true);render();};
 H.cleanupReturn = (el)=>{leaveOut(state.cleanup.tab,el.dataset.arg.split(',').map(Number),false);render();};
 H.toggleCleanupLeft = ()=>{state.cleanup.skippedOpen=!state.cleanup.skippedOpen;render();};
+// Both answers go through here. What's on screen can be old by now: the server
+// leaves out a title whose score on AniList is another one than was shown.
+async function settleScores(ids,winner){
+  const c=state.cleanup,asked=ids.map(byId).filter(it=>it&&CLEANUP_GAPS.check(it));
+  if(c.busy||!asked.length)return;
+  c.busy=true;c.note='';render();
+  try{
+    await editsSaved();
+    _editsMade++;
+    const r=await api.settleScores(asked.map(it=>({id:it.id,anilist:it.score_check.anilist})),winner);
+    _editsMade++;
+    r.changed.forEach(id=>c.settled.set(id,r.edit));
+    await readSettled(asked.map(it=>it.id));
+    if(r.pushed.length===1)watchPush(r.pushed[0]);else if(r.pushed.length)followBulk(r.pushed);
+    const n=asked.length-r.changed.length;
+    if(n)c.note=`${nTitles(n)} changed meanwhile, so ${n===1?"it was left as it is":"they were left as they are"}.`;
+  }catch(e){console.error('settling scores failed:',e);c.note="Couldn't save this. Try again.";}
+  c.busy=false;render();
+}
+async function readSettled(ids){
+  if(ids.length>10)await loadRealLibrary();
+  else for(const id of ids)await takeTitle(id);
+  invalidateInsights();
+}
+H.cleanupKeep = (el)=>settleScores([+el.dataset.arg],'local');
+H.cleanupTheirs = (el)=>settleScores([+el.dataset.arg],'anilist');
+H.cleanupTheirsAll = ()=>settleScores(cleanupFind(state.cleanup.mt,'check').open.map(x=>x.id),'anilist');
+H.cleanupUnsettle = async (el)=>{
+  const c=state.cleanup,id=+el.dataset.arg,edit=c.settled.get(id);if(!edit||c.busy||_reverting)return;
+  const r=await revertEdit(edit,false,id);
+  c.note=revertNote(r,false);
+  if(r&&r.changed.length)c.settled.delete(id);
+  if(r&&r.pushed.length)watchPush(r.pushed[0]);
+  render();
+};
 function saveCleanupProgress(it,n){
   if(n===it.progress)return;
   applyProgress(it,n);backgroundSync(it.id,()=>api.putProgress(it.id,it.progress));
@@ -9712,7 +9753,7 @@ function cleanupRows(found){
 // Each heading's rows, up to the limit in all.
 function cleanupGroups(rows){
   const {tab,limit}=state.cleanup;let room=limit;
-  return {scores:['unrated'],progress:['completed','stopped'],dates:['one','none']}[tab].map(head=>{
+  return {check:['check'],scores:['unrated'],progress:['completed','stopped'],dates:['one','none']}[tab].map(head=>{
     const all=rows.filter(r=>r.head===head).map(r=>r.it),shown=all.slice(0,room);room-=shown.length;
     return {head,all,shown};
   });
@@ -9729,7 +9770,10 @@ function cleanupView(){
   const name=(it)=>`<div data-act="openDetail" data-arg="${it.id}" style="display:flex;align-items:center;gap:12px;flex:1 1 220px;min-width:0;cursor:pointer;">${titleThumb(it,32,45)}
       <div style="min-width:0;"><div title="${esc(displayTitle(it))}" style="font-size:var(--fs-body);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(it))}</div>
       <div style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;white-space:nowrap;">${esc(joinMeta([STATUS_LABEL[it.status],tab==='progress'?null:progressLabel(it),it.year]))}</div></div></div>`;
+  const score=n=>`<span style="font-family:'Overpass Mono',monospace;font-weight:700;color:var(--t1);">${fmtScore(n)}</span>`;
+  const pick=(act,it,label,n,tip)=>`<button ${state.cleanup.busy?'aria-disabled="true"':''} data-act="${state.cleanup.busy?'':act}" data-arg="${it.id}" aria-label="${esc(`${tip}: ${displayTitle(it)}`)}" title="${esc(tip)}" data-hover="border-color:var(--accent);color:var(--t1)" style="display:flex;align-items:center;gap:9px;padding:9px 14px;border-radius:9px;background:var(--s2);border:1px solid var(--line);color:var(--t2);font-weight:600;font-size:var(--fs-small);white-space:nowrap;cursor:pointer;">${label} ${score(n)}</button>`;
   const fields={
+    check:it=>CLEANUP_GAPS.check(it)?pick('cleanupKeep',it,'This app',it.score_check.here,`Keep ${fmtScore(it.score_check.here)}, here and on AniList`)+pick('cleanupTheirs',it,'AniList',it.score_check.anilist,`Use AniList's ${fmtScore(it.score_check.anilist)} here too`):'',
     scores:it=>actBtn('Rate','cleanupRate',it.id,false,false,`Rate ${displayTitle(it)}`),
     progress:it=>{
       const total=totalCount(it);
@@ -9746,25 +9790,26 @@ function cleanupView(){
   }[tab];
   // The widths of the fields and this are set beside their flex-basis: WebKit
   // leaves a basis out when it sizes the row, and they would lie over each other.
-  const leave=tab==='dates'?"I don't remember":'Leave out',side=tab==='dates'?120:72;
+  const leave=tab==='dates'?"I don't remember":'Leave out',side=tab==='dates'?120:72,scored=tab==='scores'||tab==='check';
   const row=(it)=>{
-    const done=!CLEANUP_GAPS[tab](it),end=tab==='scores'&&!done?0:side;
+    const done=!CLEANUP_GAPS[tab](it),end=scored&&!done?0:side;
     return `<div data-clean="${it.id}" style="border-top:1px solid var(--line2);padding:10px 0;">
       <div style="display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;">${name(it)}
-        <div style="display:flex;align-items:center;gap:12px;margin-left:auto;">${tab==='scores'&&done?`<span style="font-family:'Overpass Mono',monospace;font-weight:700;color:var(--accent);">${fmtScore(it.rating&&it.rating.overall)}</span>`:fields(it)}
-          <div style="flex:0 0 ${end}px;width:${end}px;display:flex;justify-content:flex-end;">${done?'<span style="font-size:var(--fs-small);font-weight:700;color:var(--good);">&#10003; Done</span>':tab==='scores'?'':small('cleanupLeave',it.id,leave,`${leave}${tab==='dates'?':':''} ${displayTitle(it)}`)}</div></div>
+        <div style="display:flex;align-items:center;gap:12px;margin-left:auto;">${tab==='check'&&done&&state.cleanup.settled.has(it.id)?small('cleanupUnsettle',it.id,'Undo',`Undo: ${displayTitle(it)}`):''}${scored&&done?`<span style="font-family:'Overpass Mono',monospace;font-weight:700;color:var(--accent);">${fmtScore(it.rating&&it.rating.overall)}</span>`:fields(it)}
+          <div style="flex:0 0 ${end}px;width:${end}px;display:flex;justify-content:flex-end;">${done?'<span style="font-size:var(--fs-small);font-weight:700;color:var(--good);">&#10003; Done</span>':scored?'':small('cleanupLeave',it.id,leave,`${leave}${tab==='dates'?':':''} ${displayTitle(it)}`)}</div></div>
       </div>${tab==='dates'?unsavedDatesHtml(it,''):''}</div>`;
   };
   const groups=cleanupGroups(rows).filter(g=>g.shown.length).map(({head,all,shown})=>{
     const [title,sub]=CLEANUP_HEADS[head]||[],open=all.filter(CLEANUP_GAPS[tab]);
     return `<section style="margin-top:24px;">${title?`<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:10px;"><div><h2 style="font-size:var(--fs-head);font-weight:700;">${title}${open.length?` <span style="font-weight:600;color:var(--t3);">${open.length}</span>`:''}</h2>${sub?`<div style="font-size:var(--fs-small);color:var(--t3);margin-top:4px;line-height:1.5;">${sub}</div>`:''}</div>
-      ${head==='none'&&open.length>1?small('cleanupLeave',open.map(x=>x.id).join(),`I don't remember these ${open.length}`):''}</div>`:''}${shown.map(row).join('')}</section>`;
+      ${head==='check'&&open.length>1?actBtn(`Use AniList's for all ${open.length}`,'cleanupTheirsAll','',false,state.cleanup.busy,'One change, which can be undone under Recent changes'):''}${head==='none'&&open.length>1?small('cleanupLeave',open.map(x=>x.id).join(),`I don't remember these ${open.length}`):''}</div>`:''}${shown.map(row).join('')}</section>`;
   }).join('');
   const intro={
+    check:'',
     scores:now.open.length?`<div style="display:flex;align-items:center;justify-content:space-between;gap:16px;"><span>Titles you started but never scored.</span>${now.open.length>1?actBtn(`Rate all ${now.open.length}`,'cleanupRateAll','',true,false,'One after the other, and any of them can be skipped'):''}</div>`:'',
     progress:'',dates:'',
   }[tab];
-  const nothing={scores:`Every ${mt} you've started has a score.`,progress:`No ${mt} is missing its progress.`,dates:`No ${mt} is missing a date.`}[tab];
+  const nothing={check:'No scores to check.',scores:`Every ${mt} you've started has a score.`,progress:`No ${mt} is missing its progress.`,dates:`No ${mt} is missing a date.`}[tab];
   const skipped=now.left.length?`<div style="margin-top:28px;">
     <div data-act="toggleCleanupLeft" aria-expanded="${skippedOpen}" data-hover="color:var(--t1)" style="display:inline-block;font-size:var(--fs-body);font-weight:600;color:var(--t3);cursor:pointer;">${skippedOpen?'Hide':'Show'} the ${now.left.length} ${tab==='dates'?"you don't remember":'left out'}</div>
     ${skippedOpen?`<div style="margin-top:10px;">${now.left.slice(0,limit).map(it=>`<div style="display:flex;align-items:center;gap:16px;border-top:1px solid var(--line2);padding:10px 0;">${name(it)}${small('cleanupReturn',it.id,'Put back',`Put back ${displayTitle(it)}`)}</div>`).join('')}
@@ -9773,8 +9818,9 @@ function cleanupView(){
   return `<div style="padding:24px 24px 60px;max-width:1000px;margin:0 auto;animation:rk-fade .25s ease;">
     <div data-act="backCleanup" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:var(--fs-body);color:var(--t2);margin-bottom:16px;"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>
     <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Clean up your ${mt}</h1>
-    <div role="tablist" style="display:flex;gap:26px;border-bottom:1px solid var(--line);margin:12px 0 18px;">${CLEANUP_TABS.map(([k,lbl])=>{const on=k===tab,n=found[k].open.length;return `<div data-act="setCleanupTab" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${lbl}${n?` ${n}`:''}</div>`;}).join('')}</div>
+    <div role="tablist" style="display:flex;gap:26px;border-bottom:1px solid var(--line);margin:12px 0 18px;">${CLEANUP_TABS.filter(([k])=>k!=='check'||tab===k||found[k].open.length).map(([k,lbl])=>{const on=k===tab,n=found[k].open.length;return `<div data-act="setCleanupTab" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${lbl}${n?` ${n}`:''}</div>`;}).join('')}</div>
     ${intro?`<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;">${intro}</div>`:''}
+    <div role="status">${tab==='check'&&state.cleanup.note?`<div style="font-size:var(--fs-body);color:var(--warn);line-height:1.5;">${esc(state.cleanup.note)}</div>`:''}</div>
     ${rows.length?'':`<div style="font-size:var(--fs-body);color:var(--t3);padding:24px 0;">${nothing}</div>`}
     ${groups}
     ${more>0?`<div style="display:flex;justify-content:center;margin-top:20px;">${actBtn(`Show ${Math.min(more,CLEANUP_PAGE)} more`,'cleanupMore','')}</div>`:''}

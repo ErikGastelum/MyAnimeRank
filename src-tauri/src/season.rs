@@ -230,6 +230,7 @@ mod tests {
             pending_conflict: false,
             dates: Default::default(),
             dates_synced: false,
+            score_check: None,
             push_rejected: None,
             notes: String::new(),
             notes_synced: None,

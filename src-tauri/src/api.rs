@@ -259,6 +259,7 @@ pub fn router(st: Shared) -> Router {
         .route("/sync/unsent", get(sync_unsent))
         .route("/sync/criteria-conflicts", get(sync_criteria_conflicts))
         .route("/sync/criteria-conflicts/{id}", post(sync_resolve_criteria))
+        .route("/sync/scores", post(sync_settle_scores))
         .route("/discover", get(get_discover))
         .route("/feed", get(get_feed))
         .route("/characters/search", get(characters_search))
@@ -1774,6 +1775,29 @@ async fn sync_resolve_criteria(State(st): State<Shared>, Id(id): Id, Body(body):
         Err(SyncError::NotFound(m)) => Err(ApiError::new(404, m)),
         Err(e) => Err(e.into()),
     }
+}
+
+#[derive(Deserialize)]
+struct ScoreAsked {
+    id: i64,
+    /// AniList's overall, as it was shown.
+    anilist: f64,
+}
+
+#[derive(Deserialize)]
+struct SettleScoresIn {
+    titles: Vec<ScoreAsked>,
+    winner: String,
+}
+
+/// POST /sync/scores: for each of these titles, which overall is right
+/// (PRD 4.54).
+async fn sync_settle_scores(State(st): State<Shared>, Body(body): Body<SettleScoresIn>) -> ApiResult {
+    if !matches!(body.winner.as_str(), "local" | "anilist") {
+        return Err(ApiError::new(400, "winner must be 'local' or 'anilist'"));
+    }
+    let titles: Vec<(i64, f64)> = body.titles.iter().map(|t| (t.id, t.anilist)).collect();
+    ok(sync::settle_scores(&st, &titles, &body.winner)?)
 }
 
 async fn sync_push(State(st): State<Shared>, Id(id): Id) -> ApiResult {
