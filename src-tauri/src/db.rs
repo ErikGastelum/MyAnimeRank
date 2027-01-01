@@ -1940,9 +1940,7 @@ impl Db {
         prune_rewatches(tx, media_id)?;
         edits::unmark_cleared(tx, media_id)?;
         if let Some(c) = criteria {
-            // The user who picked AniList's side was shown its overall.
-            let overall = score.filter(|_| cause == HistoryCause::Conflict);
-            return Self::write_anilist_criteria(tx, media_id, c, overall, ts, cause);
+            return Self::write_anilist_criteria(tx, media_id, c, score, ts, cause);
         }
         // AniList's 0 means "no score entered", not a real rating.
         if let Some(score) = score.filter(|s| *s != 0.0) {
@@ -1973,13 +1971,13 @@ impl Db {
     }
 
     /// AniList's real criteria (advanced scores) as this title's rating,
-    /// marked real ('app'), overall computed as for any rating. Leaves
+    /// marked real ('app'), with AniList's overall beside them. Leaves
     /// media.updated_at alone: taking AniList's values is not a local edit,
     /// so it never triggers a push.
-    pub fn set_criteria_from_anilist(&self, media_id: i64, criteria: &Scores) -> DbResult<()> {
+    pub fn set_criteria_from_anilist(&self, media_id: i64, criteria: &Scores, overall: Option<f64>) -> DbResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        Self::write_anilist_criteria(&tx, media_id, criteria, None, &now_iso(), HistoryCause::Pull)?;
+        Self::write_anilist_criteria(&tx, media_id, criteria, overall, &now_iso(), HistoryCause::Pull)?;
         tx.commit()
     }
 
@@ -2001,10 +1999,10 @@ impl Db {
 
     /// `overall` is AniList's own, which can be set there apart from its
     /// criteria: kept as it is, or the next push would replace it with their
-    /// mean. None works it out from them.
+    /// mean. Without one (None or 0) it's worked out from them.
     fn write_anilist_criteria(tx: &Connection, media_id: i64, c: &Scores, overall: Option<f64>, ts: &str, cause: HistoryCause) -> DbResult<()> {
         let media_type: String = tx.query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))?;
-        let overall = overall.unwrap_or_else(|| compute_overall(&media_type, c));
+        let overall = overall.filter(|o| *o != 0.0).unwrap_or_else(|| compute_overall(&media_type, c));
         let audio = if media_type == "anime" { c.audio } else { 0.0 };
         tx.execute(
             "INSERT INTO rating (media_id, story, characters, animation, audio, enjoyment, overall, updated_at, source)
@@ -3667,12 +3665,6 @@ fn migrate_friend_table(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
-/// PRD §5: `rating.source` is added, and existing ratings are classified once
-/// by rule: all active criteria equal (how Pull seeds them) means 'anilist',
-/// anything else 'app'. A NULL animation never compares equal, so 'app'. Only
-/// the new column is written.
-/// FR-95: a `comparison` table from before margins gains the column. Older
-/// answers keep NULL, read as "slightly", which is what they meant.
 /// A question from before AniList's overall was kept has none until the next
 /// Pull, which finds every open one again.
 fn migrate_criteria_conflict(conn: &Connection) -> DbResult<()> {
@@ -3684,6 +3676,8 @@ fn migrate_criteria_conflict(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
+/// FR-95: a `comparison` table from before margins gains the column. Older
+/// answers keep NULL, read as "slightly", which is what they meant.
 fn migrate_comparison_margin(conn: &Connection) -> DbResult<()> {
     let has = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('comparison') WHERE name = 'margin'", [], |r| r.get::<_, bool>(0))?;
     if !has {
@@ -3693,6 +3687,10 @@ fn migrate_comparison_margin(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
+/// PRD §5: `rating.source` is added, and existing ratings are classified once
+/// by rule: all active criteria equal (how Pull seeds them) means 'anilist',
+/// anything else 'app'. A NULL animation never compares equal, so 'app'. Only
+/// the new column is written.
 fn migrate_rating_source(conn: &Connection) -> DbResult<()> {
     let has: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('rating') WHERE name = 'source'", [], |r| r.get(0))?;
     if has {
