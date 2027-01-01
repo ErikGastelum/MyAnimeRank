@@ -5017,8 +5017,8 @@ async fn pull_fills_criteria_from_advanced_scores_mapped_by_name() {
     assert_eq!(criteria_of(&st, 1), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.9, "app".into()));
     assert_eq!(criteria_of(&st, 2), (vec![7.0; 5], 7.0, "anilist".into()));
     assert_eq!(criteria_of(&st, 3), (vec![6.0; 5], 6.0, "anilist".into()));
-    // (9 + 8.5 + 7.5 + 9.5) / 4 = 8.625 -> 8.6
-    assert_eq!(criteria_of(&st, 4), (vec![9.0, 8.5, 7.5, 0.0, 9.5], 8.6, "app".into()));
+    // AniList's own overall, not the criteria's 8.6.
+    assert_eq!(criteria_of(&st, 4), (vec![9.0, 8.5, 7.5, 0.0, 9.5], 8.7, "app".into()));
     assert!(fake.calls_containing("SaveMediaListEntry").is_empty());
 }
 
@@ -5192,8 +5192,8 @@ async fn backfill_replaces_copied_criteria_and_asks_about_real_ones_that_differ(
     let four = rated_locally(&st, 4, neverland());
 
     let out = sync::pull(&st).await.unwrap();
-    // Copied values replaced by AniList's real ones.
-    assert_eq!(criteria_of(&st, 1), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.9, "app".into()));
+    // Copied values replaced by AniList's real ones, next to its own overall.
+    assert_eq!(criteria_of(&st, 1), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.5, "app".into()));
     // Real local criteria never change in the backfill, on either side.
     for n in [2, 3, 4] {
         assert_eq!(criteria_of(&st, n), (vec![8.5, 8.0, 8.0, 7.0, 8.0], 7.9, "app".into()), "{n}");
