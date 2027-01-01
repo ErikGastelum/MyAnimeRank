@@ -1145,7 +1145,7 @@ const state = {
   pickFromHome:false,        // opened from Home: starts On Planning (savePickPrefs)
   pickQueued:false,          // a pick asked for while one couldn't run: it runs as soon as it can
   pick:loadPickPrefs('anime'),
-  homeEdit:false,            // Home (PRD 4.50) shows its sections as a list to arrange
+  homeEdit:false,            // Home (PRD 4.50) has its sections up for moving and hiding
   bulk:null,                 // bulk edit (PRD 4.48): {mt, ids: a Set, ask: the status being confirmed, busy, error}
   add:null,                  // Add many (PRD 4.59), see openAddMany
   bulkJob:null,              // the last bulk edit on its way to AniList, see followBulk
@@ -3413,9 +3413,15 @@ function redrawAround(field,html){
 }
 // Not between a press and its click either: the click would be lost. Dragging
 // the window by its title bar never reports the release, so it doesn't count.
+// A drag ends in a drop or a dragend, and no pointerup.
 let _pressed=false;
-for(const [type,down] of [['pointerdown',true],['pointerup',false],['pointercancel',false],['dragend',false]])document.addEventListener(type,(e)=>{_pressed=down&&!(e.target.closest&&e.target.closest('[data-tauri-drag-region]'));},true);
-function renderSoon(then){setTimeout(()=>{if(_pressed)document.addEventListener('pointerup',()=>renderSoon(then),{once:true});else{render();if(then)then();}});}
+for(const [type,down] of [['pointerdown',true],['pointerup',false],['pointercancel',false],['drop',false],['dragend',false]])document.addEventListener(type,(e)=>{_pressed=down&&!(e.target.closest&&e.target.closest('[data-tauri-drag-region]'));},true);
+const RELEASES=['pointerup','drop','dragend'];
+function renderSoon(then){setTimeout(()=>{
+  if(!_pressed){render();if(then)then();return;}
+  const released=()=>{RELEASES.forEach(t=>document.removeEventListener(t,released,true));renderSoon(then);};
+  RELEASES.forEach(t=>document.addEventListener(t,released,true));
+});}
 
 function render(){
   if(isMidMove()||isPickingColor()){_heldRender=true;return;}
@@ -3700,15 +3706,15 @@ function bottomNav(){
 }
 
 /* ---- home (PRD 4.50) ----
-   The page the app opens on: a stack of sections. Customize turns the stack
-   into a list to put in order and to hide sections from, and this computer
+   The page the app opens on: a stack of sections. Customize keeps the page as
+   it is and puts the means to move and hide each section on it. This computer
    remembers both.
 
    To add a section, add an entry here, where it should stand by default.
    Whoever has arranged Home already gets it after the same neighbor.
      id     never changes: it's what the saved layout knows the section by
      name   its heading
-     about  one line for Customize
+     about  one line for Customize, where the section itself isn't shown
      body   its HTML, or '' to leave it out while there's nothing to show
      load   optional: fetches what body needs, when Home opens and after every
             edit, so it should do nothing when that's there already
@@ -3743,11 +3749,11 @@ function homeShown(){const {order,hidden}=homeLayout();return order.filter(id=>!
 function loadHome(){homeShown().forEach(s=>{if(s.load)s.load();});}
 
 function homeView(){
-  const page=(tools,body)=>`<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;animation:rk-fade .25s ease;">
+  const page=(tools,body)=>`<div style="max-width:1000px;margin:0 auto;padding:24px 24px 60px;${state.homeEdit?'':'animation:rk-fade .25s ease;'}">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;margin-bottom:22px;"><h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Home</h1>${tools}</div>
     ${body}
   </div>`;
-  if(state.homeEdit)return page(actBtn('Done','homeCustomize','',true),homeCustomizer());
+  if(state.homeEdit)return page('',homeCustomizer());
   if(!library.length)return page('',state.pulling?`<div style="padding:46px 0;">${syncingBlock('Syncing with AniList…')}</div>`
     :upcomingNote(`Your library is empty. Add something you're watching or reading and this page fills up.<div style="display:flex;gap:10px;margin-top:16px;">${actBtn('Add many at once','openAddMany','anime',true)}${actBtn('Search AniList','openSearch','')}${actBtn('Browse Discover','homeGo','discover')}</div>`));
   const customize=actBtn('Customize','homeCustomize','',false,false,'Move or hide the sections of this page');
@@ -3858,58 +3864,97 @@ function homeStats(){
 }
 
 /* Customize */
+// The page itself, every section as it really looks. What's in them is inert,
+// so a click or a drag there is about the section and opens nothing. A hidden
+// one, or one with nothing to show, is a single line in its place.
 function homeCustomizer(){
   const {order,hidden}=homeLayout();
-  const small='width:32px;height:32px;border-radius:8px;border:1px solid var(--line);background:var(--s2);display:flex;align-items:center;justify-content:center;flex:0 0 auto;';
-  const row=(id,i)=>{
-    const s=homeSection(id),off=hidden.includes(id),place=`${i+1} of ${order.length}`;
+  // The margin keeps what Tab scrolls to clear of the bar.
+  const small='scroll-margin:96px 0 24px;height:32px;border-radius:8px;border:1px solid var(--line);background:var(--s2);display:flex;align-items:center;justify-content:center;';
+  const section=(id,i)=>{
+    const s=homeSection(id),off=hidden.includes(id),place=`${i+1} of ${order.length}`,body=off?'':s.body();
     const move=(dir,word,path)=>{
       const end=!order[i+dir];
-      return `<div data-act="homeMove" data-arg="${id}:${dir}" title="Move ${word}" aria-label="Move ${s.name} ${word}, now ${place}"${end?' aria-disabled="true"':' data-hover="border-color:var(--accent);color:var(--t1)"'} style="${small}color:${end?'var(--line)':'var(--t2)'};cursor:${end?'default':'pointer'};"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg></div>`;
+      return `<div data-act="homeMove" data-arg="${id}:${dir}" title="Move ${word}" aria-label="Move ${s.name} ${word}, now ${place}"${end?' aria-disabled="true"':' data-hover="border-color:var(--accent);color:var(--t1)"'} style="${small}flex:0 0 32px;color:${end?'var(--line)':'var(--t2)'};cursor:${end?'default':'pointer'};"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg></div>`;
     };
-    return `<div data-home-row="${id}" draggable="true" style="display:flex;align-items:center;gap:10px;padding:12px 14px 12px 8px;background:var(--s1);border:1px solid var(--line);border-radius:12px;">
-      <div title="Drag to move it" style="flex:0 0 22px;height:32px;display:flex;align-items:center;justify-content:center;color:var(--t4);cursor:grab;"><svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor" aria-hidden="true"><circle cx="2.5" cy="3" r="1.4"/><circle cx="7.5" cy="3" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13" r="1.4"/><circle cx="7.5" cy="13" r="1.4"/></svg></div>
-      <div style="flex:1;min-width:0;"><div style="font-size:var(--fs-body);font-weight:700;color:${off?'var(--t4)':'var(--t1)'};">${s.name}</div>
-        <div style="font-size:var(--fs-small);color:${off?'var(--t4)':'var(--t3)'};margin-top:3px;line-height:1.4;">${off?'Hidden. ':''}${s.about}${off||s.body()?'':' Nothing to show right now.'}</div></div>
-      ${move(-1,'up','M6 15l6-6 6 6')}${move(1,'down','M6 9l6 6 6-6')}
-      <div data-act="homeToggle" data-arg="${id}" aria-label="${off?'Show':'Hide'} ${s.name}" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 64px;height:32px;border-radius:8px;border:1px solid var(--line);background:var(--s2);display:flex;align-items:center;justify-content:center;font-size:var(--fs-small);font-weight:700;color:${off?'var(--accent)':'var(--t2)'};cursor:pointer;">${off?'Show':'Hide'}</div>
-    </div>`;
+    // The frame stands outside the page's own width, so the section keeps its size.
+    return `<section data-home-row="${id}" draggable="true" aria-labelledby="home-${id}" style="margin:0 -15px;padding:10px 14px ${body?14:10}px;border:1px ${off?'dashed':'solid'} var(--line);border-radius:14px;cursor:grab;">
+      <div data-home-bar style="display:flex;align-items:center;gap:10px;">
+        <div title="Drag to move it" style="flex:0 0 14px;height:32px;display:flex;align-items:center;color:var(--t3);"><svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor" aria-hidden="true"><circle cx="2.5" cy="3" r="1.4"/><circle cx="7.5" cy="3" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13" r="1.4"/><circle cx="7.5" cy="13" r="1.4"/></svg></div>
+        <div style="flex:1;min-width:0;"><h2 id="home-${id}" style="font-size:${body?'var(--fs-head)':'var(--fs-body)'};font-weight:700;color:${off?'var(--t3)':'var(--t1)'};">${s.name}</h2>
+          ${body?'':`<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;line-height:1.4;">${off?'Hidden. ':'Nothing to show right now. '}${s.about}</div>`}</div>
+        ${move(-1,'up','M6 15l6-6 6 6')}${move(1,'down','M6 9l6 6 6-6')}
+        <div data-act="homeToggle" data-arg="${id}" aria-label="${off?'Show':'Hide'} ${s.name}" data-hover="border-color:var(--accent);color:var(--t1)" style="${small}flex:0 0 64px;font-size:var(--fs-small);font-weight:700;color:${off?'var(--accent)':'var(--t2)'};cursor:pointer;">${off?'Show':'Hide'}</div>
+      </div>
+      ${body?`<div inert style="margin-top:12px;">${body}</div>`:''}
+    </section>`;
   };
   const changed=hidden.length||order.some((id,i)=>id!==HOME_SECTIONS[i].id);
-  return `<div style="font-size:var(--fs-body);color:var(--t3);line-height:1.5;margin-bottom:16px;">Drag a section by its dots or use the arrows. Changes are saved as you make them.</div>
-    <div data-home-list style="display:flex;flex-direction:column;gap:8px;">${order.map(row).join('')}</div>
-    ${changed?`<div style="display:flex;margin-top:16px;">${actBtn('Reset to the original layout','homeReset','')}</div>`:''}`;
+  return `<div data-home-tools style="position:sticky;top:12px;z-index:5;display:flex;align-items:center;gap:10px;margin:0 -15px;padding:10px 14px;background:var(--s1);border:1px solid var(--line);border-radius:14px;box-shadow:0 8px 24px var(--shadow);">
+      <div style="flex:1;min-width:0;font-size:var(--fs-body);color:var(--t2);line-height:1.4;">Drag a section or use its arrows. Changes are saved as you make them.</div>
+      ${changed?actBtn('Reset','homeReset','',false,false,'Back to the original layout'):''}${actBtn('Done','homeCustomize','',true)}
+    </div>
+    ${''/* its padding reaches from the bar to the page's end, so a section can be dropped above the first and below the last */}<div data-home-list style="display:flex;flex-direction:column;gap:12px;padding:14px 0 60px;margin-bottom:-60px;">${order.map(section).join('')}</div>`;
+}
+// Scrolls so that a section just moved has its top at this height in the
+// window: its buttons stay under the pointer, and it's never lost from sight.
+function homeScrollTo(id,y){
+  const row=root.querySelector(`[data-home-row="${id}"]`);
+  if(row)document.getElementById('main-scroll').scrollTop+=row.getBoundingClientRect().top-y;
 }
 H.homeCustomize = ()=>{state.homeEdit=!state.homeEdit;render();if(!state.homeEdit)loadHome();};
 H.homeToggle = (el)=>{
   const l=homeLayout(),id=el.dataset.arg;
   l.hidden=l.hidden.includes(id)?l.hidden.filter(x=>x!==id):[...l.hidden,id];
-  saveHomeLayout(l);render();
+  saveHomeLayout(l);render();loadHome();
 };
 H.homeMove = (el)=>{
   const [id,dir]=el.dataset.arg.split(':'),l=homeLayout(),i=l.order.indexOf(id),to=i+ +dir;
   if(!l.order[to])return;
   l.order.splice(to,0,...l.order.splice(i,1));
-  saveHomeLayout(l);render();
+  const y=el.closest('[data-home-row]').getBoundingClientRect().top;
+  saveHomeLayout(l);render();homeScrollTo(id,y);
 };
-H.homeReset = ()=>{try{localStorage.removeItem('mar_home');}catch(e){}render();};
+H.homeReset = ()=>{try{localStorage.removeItem('mar_home');}catch(e){}render();loadHome();};
 // Dragging a section. It shares _drag, and the marks, with dragging a title
 // (PRD 4.18), whose own handlers leave a drag from another list alone.
 function homeDrop(e){
-  const list=_drag&&_drag.home&&e.target.closest&&e.target.closest('[data-home-list]');if(!list)return null;
+  // The bar on top too: it covers the first place once you've scrolled up to it.
+  if(!_drag||!_drag.home||!e.target.closest||!e.target.closest('[data-home-list],[data-home-tools]'))return null;
   e.preventDefault();
-  const rows=[...list.children].filter(n=>n.dataset.homeRow!==_drag.home);
+  const rows=[..._drag.group.children].filter(n=>n.dataset.homeRow!==_drag.home);
   const idx=rows.findIndex(n=>{const b=n.getBoundingClientRect();return e.clientY<b.top+b.height/2;});
   return {rows,idx:idx<0?rows.length:idx};
 }
+// Near the top or bottom edge, the page scrolls for as long as the drag stays
+// there: the sections are taller than the window, and not every engine does it.
+const HOME_EDGE=90;
+function homeEdgeScroll(drag,last){
+  requestAnimationFrame(now=>{
+    const box=document.getElementById('main-scroll');
+    if(_drag!==drag||!box||!drag.pull){drag.pulling=false;return;}
+    box.scrollTop+=drag.pull*Math.min(now-last,50);
+    homeEdgeScroll(drag,now);
+  });
+}
+root.addEventListener('dragover',(e)=>{
+  const box=_drag&&_drag.home&&document.getElementById('main-scroll');if(!box)return;
+  const b=box.getBoundingClientRect(),up=b.top+HOME_EDGE-e.clientY,down=e.clientY-b.bottom+HOME_EDGE;
+  // Pixels a millisecond, faster the closer to the edge.
+  _drag.pull=up>0?-Math.min(up/HOME_EDGE,1):down>0?Math.min(down/HOME_EDGE,1):0;
+  if(_drag.pull&&!_drag.pulling){_drag.pulling=true;homeEdgeScroll(_drag,performance.now());}
+});
 root.addEventListener('dragstart',(e)=>{
   const row=e.target.closest&&e.target.closest('[data-home-row]');if(!row)return;
   _drag={home:row.dataset.homeRow,group:row.parentElement,row};
+  // Its heading follows the pointer: a whole section would cover the page.
+  const bar=row.querySelector('[data-home-bar]'),b=bar.getBoundingClientRect();
+  try{e.dataTransfer.setDragImage(bar,Math.max(0,e.clientX-b.left),b.height/2);}catch(err){}
   try{e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',_drag.home);}catch(err){}
   requestAnimationFrame(()=>{if(_drag&&_drag.row===row)row.style.opacity='.4';});
 });
 root.addEventListener('dragover',(e)=>{
-  const to=homeDrop(e);if(!to)return;
+  const to=homeDrop(e);if(!to){if(_drag&&_drag.home)clearDropMarks();return;} // no line where a drop does nothing
   try{e.dataTransfer.dropEffect='move';}catch(err){}
   clearDropMarks();
   const mark=to.rows[to.idx]||to.rows[to.rows.length-1];
@@ -3918,9 +3963,10 @@ root.addEventListener('dragover',(e)=>{
 });
 root.addEventListener('drop',(e)=>{
   const to=homeDrop(e);if(!to)return;
-  const order=to.rows.map(n=>n.dataset.homeRow);order.splice(to.idx,0,_drag.home);
-  saveHomeLayout({...homeLayout(),order});
-  endDrag();
+  const id=_drag.home,layout=homeLayout(),order=to.rows.map(n=>n.dataset.homeRow);order.splice(to.idx,0,id);
+  const moved=order.join()!==layout.order.join(),y=e.clientY-24; // its heading, under the pointer
+  saveHomeLayout({...layout,order});
+  endDrag(()=>{if(moved)homeScrollTo(id,y);});
 });
 
 /* ---- library (Anime/Manga tab) ---- */
@@ -8016,8 +8062,8 @@ root.addEventListener('drop',(e)=>{
   if(ids.join()===before.join())return; // dropped where it was
   startReorder(state.mediaType,reorderKey(),ids,d.id);
 });
-function endDrag(){const home=_drag&&_drag.home;if(_drag&&_drag.row)_drag.row.style.opacity='';_drag=null;clearDropMarks();if(home)renderSoon();}
-root.addEventListener('dragend',endDrag);
+function endDrag(then){const home=_drag&&_drag.home;if(_drag&&_drag.row)_drag.row.style.opacity='';_drag=null;clearDropMarks();if(home)renderSoon(then);}
+root.addEventListener('dragend',()=>endDrag());
 
 async function startReorder(mt,sort,order,movedId){
   const r=state.reorder={mt,sort,movedId,phase:'loading',result:null,accept:{},applied:null,error:null};
