@@ -276,6 +276,7 @@ pub fn router(st: Shared) -> Router {
         .route("/media/by-anilist/{id}/community", get(media_community_by_anilist))
         .route("/media/{id}/series", get(media_series))
         .route("/media/{id}/franchise", get(media_franchise))
+        .route("/media/by-anilist/{id}/franchise", get(media_franchise_by_anilist))
         .route("/library", get(get_library))
         .route("/library/status", put(put_statuses))
         .route("/edits", get(get_edits))
@@ -1951,17 +1952,44 @@ async fn media_series(State(st): State<Shared>, Id(id): Id) -> ApiResult {
 /// failed AniList request is `partial` in a 200 too.
 async fn media_franchise(State(st): State<Shared>, Id(id): Id) -> ApiResult {
     let local = st.db.get_media_by_id(id)?.ok_or_else(|| ApiError::new(404, "media not found"))?;
-    let (anilist_id, media_type) = (local.fields.anilist_id, local.fields.media_type);
-    let series = st.anilist.get_series(anilist_id, &media_type).await;
+    franchise_json(&st, local.fields.anilist_id, &local.fields.media_type).await
+}
+
+/// FR-399: the same for a title that isn't in the library.
+async fn media_franchise_by_anilist(State(st): State<Shared>, Id(anilist_id): Id, q: Params) -> ApiResult {
+    let media_type = required(&q, "media_type")?;
+    if !matches!(media_type, "anime" | "manga") {
+        return Err(ApiError::new(400, "media_type must be 'anime' or 'manga'"));
+    }
+    franchise_json(&st, anilist_id, media_type).await
+}
+
+async fn franchise_json(st: &Shared, anilist_id: i64, media_type: &str) -> ApiResult {
+    let series = st.anilist.get_series(anilist_id, media_type).await;
+    // FR-396: a film or OVA beside a series gets that series' watch order, as
+    // long as it's in it.
+    let mut whole = None;
+    if let Some(parent) = crate::watch_order::parent(&series).filter(|_| series.error.is_none()) {
+        let found = st.anilist.get_series(parent, media_type).await;
+        let has_it = found.entries.iter().chain(&found.side_entries).any(|e| e["anilist_id"] == anilist_id);
+        whole = (has_it || found.error.is_some()).then_some(found);
+    }
+    let order_of = whole.as_ref().unwrap_or(&series);
     let mut rows = std::collections::HashMap::new();
-    for entry in series.entries.iter().chain(&series.side_entries).chain(&series.adaptations) {
+    for entry in [&series, order_of].into_iter().flat_map(|s| s.entries.iter().chain(&s.side_entries).chain(&s.adaptations)) {
         if let Some(aid) = entry["anilist_id"].as_i64() {
             if let Some(m) = st.db.get_media_by_anilist_id(aid)? {
                 rows.insert(aid, m);
             }
         }
     }
-    ok(crate::franchise::build(&media_type, anilist_id, series, &rows))
+    let order = crate::watch_order::build(anilist_id, order_of, &rows);
+    let error = series.error.clone().or_else(|| order_of.error.clone());
+    let mut out = crate::franchise::build(media_type, anilist_id, series, &rows);
+    out["watch_order"] = order;
+    out["partial"] = json!(error.is_some());
+    out["error"] = json!(error);
+    ok(out)
 }
 
 // -------------------------------------------------- library / rankings / profile ----

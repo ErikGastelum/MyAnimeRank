@@ -1137,7 +1137,7 @@ impl AniList {
         if error.is_none() && !walk.entries.contains_key(&anilist_id) {
             error = Some(format!("AniList has no entry {anilist_id}"));
         }
-        let SeriesWalk { entries, side, adaptations, links, .. } = walk;
+        let SeriesWalk { entries, side, adaptations, links, relations, sequels, versions, .. } = walk;
         let mut side_entries: Vec<Value> = side.into_iter().filter(|(id, _)| !entries.contains_key(id)).map(|(_, e)| e).collect();
         side_entries.sort_by_key(series_order);
         let side_anilist_ids = side_entries.iter().filter_map(|e| e["anilist_id"].as_i64()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -1145,7 +1145,7 @@ impl AniList {
         entries.sort_by_key(series_order);
         let mut adaptations: Vec<Value> = adaptations.into_values().collect();
         adaptations.sort_by_key(series_order);
-        Series { entries, side_anilist_ids, side_entries, adaptations, adaptation_links: links.into_iter().collect(), error }
+        Series { entries, side_anilist_ids, side_entries, relations, sequels, versions, adaptations, adaptation_links: links.into_iter().collect(), error }
     }
 
     // ----------------------------------------- sequel radar, airing calendar ----
@@ -1463,6 +1463,13 @@ pub struct Series {
     /// Idea 10: the other media type's entries one ADAPTATION or SOURCE edge
     /// from any chain entry, in FR-44's order. Never part of the chain.
     pub adaptations: Vec<Value>,
+    /// FR-395: how each id beside or in the chain is related to a chain entry,
+    /// by FR-69's side edges.
+    pub relations: BTreeMap<i64, BTreeSet<String>>,
+    /// FR-395: (earlier, later) pairs joined by a PREQUEL or SEQUEL edge.
+    pub sequels: BTreeSet<(i64, i64)>,
+    /// FR-395: pairs joined by an ALTERNATIVE edge, both ways round.
+    pub versions: BTreeSet<(i64, i64)>,
     /// Idea 10: (chain entry, adaptation) pairs, each joined by such an edge.
     pub adaptation_links: Vec<(i64, i64)>,
     /// Set when a request failed, so `entries` may be short.
@@ -1507,7 +1514,7 @@ pub struct AiringShow {
     pub ended_on: Option<String>,
 }
 
-const SERIES_FIELDS: &str = "id type format title { romaji english native } coverImage { large } startDate { year month day }";
+const SERIES_FIELDS: &str = "id type format status isAdult title { romaji english native } coverImage { large } startDate { year month day }";
 
 /// FR-69: the edges that put a title beside a franchise, not in its chain.
 const SERIES_SIDE_RELATIONS: [&str; 5] = ["PARENT", "SIDE_STORY", "ALTERNATIVE", "SPIN_OFF", "SUMMARY"];
@@ -1519,6 +1526,9 @@ struct SeriesWalk<'a> {
     side: BTreeMap<i64, Value>,
     adaptations: BTreeMap<i64, Value>,
     links: BTreeSet<(i64, i64)>,
+    relations: BTreeMap<i64, BTreeSet<String>>,
+    sequels: BTreeSet<(i64, i64)>,
+    versions: BTreeSet<(i64, i64)>,
     /// Entries whose relations have been read.
     settled: HashSet<i64>,
     queue: Vec<i64>,
@@ -1550,7 +1560,12 @@ impl SeriesWalk<'_> {
             }
             if SERIES_SIDE_RELATIONS.contains(&relation) {
                 keep_fullest(&mut self.side, related_id, related);
+                self.relations.entry(related_id).or_default().insert(relation.to_string());
+                if relation == "ALTERNATIVE" {
+                    self.versions.extend([(id, related_id), (related_id, id)]);
+                }
             } else if relation == "PREQUEL" || relation == "SEQUEL" {
+                self.sequels.insert(if relation == "SEQUEL" { (id, related_id) } else { (related_id, id) });
                 self.queue.push(related_id);
                 if related["relations"]["edges"].is_array() {
                     self.absorb(related);
@@ -1584,13 +1599,15 @@ fn series_entry(node: &Value) -> Value {
         "title_english": str_of(&node["title"]["english"]),
         "cover_url": str_of(&node["coverImage"]["large"]),
         "format": str_of(&node["format"]),
+        "airing_status": str_of(&node["status"]),
+        "is_adult": node["isAdult"].as_bool().unwrap_or(false),
         "start_date": {"year": date["year"].as_i64(), "month": date["month"].as_i64(), "day": date["day"].as_i64()},
     })
 }
 
 /// FR-44: by start date, a missing part after the known ones and undated
 /// entries last, then by id.
-fn series_order(entry: &Value) -> (i64, i64, i64, i64) {
+pub(crate) fn series_order(entry: &Value) -> (i64, i64, i64, i64) {
     let date = &entry["start_date"];
     let year = date["year"].as_i64();
     let month = year.and(date["month"].as_i64());

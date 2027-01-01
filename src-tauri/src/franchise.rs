@@ -31,7 +31,7 @@ fn rating_json(r: &Rating) -> Value {
 }
 
 /// A walked entry with your library state on it.
-fn with_library(mut entry: Value, row: Option<&Media>) -> Value {
+pub(crate) fn with_library(mut entry: Value, row: Option<&Media>) -> Value {
     entry["media_id"] = json!(row.map(|m| m.id));
     entry["in_library"] = json!(row.is_some());
     entry["status"] = json!(row.map(|m| m.status.clone()));

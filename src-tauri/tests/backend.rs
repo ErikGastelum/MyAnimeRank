@@ -5651,7 +5651,7 @@ async fn series_entry_shape_with_a_first_entry_not_in_the_library() {
         s["entries"][0],
         json!({
             "anilist_id": 10, "media_id": null, "media_type": "anime",
-            "title": "Title 10", "title_english": null, "cover_url": null, "format": "OVA",
+            "title": "Title 10", "title_english": null, "cover_url": null, "format": "OVA", "airing_status": null, "is_adult": false,
             "start_date": {"year": 2019, "month": 5, "day": 6},
             "in_library": false, "score": null,
         })
@@ -5991,6 +5991,225 @@ async fn franchise_needs_a_library_row_and_a_login() {
     login(&st);
     assert_eq!(call(&st, "GET", "/media/1/franchise", None).await.0, 404);
     assert!(fake.calls().is_empty());
+}
+
+// ------------------------------------------------ watch order (PRD 4.67) ----
+
+/// `/media/by-anilist/{opened}/franchise`'s watch order over `catalog`, with `library`'s statuses.
+async fn order_of(catalog: &[Value], library: &[(i64, &str)], opened: i64) -> Value {
+    let all = catalog.to_vec();
+    let media_type = all[0]["type"].as_str().unwrap().to_lowercase();
+    let fake = fake_anilist(move |q, v| series_reply(&all, q, v)).await;
+    let st = state_with(&fake);
+    login(&st);
+    for (id, status) in library {
+        st.db.insert_or_update_media(&fields(*id, &media_type), Some(status)).unwrap();
+    }
+    let (status, body) = call(&st, "GET", &format!("/media/by-anilist/{opened}/franchise?media_type={media_type}"), None).await;
+    assert_eq!((status, &body["partial"]), (200, &json!(false)), "{body}");
+    body["watch_order"].clone()
+}
+
+fn roles(order: &Value) -> Vec<(i64, &str)> {
+    order["entries"].as_array().unwrap().iter().map(|e| (e["anilist_id"].as_i64().unwrap(), e["role"].as_str().unwrap())).collect()
+}
+
+/// (kind, title, whether you've seen a later one)
+fn next_of(order: &Value) -> (&str, Option<i64>, bool) {
+    let n = &order["next"];
+    (n["kind"].as_str().unwrap_or("none"), n["anilist_id"].as_i64(), n["later_seen"] == true)
+}
+
+fn with(mut node: Value, key: &str, value: Value) -> Value {
+    node[key] = value;
+    node
+}
+
+fn in_month(id: i64, format: &str, month: i64, edges: &[(&str, i64, &str)]) -> Value {
+    series_node(id, "ANIME", format, (Some(2020), Some(month), Some(1)), edges)
+}
+
+#[tokio::test]
+async fn watch_order_is_by_release_and_says_what_each_title_is() {
+    let catalog = vec![
+        anime_in(1, 1, &[("SEQUEL", 2, "ANIME"), ("SIDE_STORY", 50, "ANIME"), ("SUMMARY", 51, "ANIME"), ("SPIN_OFF", 52, "ANIME"), ("SEQUEL", 53, "ANIME")]),
+        anime_in(2, 5, &[("PREQUEL", 1, "ANIME"), ("ALTERNATIVE", 54, "ANIME"), ("SEQUEL", 3, "ANIME")]),
+        // Summed up as a sequel too: still a recap.
+        in_month(3, "MOVIE", 7, &[("PREQUEL", 2, "ANIME"), ("SUMMARY", 1, "ANIME")]),
+        in_month(50, "OVA", 3, &[]),
+        in_month(51, "MOVIE", 4, &[]),
+        in_month(52, "TV", 2, &[]),
+        in_month(53, "MUSIC", 2, &[("PREQUEL", 1, "ANIME")]),
+        in_month(54, "MOVIE", 6, &[]),
+    ];
+    let order = order_of(&catalog, &[], 2).await;
+    assert_eq!(roles(&order), [(1, "recap"), (52, "spin_off"), (50, "optional"), (51, "recap"), (2, "main"), (54, "other_version"), (3, "main")]);
+}
+
+#[tokio::test]
+async fn watch_order_next_follows_what_you_have_seen() {
+    let line = anime_line(4);
+    for (library, want) in [
+        (&[][..], ("start", Some(1), false)),
+        (&[(1, "planning")], ("start", Some(1), false)),
+        (&[(1, "completed")], ("next", Some(2), false)),
+        (&[(1, "rewatching"), (2, "paused")], ("next", Some(2), false)),
+        (&[(1, "completed"), (2, "watching")], ("continue", Some(2), false)),
+        // In the middle of a later one: that's the one, whatever came before.
+        (&[(3, "watching")], ("continue", Some(3), false)),
+        (&[(1, "completed"), (3, "completed")], ("next", Some(2), true)),
+        (&[(1, "completed"), (2, "dropped")], ("dropped", Some(2), false)),
+        (&[(1, "completed"), (2, "dropped"), (3, "completed")], ("next", Some(4), false)),
+        (&[(1, "completed"), (2, "completed"), (3, "completed"), (4, "completed")], ("done", None, false)),
+    ] {
+        assert_eq!(next_of(&order_of(&line, library, 1).await), want, "{library:?}");
+    }
+}
+
+#[tokio::test]
+async fn watch_order_waits_for_what_is_not_out_and_skips_what_was_cancelled() {
+    let mut line = anime_line(4);
+    line[1]["status"] = json!("CANCELLED");
+    line[2]["status"] = json!("NOT_YET_RELEASED");
+    line[3]["status"] = json!("NOT_YET_RELEASED");
+    assert_eq!(next_of(&order_of(&line, &[(1, "completed")], 1).await), ("waiting", Some(3), false));
+    line[2]["status"] = json!("RELEASING");
+    assert_eq!(next_of(&order_of(&line, &[(1, "completed")], 1).await), ("next", Some(3), false));
+}
+
+#[tokio::test]
+async fn watch_order_offers_a_special_in_its_place_but_not_once_passed() {
+    let catalog = vec![
+        in_month(1, "OVA", 1, &[("SEQUEL", 2, "ANIME")]),
+        anime_in(2, 2, &[("PREQUEL", 1, "ANIME"), ("SEQUEL", 3, "ANIME")]),
+        in_month(3, "SPECIAL", 3, &[("PREQUEL", 2, "ANIME"), ("SEQUEL", 4, "ANIME")]),
+        anime_in(4, 4, &[("PREQUEL", 3, "ANIME")]),
+    ];
+    assert_eq!(next_of(&order_of(&catalog, &[], 1).await), ("start", Some(2), false));
+    assert_eq!(next_of(&order_of(&catalog, &[(2, "completed")], 1).await), ("next", Some(3), false));
+    assert_eq!(next_of(&order_of(&catalog, &[(2, "completed"), (3, "dropped")], 1).await), ("next", Some(4), false));
+    assert_eq!(next_of(&order_of(&catalog, &[(4, "completed")], 1).await), ("next", Some(2), true));
+    assert_eq!(next_of(&order_of(&catalog, &[(2, "completed"), (4, "completed")], 1).await), ("done", None, false));
+    // Nothing but OVAs: then they are the series.
+    let ovas = vec![in_month(1, "OVA", 1, &[("SEQUEL", 2, "ANIME")]), in_month(2, "OVA", 2, &[("PREQUEL", 1, "ANIME")])];
+    assert_eq!(next_of(&order_of(&ovas, &[], 1).await), ("start", Some(1), false));
+}
+
+#[tokio::test]
+async fn watch_order_names_what_was_dropped_or_passed_at_the_end() {
+    let mut line = anime_line(4);
+    line[2]["format"] = json!("SPECIAL");
+    let library = [(1, "completed"), (2, "dropped"), (4, "completed")];
+    let order = order_of(&line, &library, 1).await;
+    assert_eq!((next_of(&order), &order["next"]["left"]), (("done", None, false), &json!([2, 3])));
+    line[3]["status"] = json!("NOT_YET_RELEASED");
+    let order = order_of(&line, &[(1, "completed"), (2, "completed"), (3, "dropped")], 1).await;
+    assert_eq!((next_of(&order), &order["next"]["left"]), (("waiting", Some(4), false), &json!([3])));
+    let order = order_of(&line, &[(1, "completed"), (2, "completed"), (3, "completed")], 1).await;
+    assert_eq!((next_of(&order), &order["next"]["left"]), (("waiting", Some(4), false), &json!([])));
+}
+
+/// Gintama's The Semi-Final came out a week after The Final it leads up to.
+#[tokio::test]
+async fn watch_order_puts_a_prequel_first_when_dates_hardly_differ() {
+    let on = |id, date, edges: &[(&str, i64, &str)]| series_node(id, "ANIME", "TV", date, edges);
+    let pair = |second, first| vec![on(1, second, &[("SEQUEL", 2, "ANIME")]), on(2, first, &[("PREQUEL", 1, "ANIME")])];
+    let day = |m, d| (Some(2021), Some(m), Some(d));
+    for (prequel, sequel, want) in [
+        (day(1, 15), day(1, 8), [1, 2]),
+        (day(3, 15), day(1, 8), [2, 1]),
+        ((Some(2021), None, None), day(1, 8), [1, 2]),
+        ((Some(2022), None, None), day(1, 8), [2, 1]),
+        ((None, None, None), day(1, 8), [2, 1]),
+    ] {
+        let order = order_of(&pair(prequel, sequel), &[], 1).await;
+        assert_eq!(roles(&order).iter().map(|r| r.0).collect::<Vec<_>>(), want, "{prequel:?} leads to {sequel:?}");
+    }
+    // Each the prequel of the other: still an answer.
+    let same = day(1, 8);
+    let loops = vec![on(1, same, &[("SEQUEL", 2, "ANIME"), ("PREQUEL", 2, "ANIME")]), on(2, same, &[])];
+    assert_eq!(roles(&order_of(&loops, &[], 1).await).len(), 2);
+}
+
+/// Demon Slayer's Mugen Train, as AniList has it: a film, and the season that tells it again.
+#[tokio::test]
+async fn watch_order_takes_either_version_of_the_same_part() {
+    let catalog = vec![
+        anime_in(1, 1, &[("SEQUEL", 2, "ANIME"), ("SEQUEL", 3, "ANIME")]),
+        in_month(2, "MOVIE", 2, &[("PREQUEL", 1, "ANIME"), ("ALTERNATIVE", 3, "ANIME"), ("SEQUEL", 4, "ANIME")]),
+        anime_in(3, 3, &[("PREQUEL", 1, "ANIME"), ("ALTERNATIVE", 2, "ANIME"), ("SEQUEL", 4, "ANIME")]),
+        anime_in(4, 4, &[("PREQUEL", 3, "ANIME"), ("PREQUEL", 2, "ANIME")]),
+    ];
+    let order = order_of(&catalog, &[(1, "completed")], 1).await;
+    assert_eq!(next_of(&order), ("next", Some(2), false));
+    assert_eq!(order["entries"][1]["versions"], json!([3]));
+    for seen in [2, 3] {
+        assert_eq!(next_of(&order_of(&catalog, &[(1, "completed"), (seen, "completed")], 1).await), ("next", Some(4), false), "seen {seen}");
+    }
+}
+
+/// Madoka's recap films lead to a film that follows the season too; Fate's
+/// remake leads to a second season that follows nothing else.
+#[tokio::test]
+async fn watch_order_skips_a_version_only_when_nothing_after_needs_it() {
+    let madoka = vec![
+        anime_in(1, 1, &[("SEQUEL", 4, "ANIME"), ("ALTERNATIVE", 2, "ANIME"), ("ALTERNATIVE", 3, "ANIME")]),
+        in_month(2, "MOVIE", 2, &[("SEQUEL", 3, "ANIME"), ("ALTERNATIVE", 1, "ANIME")]),
+        in_month(3, "MOVIE", 3, &[("PREQUEL", 2, "ANIME"), ("SEQUEL", 4, "ANIME"), ("ALTERNATIVE", 1, "ANIME")]),
+        in_month(4, "MOVIE", 4, &[("PREQUEL", 1, "ANIME"), ("PREQUEL", 3, "ANIME")]),
+    ];
+    assert_eq!(next_of(&order_of(&madoka, &[(1, "completed")], 1).await), ("next", Some(4), false));
+    let fate = vec![
+        anime_in(1, 1, &[("SEQUEL", 2, "ANIME"), ("SEQUEL", 3, "ANIME")]),
+        anime_in(2, 2, &[("PREQUEL", 1, "ANIME"), ("ALTERNATIVE", 3, "ANIME")]),
+        anime_in(3, 3, &[("PREQUEL", 1, "ANIME"), ("ALTERNATIVE", 2, "ANIME"), ("SEQUEL", 4, "ANIME")]),
+        anime_in(4, 4, &[("PREQUEL", 3, "ANIME")]),
+    ];
+    assert_eq!(next_of(&order_of(&fate, &[(1, "completed"), (2, "completed")], 1).await), ("next", Some(3), false));
+}
+
+#[tokio::test]
+async fn watch_order_of_a_film_beside_a_series_is_the_series() {
+    let mut catalog = vec![
+        anime_in(1, 1, &[("SEQUEL", 2, "ANIME"), ("SIDE_STORY", 50, "ANIME")]),
+        anime_in(2, 2, &[("PREQUEL", 1, "ANIME"), ("SIDE_STORY", 51, "ANIME")]),
+        in_month(50, "MOVIE", 3, &[("PARENT", 1, "ANIME")]),
+        // A series of its own keeps its own order.
+        in_month(51, "TV", 4, &[("PARENT", 2, "ANIME")]),
+        // Its parent doesn't know it.
+        in_month(52, "OVA", 5, &[("PARENT", 1, "ANIME")]),
+    ];
+    let order = order_of(&catalog, &[(1, "completed")], 50).await;
+    assert_eq!(roles(&order), [(1, "main"), (2, "main"), (50, "optional"), (51, "optional")]);
+    assert_eq!(next_of(&order), ("next", Some(2), false));
+    assert_eq!(roles(&order_of(&catalog, &[], 51).await), [(2, "main_series"), (51, "main")]);
+    assert_eq!(roles(&order_of(&catalog, &[], 52).await), [(1, "main_series"), (52, "main")]);
+    // Adult titles only when they're yours, or you came from one.
+    catalog[2] = with(catalog[2].clone(), "isAdult", json!(true));
+    assert_eq!(roles(&order_of(&catalog, &[], 1).await), [(1, "main"), (2, "main"), (51, "optional")]);
+    assert_eq!(order_of(&catalog, &[(50, "planning")], 1).await["entries"].as_array().unwrap().len(), 4);
+    assert_eq!(order_of(&catalog, &[], 50).await["entries"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn watch_order_of_a_partial_series_names_no_next() {
+    let catalog = anime_line(3);
+    let fake = fake_anilist(move |q, v| if v["id"] == json!(3) { series_reply(&catalog, q, v) } else { (500, json!({}), None) }).await;
+    let st = state_with(&fake);
+    login(&st);
+    let row = st.db.insert_or_update_media(&fields(3, "anime"), Some("completed")).unwrap();
+    let f = franchise_of(&st, row).await;
+    assert_eq!((&f["partial"], &f["watch_order"]["next"]), (&json!(true), &Value::Null));
+    assert_eq!(roles(&f["watch_order"]), [(2, "main"), (3, "main")]);
+    assert_eq!(call(&st, "GET", "/media/by-anilist/3/franchise?media_type=film", None).await.0, 400);
+}
+
+#[tokio::test]
+async fn reading_order_counts_reading_and_rereading() {
+    let part = |id, year, edges: &[(&str, i64, &str)]| series_node(id, "MANGA", "MANGA", (Some(year), None, None), edges);
+    let catalog = vec![part(30, 2001, &[("SEQUEL", 31, "MANGA")]), part(31, 2002, &[("PREQUEL", 30, "MANGA")])];
+    assert_eq!(next_of(&order_of(&catalog, &[(30, "rereading")], 30).await), ("next", Some(31), false));
+    assert_eq!(next_of(&order_of(&catalog, &[(30, "reading")], 31).await), ("continue", Some(30), false));
 }
 
 // ------------------------------------------------------------ this or that ----

@@ -276,6 +276,7 @@ const api={
   getCommunityByAnilist:(anilistId)=>lookup(`/media/by-anilist/${anilistId}/community`),
   getSeries:(mediaId)=>lookup(`/media/${mediaId}/series`),
   getFranchise:(mediaId)=>lookup(`/media/${mediaId}/franchise`),
+  getFranchiseByAnilist:(anilistId,mediaType)=>lookup(`/media/by-anilist/${anilistId}/franchise?media_type=${mediaType}`),
   pickOptions:()=>apiFetch('/pick/options'),
   pick:(body)=>apiFetch('/pick',{method:'POST',body:JSON.stringify(body)}),
   getInsights:()=>apiFetch('/insights'),
@@ -1226,7 +1227,7 @@ const state = {
   compareOpen:null,          // FR-82: the one expanded title, "dis:<id>" / "agr:<id>" / "all:<id>"
   lists:null,                // smart lists (PRD 4.55), see openSmart
   reorder:null,              // drag to reorder (PRD 4.18): {mt, sort, movedId, phase, result, accept, applied, error}
-  franchise:null,            // PRD 4.24/4.25 franchise view: {mediaId, title, from:{current,detailReturn,detailReturnTab}}
+  franchise:null,            // PRD 4.24/4.25/4.67 franchise view: {mediaId (null when not in the library), anilistId, tab, title, from:{current,detailReturn,detailReturnTab}}
   backlog:null,              // PRD 4.22 rank your backlog: {mt, phase, data, pairs, idx, answers, flips, error, moved, confirmClear, lastRound}
   cleanup:null,              // PRD 4.54 cleanup page: {mt, tab, rows, limit, skippedOpen, scroll}, see openCleanup
   guess:null,                // PRD 4.33 guess the community score: {mt, source, phase, titles, idx, value, guesses, live, best, newBest, error}
@@ -3388,7 +3389,7 @@ function screenKey(){
     user:state.user&&state.user.anilist_id,rating:state.rating&&state.rating.idx,
     season:state.season&&state.season.pick&&state.season.pick.season+state.season.pick.year,
     compare:state.compare&&state.compare.friendId+state.compare.mediaType,
-    group:state.group&&state.group.mediaType,franchise:state.franchise&&state.franchise.mediaId,
+    group:state.group&&state.group.mediaType,franchise:state.franchise&&state.franchise.anilistId+state.franchise.tab,
     together:state.together&&state.together.mediaType,
     taste:state.taste&&state.taste.mediaType,friends:state.taste&&state.taste.mediaType,
     guess:state.guess&&state.guess.idx+(state.guess.phase==='done'?'done':''),
@@ -6314,7 +6315,8 @@ function skeletonShelf(count,w,h){
 // sync with the Relations tab, whose data (loadCommunity) they come from.
 function seriesLinks(it){
   const rel=(_communityCache[it.id]||{}).relations||[];
-  return {series:rel.some(r=>(r.type==='PREQUEL'||r.type==='SEQUEL')&&r.media_type===it.media_type),
+  return {order:rel.some(r=>r.media_type===it.media_type&&FRANCHISE_RELATIONS.includes(r.type)),
+    series:rel.some(r=>(r.type==='PREQUEL'||r.type==='SEQUEL')&&r.media_type===it.media_type),
     franchise:rel.some(r=>(r.media_type===it.media_type?FRANCHISE_RELATIONS:ADAPTATION_RELATIONS).includes(r.type))};
 }
 function detailView(){
@@ -6342,7 +6344,7 @@ function detailView(){
     characters:real.characters.map(c=>({anilist_id:c.anilist_id,name:c.name||'',role:c.role||'',image_url:c.image_url})),
     recommended:real.recommended.map(rc=>({anilist_id:rc.anilist_id,title:rc.title||'',title_english:rc.title_english,thumbs:rc.thumbs!=null?String(rc.thumbs):'0',cover_url:rc.cover_url})),
   }:{members:null,favourites:null,rank:null,relations:[],characters:[],recommended:[]};
-  const {series:hasSeries,franchise:hasFranchise}=seriesLinks(it);
+  const {series:hasSeries,franchise:hasFranchise,order:hasOrder}=seriesLinks(it);
   const rated=!!it.rating;
   const rank=rated?myRank(it):0;
   const cs=crits(it.media_type);
@@ -6367,6 +6369,7 @@ function detailView(){
     ['Released',esc([enumLabel(it.season),it.year].filter(Boolean).join(' '))],
     [(it.producers||[]).length>1?'Studios':'Studio',esc((it.producers||[]).join(', '))],
     ['Community',it.avg_score!=null?fmtScore(it.avg_score)+(gap!=null?` <span title="Your score against AniList's average" style="font-weight:500;color:${gap>=0?'var(--good)':'var(--bad)'};">(you: ${gap>=0?'+':'−'}${Math.abs(gap).toFixed(1)})</span>`:''):null],
+    ['Series',hasOrder?`<span data-act="openWatchOrder" title="The whole series in order, and what's next for you" data-hover="filter:brightness(1.15)" style="cursor:pointer;color:var(--accent);">${orderName(it.media_type)}</span>`:null],
     ['AniList rank',commLoading?wait:comm.rank!=null?`#${fmtCount(comm.rank)} all time`:null],
     ...(!inLib?[]:it.completed_at?[['Finished',dateLink(esc(fmtListDate(it.completed_at)))]]:it.started_at?[['Started',dateLink(esc(fmtListDate(it.started_at)))]]:[['Dates',dateLink('Add')]]),
   ]);
@@ -9490,7 +9493,7 @@ ${esc(s.text)}</textarea>
     ${kept?'':S.recommendations.length?S.recommendations.map(recRow).join(''):note('Nothing yet. To recommend something yourself, open a title and press Recommend.')}`);
 }
 
-/* ============================================================= franchise view (PRD 4.24, 4.25) */
+/* ============================================================= franchise view, watch order (PRD 4.24, 4.25, 4.67) */
 // Backlog ideas 16 and 10. GET /media/{id}/franchise walks the same franchise
 // as Rate Series, live each time (FR-49): the chain and its side entries
 // ranked together by your overall, and the other media type's adaptations
@@ -9505,16 +9508,21 @@ async function loadFranchise(keep){
   const f=state.franchise;if(!f)return;
   const seq=++_franchiseSeq;
   if(!keep)_franchise=undefined;
-  try{ const r=await api.getFranchise(f.mediaId); if(seq===_franchiseSeq)_franchise=r; }
+  try{ const r=await (f.mediaId?api.getFranchise(f.mediaId):api.getFranchiseByAnilist(f.anilistId,f.mediaType)); if(seq===_franchiseSeq)_franchise=r; }
   catch(e){ if(seq===_franchiseSeq){console.error('franchise load failed:',e);_franchise=false;} }
   if(seq===_franchiseSeq&&state.view==='franchise')render();
 }
-H.openFranchise=()=>{
+const FRANCHISE_TABS=['order','ranked'];
+const orderName=(mt)=>mt==='manga'?'Reading order':'Watch order';
+H.openFranchise=()=>openFranchise('ranked');
+H.openWatchOrder=()=>openFranchise('order');
+H.setFranchiseTab=(el)=>{state.franchise.tab=el.dataset.arg;render();};
+function openFranchise(tab){
   const cur=state.current;if(!cur||!cur.item)return;
-  state.franchise={mediaId:cur.item.id,title:displayTitle(cur.item),mediaType:cur.item.media_type,from:titlePlace()};
+  state.franchise={mediaId:cur.source==='lib'?cur.item.id:null,anilistId:cur.item.anilist_id,tab,title:displayTitle(cur.item),mediaType:cur.item.media_type,from:titlePlace()};
   state.detailMenuOpen=false;
   loadFranchise();go('franchise');
-};
+}
 H.backFranchise=()=>{
   const from=state.franchise&&state.franchise.from;
   state.franchise=null;_franchise=undefined;_franchiseSeq++;
@@ -9526,7 +9534,8 @@ function franchiseView(){
   const F=_franchise;
   const head=`<div style="display:flex;align-items:center;margin-bottom:24px;"><div data-act="backFranchise" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div></div>
     <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Franchise</h1>
-    <div style="font-size:var(--fs-small);color:var(--t4);margin-top:4px;">${esc(f.title)}${F&&F.entries?` &middot; ${F.entries.length} ${F.media_type} ${F.entries.length===1?'entry':'entries'}, ${F.entries.filter(e=>e.rank!=null).length} rated`:''}</div>`;
+    <div style="font-size:var(--fs-small);color:var(--t4);margin-top:4px;">${esc(f.title)}${F&&F.entries?` &middot; ${F.entries.length} ${F.media_type} ${F.entries.length===1?'entry':'entries'}, ${F.entries.filter(e=>e.rank!=null).length} rated`:''}</div>
+    <div role="tablist" style="display:flex;gap:26px;border-bottom:1px solid var(--line);margin-top:12px;">${FRANCHISE_TABS.map(k=>{const on=k===f.tab;return `<div data-act="setFranchiseTab" data-arg="${k}" role="tab" aria-selected="${on}" ${on?'':'data-hover="color:var(--t1)"'} style="padding:10px 0 11px;margin-bottom:-1px;border-bottom:2px solid ${on?'var(--accent)':'transparent'};cursor:pointer;font-weight:600;font-size:var(--fs-body);color:${on?'var(--t1)':'var(--t3)'};">${k==='order'?orderName(f.mediaType):'Ranked'}</div>`;}).join('')}</div>`;
   const page=(body)=>`<div style="padding:24px 24px 60px;max-width:1180px;margin:0 auto;animation:rk-fade .25s ease;">${head}<div style="margin-top:22px;">${body}</div></div>`;
   const note=(msg)=>`<div style="font-size:var(--fs-body);color:var(--t4);line-height:1.6;">${msg}</div>`;
   if(F===undefined)return page(note('Walking the franchise on AniList…'));
@@ -9534,8 +9543,79 @@ function franchiseView(){
   const partial=F.partial?`<div id="franchise-partial" style="display:flex;align-items:center;gap:12px;background:color-mix(in srgb,var(--warn) 10%,var(--s1));border:1px solid color-mix(in srgb,var(--warn) 35%,var(--line));border-radius:12px;padding:12px 16px;margin-bottom:18px;">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--warn)" stroke-width="2" style="flex:0 0 auto;"><path d="M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" stroke-linejoin="round"/></svg>
       <span style="font-size:var(--fs-small);color:var(--t2);flex:1;">Couldn't load the whole franchise, so some entries may be missing.</span>${actBtn('Retry','retryFranchise','',false)}</div>`:'';
-  return page(partial+franchiseRankingHtml(F)+faceoffHtml(F));
+  return page(partial+(f.tab==='order'?watchOrderHtml(F,f.anilistId):franchiseRankingHtml(F)+faceoffHtml(F)));
 }
+// What an entry that isn't part of the series itself is to it (FR-395).
+const ORDER_ROLES={optional:'Optional',recap:'Recap',spin_off:'Spin-off',other_version:'Other version',main_series:'Main series'};
+const orderSeen=(e)=>['completed','rewatching','rereading'].includes(e.status);
+function orderDate(e){
+  const d=e.start_date||{},p=(n)=>String(n).padStart(2,'0');
+  return d.year?startText([d.year,...(d.month?[p(d.month),...(d.day?[p(d.day)]:[])]:[])].join('-')):'No date yet';
+}
+function watchOrderHtml(F,opened){
+  const O=F.watch_order,anime=F.media_type==='anime';
+  const byAid=new Map(O.entries.map(e=>[e.anilist_id,e]));
+  if(O.entries.length<2&&!F.partial)return upcomingNote(`AniList links no other ${anime?'season, movie or special':'part'} to this title.`);
+  const names=(ids)=>ids.map(id=>displayTitle(byAid.get(id))).join(', ');
+  const inOrder=O.entries.filter(e=>e.role==='main'||e.role==='optional'),around=O.entries.filter(e=>!inOrder.includes(e));
+  const group=(head,text,list)=>list.length?`<h2 style="font-size:var(--fs-head);font-weight:700;margin:28px 0 4px;">${head}</h2>
+    <div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:12px;line-height:1.5;">${text}</div>
+    <div style="background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:8px 10px;">${list}</div>`:'';
+  let n=0;
+  const row=(e)=>{
+    const isNext=O.next&&O.next.anilist_id===e.anilist_id,seen=orderSeen(e),num=e.role==='main'?++n:'';
+    const where=e.airing_status==='CANCELLED'?'Cancelled':e.status?STATUS_LABEL[e.status]:e.airing_status==='NOT_YET_RELEASED'?'Not out yet':'';
+    const meta=[e.format?enumLabel(e.format):'',orderDate(e),e.versions.length?'Another version of '+names(e.versions):'',e.anilist_id===opened?'You came from here':''].filter(Boolean).map(esc).join(' &middot; ');
+    return `<div class="order-row" data-act="openRelation" data-arg="${e.anilist_id}" data-hover="background:var(--s2)" style="display:flex;align-items:center;gap:12px;padding:7px 8px;border-radius:9px;cursor:pointer;">
+      <div style="flex:0 0 24px;text-align:right;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:${isNext?'var(--accent)':'var(--t3)'};">${num}</div>${titleThumb(e,28,40)}
+      <div style="flex:1;min-width:0;"><div title="${esc(displayTitle(e))}" style="font-size:var(--fs-body);font-weight:600;color:${seen?'var(--t3)':'var(--t1)'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayTitle(e))}</div>
+        <div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${meta}</div></div>
+      ${ORDER_ROLES[e.role]?`<span style="flex:0 0 auto;font-size:var(--fs-small);font-weight:600;color:var(--t2);background:var(--s3);border-radius:5px;padding:2px 7px;">${ORDER_ROLES[e.role]}</span>`:''}
+      <div style="flex:0 0 96px;text-align:right;font-size:var(--fs-small);font-weight:600;color:${seen?'var(--good)':'var(--t3)'};">${where}</div></div>`;
+  };
+  return watchNextHtml(O,anime,byAid,names)
+    +group(orderName(F.media_type),`In the order they came out, worked out from AniList's dates and links. AniList has no official ${anime?'watch':'reading'} order, so fans of a series may suggest another one.`,inOrder.map(row).join(''))
+    +group('Around the series','Recaps, spin-offs and other versions. You can follow the story without these.',around.map(row).join(''));
+}
+// Where you are in it. Nothing while the series is only partly known.
+function watchNextHtml(O,anime,byAid,names){
+  const N=O.next;if(!N)return '';
+  const box=(html)=>`<div id="watch-next" style="display:flex;align-items:center;gap:16px;background:var(--s1);border:1px solid color-mix(in srgb,var(--accent) 45%,var(--line));border-radius:14px;padding:14px 16px;">${html}</div>`;
+  const head=(t)=>`<div style="font-size:var(--fs-small);font-weight:700;color:var(--accent);margin-bottom:3px;">${t}</div>`;
+  const line=(t)=>t?`<div style="font-size:var(--fs-small);color:var(--t3);line-height:1.5;margin-top:3px;">${t}</div>`:'';
+  // FR-397: numbered ones that are out, which you dropped or went past.
+  const left=N.left,unfinished=left.length?`You haven't finished ${esc(names(left.slice(0,3)))}${left.length>3?` and ${left.length-3} more`:''}.`:'';
+  if(N.kind==='done'){
+    const extra=O.entries.filter(e=>e.role==='optional'&&!orderSeen(e)&&e.airing_status!=='NOT_YET_RELEASED').length;
+    return box(`<div>${head(left.length?"You're at the end of this list":"You're all caught up")}<div style="font-size:var(--fs-body);font-weight:600;line-height:1.5;">${unfinished||`Nothing numbered below is left to ${anime?'watch':'read'} next.`}${extra?` ${extra} optional ${extra===1?'title':'titles'} left.`:''}</div></div>`);
+  }
+  const e=byAid.get(N.anilist_id),mine=library.find(x=>x.anilist_id===e.anilist_id);
+  const lead={continue:anime?"You're watching":"You're reading",start:'Start with',next:anime?'Watch next':'Read next',waiting:left.length||!O.entries.some(orderSeen)?'Still to come':"You're caught up. Still to come",dropped:'You dropped this one'}[N.kind];
+  const other=e.versions.filter(id=>!orderSeen(byAid.get(id)));
+  const paused=e.status==='paused'&&(N.kind==='start'||N.kind==='next');
+  const why=[
+    (N.kind==='continue'||paused)&&mine?esc(progressLabel(mine)):[e.format?esc(enumLabel(e.format)):'',esc(orderDate(e))].filter(Boolean).join(' &middot; '),
+    N.kind==='dropped'?'It comes next in the series, if you want to pick it up again.':'',
+    N.kind==='waiting'?unfinished:'',
+    N.later_seen?`You've finished a later one, but this one isn't marked as Completed.`:'',
+    other.length&&N.kind!=='waiting'?`AniList also lists another version: ${esc(names(other))}. You may only need one.`:'',
+  ];
+  const add=e.in_library?'':actBtn(_orderAdding===e.anilist_id?'Adding…':'Add to Planning','planOrder',e.anilist_id,true,_orderAdding===e.anilist_id);
+  return box(`<div data-act="openRelation" data-arg="${e.anilist_id}" data-hover="filter:brightness(1.1)" style="flex:1;min-width:0;display:flex;align-items:center;gap:16px;cursor:pointer;">${titleThumb(e,54,76)}
+      <div style="min-width:0;">${head(paused?'You paused this one':lead)}<div style="font-size:var(--fs-head);font-weight:700;line-height:1.3;">${esc(displayTitle(e))}</div>${why.map(line).join('')}</div></div>${add}`);
+}
+let _orderAdding=null;
+H.planOrder=async (el)=>{
+  const id=+el.dataset.arg;if(_orderAdding)return;
+  _orderAdding=id;render();
+  try{
+    const {in_library,...item}=await api.getMediaByAnilist(id);
+    const it=in_library?library.find(x=>x.anilist_id===id):await importToLibrary(item,'planning');
+    // What's on screen takes it in without reading the series from AniList again.
+    if(_franchise&&it)[..._franchise.entries,..._franchise.watch_order.entries].filter(e=>e.anilist_id===id).forEach(e=>{e.in_library=true;e.media_id=it.id;e.status=it.status;});
+  }catch(e){console.error('adding a title from the watch order failed:',e);alert('Could not add this title. Try again.');}
+  _orderAdding=null;render();
+};
 function franchiseRankingHtml(F){
   const mt=F.media_type,cs=crits(mt);
   const real=e=>e.rating&&e.rating.source==='app';
@@ -10905,14 +10985,17 @@ function paletteTitleActions(){
   const act=(id,label,words,run)=>({id:`${id}:${it.anilist_id}`,group:'This title',label,sub,words,run});
   const fav=act('fav',it._fav?'Remove from favorites':'Add to favorites','favourite heart',()=>H.toggleFav(null,event));
   const tell=act('recommend','Recommend to a friend','send share note message',H.openRecommend);
-  if(cur.source!=='lib')return [...STATUS[it.media_type].map(s=>act('add-'+s,`Add as ${STATUS_LABEL[s]}`,'library status',()=>H.addStatus({dataset:{arg:s}}))),fav,tell];
-  const total=totalCount(it),links=seriesLinks(it);
+  const links=seriesLinks(it);
+  const watchOrder=links.order?act('order',`See its ${orderName(it.media_type).toLowerCase()}`,'watch next series sequel prequel movie',H.openWatchOrder):null;
+  if(cur.source!=='lib')return [...STATUS[it.media_type].map(s=>act('add-'+s,`Add as ${STATUS_LABEL[s]}`,'library status',()=>H.addStatus({dataset:{arg:s}}))),fav,tell,watchOrder].filter(Boolean);
+  const total=totalCount(it);
   return [
     act('rate',it.rating?'Edit your rating':`Rate this ${it.media_type}`,'score rate',H.editCurrent),
     total==null||it.progress<total?act('plus',it.media_type==='manga'?'+1 chapter':'+1 episode','progress next one plus',H.dIncProgress):null,
     ...STATUS[it.media_type].filter(s=>s!==it.status).map(s=>act('mark-'+s,`Mark as ${STATUS_LABEL[s]}`,'set change status',()=>H.setStatus({dataset:{arg:s}}))),
     fav,
     tell,
+    watchOrder,
     links.franchise?act('franchise','Open its franchise','series sequel adaptation',H.openFranchise):null,
     links.series?act('series','Rate its series','rate series chain',H.startRatingChain):null,
   ].filter(Boolean);

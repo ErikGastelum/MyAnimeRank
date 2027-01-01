@@ -42,6 +42,7 @@ pub mod together;
 pub mod tray;
 pub mod upcoming;
 pub mod updater;
+pub mod watch_order;
 pub mod widget;
 pub mod wrap;
 
