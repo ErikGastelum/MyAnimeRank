@@ -576,6 +576,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         )?;
         st.db.take_notes(media_id, &entry.notes, None)?;
         st.db.set_synced(media_id, now, entry.updated_at.as_deref())?;
+        st.db.set_active(media_id, entry.updated_at.as_deref().unwrap_or(now))?;
         return Ok(Pulled::Imported(media_id));
     };
     let notes = settle_notes(st, local.id, &entry.notes, entry.updated_at.as_deref())?;
@@ -642,9 +643,14 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
     };
     // The first time a title is compared, the same criteria are the same
     // rating: the overall here is worked out from them, and AniList's own
-    // score can be off from that by a bit, as after any import.
+    // score can be off from that by rounding. Further off, it was set apart
+    // there, and only the user can say which one counts.
     let score = match (&step, &local.rating) {
-        (CriteriaStep::Agree(_), Some(r)) if local.last_synced_at.is_none() => Some(r.overall),
+        (CriteriaStep::Agree(_), Some(r))
+            if local.last_synced_at.is_none() && entry.score.is_none_or(|s| s == 0.0 || (s - r.overall).abs() < 0.15) =>
+        {
+            Some(r.overall)
+        }
         _ => entry.score,
     };
     let matches = criteria_agree
@@ -672,6 +678,9 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
             };
             st.db.apply_remote_entry(local.id, &entry.status, entry.progress, entry.repeat_count, &entry.dates, score, criteria, now)?;
             st.db.set_synced(local.id, now, entry.updated_at.as_deref())?;
+            if (&local.status, local.progress) != (&entry.status, entry.progress) {
+                st.db.set_active(local.id, entry.updated_at.as_deref().unwrap_or(now))?;
+            }
             Pulled::Updated { id: local.id, finished: local.status != "completed" && entry.status == "completed" }
         }
         other => {
@@ -680,7 +689,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
             // pushed for it.
             let took = match &step {
                 CriteriaStep::Take(c) => {
-                    st.db.set_criteria_from_anilist(local.id, c)?;
+                    st.db.set_criteria_from_anilist(local.id, c, entry.score)?;
                     true
                 }
                 _ => notes == NotesStep::Take,

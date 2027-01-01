@@ -33,7 +33,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 18;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -71,7 +71,9 @@ CREATE TABLE IF NOT EXISTS media (
     push_rejected TEXT,
     notes TEXT NOT NULL DEFAULT '',
     notes_synced TEXT,
-    notes_conflict TEXT
+    notes_conflict TEXT,
+    active_at TEXT,
+    kept_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rating (
@@ -289,13 +291,15 @@ CREATE TABLE IF NOT EXISTS achievement (
 
 -- Airing calendar (backlog idea 29): what AniList last said about each show
 -- being watched. Times are Unix seconds; `airing_at` is when `episode`, the
--- next one, airs.
+-- next one, airs. `ended_on` is the day a finished show did, or less when
+-- only part of it is known.
 CREATE TABLE IF NOT EXISTS airing (
     anilist_id INTEGER PRIMARY KEY,
     status TEXT,
     episode INTEGER,
     airing_at INTEGER,
-    checked_at INTEGER NOT NULL
+    checked_at INTEGER NOT NULL,
+    ended_on TEXT
 );
 
 -- Sequel radar (backlog idea 28). `sequel` is every sequel seen coming, as
@@ -361,6 +365,7 @@ CREATE TABLE IF NOT EXISTS recommendation (
 -- Undo history (backlog idea 68, edits.rs): one `edit` for each change you
 -- made, and in `edit_title` what it changed for each title: the values before
 -- and after as JSON, only of what differs. `undone` titles can be put back.
+-- `active_before` is the title's `active_at` from before it.
 CREATE TABLE IF NOT EXISTS edit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL,
@@ -374,6 +379,7 @@ CREATE TABLE IF NOT EXISTS edit_title (
     before TEXT NOT NULL,
     after TEXT NOT NULL,
     undone INTEGER NOT NULL DEFAULT 0,
+    active_before TEXT,
     PRIMARY KEY (edit_id, media_id)
 );
 CREATE INDEX IF NOT EXISTS edit_title_media ON edit_title (media_id, edit_id);
@@ -1163,10 +1169,10 @@ impl Db {
         conn.execute(
             "INSERT INTO media (anilist_id, media_type, title, title_native, title_english, cover_url,
                 genres, tags, producers, year, season, format, episodes, chapters, volumes,
-                runtime_minutes, synopsis, avg_score, popularity, status)
+                runtime_minutes, synopsis, avg_score, popularity, status, active_at)
              VALUES (:anilist_id, :media_type, :title, :title_native, :title_english, :cover_url,
                 :genres, :tags, :producers, :year, :season, :format, :episodes, :chapters, :volumes,
-                :runtime_minutes, :synopsis, :avg_score, :popularity, COALESCE(:status, 'planning'))",
+                :runtime_minutes, :synopsis, :avg_score, :popularity, COALESCE(:status, 'planning'), :now)",
             named_params! {
                 ":anilist_id": f.anilist_id, ":media_type": f.media_type, ":title": f.title,
                 ":title_native": f.title_native, ":title_english": f.title_english,
@@ -1174,6 +1180,7 @@ impl Db {
                 ":year": f.year, ":season": f.season, ":format": f.format, ":episodes": f.episodes,
                 ":chapters": f.chapters, ":volumes": f.volumes, ":runtime_minutes": f.runtime_minutes,
                 ":synopsis": f.synopsis, ":avg_score": f.avg_score, ":popularity": f.popularity, ":status": status,
+                ":now": now_iso(),
             },
         )?;
         Ok(conn.last_insert_rowid())
@@ -1881,6 +1888,7 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let before = edits::state(&tx, media_id)?;
+        let moved = before.as_ref().is_some_and(|b| b["status"] != entry.status.as_str() || b["progress"] != entry.progress);
         let score = score.filter(|s| *s != 0.0); // AniList's 0 is "no score"
         // A score removed on AniList can leave its criteria there. Ones this
         // app had anyway say nothing new: they're let go, not taken, and stay
@@ -1916,6 +1924,10 @@ impl Db {
             params![entry.notes, entry.updated_at, media_id],
         )?;
         edits::record(&tx, HistoryCause::Conflict.as_str(), media_id, before, &mut None)?;
+        // It was watched when AniList heard of it, not when you picked.
+        if let Some(at) = entry.updated_at.as_deref().filter(|_| moved) {
+            crate::stalled::set_active(&tx, media_id, at)?;
+        }
         tx.commit()
     }
 
@@ -1940,9 +1952,7 @@ impl Db {
         prune_rewatches(tx, media_id)?;
         edits::unmark_cleared(tx, media_id)?;
         if let Some(c) = criteria {
-            // The user who picked AniList's side was shown its overall.
-            let overall = score.filter(|_| cause == HistoryCause::Conflict);
-            return Self::write_anilist_criteria(tx, media_id, c, overall, ts, cause);
+            return Self::write_anilist_criteria(tx, media_id, c, score, ts, cause);
         }
         // AniList's 0 means "no score entered", not a real rating.
         if let Some(score) = score.filter(|s| *s != 0.0) {
@@ -1973,13 +1983,13 @@ impl Db {
     }
 
     /// AniList's real criteria (advanced scores) as this title's rating,
-    /// marked real ('app'), overall computed as for any rating. Leaves
+    /// marked real ('app'), with AniList's overall beside them. Leaves
     /// media.updated_at alone: taking AniList's values is not a local edit,
     /// so it never triggers a push.
-    pub fn set_criteria_from_anilist(&self, media_id: i64, criteria: &Scores) -> DbResult<()> {
+    pub fn set_criteria_from_anilist(&self, media_id: i64, criteria: &Scores, overall: Option<f64>) -> DbResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        Self::write_anilist_criteria(&tx, media_id, criteria, None, &now_iso(), HistoryCause::Pull)?;
+        Self::write_anilist_criteria(&tx, media_id, criteria, overall, &now_iso(), HistoryCause::Pull)?;
         tx.commit()
     }
 
@@ -2001,10 +2011,10 @@ impl Db {
 
     /// `overall` is AniList's own, which can be set there apart from its
     /// criteria: kept as it is, or the next push would replace it with their
-    /// mean. None works it out from them.
+    /// mean. Without one (None or 0) it's worked out from them.
     fn write_anilist_criteria(tx: &Connection, media_id: i64, c: &Scores, overall: Option<f64>, ts: &str, cause: HistoryCause) -> DbResult<()> {
         let media_type: String = tx.query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))?;
-        let overall = overall.unwrap_or_else(|| compute_overall(&media_type, c));
+        let overall = overall.filter(|o| *o != 0.0).unwrap_or_else(|| compute_overall(&media_type, c));
         let audio = if media_type == "anime" { c.audio } else { 0.0 };
         tx.execute(
             "INSERT INTO rating (media_id, story, characters, animation, audio, enjoyment, overall, updated_at, source)
@@ -3636,6 +3646,23 @@ fn migrate_existing_media_columns(conn: &Connection) -> DbResult<()> {
             log::info!("migrated: added media.{col}");
         }
     }
+    // PRD 4.63. Until now only the last change of any kind was kept: AniList's
+    // time for one that's been synced, since a Pull dates it by the Pull.
+    if !cols.contains("active_at") {
+        conn.execute_batch(
+            "ALTER TABLE media ADD COLUMN active_at TEXT;
+             UPDATE media SET active_at = CASE WHEN remote_synced_at IS NOT NULL AND (updated_at IS NULL OR updated_at <= last_synced_at)
+                 THEN remote_synced_at ELSE updated_at END",
+        )?;
+        log::info!("migrated: added media.active_at");
+    }
+    for (table, col) in [("media", "kept_at"), ("airing", "ended_on"), ("edit_title", "active_before")] {
+        let has: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?", [table, col], |r| r.get(0))?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} TEXT"))?;
+            log::info!("migrated: added {table}.{col}");
+        }
+    }
     Ok(())
 }
 
@@ -3667,12 +3694,6 @@ fn migrate_friend_table(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
-/// PRD §5: `rating.source` is added, and existing ratings are classified once
-/// by rule: all active criteria equal (how Pull seeds them) means 'anilist',
-/// anything else 'app'. A NULL animation never compares equal, so 'app'. Only
-/// the new column is written.
-/// FR-95: a `comparison` table from before margins gains the column. Older
-/// answers keep NULL, read as "slightly", which is what they meant.
 /// A question from before AniList's overall was kept has none until the next
 /// Pull, which finds every open one again.
 fn migrate_criteria_conflict(conn: &Connection) -> DbResult<()> {
@@ -3684,6 +3705,8 @@ fn migrate_criteria_conflict(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
+/// FR-95: a `comparison` table from before margins gains the column. Older
+/// answers keep NULL, read as "slightly", which is what they meant.
 fn migrate_comparison_margin(conn: &Connection) -> DbResult<()> {
     let has = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('comparison') WHERE name = 'margin'", [], |r| r.get::<_, bool>(0))?;
     if !has {
@@ -3693,6 +3716,10 @@ fn migrate_comparison_margin(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
+/// PRD §5: `rating.source` is added, and existing ratings are classified once
+/// by rule: all active criteria equal (how Pull seeds them) means 'anilist',
+/// anything else 'app'. A NULL animation never compares equal, so 'app'. Only
+/// the new column is written.
 fn migrate_rating_source(conn: &Connection) -> DbResult<()> {
     let has: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('rating') WHERE name = 'source'", [], |r| r.get(0))?;
     if has {

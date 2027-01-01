@@ -294,6 +294,7 @@ pub fn router(st: Shared) -> Router {
         .route("/upcoming/sequels", post(check_sequels))
         .route("/upcoming/seen", post(sequels_seen))
         .route("/upcoming/sequels/{id}", put(hide_sequel))
+        .route("/upcoming/stalled/{id}", put(keep_stalled))
         .route("/wrap", get(get_wrap))
         .route("/wrap/cover", get(get_wrap_cover))
         .route("/rankings", get(get_rankings))
@@ -2066,6 +2067,19 @@ struct HideBody {
 async fn hide_sequel(State(st): State<Shared>, Id(anilist_id): Id, Body(body): Body<HideBody>) -> ApiResult {
     if !st.db.hide_sequel(anilist_id, body.hidden)? {
         return Err(ApiError::new(404, "not on the sequel radar"));
+    }
+    get_upcoming(State(st)).await
+}
+
+#[derive(Deserialize)]
+struct KeepBody {
+    kept: bool,
+}
+
+/// PRD 4.63: "Still watching" on a stalled show, and its Undo.
+async fn keep_stalled(State(st): State<Shared>, Id(media_id): Id, Body(body): Body<KeepBody>) -> ApiResult {
+    if !st.db.keep_stalled(media_id, body.kept)? {
+        return Err(ApiError::new(404, "not a show you're watching"));
     }
     get_upcoming(State(st)).await
 }

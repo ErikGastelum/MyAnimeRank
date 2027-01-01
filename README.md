@@ -60,6 +60,9 @@ hide the ones you don't want, right on the page, so you see the result as you go
 days: new episodes on the day they air, then the shows you're watching in turns,
 in the time you set for each weekday.
 
+**Stalled shows** on Home lists the shows you dropped off: watching, with an episode
+out, and no progress for 3 weeks. Keep, pause or drop each from there.
+
 **Select** on the Anime and Manga tabs changes the status of many titles at once.
 It says how many before it does, and names any title AniList didn't take.
 

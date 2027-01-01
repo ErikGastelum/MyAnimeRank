@@ -604,7 +604,7 @@ async fn a_first_score_stays_when_the_history_has_anilists_scores() {
     put(&st, id, "rating", scores(7.0)).await;
     for v in [8.0, 7.0] {
         let s = Scores { story: v, characters: v, animation: v, audio: v, enjoyment: v };
-        st.db.set_criteria_from_anilist(id, &s).unwrap();
+        st.db.set_criteria_from_anilist(id, &s, None).unwrap();
     }
     assert_eq!(blocks(&edits(&st).await), [Some("changed")]);
 }
@@ -1042,6 +1042,82 @@ async fn using_anilists_keeps_an_overall_its_criteria_dont_match() {
             assert_eq!(now(), want, "{here:?} {by_question}");
         }
         assert!(!title(&st, 1).pending_conflict);
+    }
+}
+
+/// The same by an ordinary Pull, which asks nothing: the next edit sends back
+/// what AniList has, not the mean of its criteria.
+#[tokio::test]
+async fn a_pull_keeps_an_overall_its_criteria_dont_match() {
+    for (case, score, want) in [
+        ("new", 9.0, 9.0),
+        ("unrated", 9.0, 9.0),
+        ("copied", 9.0, 9.0),
+        ("real", 9.0, 9.0),
+        // Something else changed here too: asked about, its rating taken.
+        ("conflict", 9.0, 9.0),
+        // No overall there: worked out from the criteria.
+        ("new", 0.0, 4.0),
+        ("real", 0.0, 4.0),
+    ] {
+        let (list, st) = app([1]).await;
+        let n = if case == "new" { 2 } else { 1 };
+        match case {
+            "new" => {
+                let entry = List::new([2]).entries.lock().unwrap()[&2].clone();
+                list.entries.lock().unwrap().insert(2, entry);
+            }
+            "copied" => {
+                list.edit(1, json!({"score": 6.0}));
+                sync::pull(&st).await.unwrap();
+                assert_eq!(title(&st, 1).rating.unwrap().source, "anilist");
+            }
+            "real" | "conflict" => {
+                put(&st, title(&st, 1).id, "rating", scores(7.0)).await;
+                sent(&st).await;
+            }
+            _ => {}
+        }
+        if case == "conflict" {
+            *list.down.lock().unwrap() = true;
+            put(&st, title(&st, 1).id, "status", json!({"status": "paused"})).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            *list.down.lock().unwrap() = false;
+        }
+        list.edit(n, json!({"score": score, "advancedScores": [4.0, 4.0, 4.0, 4.0, 4.0], "progress": 7}));
+        let out = sync::pull(&st).await.unwrap();
+        assert_eq!(out["conflicts"].as_array().unwrap().len(), usize::from(case == "conflict"), "{case}");
+        assert_eq!(out["criteria_conflicts"], json!([]), "{case}");
+        let here = || {
+            let r = title(&st, n).rating.unwrap();
+            (r.overall, r.story, r.source)
+        };
+        assert_eq!(here(), (want, 4.0, "app".to_string()), "{case}");
+        if case == "conflict" {
+            continue;
+        }
+        put(&st, title(&st, n).id, "progress", json!({"progress": 8})).await;
+        sent(&st).await;
+        assert_eq!((list.get(n, "score"), list.get(n, "advancedScores")["Story"].clone()), (json!(want), json!(4.0)), "{case}");
+        sync::pull(&st).await.unwrap();
+        assert_eq!(here(), (want, 4.0, "app".to_string()), "{case}");
+    }
+}
+
+/// Sync starting over, as after another account: the same criteria with
+/// another overall are asked about, unless the overall is only rounded.
+#[tokio::test]
+async fn an_overall_set_apart_is_asked_about_when_sync_starts_over() {
+    for (there, asked) in [(9.0, 1), (4.1, 0), (0.0, 0)] {
+        let (list, st) = app([1]).await;
+        put(&st, title(&st, 1).id, "rating", scores(4.0)).await;
+        sent(&st).await;
+        st.db.save_auth("test-token", None, 2, "another", Some("POINT_10_DECIMAL")).unwrap();
+        list.edit(1, json!({"score": there}));
+        assert_eq!(title(&st, 1).last_synced_at, None);
+        assert_eq!(sync::pull(&st).await.unwrap()["conflicts"].as_array().unwrap().len(), asked, "{there}");
+        assert_eq!(title(&st, 1).rating.unwrap().overall, 4.0);
+        assert_eq!(list.get(1, "score"), json!(there));
     }
 }
 
