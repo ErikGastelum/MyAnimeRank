@@ -1200,6 +1200,7 @@ const state = {
   swap:{mediaType:'anime',text:'',busy:false,error:null,note:null,adding:null}, // PRD 4.57: Social's Duels & recs page
   fduel:null,                // PRD 4.57 friend duel, see openFriendDuel
   recommend:null,            // PRD 4.58: the Recommend dialog, {anilistId, title, note, busy, error, message}
+  plan:null,                 // the weekly planner (PRD 4.61): where Back leads
   seasonTab:'ranking',       // the season page's tab: ranking, airing or sequels (PRD 4.43)
   season:null,               // PRD 4.34 seasonal tracker: {pick: null (the current season) | {season,year}, col: null (latest) | column index, back, backTab}
   compareTab:'overview', compareSort:{key:'your_score',dir:-1}, compareReturn:null,
@@ -1260,6 +1261,7 @@ function enterView(view){
   if(view==='home')loadHome();
   if(view==='lists')loadSmartLists();
   if(view==='changes')loadChanges();
+  if(view==='plan')loadUpcoming();
   if(view==='profile'){
     if(!_profileStats)loadProfileData();
     if(!_insights)loadInsights();
@@ -1962,6 +1964,8 @@ async function runPick(){
 }
 // "Something short tonight": a whole title's runtime, as 45 min or 1h 40m.
 function fmtRunTotal(min){return min<60?min+' min':Math.floor(min/60)+'h'+(min%60?' '+(min%60)+'m':'');}
+// Minutes per episode. AniList doesn't always know, so then it's what's usual for the format.
+function epMinutes(it){return it.runtime_minutes||{MOVIE:100,TV_SHORT:5,MUSIC:4}[it.format]||24;}
 function pickLibItem(r){return r?library.find(x=>x.anilist_id===r.anilist_id):null;}
 // FR-147: "Top of my backlog" applies only on Planning, once something is ranked.
 const PICK_BACKLOG_TOP=10;
@@ -2173,7 +2177,7 @@ H.reviewYear = (el)=>{
 // There is one of each of these pages at a time, so opening a second franchise,
 // comparison, person and so on takes the place of the first. This keeps the ones
 // there are now, with where each leads back to, and restorePages() puts them back.
-const PAGE_STATE=['franchise','season','seasonTab','fduel','cleanup','lists',
+const PAGE_STATE=['franchise','season','seasonTab','plan','fduel','cleanup','lists',
   'compare','compareReturn','compareReturnTab','compareReturnDetail','compareTab','compareSort','compareShowAll','compareScroll','compareOpen',
   'person','personStack','personReturn','personReturnTab','personFrom','studio','studioReturn','studioReturnTab','studioFrom','user','userReturn','userReturnTab','userFrom'];
 function keepPages(){return {...Object.fromEntries(PAGE_STATE.map(k=>[k,state[k]])),personStack:[...state.personStack]};}
@@ -3646,6 +3650,7 @@ function shell(){
     case 'review': body=reviewView(); break;
     case 'changes': body=changesView(); break;
     case 'season': body=seasonView(); break;
+    case 'plan': body=planView(); break;
     case 'person': body=personView(); break;
     case 'studio': body=studioView(); break;
     case 'user': body=userView(); break;
@@ -3722,6 +3727,7 @@ function bottomNav(){
      tools  optional: other HTML there, '' for none */
 const HOME_SECTIONS=[
   {id:'now',name:'Continue watching and reading',about:"Everything you're in the middle of, with +1. Anime and manga each have their own list.",body:homeNow,tools:homeNowSwitch},
+  {id:'plan',name:'Watch today',about:"Today's part of your week: new episodes and the shows you're watching, in the time you have.",body:homePlan,link:['openPlan','','Your week']},
   {id:'airing',name:'Airing this week',about:"The next episodes of what you're watching.",body:homeAiring,link:['openSeason','airing','See all']},
   {id:'daily',name:'Daily duel',about:'One pair a day to compare, for anime and for manga.',body:homeDaily},
   {id:'backlog',name:'Next in your backlog',about:'The top of your Planning lists, in the order you ranked them.',body:homeBacklog},
@@ -7086,6 +7092,193 @@ function seasonView(){
     </div>${unrated}`);
 }
 
+/* ============================================================= weekly planner (PRD 4.61) */
+// What to watch today and in the six days after it, fitted to the time you have
+// on each day. Only the choices are kept, on this computer; the plan itself is
+// worked out each time it's drawn, so what you didn't get to moves on by itself.
+//   time   minutes for each weekday, Sunday first
+//   left   titles to leave out, by AniList id
+//   added  Planning titles to plan as well, by AniList id
+//   day    the day `start` is of
+//   start  [AniList id, episodes watched when the day began], in the order the
+//          titles take turns. Today is planned from these, so an episode you
+//          watch is ticked off and no other takes its place.
+const PLAN_DAYS=7,PLAN_TIMES=[0,30,60,90,120,180,240,360,480];
+const PLAN_DEFAULT=[120,60,60,60,60,60,120];
+const planKey=()=>'mar_plan:'+(state.username||'');
+function planPrefs(){
+  let v=null;try{v=JSON.parse(localStorage.getItem(planKey()));}catch(e){}
+  v=v&&typeof v==='object'?v:{};
+  const ids=k=>Array.isArray(v[k])?v[k].filter(Number.isInteger):[];
+  return {
+    time:PLAN_DEFAULT.map((d,i)=>Array.isArray(v.time)&&PLAN_TIMES.includes(v.time[i])?v.time[i]:d),
+    left:ids('left'),added:ids('added'),day:v.day,
+    start:Array.isArray(v.start)?v.start.filter(s=>Array.isArray(s)&&s.length===2&&s.every(Number.isInteger)):[],
+  };
+}
+function savePlan(p){try{localStorage.setItem(planKey(),JSON.stringify(p));}catch(e){console.error('saving the plan failed:',e);}}
+function changePlan(change){const p=planPrefs();change(p);savePlan(p);render();}
+
+const watchingNow=it=>it.status==='watching'||it.status==='rewatching';
+// Whether all of it must be out by now, an episode a week from its season's
+// start. For titles whose air dates AniList hasn't been asked about.
+function longAired(it){
+  if(!it.year)return false;
+  const month={WINTER:0,SPRING:3,SUMMER:6,FALL:9}[it.season];
+  return month==null?it.year<new Date().getFullYear():new Date(it.year,month,1+7*(it.episodes||0))<=new Date();
+}
+// The last episode that's out, and the one that comes out this week, if any.
+// Null when it isn't known what's out.
+function planOut(it,airing,unchecked){
+  const a=airing.get(it.anilist_id),cap=it.episodes||Infinity;
+  if(a){
+    if(!a.airing_at||!a.next_episode)return null;
+    if(a.airing_at*1000<=Date.now())return {last:Math.min(a.next_episode,cap),newest:a.next_episode,next:null};
+    return {last:Math.min(a.next_episode-1,cap),newest:a.next_episode-1,next:{ep:a.next_episode,at:a.airing_at,day:daysAway(a.airing_at*1000)}};
+  }
+  if(!it.episodes||((it.status==='planning'||unchecked.has(it.anilist_id))&&!longAired(it)))return null;
+  return {last:it.episodes,newest:null,next:null};
+}
+// The day's start: on a new day, what was watched on the last one goes to the
+// back of the line, and what was planned but not watched keeps its turn.
+function planStart(p,mine){
+  const today=localDay(),had=new Map(p.start);
+  const recent=(a,b)=>String(b.updated_at).localeCompare(String(a.updated_at));
+  // Finished today: still there to be ticked off.
+  const still=it=>watchingNow(it)||p.added.includes(it.anilist_id)||(p.day===today&&it.status==='completed');
+  const kept=p.start.filter(([id])=>mine.has(id)&&still(mine.get(id)));
+  const fresh=[...mine.values()].filter(it=>!had.has(it.anilist_id)&&(watchingNow(it)||p.added.includes(it.anilist_id))).sort(recent).map(it=>[it.anilist_id,it.progress]);
+  if(p.day===today){
+    // Counted back down, or a rewatch from the start: that's where the day begins then.
+    return [...kept.map(([id,n])=>[id,Math.min(n,mine.get(id).progress)]),...fresh];
+  }
+  const now=([id])=>[id,mine.get(id).progress],moved=([id,n])=>mine.get(id).progress!==n;
+  return [...kept.filter(s=>!moved(s)).map(now),...fresh,...kept.filter(moved).map(now)];
+}
+// {days: [{date, minutes, used, items: [{it, eps, airs}]}], left, added}, or
+// null while the air dates stored on this computer are still being read.
+let _planDay=null; // the day the plan on screen is for
+function planWeek(){
+  if(!_upcoming)return null;
+  _planDay=localDay();
+  const p=planPrefs(),mine=new Map(library.filter(x=>x.media_type==='anime').map(x=>[x.anilist_id,x]));
+  // Choices about titles that have moved on are dropped with them.
+  const next={...p,day:localDay(),added:p.added.filter(id=>mine.has(id)&&mine.get(id).status==='planning'),left:p.left.filter(id=>mine.has(id)&&watchingNow(mine.get(id)))};
+  next.start=planStart({...p,added:next.added},mine);
+  if(library.length&&JSON.stringify(next)!==JSON.stringify(p))savePlan(next);
+  const airing=new Map((_upcoming.airing||[]).map(a=>[a.anilist_id,a])),unchecked=new Set(_upcoming.airing_unchecked||[]),unknown=[];
+  const shows=next.start.filter(([id])=>!next.left.includes(id)).map(([id,from])=>{
+    const it=mine.get(id),out=planOut(it,airing,unchecked);
+    if(!out){if(watchingNow(it)&&!(_checking.airing&&unchecked.has(id)))unknown.push(it);return null;}
+    return {it,out,next:from+1,length:epMinutes(it),turn:-1};
+  }).filter(Boolean);
+  const most=Math.max(...next.time),today=new Date();today.setHours(12,0,0,0);
+  const days=[];
+  for(let d=0;d<PLAN_DAYS;d++){
+    const date=new Date(today);date.setDate(date.getDate()+d);
+    const day={date,minutes:next.time[date.getDay()],used:0,items:[]};days.push(day);
+    // Whatever was watched today beyond its plan isn't planned again.
+    if(d===1)shows.forEach(s=>{s.next=Math.max(s.next,s.it.progress+1);});
+    for(;;){
+      let best=null,rank=null;
+      for(const s of shows){
+        const soon=s.out.next,airs=soon&&s.next===soon.ep&&soon.day<=d;
+        if(!(s.next<=s.out.last||airs))continue;
+        // One longer than any day has time for still gets a day, to itself.
+        if(!(day.used+s.length<=day.minutes||(day.minutes&&!day.items.length&&s.length>most)))continue;
+        // The newest episode of a show you're up to date with comes first, then
+        // whichever show has waited longest.
+        const r=[s.out.newest!=null&&s.next>=s.out.newest&&s.turn!==d?0:1,s.turn];
+        if(!best||r[0]<rank[0]||(r[0]===rank[0]&&r[1]<rank[1])){best=s;rank=r;}
+      }
+      if(!best)break;
+      let item=day.items.find(x=>x.it===best.it);
+      if(!item)day.items.push(item={it:best.it,eps:[],airs:null});
+      item.eps.push(best.next);
+      if(best.out.next&&best.out.next.ep===best.next&&best.out.next.day===d)item.airs=best.out.next.at;
+      best.next++;best.turn=d;day.used+=best.length;
+    }
+  }
+  return {days,unknown,left:next.left.map(id=>mine.get(id)),added:next.added};
+}
+// What you could start in the time that's left over: the Planning list, in the
+// order you ranked it.
+function planIdeas(week,free){
+  if(backlogOrder.anime===null)loadBacklogOrder('anime');
+  const ranks=backlogRanks('anime'),at=it=>ranks[it.id]??Infinity;
+  return library.filter(it=>it.media_type==='anime'&&it.status==='planning'&&!week.added.includes(it.anilist_id)&&it.episodes&&it.progress<it.episodes&&longAired(it)&&epMinutes(it)<=free)
+    .sort((a,b)=>at(a)===at(b)?String(b.updated_at).localeCompare(String(a.updated_at)):at(a)-at(b)).slice(0,HOME_ROWS);
+}
+
+const epsLabel=eps=>eps.length===1?`Episode ${eps[0]}`:`Episodes ${eps[0]}${eps.length===2?' and ':' to '}${eps[eps.length-1]}`;
+// One title on one day; only today's can be ticked off.
+function planRow(x,first,today){
+  const {it,eps,airs}=x,name=displayTitle(it),done=today&&it.progress>=eps[eps.length-1],seen=today?eps.filter(n=>n<=it.progress).length:0;
+  const waits=airs&&airs*1000>Date.now(),next=it.progress+1,can=today&&!done&&!(waits&&next>=eps[eps.length-1]);
+  const sub=joinMeta([it.format==='MOVIE'&&it.episodes===1?'Movie':epsLabel(eps),(it.runtime_minutes?'':'about ')+fmtRunTotal(eps.length*epMinutes(it)),it.status==='planning'?'New':'',
+    !done&&seen?`${seen} of ${eps.length} watched`:'',airs&&!done?`${eps.length>1?`${eps[eps.length-1]} ${waits?'airs':'aired'}`:waits?'Airs':'Aired'} ${airTime(airs)}`:'']);
+  return `<div data-plan="${it.anilist_id}" style="display:flex;align-items:center;gap:14px;padding:8px 0;${first?'':'border-top:1px solid var(--line2);'}">
+    <div data-act="openDetail" data-arg="${it.id}" style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;cursor:pointer;">${titleThumb(it,32,45)}
+      <div style="flex:1;min-width:0;">${upcomingTitle(it)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${esc(sub)}</div></div></div>
+    ${done?'<span style="flex:0 0 auto;font-size:var(--fs-small);font-weight:700;color:var(--good);">&#10003; Watched</span>'
+      :can?`<div data-act="planWatched" data-arg="${it.id}" title="Mark episode ${next} as watched" aria-label="+1 for ${esc(name)}" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 auto;padding:6px 10px;border-radius:8px;background:var(--s3);border:1px solid var(--line);cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t2);">+1</div>`:''}
+  </div>`;
+}
+function homePlan(){
+  const week=planWeek();if(!week)return '';
+  const [today,...rest]=week.days,ahead=rest.find(d=>d.items.length);
+  if(!today.items.length&&!ahead)return '';
+  const line=text=>`<div style="padding:10px 0;font-size:var(--fs-small);color:var(--t3);">${esc(text)}</div>`;
+  const more=today.items.length-HOME_ROWS;
+  return upcomingCard(today.items.length?today.items.slice(0,HOME_ROWS).map((x,i)=>planRow(x,!i,true)).join('')+(more>0?line(`And ${more} more today.`):'')
+    :line(`Nothing planned for today. Next is ${displayTitle(ahead.items[0].it)}, ${dayName(ahead.date)[0]==='Tomorrow'?'tomorrow':'on '+dayName(ahead.date)[0]}.`));
+}
+function planView(){
+  const back=`<div data-act="backPlan" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);margin-bottom:24px;"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>`;
+  const page=body=>`<div style="padding:24px 24px 60px;max-width:1000px;margin:0 auto;animation:rk-fade .25s ease;">${back}
+    <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">Your week</h1>
+    <div style="font-size:var(--fs-small);color:var(--t3);line-height:1.5;margin:8px 0 18px;">What to watch in the next seven days: new episodes on the day they air, then the shows you're watching in turns. Set how much time you have on each weekday. What you don't get to moves to the next day.</div>
+    ${checkFailedLine('airing')}${body}</div>`;
+  const week=planWeek();if(!week)return page(upcomingNote('Working out your week…'));
+  const planned=week.days.some(d=>d.items.length);
+  const small=(act,id,text,label)=>`<div data-act="${act}" data-arg="${id}" aria-label="${esc(label)}" data-hover="color:var(--t1)" style="flex:0 0 auto;padding:8px 4px;font-size:var(--fs-small);font-weight:600;color:var(--t3);cursor:pointer;white-space:nowrap;">${text}</div>`;
+  const seen=new Set();
+  const days=week.days.map((d,i)=>{
+    const [name,date]=dayName(d.date),wd=d.date.getDay(),weekday=d.date.toLocaleDateString('en-US',{weekday:'long'});
+    const rows=d.items.map((x,j)=>{
+      // Once for each title, where it first comes up.
+      const out=seen.has(x.it.id)||x.it.status==='completed'?'':small('planLeave',x.it.anilist_id,'Leave out',`Leave out ${displayTitle(x.it)}`);seen.add(x.it.id);
+      return `<div style="display:flex;align-items:center;gap:12px;"><div style="flex:1;min-width:0;">${planRow(x,!j,!i)}</div><div style="flex:0 0 66px;width:66px;display:flex;justify-content:flex-end;">${out}</div></div>`;
+    }).join('');
+    return `<section data-plan-day="${wd}" aria-label="${weekday}" style="display:flex;gap:20px;${i?'border-top:1px solid var(--line);':''}padding:10px 0;">
+      <div style="flex:0 0 130px;width:130px;padding-top:6px;"><h2 style="font-size:var(--fs-body);font-weight:700;color:${i?'var(--t1)':'var(--accent)'};">${name}</h2><div style="font-size:var(--fs-small);color:var(--t3);margin:3px 0 8px;">${date}</div>
+        <div style="position:relative;display:inline-block;"><select id="in-plan-${wd}" data-change="planTime" data-arg="${wd}" aria-label="Time to watch on ${weekday}s" style="height:30px;background:var(--s2);border:1px solid var(--line);border-radius:8px;padding:0 24px 0 8px;font-size:var(--fs-small);font-weight:600;color:var(--t2);cursor:pointer;">${PLAN_TIMES.map(m=>`<option value="${m}"${m===d.minutes?' selected':''} style="background:var(--s1);color:var(--t1);">${m?fmtRunTotal(m):'No time'}</option>`).join('')}</select><svg width="11" height="11" viewBox="0 0 24 24" aria-hidden="true" style="position:absolute;right:8px;top:10px;pointer-events:none;color:var(--t3);"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div></div>
+      <div style="flex:1;min-width:0;">${rows||`<div style="padding:10px 0;font-size:var(--fs-small);color:var(--t3);">${d.minutes?'Nothing planned':'A day off'}</div>`}</div>
+    </section>`;
+  }).join('');
+  const spare=week.days.map(d=>Math.max(0,d.minutes-d.used)),free=spare.reduce((a,b)=>a+b,0),ideas=planIdeas(week,Math.max(...spare));
+  const rows=(list,end)=>upcomingCard(list.map((it,i)=>`<div style="display:flex;align-items:center;gap:12px;padding:8px 0;${i?'border-top:1px solid var(--line2);':''}">
+    <div data-act="openDetail" data-arg="${it.id}" style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;cursor:pointer;">${titleThumb(it,32,45)}<div style="flex:1;min-width:0;">${upcomingTitle(it)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${esc(joinMeta([it.year,it.format?enumLabel(it.format):null,progressLabel(it)]))}</div></div></div>${end?end(it):''}</div>`).join(''));
+  const part=(title,sub,body)=>`<section style="margin-top:28px;"><h2 style="font-size:var(--fs-head);font-weight:700;">${title}</h2><div style="font-size:var(--fs-small);color:var(--t3);line-height:1.5;margin:4px 0 12px;">${sub}</div>${body}</section>`;
+  return page(`${planned?'':`<div style="margin-bottom:18px;">${upcomingNote(ideas.length?'Nothing to plan yet. Set a show to Watching, or add one from your Planning list below.':"Nothing to plan. Shows you're watching appear here while they have episodes out, or due this week, and a day has time for them.")}</div>`}
+    ${upcomingCard(days)}
+    ${ideas.length?part('Start something new',`You have ${fmtRunTotal(free)} free this week. These are next on your Planning list. One you add moves to Watching at its first +1.`,rows(ideas,it=>actBtn('Add to plan','planAdd',it.anilist_id,false,false,`Add ${displayTitle(it)} to your week`))):''}
+    ${week.unknown.length?part('Not planned',"AniList has no date for their next episode, so it isn't known what's out.",rows(week.unknown)):''}
+    ${week.left.length?part('Left out','Still on your list as Watching, only not in the plan.',rows(week.left,it=>actBtn('Put back','planReturn',it.anilist_id,false,false,`Put ${displayTitle(it)} back in the plan`))):''}`);
+}
+H.openPlan = ()=>{const backTab=navTab();state.plan={back:state.view,backTab};go('plan');};
+H.backPlan = ()=>{const p=state.plan;backTo(p.back,p.backTab);};
+H.planTime = (el)=>changePlan(p=>{p.time[+el.dataset.arg]=+el.value;});
+H.planLeave = (el)=>changePlan(p=>{const id=+el.dataset.arg;if(p.added.includes(id))p.added=p.added.filter(x=>x!==id);else p.left.push(id);});
+H.planReturn = (el)=>changePlan(p=>{p.left=p.left.filter(x=>x!==+el.dataset.arg);});
+// Asked for, so its turn comes first.
+H.planAdd = (el)=>changePlan(p=>{const id=+el.dataset.arg,it=library.find(x=>x.anilist_id===id);if(!it)return;p.added.push(id);p.start=[[id,it.progress],...p.start.filter(s=>s[0]!==id)];});
+H.planWatched = (el)=>{
+  const it=byId(+el.dataset.arg);if(!it)return;
+  if(it.status==='planning'){it.status='watching';backgroundSync(it.id,()=>api.putStatus(it.id,'watching'));}
+  applyProgress(it,it.progress+1);backgroundSync(it.id,()=>api.putProgress(it.id,it.progress));render();
+};
+
 /* ============================================================= sequel radar, airing calendar (PRD 4.43) */
 // Two tabs of the season page. The backend stores what AniList last said and
 // decides what's due a check; this page asks for one at launch, every half
@@ -7108,7 +7301,7 @@ function setUpcoming(r,seq){
   if(!same)renderUpcoming();
   return true;
 }
-function renderUpcoming(){if(!_drag&&['home','season','library'].includes(state.view))renderSoon();}
+function renderUpcoming(){if(!_drag&&['home','season','library','plan'].includes(state.view))renderSoon();}
 // Any edit can change both lists (a show started, a title rated), so they're
 // read again; that never asks AniList.
 async function loadUpcoming(){
@@ -7116,7 +7309,7 @@ async function loadUpcoming(){
   try{setUpcoming(await api.getUpcoming(),seq);}
   catch(e){console.error('upcoming fetch failed:',e);}
   // A show just started has no date yet.
-  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&(state.view==='home'||(state.view==='season'&&state.seasonTab==='airing')))runCheck('airing');
+  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&(['home','plan'].includes(state.view)||(state.view==='season'&&state.seasonTab==='airing')))runCheck('airing');
 }
 // Either answer has both lists, and with two checks at once the later one can
 // have been put together before the other check was done. So then they're read
@@ -7137,16 +7330,17 @@ async function runCheck(kind){
   }catch(e){console.error(`${kind} check failed:`,e);_checkFailed[kind]=true;}
   _checking[kind]=false;
   if(_checksOverlap&&!_checking.airing&&!_checking.sequels){_checksOverlap=false;if(state.connected)loadUpcoming();}
-  if(state.view==='season'&&state.seasonTab===kind)renderUpcoming();
+  if((state.view==='season'&&state.seasonTab===kind)||state.view==='plan')renderUpcoming();
 }
 function checkUpcoming(){runCheck('airing');runCheck('sequels');}
 setInterval(checkUpcoming,UPCOMING_EVERY_MS);
 // Times left tick on their own, without a render; an episode that has aired
 // is looked up again.
 setInterval(()=>{
-  if(state.view!=='season'&&state.view!=='home')return;
+  if(!['season','home','plan'].includes(state.view))return;
+  if(state.view!=='season'&&_planDay&&_planDay!==localDay())render(); // a new day, a new plan
   screenEl.querySelectorAll('[data-airs]').forEach(n=>{n.textContent=airsIn(+n.dataset.airs);});
-  if((state.view==='home'||state.seasonTab==='airing')&&((_upcoming||{}).airing||[]).some(a=>a.airing_at&&a.airing_at*1000<=Date.now()&&!a._aired)){
+  if((['home','plan'].includes(state.view)||state.seasonTab==='airing')&&((_upcoming||{}).airing||[]).some(a=>a.airing_at&&a.airing_at*1000<=Date.now()&&!a._aired)){
     _upcoming.airing.forEach(a=>{a._aired=a.airing_at&&a.airing_at*1000<=Date.now();});
     render();runCheck('airing');
   }
@@ -10393,6 +10587,7 @@ function paletteCommands(){
     page('wrap',`Your ${year} wrap`,'recap share',()=>H.openWrap({dataset:{arg:year}})),
     page('season','This season','seasonal ranking weekly',season('ranking')),
     page('airing','Airing calendar','next episode schedule upcoming',season('airing')),
+    page('plan','Your week','weekly watch planner plan schedule today time',()=>{from('library','anime');H.openPlan();}),
     page('sequels','Sequels coming up','upcoming announced radar',season('sequels')),
     page('changes','Recent changes','undo redo history revert mistake log edits',()=>{from('profile');H.openChanges();}),
     page('settings','Settings','preferences options tray theme disconnect log out',settings()),

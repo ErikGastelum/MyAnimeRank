@@ -659,7 +659,7 @@ A page of sections to put in your own order, and the one the app opens on (backl
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-262 | **Where.** Home is the first tab of the bottom bar, and the app opens on it. A title or page opened from it leads back to it. The actions under "Rate and rank" run as from that tab's Rank menu (FR-207) and end on that tab. |
-| FR-263 | **Sections.** Continue watching and reading (with +1; titles keep their places while you count; anime and manga are never in one row: an Anime/Manga switch beside the heading picks which is shown, this computer remembers it, and with only one of the two in progress that one shows without the switch), Airing this week (up to 5 episodes within 7 days, FR-225's dates), Daily duel (both media types, FR-209), Next in your backlog (the top 5 Planning titles of each type, ranked ones first, with Pick for me), Your smart lists (FR-313), Rate and rank, Sequels to what you rated (3, news first), Your top titles (5 of each type), and Your stats and year (Profile's two previews). A section with nothing to show is left out. |
+| FR-263 | **Sections.** Continue watching and reading (with +1; titles keep their places while you count; anime and manga are never in one row: an Anime/Manga switch beside the heading picks which is shown, this computer remembers it, and with only one of the two in progress that one shows without the switch), Watch today (today's part of the weekly planner, FR-345), Airing this week (up to 5 episodes within 7 days, FR-225's dates), Daily duel (both media types, FR-209), Next in your backlog (the top 5 Planning titles of each type, ranked ones first, with Pick for me), Your smart lists (FR-313), Rate and rank, Sequels to what you rated (3, news first), Your top titles (5 of each type), and Your stats and year (Profile's two previews). A section with nothing to show is left out. |
 | FR-264 | **Customize.** The page itself, edited in place: every section is drawn as it really looks, with your own titles, in a frame with its up and down buttons and Hide. What's in a section can't be clicked meanwhile, so a section can be dragged from anywhere on it. A hidden section is one line in its place, with Show; so is one with nothing to show now. A section moved with the buttons stays where it was on screen while the page moves around it, and dragging near the top or bottom edge scrolls. A bar with Done stays in sight while scrolling. Each change is saved at once, on this computer. "Reset" (to the original layout) shows once something was changed. All of it works from the keyboard, and the command palette (4.47) has Home and Customize Home. |
 | FR-265 | **Adding sections.** Each section is one entry in `HOME_SECTIONS` (frontend/index.html), in the original order. In a layout already saved, a new section comes right after the section before it in that order, and one that no longer exists is ignored. |
 
@@ -789,6 +789,20 @@ An episode logged on AniList by something else, such as a browser extension, sho
 | --- | --- |
 | FR-335 | **Checking.** While the app runs it asks AniList what changed every 5 minutes, and when you come back to its window or open the mini-player (at most every 30 seconds; a sooner return is checked when those are over). A check is one request for the 25 entries changed last, at normal priority (FR-86). Only those changed since the last Pull or check are applied, under FR-23's rules, and only their titles are redrawn, so a search, an open page or a half-done rating stays. In a half-done rating, criteria you haven't moved take a new AniList score. A title whose own edit is still on its way is left to that push, which compares both sides itself (FR-58); a Pull waits up to 3 seconds for a push that's running, then leaves the title to it too. What AniList answered before a save of yours went through is never applied to that title; the next look reads it afresh. A title with an open conflict waits for your answer. If all 25 are new, or no Pull has got through yet, both lists are read whole. A failed check is only logged. A check makes a "before Pull" backup only when there's none from the last 20 hours, so checks don't push out the older ones (FR-103), and it doesn't bring back what a restored backup undid; the next Pull does. |
 | FR-336 | **Rate it.** When a Pull or a check finds a title newly Completed on AniList, a bar at the bottom offers "Rate it", "Re-rate" after a rewatch, or "Rate them" for several. It stays, also after a restart, until they're rated or it's hidden. Titles brought in by a first Pull don't count, nor does one at its last episode that AniList still has as Watching. |
+
+## 4.61 Weekly Planner
+
+What to watch in the next seven days, fitted to the time you have (backlog idea 71). Anime only: manga has no length to plan with. No AniList request of its own and no schema change; `airing_unchecked` is new in GET /upcoming.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-340 | **Your week.** A page with today and the six days after it, each with its episodes, their length, and when one airs that day. It opens from Watch today on Home and from the command palette (4.47). Each weekday has its own time, from none to 8 hours (1 hour on weekdays and 2 on weekends until changed). |
+| FR-341 | **What goes in.** Everything Watching or Rewatching, from the next episode on, and only episodes that are out or come out that week (FR-225's dates). The newest episode of a show you're up to date with comes first, on the day it airs or the next day with time for it. After that shows take turns, whichever has waited longest first. An episode longer than any day's time gets a day to itself. Without a known length it counts as what's usual for its format, shown as "about". |
+| FR-342 | **What's out isn't always known.** A show that airs but has no next date is listed under "Not planned". One AniList hasn't been asked about yet is planned only if it must have finished by now, counting an episode a week from its season's start. |
+| FR-343 | **Keeping up.** +1 ticks off today's episode, here and on AniList, and nothing takes its place until tomorrow. A show finished today stays ticked. The next day, what was planned but not watched comes first, and what was watched goes to the back. |
+| FR-344 | **Your say.** "Leave out" keeps a show out of the plan without changing its status, until "Put back". While a day has time left, up to 5 Planning titles that have finished airing are offered, in the order you ranked them. An added one stays in Planning until its first +1, which moves it to Watching. |
+| FR-345 | **Watch today.** A Home section with today's episodes (up to 5) and +1. With nothing today it names what's next, and with nothing all week it's left out. |
+| FR-346 | **Storage.** The times, what's left out or added, and where the day began are kept on this computer, for each account, by AniList id. The plan itself isn't stored. |
 
 # 5. Data Model
 
@@ -1579,6 +1593,7 @@ Response: {
   airing: [ { media_id, anilist_id, title, title_english, cover_url, status, progress, episodes, next_episode, airing_at } ],   // airing_at: Unix seconds; both null without a date
   sequels: [ { anilist_id, media_type, title, title_english, cover_url, format, airing_status, start_date, next_episode, airing_at,
                news: "announced" | "released" | null, hidden, in_planning, source: { title, title_english, score } } ],
+  airing_unchecked: [anilist_id],   // being watched, but AniList wasn't asked about them yet
   airing_due, sequels_due: boolean
 }
 // PRD 4.43. Stored data only. Every route below answers with the same body.
@@ -2141,6 +2156,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M55 | Recommend to a friend (4.58, FR-322 to FR-325, backlog idea 87): a title and a note as a code, listed for the friend and added only when they choose; the `recommendation` table (schema version 12). |
 | M56 | Add many titles (4.59, FR-328 to FR-334): tick covers or paste a list, and add them together with one status; GET /catalog/popular, POST /catalog/match and POST /library/add, no schema change. |
 | M57 | Changes made elsewhere (4.60, FR-335 and FR-336): AniList is checked every few minutes and on coming back to the app, and finished shows offer a rating; POST /sync/check, no schema change. |
+| M58 | Weekly planner (4.61, FR-340 to FR-346, backlog idea 71): the next seven days of watching, fitted to your time, and Watch today on Home; `airing_unchecked` on GET /upcoming, no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

@@ -147,6 +147,7 @@ impl Db {
     pub fn upcoming(&self, now: DateTime<Utc>) -> DbResult<Value> {
         Ok(json!({
             "airing": self.airing_list()?,
+            "airing_unchecked": self.airing_unchecked()?,
             "sequels": self.sequel_list()?,
             "airing_due": !self.airing_due(now)?.is_empty(),
             "sequels_due": !self.sequels_due(now)?.is_empty(),
@@ -173,6 +174,18 @@ impl Db {
             }))
         })?;
         rows.collect()
+    }
+
+    /// The shows you're watching (AniList ids) AniList hasn't been asked about
+    /// yet, so nobody knows whether they still air.
+    fn airing_unchecked(&self) -> DbResult<Vec<i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT m.anilist_id FROM media m LEFT JOIN airing a ON a.anilist_id = m.anilist_id
+             WHERE {WATCHING} AND a.anilist_id IS NULL ORDER BY m.id"
+        ))?;
+        let ids = stmt.query_map([], |r| r.get(0))?.collect();
+        ids
     }
 
     /// The radar: sequels of titles that are rated now, that you haven't
