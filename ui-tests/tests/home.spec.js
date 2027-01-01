@@ -2,13 +2,16 @@
 
 const { test, expect } = require('../lib/test');
 
-const ALL = ['now', 'plan', 'airing', 'stalled', 'daily', 'backlog', 'lists', 'rate', 'sequels', 'top', 'stats'];
-// Without a smart list, its section has nothing to show.
-const filled = (ids) => ids.filter((id) => id !== 'lists');
+const ALL = ['now', 'plan', 'airing', 'stalled', 'daily', 'past', 'backlog', 'lists', 'rate', 'sequels', 'top', 'stats'];
+// Without a smart list, or a date in a past year, their sections have nothing to show.
+const filled = (ids) => ids.filter((id) => id !== 'lists' && id !== 'past');
 const shown = (page) => page.locator('[data-home]').evaluateAll((els) => els.map((el) => el.dataset.home));
 const listed = (page) => page.locator('[data-home-row]').evaluateAll((els) => els.map((el) => el.dataset.homeRow));
 const section = (page, id) => page.locator(`[data-home="${id}"]`);
 const saveLayout = (page, layout) => page.addInitScript((v) => { if (!sessionStorage.seeded) { sessionStorage.seeded = '1'; localStorage.setItem('mar_home', v); } }, typeof layout === 'string' ? layout : JSON.stringify(layout));
+
+// Or On this day would be there on some days of the year (past.spec.js has it).
+test.beforeEach(({ anilist }) => anilist.clearDates());
 
 test('the app opens on Home with every section', async ({ ui, page }) => {
   await ui.openHome();
@@ -25,7 +28,7 @@ test('sections move and hide, and stay that way', async ({ ui, page }) => {
   await ui.act('homeMove', 'top:-1').click();
   await ui.act('homeMove', 'now:-1').click({ force: true }); // first already: stays
   await ui.act('homeToggle', 'daily').click();
-  const order = ['now', 'plan', 'airing', 'stalled', 'daily', 'backlog', 'lists', 'top', 'rate', 'sequels', 'stats'];
+  const order = ['now', 'plan', 'airing', 'stalled', 'daily', 'past', 'backlog', 'lists', 'top', 'rate', 'sequels', 'stats'];
   expect(await listed(page)).toEqual(order);
   await ui.act('homeCustomize').click();
   const without = order.filter((id) => id !== 'daily');
@@ -51,9 +54,9 @@ test('a section can be dragged down and up', async ({ ui, page }) => {
   await ui.act('homeCustomize').click();
   const row = (id) => page.locator(`[data-home-row="${id}"]`);
   await row('now').dragTo(row('backlog'), { targetPosition: { x: 200, y: 200 } });
-  await expect.poll(() => listed(page)).toEqual(['plan', 'airing', 'stalled', 'daily', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top', 'stats']);
+  await expect.poll(() => listed(page)).toEqual(['plan', 'airing', 'stalled', 'daily', 'past', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top', 'stats']);
   await row('stats').dragTo(row('plan'), { targetPosition: { x: 200, y: 5 } });
-  await expect.poll(() => listed(page)).toEqual(['stats', 'plan', 'airing', 'stalled', 'daily', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top']);
+  await expect.poll(() => listed(page)).toEqual(['stats', 'plan', 'airing', 'stalled', 'daily', 'past', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top']);
   await expect(page.locator('[data-drop-mark]')).toHaveCount(0);
   await expect(row('stats')).toHaveCSS('opacity', '1');
 });
@@ -174,7 +177,7 @@ test('arranging works from the keyboard and keeps the focus', async ({ ui, page 
   for (let i = 0; i < ALL.length + 1; i++) await page.keyboard.press('Enter');
   expect((await listed(page)).at(-1)).toBe('now');
   await expect(down).toBeFocused();
-  await expect(down).toHaveAccessibleName('Move Continue watching and reading down, now 11 of 11');
+  await expect(down).toHaveAccessibleName(`Move Continue watching and reading down, now ${ALL.length} of ${ALL.length}`);
   await ui.act('homeToggle', 'now').focus();
   await page.keyboard.press('Space');
   await expect(ui.act('homeToggle', 'now')).toHaveAccessibleName('Show Continue watching and reading');
