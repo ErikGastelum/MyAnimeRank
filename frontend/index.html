@@ -582,8 +582,11 @@ function roughDateField(id,label,value,act,arg){
 function dateFields(id,arg,fields,width){
   const on=fields.filter(f=>!f[3]),exact=on.filter(([,v,act])=>!isRough(id,arg,act,v)),rough=exact.length>0;
   const to=rough?exact:on,first=to.find(([,v])=>!isFullDate(v))||to[0]; // first: gets the focus
+  // Under the switch, not in its place: a double click on it would drop the day.
+  const cuts=on.some(([,v,act])=>isFullDate(v)&&isRough(id,arg,act,v))?`
+    <div style="display:flex;gap:10px;margin-top:4px;">${fields.map(([label,v,act,off])=>`<div style="${width?`flex:0 0 ${width}px;width:${width}px;`:'flex:1;min-width:0;'}">${!off&&isFullDate(v)&&isRough(id,arg,act,v)?`<span data-act="cutDate" data-arg="${id}:${arg}:${act}" aria-label="${label}: save as ${esc(fmtListDate(v.slice(0,7)))}" data-hover="color:var(--t1)" style="font-size:var(--fs-small);font-weight:600;color:var(--accent);cursor:pointer;">Save as ${esc(fmtListDate(v.slice(0,7)))}</span>`:''}</div>`).join('')}</div>`:'';
   return `<div><div style="display:flex;gap:10px;">${fields.map(([label,v,act,off])=>width?`<div style="flex:0 0 ${width}px;width:${width}px;display:flex;">${dateField(id,label,v,act,arg,off)}</div>`:dateField(id,label,v,act,arg,off)).join('')}</div>
-    <div style="margin-top:6px;"><span data-act="${rough?'roughDates':'exactDates'}" data-title="${id}" data-arg="${arg}" data-fields="${to.map(f=>f[2]).join()}" data-first="${first[2]}" data-hover="color:var(--t1)" style="font-size:var(--fs-small);color:var(--t3);cursor:pointer;">${rough?'I only remember the month or year':`Pick the exact date${on.length>1?'s':''}`}</span></div></div>`;
+    <div style="margin-top:6px;"><span data-act="${rough?'roughDates':'exactDates'}" data-title="${id}" data-arg="${arg}" data-fields="${to.map(f=>f[2]).join()}" data-first="${first[2]}" data-hover="color:var(--t1)" style="font-size:var(--fs-small);color:var(--t3);cursor:pointer;">${rough?'I only remember the month or year':`Pick the exact date${on.length>1?'s':''}`}</span></div>${cuts}</div>`;
 }
 function switchDates(el,rough){
   const {title,arg,fields,first:act0}=el.dataset;
@@ -603,6 +606,15 @@ function setRoughDate(el){
   if(value===box.dataset.value)return;
   box.dataset.value=value;
   saveDates(+id,n,{[DATE_FIELDS[act]]:value||null});
+}
+// "Save as Dec 2026": the fields of a whole date already say its month and year,
+// so there's nothing to change in them to drop the day.
+function cutDate(el){
+  const key=el.dataset.arg,[id,n,act]=key.split(':'),value=screenEl.querySelector(`[data-rough="${key}"]`).dataset.value;
+  if(!isFullDate(value))return; // a month or year picked just before is on its way
+  saveDates(+id,n,{[DATE_FIELDS[act]]:value.slice(0,7)});
+  render();
+  const month=document.getElementById(`in-roughmonth-${key.replace(/:/g,'-')}`);if(month)month.focus();
 }
 // Escape puts back a year typed but not saved yet, as in a date field.
 document.addEventListener('keydown',(e)=>{
@@ -1963,6 +1975,8 @@ async function runPick(){
 }
 // "Something short tonight": a whole title's runtime, as 45 min or 1h 40m.
 function fmtRunTotal(min){return min<60?min+' min':Math.floor(min/60)+'h'+(min%60?' '+(min%60)+'m':'');}
+// Minutes per episode. AniList doesn't always know, so then it's what's usual for the format.
+function epMinutes(it){return it.runtime_minutes||{MOVIE:100,TV_SHORT:5,MUSIC:4}[it.format]||24;}
 function pickLibItem(r){return r?library.find(x=>x.anilist_id===r.anilist_id):null;}
 // FR-147: "Top of my backlog" applies only on Planning, once something is ranked.
 const PICK_BACKLOG_TOP=10;
@@ -2305,6 +2319,7 @@ H.restoreHistory=(el)=>{const it=state.current&&state.current.item;if(it)restore
 // Dates and rewatch log on Detail (watchDatesHtml).
 for(const act in DATE_FIELDS)H[act]=setDate;
 H.setRoughDate=setRoughDate;
+H.cutDate=cutDate;
 H.roughDates=(el)=>switchDates(el,true);
 H.exactDates=(el)=>switchDates(el,false);
 H.retryDates=(el)=>{const [id,n]=el.dataset.arg.split(':');saveDates(+id,n,{});};
@@ -3792,11 +3807,12 @@ function homeNow(){
   items=items.filter(x=>x.media_type===mt).sort((a,b)=>at(a)-at(b));
   if(!items.length)return '';
   return `<div data-shelf="home-now:${mt}" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:10px;">${items.map(it=>{
-    const total=totalCount(it),name=displayTitle(it);
+    const total=totalCount(it),name=displayTitle(it),left=timeLeftLabel(it);
     return `<div style="flex:0 0 120px;width:120px;min-width:0;">
       ${realCover(it,`data-act="openDetail" data-arg="${it.id}" title="${esc(name)}"`,'')}
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;min-height:28px;"><span style="font-size:var(--fs-small);color:var(--t3);">${esc(progressLabel(it))}</span>
         ${total!=null&&it.progress>=total?'':`<span data-act="incProgress" data-arg="${it.id}" title="+1 progress" aria-label="+1 for ${esc(name)}" data-hover="border-color:var(--accent);color:var(--t1)" style="flex:0 0 auto;padding:4px 7px;border-radius:7px;background:var(--s3);border:1px solid var(--line);cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t2);">+1</span>`}</div>
+      ${left?`<div data-left title="${esc(left.tip)}" style="font-size:var(--fs-small);color:var(--t3);margin-top:2px;">${left.text}</div>`:''}
     </div>`;}).join('')}</div>`;
 }
 function homeAiring(){
@@ -3975,6 +3991,62 @@ root.addEventListener('drop',(e)=>{
   endDrag(()=>{if(moved)homeScrollTo(id,y);});
 });
 
+/* ---- time left (PRD 4.62) ----
+   How long an anime takes from where you are to its end, in watching time.
+   null when there's nothing to say: manga, a finished title, and one without
+   an episode count that isn't known to be airing. Else
+     eps, min   episodes and minutes to the end; null without a count
+     out        of those, how many have aired; null unless it's airing and the
+                air date of the next one is known (only for what you're watching)
+     ends       when the last one airs, a Unix time; null likewise
+     endsExact  that's AniList's date, not counted on a week an episode
+     about      AniList has no episode length, so the minutes are a guess
+   Its callers ask for every title at each redraw, so it only looks things up. */
+function timeLeft(it){
+  if(it.media_type!=='anime'||it.status==='completed')return null;
+  const seen=it.progress||0,total=it.episodes||null,about=!it.runtime_minutes;
+  if(total&&seen>=total)return null;
+  const eps=total?total-seen:null,min=eps&&eps*epMinutes(it);
+  const a=inProgress(it)?((_upcoming||{}).airing||[]).find(x=>x.media_id===it.id):null;
+  if(!a||!a.next_episode||!a.airing_at)return eps?{eps,min,out:null,ends:null,endsExact:false,about}:null;
+  const aired=a.next_episode-(a.airing_at*1000<=Date.now()?0:1);
+  const more=total?total-a.next_episode:-1; // after the next one
+  return {eps,min,out:Math.max(0,Math.min(aired,total||aired)-seen),ends:more>=0?a.airing_at+more*7*86400:null,endsExact:more===0,about};
+}
+// "2h 48m"; past 100 hours the minutes say nothing.
+const fmtWatchTime=(min,about)=>(about?'about ':'')+(min>=6000?Math.round(min/60)+'h':fmtRunTotal(min));
+const epCount=(n)=>`${n} episode${n===1?'':'s'}`;
+// One line for a card or a row, and the whole of it for its tooltip.
+function timeLeftLabel(it){
+  const t=timeLeft(it);if(!t)return null;
+  const out=t.out&&`${fmtWatchTime(t.out*epMinutes(it),t.about)} out now`;
+  if(t.eps==null)return out?{text:out,tip:`${epCount(t.out)} out that you haven't watched. AniList doesn't say how many there will be.`}:null;
+  const text=fmtWatchTime(t.min,t.about)+(it.progress||inProgress(it)?' left':'');
+  const tip=[`${epCount(t.eps)} to go`,t.out==null?'':t.out?`${t.out} of them out now (${fmtWatchTime(t.out*epMinutes(it),t.about)})`:'none of them out yet',
+    t.ends&&t.ends*1000>Date.now()?`the last one airs ${endsOn(t)}`:'',t.about?"AniList has no episode length, so this is a guess":''].filter(Boolean).join(', ');
+  return {text,tip};
+}
+const endsOn=(t)=>(t.endsExact?'':'around ')+dayName(t.ends*1000)[1];
+// The rows of a title's page, as [label, HTML].
+function timeLeftFacts(it){
+  const t=timeLeft(it);if(!t)return [];
+  const say=(n)=>`${fmtWatchTime(n*epMinutes(it),t.about)}, ${epCount(n)}`;
+  // A movie's length is already beside its format.
+  const whole=!t.eps||(it.format==='MOVIE'&&it.episodes===1)?null:say(t.eps);
+  return [
+    [it.progress||inProgress(it)?'Time left':'Time to watch',whole&&(t.about?`<span title="AniList has no episode length, so this is a guess">${whole}</span>`:whole)],
+    ['Out now',t.out==null?null:t.out?say(t.out):"You're caught up"],
+    ['Last episode',t.ends&&t.ends*1000>Date.now()?(t.endsExact?endsOn(t):`<span title="If one airs every week until then">${endsOn(t)}</span>`):null],
+  ];
+}
+// Under a status: what all of its titles add up to.
+function timeLeftTotal(rows){
+  const all=rows.map(timeLeft).filter(t=>t&&t.eps!=null),none=rows.length-all.length;
+  if(!all.length)return null;
+  return {text:fmtWatchTime(all.reduce((n,t)=>n+t.min,0),all.some(t=>t.about)),
+    tip:`To watch all of these to the end${none?`, without ${none} that AniList has no episode count for`:''}`};
+}
+
 /* ---- library (Anime/Manga tab) ---- */
 // Every way to rate or rank a tab, each with a line saying what it does, for
 // its Rank menu and the command palette. The dot is new ratings worth a round
@@ -3990,11 +4062,13 @@ function rankActions(mt){
     gaps?{act:'openCleanup',title:`Clean up your ${mt}`,sub:gaps}:null,
   ].filter(Boolean);
 }
+// Anime and Manga share the sort, but manga has no time left.
+const libSort=()=>state.mediaType==='manga'&&state.libSort==='left'?'score':state.libSort;
 function libraryView(){
   const mt=state.mediaType;
   const label=mt==='anime'?'anime':'manga';
   const critSortOpts=crits(mt).map(c=>[c.key,c.label]);
-  const sortOpts=[['score','Score'],['title','Title'],['progress','Progress'],['updated','Last updated'],...critSortOpts];
+  const sortOpts=[['score','Score'],['title','Title'],['progress','Progress'],['updated','Last updated'],...(mt==='anime'?[['left','Time left']]:[]),...critSortOpts];
   const tabItems=library.filter(x=>x.media_type===mt);
   const unratedCount=unratedQueue(mt).length;
   const genreOpts=[...new Set(tabItems.flatMap(x=>x.genres||[]))].sort();
@@ -4005,13 +4079,16 @@ function libraryView(){
     && (!state.libGenre||(x.genres||[]).includes(state.libGenre))
     && (!state.libYear||x.year===state.libYear));
   const critKeys=['story','characters','animation','audio','enjoyment'];
+  const left=libSort()==='left'?new Map(items.map(x=>[x,(timeLeft(x)||{}).min])):null;
   const sorter={
     score:(a,b)=>((b.rating?b.rating.overall:-1)-(a.rating?a.rating.overall:-1)),
     title:(a,b)=>displayTitle(a).localeCompare(displayTitle(b)),
     progress:(a,b)=>b.progress-a.progress,
     updated:(a,b)=>String(b.updated_at).localeCompare(String(a.updated_at)),
+    // Shortest first; with nothing left or no count, last.
+    left:(a,b)=>{const at=x=>left.get(x)??Number.MAX_VALUE;return at(a)-at(b);},
     ...Object.fromEntries(critKeys.map(k=>[k,(a,b)=>((b.rating?(b.rating[k]??0):-1)-(a.rating?(a.rating[k]??0):-1))])),
-  }[state.libSort];
+  }[libSort()];
   items=items.slice().sort(sorter);
 
   const chev='<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
@@ -4037,8 +4114,8 @@ function libraryView(){
 
   // FR-121: dragging only means something in a ranked order.
   const dragBy=reorderKey()&&tabItems.some(reorderable)?reorderKey():null;
-  const sortMenu=menu('Sort',btn('data-act="toggleLibMenu" data-arg="Sort" title="Sort"',`Sort: ${esc(sortOpts.find(o=>o[0]===state.libSort)?.[1]||'Score')}${chev}`),210,
-    sortOpts.map(o=>opt('setLibSort',o[0],o[1],state.libSort===o[0])).join('')
+  const sortMenu=menu('Sort',btn('data-act="toggleLibMenu" data-arg="Sort" title="Sort"',`Sort: ${esc(sortOpts.find(o=>o[0]===libSort())?.[1]||'Score')}${chev}`),210,
+    sortOpts.map(o=>opt('setLibSort',o[0],o[1],libSort()===o[0])).join('')
       +(dragBy?`<div style="border-top:1px solid var(--line);margin-top:6px;padding:9px 10px 6px;font-size:var(--fs-small);color:var(--t3);line-height:1.45;">Drag a title by its dots to move it ${dragBy==='overall'?'in your ranking':`by ${esc(duelCritLabel(mt,dragBy))}`}, or press Alt+&uarr; or Alt+&darr; on it and then Enter. You'll see the score changes before anything is saved.</div>`:''));
 
   const bulk=state.bulk&&state.bulk.mt===mt?state.bulk:null;
@@ -4069,7 +4146,7 @@ function libraryView(){
   const ranks=backlogRanks(mt);
   const sections=order.map(status=>{
     let rows=items.filter(x=>x.status===status);
-    if(status==='planning'&&state.libSort==='score'){
+    if(status==='planning'&&libSort()==='score'){
       const at=(x)=>ranks[x.id]??Infinity;
       rows=rows.map((x,i)=>[x,i]).sort((p,q)=>(at(p[0])-at(q[0]))||(p[1]-q[1])).map(p=>p[0]);
     }
@@ -4109,11 +4186,13 @@ function libraryView(){
         }
       }
       const ticked=bulk?sec.rows.filter(x=>bulk.ids.has(x.id)).length:0,all=ticked===sec.rows.length,label=STATUS_LABEL[sec.status];
+      const time=mt==='anime'&&!['completed','dropped'].includes(sec.status)?timeLeftTotal(sec.rows):null;
       return `<div style="border-bottom:1px solid var(--line2);">
         <div style="display:flex;align-items:center;gap:14px;">
         <div data-act="toggleSec" data-arg="${mt}:${sec.status}" style="flex:1;min-width:0;display:flex;align-items:center;gap:10px;padding:14px 4px;cursor:pointer;">
           <svg width="12" height="12" viewBox="0 0 24 24" style="transform:rotate(${exp?90:0}deg);transition:transform .15s;color:var(--t3);flex:0 0 auto;"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span style="font-weight:700;font-size:var(--fs-body);flex:1;">${STATUS_LABEL[sec.status]}</span>
+          ${time?`<span data-left-total title="${esc(time.tip)}" style="font-size:var(--fs-small);color:var(--t3);white-space:nowrap;">${time.text}${sec.status==='planning'?'':' left'}</span>`:''}
           <span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t4);">${ticked?`<span style="color:var(--accent);">${ticked} of </span>`:''}${sec.rows.length}</span>
         </div>
         ${bulk?`<div data-act="bulkPickAll" data-arg="${sec.status}" data-ids="${sec.rows.map(x=>x.id).join()}" aria-label="${all?`Clear all ${label}`:`Select all ${label}`}" data-hover="filter:brightness(1.15)" style="flex:0 0 74px;padding:8px 0;text-align:right;cursor:pointer;font-size:var(--fs-body);font-weight:600;color:var(--accent);white-space:nowrap;">${all?'Clear':'Select all'}</div>`:''}
@@ -4133,7 +4212,7 @@ function libRow(it,rank){
   const rep=it.repeat_count>0;
   // Nothing left to count once a known total is reached; an empty slot of the
   // same width keeps the score badges lined up with rows that still have +1.
-  const total=totalCount(it),done=total!=null&&it.progress>=total;
+  const total=totalCount(it),done=total!=null&&it.progress>=total,left=timeLeftLabel(it);
   const repLabel=(it.media_type==='anime'?'↺ ':'↺ ')+it.repeat_count+'×';
   // Drag to reorder (PRD 4.18): rated rows carry their id for the drop
   // order; only app-rated rows can be picked up, by the grip in the margin.
@@ -4152,6 +4231,7 @@ function libRow(it,rank){
       <div style="display:flex;align-items:center;gap:7px;margin-top:3px;">
         ${rank?`<span title="#${rank} in your ranked backlog" style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);border-radius:5px;padding:2px 6px;">#${rank}</span>`:''}
         <span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t4);">${esc(progressLabel(it))}</span>
+        ${left?`<span data-left title="${esc(left.tip)}" style="font-size:var(--fs-small);color:var(--t3);white-space:nowrap;">${left.text}</span>`:''}
         ${own?'':`<span style="font-size:var(--fs-small);color:var(--t3);">${STATUS_LABEL[it.status]}</span>`}
         ${rep?`<span style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--t3);background:var(--s3);border-radius:5px;padding:2px 6px;">${repLabel}</span>`:''}
         ${it.push_rejected?`<span title="AniList refused the last change: ${esc(it.push_rejected)}" style="font-family:'Overpass Mono',monospace;font-size:var(--fs-small);font-weight:700;color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,transparent);border-radius:5px;padding:2px 6px;">AniList refused</span>`:''}
@@ -6250,6 +6330,7 @@ function detailView(){
     ['Format',esc([enumLabel(it.format)||(anime?'Anime':'Manga'),
       anime?(it.format==='MOVIE'&&it.episodes===1?null:plural(it.episodes,'episode','episodes')):plural(it.chapters,'chapter','chapters'),
       anime&&it.format==='MOVIE'&&it.runtime_minutes!=null?it.runtime_minutes+' min':null].filter(Boolean).join(', '))],
+    ...timeLeftFacts(it),
     ['Released',esc([enumLabel(it.season),it.year].filter(Boolean).join(' '))],
     [(it.producers||[]).length>1?'Studios':'Studio',esc((it.producers||[]).join(', '))],
     ['Community',it.avg_score!=null?fmtScore(it.avg_score)+(gap!=null?` <span title="Your score against AniList's average" style="font-weight:500;color:${gap>=0?'var(--good)':'var(--bad)'};">(you: ${gap>=0?'+':'−'}${Math.abs(gap).toFixed(1)})</span>`:''):null],
@@ -8080,7 +8161,7 @@ async function wrapSaveShare(){
 // deliver reliably (see H.trackInput). The window turns off Tauri's own file
 // drop handling (dragDropEnabled: false) so these events reach the page.
 function reorderKey(){
-  const s=state.libSort;
+  const s=libSort();
   if(s==='score')return 'overall';
   return crits(state.mediaType).some(c=>c.key===s)?s:null;
 }

@@ -62,6 +62,10 @@ out, and no progress for 3 weeks. Keep, pause or drop each from there.
 **Select** on the Anime and Manga tabs changes the status of many titles at once.
 It says how many before it does, and names any title AniList didn't take.
 
+**Time left** says how long an anime takes to finish from where you are, on its page,
+in the Anime tab (which can sort by it) and on Home. For a show that's still airing, its
+page also says how much is out now and about when the last episode airs.
+
 **Smart lists** on the Anime and Manga tabs fill themselves: set rules such as
 "unrated, up to 12 episodes" once, and the list always shows what matches.
 
