@@ -3474,7 +3474,7 @@ function render(){
   }
 
   if(focusId&&!around){const n=document.getElementById(focusId);if(n){n.focus();try{n.setSelectionRange(selStart,selEnd);}catch(e){}}}
-  if(top){const n=document.getElementById('main-scroll');if(n){n.scrollTop=top;homeKeepInView(n,inView);}}
+  if(top){const n=document.getElementById('main-scroll');if(n)n.scrollTop=top+homeMoved(n,inView);}
   screenEl.querySelectorAll('[data-shelf]').forEach(n=>{if(shelves[n.dataset.shelf])n.scrollLeft=shelves[n.dataset.shelf];});
   Object.keys(kept).forEach(id=>{const n=document.getElementById(id);if(n)n.scrollTop=kept[id];});
   wireHover(screenEl);
@@ -3937,11 +3937,14 @@ function homeInView(scroller){
     return {id:n.dataset.home,y:homePlace(scroller,n),shows:shows>0&&n.matches(on)?Infinity:shows};
   }).filter(s=>s.shows>0).sort((a,b)=>b.shows===a.shows?0:b.shows-a.shows);
 }
-function homeKeepInView(scroller,inView){
+// How far the first of them that's still there has moved. Scrolled in one go
+// with the rest: a page that got shorter would cut off a step in between.
+function homeMoved(scroller,inView){
   for(const {id,y} of inView){
     const n=scroller.querySelector(`[data-home="${id}"]`);
-    if(n){scroller.scrollTop+=homePlace(scroller,n)-y;return;}
+    if(n)return homePlace(scroller,n)-y;
   }
+  return 0;
 }
 // Scrolls so that a section just moved has its top at this height in the
 // window: its buttons stay under the pointer, and it's never lost from sight.
