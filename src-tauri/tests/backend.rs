@@ -10192,16 +10192,24 @@ async fn airing_calendar_lists_what_you_watch_by_when_it_airs() {
     let list: Vec<(i64, Option<i64>)> =
         r["airing"].as_array().unwrap().iter().map(|a| (a["anilist_id"].as_i64().unwrap(), a["next_episode"].as_i64())).collect();
     assert_eq!(list, [(2, Some(3)), (1, Some(8)), (3, None)]);
-    assert_eq!(r["airing_due"], false);
+    assert_eq!((&r["airing_due"], &r["airing_unchecked"]), (&json!(false), &json!([])));
 
     // Due again once an episode has aired, after six hours, and for a show just started.
     let due = |minutes: i64| !st.db.airing_due(now + chrono::Duration::minutes(minutes)).unwrap().is_empty();
     assert_eq!([due(30), due(61), due(6 * 60 + 1)], [false, true, true]);
     add_title(&st, &fields(7, "anime"), "watching", None);
-    assert_eq!(st.db.upcoming(now).unwrap()["airing_due"], true);
+    let before = st.db.upcoming(now).unwrap();
+    assert_eq!((&before["airing_due"], &before["airing_unchecked"]), (&json!(true), &json!([7])));
     call(&st, "POST", "/upcoming/airing", None).await;
     call(&st, "POST", "/upcoming/airing", None).await;
     assert_eq!(fake.calls().len(), 2, "a show AniList doesn't answer for isn't asked about every time");
+
+    // One title, not started yet: for the weekly planner.
+    nodes.lock().unwrap().extend([show(5, "FINISHED", Value::Null)]);
+    for (id, status) in [(5, json!("FINISHED")), (8, Value::Null)] {
+        let (s, r) = call(&st, "POST", &format!("/upcoming/airing/{id}"), None).await;
+        assert_eq!((s, &r["airing_status"]), (200, &status), "{id}");
+    }
 }
 
 // ------------------------------------------------ stalled shows (PRD 4.63) ----

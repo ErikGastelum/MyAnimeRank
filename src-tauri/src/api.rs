@@ -290,6 +290,7 @@ pub fn router(st: Shared) -> Router {
         .route("/season", get(get_season))
         .route("/upcoming", get(get_upcoming))
         .route("/upcoming/airing", post(check_airing))
+        .route("/upcoming/airing/{id}", post(check_one_airing))
         .route("/upcoming/sequels", post(check_sequels))
         .route("/upcoming/seen", post(sequels_seen))
         .route("/upcoming/sequels/{id}", put(hide_sequel))
@@ -2025,6 +2026,15 @@ async fn check_airing(State(st): State<Shared>) -> ApiResult {
         st.db.save_airing(ids, &shows, chrono::Utc::now())?;
     }
     get_upcoming(State(st)).await
+}
+
+/// PRD 4.61. Asks AniList where one title's airing stands, whatever its status
+/// in the library: the planner only plans a title you haven't started once
+/// it's all out. The library doesn't store that itself.
+async fn check_one_airing(State(st): State<Shared>, Id(anilist_id): Id) -> ApiResult {
+    let found = st.anilist.airing(&[anilist_id]).await?;
+    st.db.save_airing(&[anilist_id], &found, chrono::Utc::now())?;
+    ok(json!({"airing_status": found.first().and_then(|s| s.status.as_deref())}))
 }
 
 /// FR-227: looks up the sequels of the next 50 rated titles that are due, at

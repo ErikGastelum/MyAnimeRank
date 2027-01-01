@@ -56,6 +56,10 @@ to choose the colors yourself.
 The app opens on **Home**. **Customize** there lets you move its sections and
 hide the ones you don't want, right on the page, so you see the result as you go.
 
+**Your week**, from **Watch today** on Home, plans what to watch over the next seven
+days: new episodes on the day they air, then the shows you're watching in turns,
+in the time you set for each weekday.
+
 **Stalled shows** on Home lists the shows you dropped off: watching, with an episode
 out, and no progress for 3 weeks. Keep, pause or drop each from there.
 
