@@ -6360,7 +6360,7 @@ async fn an_open_criteria_conflict_keeps_the_rating_off_every_push() {
     let st = state_with(&fake);
     login(&st);
     let id = rated_locally(&st, 7, neverland());
-    st.db.save_criteria_conflict(id, &anilist_criteria).unwrap();
+    st.db.save_criteria_conflict(id, &anilist_criteria, None).unwrap();
 
     // A guarded push (say, a progress change) still sends status and
     // progress, but neither the overall nor the criteria.
@@ -10268,30 +10268,31 @@ async fn undoing_a_change_to_a_stalled_show_makes_it_stalled_again() {
 
 #[test]
 fn an_older_library_knows_when_each_title_was_last_touched() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("library.db");
-    let db = Db::open(&path).unwrap();
-    let ids: Vec<i64> = (1..=2).map(|n| db.insert_or_update_media(&fields(n, "anime"), Some("watching")).unwrap()).collect();
-    drop(db);
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    // The first came with a Pull in June, last changed there in January; the
-    // second was changed here since.
-    conn.execute_batch(
-        "ALTER TABLE media DROP COLUMN active_at; ALTER TABLE media DROP COLUMN kept_at; ALTER TABLE airing DROP COLUMN ended_on;
-         ALTER TABLE edit_title DROP COLUMN active_before; PRAGMA user_version = 14;
-         UPDATE media SET updated_at = '2026-06-01T00:00:00+00:00', last_synced_at = '2026-06-01T00:00:00+00:00', remote_synced_at = '2026-01-01T00:00:00+00:00';
-         UPDATE media SET updated_at = '2026-07-01T00:00:00+00:00' WHERE anilist_id = 2;",
-    )
-    .unwrap();
-    drop(conn);
-    let db = Db::open(&path).unwrap();
-    assert_eq!((kinds(&db.list_backups().unwrap()), user_version(&path)), (vec![Kind::Migration], db::SCHEMA_VERSION));
-    drop(db);
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let at = |id: i64| conn.query_row("SELECT active_at FROM media WHERE id = ?", [id], |r| r.get::<_, String>(0)).unwrap();
-    assert_eq!([at(ids[0]), at(ids[1])], ["2026-01-01T00:00:00+00:00", "2026-07-01T00:00:00+00:00"]);
-    for (table, col) in [("media", "kept_at"), ("airing", "ended_on"), ("edit_title", "active_before")] {
-        assert!(has_column(&path, table, col), "{table}.{col}");
+    for (version, older) in [(14, "ALTER TABLE criteria_conflict DROP COLUMN overall;"), (15, "")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Db::open(&path).unwrap();
+        let ids: Vec<i64> = (1..=2).map(|n| db.insert_or_update_media(&fields(n, "anime"), Some("watching")).unwrap()).collect();
+        drop(db);
+        // The first came with a Pull in June, last changed there in January; the
+        // second was changed here since.
+        let old = format!(
+            "{older} ALTER TABLE media DROP COLUMN active_at; ALTER TABLE media DROP COLUMN kept_at; ALTER TABLE airing DROP COLUMN ended_on;
+             ALTER TABLE edit_title DROP COLUMN active_before; PRAGMA user_version = {version};
+             UPDATE media SET updated_at = '2026-06-01T00:00:00+00:00', last_synced_at = '2026-06-01T00:00:00+00:00', remote_synced_at = '2026-01-01T00:00:00+00:00';
+             UPDATE media SET updated_at = '2026-07-01T00:00:00+00:00' WHERE anilist_id = 2;"
+        );
+        rusqlite::Connection::open(&path).unwrap().execute_batch(&old).unwrap();
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!((kinds(&db.list_backups().unwrap()), user_version(&path)), (vec![Kind::Migration], db::SCHEMA_VERSION), "from {version}");
+        drop(db);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let at = |id: i64| conn.query_row("SELECT active_at FROM media WHERE id = ?", [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!([at(ids[0]), at(ids[1])], ["2026-01-01T00:00:00+00:00", "2026-07-01T00:00:00+00:00"], "from {version}");
+        for (table, col) in [("media", "kept_at"), ("airing", "ended_on"), ("edit_title", "active_before"), ("criteria_conflict", "overall")] {
+            assert!(has_column(&path, table, col), "{table}.{col} from {version}");
+        }
     }
 }
 
@@ -11047,7 +11048,7 @@ async fn a_change_that_waits_never_goes_to_the_next_account() {
         };
         st.db.upsert_rating(id, &scores(7.0)).unwrap();
         if how == "keep rating" {
-            st.db.save_criteria_conflict(id, &scores(6.0)).unwrap();
+            st.db.save_criteria_conflict(id, &scores(6.0), None).unwrap();
         }
         fill(&st.anilist, limiter::BUDGET - 1, Duration::ZERO).await;
         let request = |method: &'static str, path: String, body: Value| {
