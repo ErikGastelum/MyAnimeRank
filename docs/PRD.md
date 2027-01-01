@@ -371,7 +371,7 @@ Backlog idea 16. One page that ranks every entry of a franchise together: season
 | --- | --- |
 | FR-153 | A title's franchise page lists its Rate Series chain (FR-44) and its side entries (FR-69: one PARENT, SIDE_STORY, ALTERNATIVE, SPIN_OFF or SUMMARY edge from any chain entry), same `media_type` only, in the library or not. Each row shows the entry's format, start year, whether it is a side entry, and "Not rated yet" or "Not in your library" when that applies. |
 | FR-154 | Rated entries are ranked by your overall, highest first, ties in release order with chain entries before side entries; unrated entries and entries not in the library follow, unranked, in that same order. Each row shows every criterion of its media type and the overall, and when at least two entries have real criteria the best score in each column is highlighted. A rating that only copied AniList's overall (FR-82) shows its overall and ranks by it, with no criteria. |
-| FR-155 | Detail shows a "Franchise" button for a library title that has a chain or side relation of its own media type, or an ADAPTATION or SOURCE relation to the other one. Clicking a row opens that title's Detail, and Back from it returns to the franchise page, reloaded. Back from the franchise page returns to the Detail it was opened from. |
+| FR-155 | Detail shows a "Franchise" button for a library title that has a chain or side relation of its own media type, or an ADAPTATION or SOURCE relation to the other one. Clicking a row opens that title's Detail, and Back from it returns to the franchise page, reloaded. Back from the franchise page returns to the Detail it was opened from. The page has two tabs, this ranking and the watch order (4.66), and the button opens the ranking. |
 | FR-156 | The page comes from `GET /media/{id}/franchise` (§7), walked live like `/series` (FR-49). When AniList can't be read for the whole franchise, the page shows what was reached with "Couldn't load the whole franchise" and Retry. |
 
 ## 4.25 Adaptation Face-off
@@ -828,6 +828,18 @@ The shows you started and dropped off, so you can go on with them or let them go
 | FR-363 | **Deciding.** "Still watching" leaves the show out for 3 more weeks; it's only kept here and AniList isn't told. Pause and Drop change its status here and on AniList (FR-24), as a bulk edit of one title does. Each has Undo, and the show is then back on the list. |
 | FR-364 | **When you last watched.** Kept per title from every change of progress or status, made here or on AniList (then with AniList's time). For a library from before this, it starts as the last change of any kind, so a title edited lately can take up to 3 weeks to show up. Undoing a change puts the earlier time back. Air dates are checked as in FR-228; no extra requests. |
 
+## 4.66 Watch Order
+
+A series in order, and which season, movie or special to watch next. For manga the same is called "Reading order". It builds on the franchise walk (FR-44, FR-69) and is a tab on the franchise page (4.24). AniList has no watch order, so it is worked out, and the page says so. Nothing is stored and there is no schema change. The logic lives in `src-tauri/src/watch_order.rs`.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-390 | **The order.** Release date, as Rate Series has it (FR-44). The chain is numbered. Side stories sit among it, by date, as "Optional". Recaps (also ones in the chain that AniList calls a summary), spin-offs, other versions and the main series of a spin-off are listed apart, under "Around the series". Chain entries AniList links as alternatives name each other as "Another version of". Music videos are left out, and adult titles too unless they're yours or the page was opened from one. Each row has the format, the date as far as AniList knows it, and your status, "Not out yet" or "Cancelled". |
+| FR-391 | **A film or OVA beside a series.** AniList links these only to their parent. When nothing in a title's own chain is a TV show, TV short, ONA, manga or novel, the order is its parent's, with this title in it. If the parent doesn't list it, it keeps its own. The Ranked tab stays as in FR-153. |
+| FR-392 | **What's next.** At the top, from your list. Something in the chain you're watching comes first (the latest one). Otherwise it's the earliest chain entry that is out and isn't Completed or Rewatching ("Start with" when none is). If you finished a later one, it says so. An OVA, special or one-shot is offered in its place, but not before you've started and not once you're past it, unless the series has nothing else. A dropped entry is where you stopped, and is named as that; one you went on past is skipped. With only unreleased ones left it names the first and its date; with none, you're all caught up, with how many optional ones are left. Cancelled entries are never next. |
+| FR-393 | **Two versions of one part.** Seeing either version counts (Mugen Train as a film or a season), unless something that follows needs the other: an entry whose only prequels are ones you haven't seen. An unseen version of what's next is named beside it. |
+| FR-394 | **Where.** "Watch order" beside Series on a title's page, in the library or not, when AniList links it to another title of its media type, and in the command palette (4.47). "Franchise" opens the same page on Ranked. A row opens its title, and Back returns, reloaded. "Add to Planning" adds the next one when it isn't in the library. If AniList couldn't be read for the whole series, the page shows what was reached with Retry (FR-156) and names no next. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -1228,7 +1240,7 @@ Response: { relations: [ { anilist_id, type, title, title_english, cover_url, fo
 ## GET /media/{id}/series
 
 ```
-Response: { entries: [ { anilist_id, media_id: number|null, media_type, title, title_english, cover_url, format, start_date: { year, month, day }, in_library, score: number|null } ], side_anilist_ids: [number], partial: boolean, error: string|null }
+Response: { entries: [ { anilist_id, media_id: number|null, media_type, title, title_english, cover_url, format, airing_status: string|null, is_adult, start_date: { year, month, day }, in_library, score: number|null } ], side_anilist_ids: [number], partial: boolean, error: string|null }
 // The title's franchise (FR-44, FR-69), the same from every entry in it. Walked live over PREQUEL and SEQUEL edges in both directions, following every candidate, same media_type only; never persisted (FR-49). entries are sorted by start date (FR-44). side_anilist_ids are the same-media_type titles one PARENT, SIDE_STORY, ALTERNATIVE, SPIN_OFF or SUMMARY edge from any entry, in the library or not.
 // A failed AniList request still answers 200: partial: true, error says why, and entries are what was reached before it. The server keeps nothing between calls, so asking again walks the whole series again. 404 if {id} isn't a library title.
 ```
@@ -1236,9 +1248,16 @@ Response: { entries: [ { anilist_id, media_id: number|null, media_type, title, t
 ## GET /media/{id}/franchise
 
 ```
-Response: { media_type, anilist_id, entries: [ entry & { part: "main"|"side", rank: number|null } ], adaptations: [ entry ], faceoffs: [ { anime_anilist_id, manga_anilist_id, criteria: [ { criterion, anime, manga, diff } ]|null, anime_shared: number|null, manga_shared: number|null, winner: "anime"|"manga"|"draw"|null } ], partial: boolean, error: string|null }
-// entry = { anilist_id, media_id: number|null, media_type, title, title_english, cover_url, format, start_date: { year, month, day }, in_library, status: string|null, rating: { story, characters, animation, audio, enjoyment, overall, source }|null }
+Response: { media_type, anilist_id, entries: [ entry & { part: "main"|"side", rank: number|null } ], adaptations: [ entry ], faceoffs: [ { anime_anilist_id, manga_anilist_id, criteria: [ { criterion, anime, manga, diff } ]|null, anime_shared: number|null, manga_shared: number|null, winner: "anime"|"manga"|"draw"|null } ], watch_order: { next: { kind: "start"|"next"|"continue"|"waiting"|"dropped"|"done", anilist_id: number|null, later_seen: boolean }|null, entries: [ entry & { role: "main"|"optional"|"recap"|"spin_off"|"other_version"|"main_series", versions: [number] } ] }, partial: boolean, error: string|null }
+// entry = { anilist_id, media_id: number|null, media_type, title, title_english, cover_url, format, airing_status: string|null, is_adult, start_date: { year, month, day }, in_library, status: string|null, rating: { story, characters, animation, audio, enjoyment, overall, source }|null }
 // Ideas 16 and 10 (FR-153 to FR-160). The same live walk as /series (FR-49), never persisted; partial and error as there. entries: the chain and its side entries, same media_type, ranked by overall (ties in release order, chain before side), then the unrated ones. adaptations: the other media type's titles one ADAPTATION or SOURCE edge from a chain entry, in release order. faceoffs: one per such edge, anime first; criteria are Story, Characters, Enjoyment, and null unless both have app-rated criteria. winner is "draw" under a 0.25 gap in the shared average. 404 if {id} isn't a library title.
+// watch_order (FR-390 to FR-393): entries in release order; versions are the other chain entries AniList links as alternatives. next is null when partial. For a film or OVA beside a series it is that series' (a second walk, only then), and partial covers both walks.
+```
+
+## GET /media/by-anilist/{anilist_id}/franchise?media_type=
+
+```
+Response: as GET /media/{id}/franchise, for a title that may not be in the library (FR-394). 400 if media_type isn't anime or manga.
 ```
 
 ## DELETE /media/{id}
@@ -2199,6 +2218,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M58 | Weekly planner (4.61, FR-340 to FR-346, backlog idea 71): the next seven days of watching, fitted to your time, and Watch today on Home; `airing_unchecked` on GET /upcoming and POST /upcoming/airing/{anilist_id}, no schema change. |
 | M59 | Time left (4.62, FR-350 to FR-354): how long an anime takes to finish, on its page, in the Anime tab with a sort, and on Home; UI only. |
 | M60 | Stalled shows (4.63, FR-360 to FR-364): shows you dropped off, on Home and the season page, with Still watching, Pause and Drop; PUT /upcoming/stalled/{media_id}, `stalled` on GET /upcoming, four added columns (schema version 18). |
+| M63 | Watch order (4.66, FR-390 to FR-394): a series in release order and what to watch or read next, as a tab on the franchise page; `watch_order` on GET /media/{id}/franchise and GET /media/by-anilist/{anilist_id}/franchise, no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

@@ -63,6 +63,7 @@ src-tauri/src/db.rs       schema, migration of older DBs, rating math, queries
 src-tauri/src/review.rs   Year in Review: the yearly recap built from stored ratings
 src-tauri/src/season.rs   Seasonal tracker (idea 15, PRD 4.34): a season ranked week by week from score history
 src-tauri/src/stalled.rs  Stalled shows (PRD 4.63): what you're watching but haven't got further in for 3 weeks
+src-tauri/src/watch_order.rs  Watch order (PRD 4.66): a series in release order, and what's next for you
 src-tauri/src/upcoming.rs Sequel radar and airing calendar (ideas 28, 29, PRD 4.43): what's due a check, what's news
 src-tauri/src/insights.rs Insights batch (ideas 19-23): taste profile, studios, tags, drops, bias trends
 src-tauri/src/group.rs    Group consensus (idea 31, PRD 4.20): group ranking, harmony, what's new to all of you
