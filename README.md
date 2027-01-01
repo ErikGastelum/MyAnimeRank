@@ -53,8 +53,8 @@ when you close the app, which keeps running until you hide the widget.
 Settings also has six themes, four dark and two light, and **Make your own theme**
 to choose the colors yourself.
 
-The app opens on **Home**. **Customize** there moves its sections up and down and
-hides the ones you don't want.
+The app opens on **Home**. **Customize** there lets you move its sections and
+hide the ones you don't want, right on the page, so you see the result as you go.
 
 **Stalled shows** on Home lists the shows you dropped off: watching, with an episode
 out, and no progress for 3 weeks. Keep, pause or drop each from there.

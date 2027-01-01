@@ -7,7 +7,7 @@ const { isSound } = require('../lib/looks');
 // name, how to get there from the Anime tab, what it must show.
 const PAGES = [
   ['Home', (ui) => ui.nav('home'), ['Continue watching and reading', 'Nine Lives of Mio', 'Airing this week', 'Which has the better', 'Next in your backlog', 'Rate 1 unrated', 'Harbor of Glass III', 'Your top titles', 'in Review']],
-  ['Home, customizing', async (ui) => { await ui.nav('home'); await ui.act('homeCustomize').click(); }, ['Drag a section by its dots', 'Your stats and year']],
+  ['Home, customizing', async (ui) => { await ui.nav('home'); await ui.act('homeCustomize').click(); }, ['Drag a section or use its arrows', 'Your stats and year']],
   ['Anime', async () => {}, ['Your Anime', 'Paper Comets', '3 / 12 eps', 'Completed']],
   ['Manga', (ui) => ui.nav('manga'), ['Your Manga', 'The Long Corridor', '60 / 100 ch']],
   ['Add many', async (ui) => { await ui.page.keyboard.press('Control+k'); await ui.page.keyboard.type('add many anime'); await ui.page.keyboard.press('Enter'); }, ['Add many at once', 'Tick titles', 'Paste a list', 'Show more|Lantern Keepers']],
