@@ -6205,6 +6205,7 @@ fn duel_media(id: i64, genres: &[&str], story: f64, rest: f64, rated_at: &str, s
         dates: Default::default(),
         dates_synced: false,
         push_rejected: None,
+        score_check: None,
         notes: String::new(),
         notes_synced: None,
         rating: Some(Rating {

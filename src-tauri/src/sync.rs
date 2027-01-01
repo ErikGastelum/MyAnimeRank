@@ -83,7 +83,17 @@ fn still_signed_in(st: &Shared, auth: &crate::db::Auth) -> SyncResult<crate::db:
 }
 
 fn local(st: &Shared, media_id: i64) -> SyncResult<Media> {
-    st.db.get_media_by_id(media_id)?.ok_or_else(|| SyncError::NotFound("media not found".into()))
+    st.db.get_media_by_id(media_id)?.map(as_synced).ok_or_else(|| SyncError::NotFound("media not found".into()))
+}
+
+/// The title as far as AniList is concerned: while it's asked which overall is
+/// right (`Db::check_score`), AniList keeps its own. So no push replaces it with
+/// the one in question, and it's no difference between the two sides.
+fn as_synced(mut m: Media) -> Media {
+    if let (Some(rating), Some(asked)) = (m.rating.as_mut(), m.score_check) {
+        rating.overall = asked.anilist;
+    }
+    m
 }
 
 fn conflict_entry(local: &Media, remote: Option<&ListEntry>) -> Value {
@@ -153,6 +163,8 @@ struct Got {
     updated: Vec<i64>,
     finished: Vec<i64>,
     conflicts: Vec<Value>,
+    /// Titles that joined or left the scores to check.
+    scores: Vec<i64>,
     /// The entries dealt with: AniList id and updatedAt.
     seen: Vec<(i64, String)>,
 }
@@ -293,7 +305,29 @@ async fn try_entry(st: &Shared, auth: &crate::db::Auth, entry: &ListEntry, ctx: 
         got.finished.push(*id);
     }
     got.add(pulled);
+    if let Some(local) = local {
+        if check_score(st, &local, entry)? {
+            got.scores.push(local.id);
+        }
+    }
     Ok(true)
+}
+
+/// `Db::check_score` for an entry just read, with the title as it was before.
+/// A title with something still to be sent or settled is left for later.
+fn check_score(st: &Shared, before: &Media, entry: &ListEntry) -> SyncResult<bool> {
+    let now = local(st, before.id)?;
+    if now.pending_conflict || now.push_rejected.is_some() || st.db.push_queued_at(now.id)?.is_some() {
+        return Ok(false);
+    }
+    let outcome = detect_conflict_on_both_clocks(
+        before.updated_at.as_deref(),
+        entry.updated_at.as_deref(),
+        before.last_synced_at.as_deref(),
+        before.remote_synced_at.as_deref(),
+    );
+    let settled = before.last_synced_at.is_some() && outcome == SyncOutcome::None;
+    Ok(st.db.check_score(now.id, entry.score.filter(|s| *s != 0.0), entry.criteria.as_ref(), settled)?)
 }
 
 /// Whether the entry can be from before a save of ours that has gone through
@@ -376,10 +410,11 @@ pub async fn check(st: &Shared) -> SyncResult<Option<Value>> {
         None => check_all(st, &auth).await?,
     };
     let differing = st.db.get_criteria_conflicts()?;
-    if got.imported.is_empty() && got.updated.is_empty() && got.conflicts.is_empty() && differing.len() == asked {
+    if got.imported.is_empty() && got.updated.is_empty() && got.scores.is_empty() && got.conflicts.is_empty() && differing.len() == asked {
         return Ok(None);
     }
-    let changed = [got.imported, got.updated].concat();
+    let mut changed = [got.imported, got.updated].concat();
+    changed.extend(got.scores.iter().filter(|id| !changed.contains(id)).copied().collect::<Vec<_>>());
     Ok(Some(json!({
         "changed": changed,
         "finished": got.finished,
@@ -557,7 +592,7 @@ fn remote_score(local: &Media, remote: Option<f64>, format: Option<&str>) -> Opt
 
 fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<Pulled> {
     let (now, format) = (ctx.now, ctx.format);
-    let Some(local) = st.db.get_media_by_anilist_id(entry.media.anilist_id)? else {
+    let Some(local) = st.db.get_media_by_anilist_id(entry.media.anilist_id)?.map(as_synced) else {
         // New AniList entry with no local row: import directly. Its
         // status/progress/score land exactly as AniList has them, with
         // updated_at == last_synced_at, so the row starts in sync. Its
@@ -674,6 +709,13 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
                 CriteriaStep::Ask(_) => (None, None),
                 // This app's criteria are the newer ones: its overall stays too.
                 CriteriaStep::Leave if entry.criteria.is_some() && !let_go => (None, None),
+                // Nor while it's asked which overall is right, and AniList's
+                // is still the one asked about.
+                CriteriaStep::Leave | CriteriaStep::Agree(_)
+                    if local.score_check.zip(entry.score).is_some_and(|(q, s)| (q.anilist - s).abs() < 1e-6 || scoring::same_on_anilist(q.anilist, s, format)) =>
+                {
+                    (None, None)
+                }
                 CriteriaStep::Leave | CriteriaStep::Agree(_) => (remote_score(&local, entry.score, format), None),
             };
             st.db.apply_remote_entry(local.id, &entry.status, entry.progress, entry.repeat_count, &entry.dates, score, criteria, now)?;
@@ -880,6 +922,23 @@ pub async fn resolve(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Val
 
 fn local_after(st: &Shared, media_id: i64) -> SyncResult<Media> {
     local(st, media_id)
+}
+
+/// The user's answers to which overall is right (`Db::settle_scores`). Keeping
+/// this app's sends it to AniList; AniList's is already there.
+pub fn settle_scores(st: &Shared, titles: &[(i64, f64)], winner: &str) -> SyncResult<Value> {
+    let (changed, edit) = st.db.settle_scores(titles, winner == "anilist")?;
+    let pushed = if winner == "anilist" { Vec::new() } else { changed.clone() };
+    match pushed[..] {
+        [one] => spawn_push(st, one),
+        _ => {
+            for &id in &pushed {
+                enqueue(st, id);
+            }
+            spawn_pushes(st, pushed.clone());
+        }
+    }
+    Ok(json!({"changed": changed, "pushed": pushed, "edit": edit}))
 }
 
 /// FR-26: the push queue is saved in the library (backlog idea 46), so a
