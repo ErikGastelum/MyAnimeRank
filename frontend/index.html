@@ -7591,7 +7591,7 @@ function longAgo(at){
 let _stalledBusy=null,_stalledKept=null; // the title a button was pressed for, and the last one kept
 function stalledRow(s,first){
   const name=esc(displayTitle(s)),busy=_stalledBusy===s.media_id;
-  const small=(act,arg,text,title)=>`<div data-act="${busy?'':act}" data-arg="${arg}" title="${title}" aria-label="${text}: ${name}" data-hover="border-color:var(--accent);color:var(--accent)" style="flex:0 0 auto;padding:6px 12px;border-radius:8px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t2);cursor:pointer;white-space:nowrap;${busy?'opacity:.5;':''}">${text}</div>`;
+  const small=(act,arg,text,title)=>`<div data-act="${act}" data-arg="${arg}" ${busy?'aria-disabled="true" ':''}title="${title}" aria-label="${text}: ${name}" data-hover="border-color:var(--accent);color:var(--accent)" style="flex:0 0 auto;padding:6px 12px;border-radius:8px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t2);cursor:pointer;white-space:nowrap;${busy?'opacity:.5;':''}">${text}</div>`;
   const sub=[s.progress?`${s.progress}${s.episodes?` of ${s.episodes}`:''} watched`:'No episode watched yet',`<span style="color:var(--t2);">${s.left} ${s.finished?'left':'to catch up on'}</span>`,`no progress in ${longAgo(s.active_at)}`].join(' &middot; ');
   return `<div class="stalled-row" data-media-id="${s.media_id}" style="display:flex;align-items:center;gap:8px;padding:10px 0;${first?'':'border-top:1px solid var(--line2);'}">
     <div data-act="openDetail" data-arg="${s.media_id}" style="display:flex;align-items:center;gap:14px;flex:1;min-width:0;cursor:pointer;">${upcomingThumb(s)}
@@ -7620,7 +7620,11 @@ async function keepStalled(id,kept){
   try{const r=await api.keepStalled(id,kept);_stalledKept=kept?id:null;if(!setUpcoming(r,seq))loadUpcoming();}
   catch(e){console.error('keeping a stalled show failed:',e);alert('Could not save this. Try again.');}
   _stalledBusy=null;render();
+  focusStalled(kept?'[data-act="unkeepStalled"]':`[data-act="keepStalled"][data-arg="${id}"]`);
 }
+// The button that was pressed is gone, so the keyboard goes on from its Undo,
+// or from the row that is back.
+function focusStalled(sel){const el=usesKeys()&&screenEl.querySelector(sel);if(el){makeFocusable(el);el.focus();}}
 H.keepStalled = (el)=>keepStalled(+el.dataset.arg,true);
 H.unkeepStalled = ()=>keepStalled(_stalledKept,false);
 H.hideStalledKept = ()=>{_stalledKept=null;render();};
@@ -7639,6 +7643,7 @@ H.setStalled = async (el)=>{
     invalidateInsights();
   }catch(e){console.error('changing a stalled show failed:',e);alert('Could not save this, so nothing was changed. Try again.');}
   _stalledBusy=null;render();
+  if(!stalledShows().some(s=>s.media_id===+id))focusStalled('#bulk-line [data-act="undoBulk"]');
 };
 
 let _sequelAdding=null,_sequelHiddenOpen=false;

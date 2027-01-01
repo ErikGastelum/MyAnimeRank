@@ -10282,6 +10282,25 @@ async fn undoing_a_change_to_a_stalled_show_makes_it_stalled_again() {
     assert_eq!(listed(), [2, 1]);
     st.db.revert_edit(plus_one, true, None).unwrap();
     assert_eq!(listed(), [2]);
+
+    // And with a Pause after it, whichever is undone first. Put back, the +1
+    // counts again.
+    let (_, pause) = st.db.update_statuses(&ids[..1], "paused").unwrap();
+    let pause = pause.unwrap();
+    for order in [[plus_one, pause], [pause, plus_one]] {
+        for id in order {
+            assert_eq!(listed(), [2]);
+            st.db.revert_edit(id, false, None).unwrap();
+        }
+        assert_eq!(listed(), [2, 1], "undone in the order {order:?}");
+        st.db.revert_edit(plus_one, true, None).unwrap();
+        assert_eq!(listed(), [2]);
+        st.db.revert_edit(pause, true, None).unwrap();
+    }
+    st.db.revert_edit(plus_one, false, None).unwrap();
+    st.db.revert_edit(plus_one, true, None).unwrap();
+    st.db.revert_edit(pause, false, None).unwrap();
+    assert_eq!(listed(), [2], "the +1 stands");
 }
 
 #[test]

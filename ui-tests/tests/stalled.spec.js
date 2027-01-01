@@ -81,3 +81,22 @@ test('a save that fails changes nothing and says so', async ({ ui, page }) => {
   await expect.poll(() => said.length).toBe(1);
   await expect(row(page, 'Nine Lives of Mio')).toBeVisible();
 });
+
+test('the keyboard goes on from Undo, and back to the row', async ({ ui, page }) => {
+  await ui.open();
+  await openTab(ui);
+  const keep = ui.act('keepStalled');
+  await page.keyboard.press('Tab');
+  await keep.focus();
+  await page.keyboard.press('Enter');
+  await expect(ui.act('unkeepStalled')).toBeFocused();
+  await ui.settle();
+  await expect(ui.act('unkeepStalled')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(keep).toBeFocused();
+  await ui.act('setStalled').first().focus();
+  await page.keyboard.press('Enter');
+  await expect(ui.act('undoBulk')).toBeFocused();
+  await ui.settle();
+  await expect(ui.act('undoBulk')).toBeFocused();
+});

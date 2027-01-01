@@ -7,7 +7,7 @@
 //! stalled, and one whose next episode came out late has had that episode for
 //! as long as it's been out. AniList says when the next episode airs and when
 //! a show ended (the `airing` table, upcoming.rs); the ones between are taken
-//! to be a week apart.
+//! to be a week apart, except across a break before the next one.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{params, Connection};
@@ -20,6 +20,9 @@ const DAY: i64 = 24 * 3600;
 /// This long without an episode, though there was one to watch.
 const STALLED_AFTER: i64 = 21 * DAY;
 const WEEK: i64 = 7 * DAY;
+/// How long after your last one the next episode is taken to have come out at
+/// the latest, when a longer break hides when it did.
+const OUT_BY: i64 = 21 * DAY;
 
 /// What AniList last said about a show, and how far you are in it.
 #[derive(Debug, Clone, Default)]
@@ -36,14 +39,23 @@ impl Show {
     /// When the first episode you haven't watched came out, or will. None when
     /// there's none, or AniList doesn't say: on a break without a date, how
     /// many episodes are out isn't known.
-    fn out_since(&self) -> Option<i64> {
+    fn out_since(&self, active: i64, now: i64) -> Option<i64> {
         let unseen = self.progress + 1;
         let (last, at) = match self.next {
             Some(next) => next,
             None if self.status.as_deref() == Some("FINISHED") => (self.episodes?, self.ended()),
             None => return None,
         };
-        (unseen <= last).then(|| at.saturating_sub(WEEK * (last - unseen)))
+        if unseen > last {
+            return None;
+        }
+        let weekly = at.saturating_sub(WEEK * (last - unseen));
+        if unseen == last || at <= now + WEEK {
+            return Some(weekly);
+        }
+        // A break before the next one: those before it are out already, the
+        // last of them by now, but not when.
+        Some((now - WEEK * (last - 1 - unseen)).min(active + OUT_BY).min(now))
     }
 
     /// Long ago when the day isn't known.
@@ -64,7 +76,7 @@ impl Show {
     /// `active` is when you last got further in it, `kept` when you last said
     /// you're still watching it.
     fn stalled(&self, active: i64, kept: Option<i64>, now: i64) -> bool {
-        self.out_since().is_some_and(|out| now - out.max(active).max(kept.unwrap_or(0)) >= STALLED_AFTER)
+        self.out_since(active, now).is_some_and(|out| now - out.max(active).max(kept.unwrap_or(0)) >= STALLED_AFTER)
     }
 }
 
@@ -177,6 +189,23 @@ mod tests {
         assert!(airing(1, Some((6, soon))).stalled(LONG_AGO, None, NOW));
         assert!(!airing(1, Some((6, soon))).stalled(NOW - 5 * DAY, None, NOW), "behind, but watching");
         assert_eq!((airing(1, Some((6, soon))).left(NOW), airing(1, Some((6, NOW))).left(NOW)), (4, 5));
+    }
+
+    #[test]
+    fn a_long_break_before_the_next_episode_doesnt_hide_a_show() {
+        for days in [3, 8, 20, 80, 400] {
+            let next = Some((13, NOW + days * DAY));
+            assert!(airing(5, next).stalled(NOW - 365 * DAY, None, NOW), "7 behind, {days} days to go");
+            // Within a week of the next one, the last came out just now.
+            assert_eq!(airing(11, next).stalled(NOW - 365 * DAY, None, NOW), days > 7, "1 behind, {days} days to go");
+            assert!(!airing(12, next).stalled(NOW - 365 * DAY, None, NOW), "up to date, {days} days to go");
+            assert!(!airing(5, next).stalled(NOW - 20 * DAY, None, NOW), "behind, but watching");
+            assert!(!airing(5, next).stalled(LONG_AGO, Some(NOW - 20 * DAY), NOW), "kept");
+        }
+        // One episode a month: this one may have come out yesterday.
+        let monthly = airing(5, Some((7, NOW + 29 * DAY)));
+        assert!(!monthly.stalled(NOW - 31 * DAY, None, NOW));
+        assert!(monthly.stalled(NOW - 42 * DAY, None, NOW));
     }
 
     #[test]
