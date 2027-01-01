@@ -792,16 +792,16 @@ An episode logged on AniList by something else, such as a browser extension, sho
 
 ## 4.61 Weekly Planner
 
-What to watch in the next seven days, fitted to the time you have (backlog idea 71). Anime only: manga has no length to plan with. No AniList request of its own and no schema change; `airing_unchecked` is new in GET /upcoming.
+What to watch in the next seven days, fitted to the time you have (backlog idea 71). Anime only: manga has no length to plan with. Its only AniList request is the one that checks a title you add (FR-344), and there is no schema change; `airing_unchecked` in GET /upcoming and POST /upcoming/airing/{anilist_id} are new.
 
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-340 | **Your week.** A page with today and the six days after it, each with its episodes, their length, and when one airs that day. It opens from Watch today on Home and from the command palette (4.47). Each weekday has its own time, from none to 8 hours (1 hour on weekdays and 2 on weekends until changed). |
-| FR-341 | **What goes in.** Everything Watching or Rewatching, from the next episode on, and only episodes that are out or come out that week (FR-225's dates). The newest episode of a show you're up to date with comes first, on the day it airs or the next day with time for it. After that shows take turns, whichever has waited longest first. An episode longer than any day's time gets a day to itself. Without a known length it counts as what's usual for its format, shown as "about". |
-| FR-342 | **What's out isn't always known.** A show that airs but has no next date is listed under "Not planned". One AniList hasn't been asked about yet is planned only if it must have finished by now, counting an episode a week from its season's start. |
+| FR-341 | **What goes in.** Everything Watching or Rewatching, from the next episode on, and only episodes that are out or come out that week (FR-225's dates). The newest episode of a show you're up to date with comes first, on the day it airs or the next day with time for it. After that shows take turns, an episode at a time, whichever has waited longest first, also within a day. An episode longer than any day's time gets a day to itself. Without a known length it counts as what's usual for its format, shown as "about". |
+| FR-342 | **What's out isn't always known.** A show that airs but has no next date is listed under "Not planned". One AniList hasn't been asked about yet, as when it can't be reached, is under "Not checked yet" and isn't planned until it answers. |
 | FR-343 | **Keeping up.** +1 ticks off today's episode, here and on AniList, and nothing takes its place until tomorrow. A show finished today stays ticked. The next day, what was planned but not watched comes first, and what was watched goes to the back. |
-| FR-344 | **Your say.** "Leave out" keeps a show out of the plan without changing its status, until "Put back". While a day has time left, up to 5 Planning titles that have finished airing are offered, in the order you ranked them. An added one stays in Planning until its first +1, which moves it to Watching. |
-| FR-345 | **Watch today.** A Home section with today's episodes (up to 5) and +1. With nothing today it names what's next, and with nothing all week it's left out. |
+| FR-344 | **Your say.** "Leave out" keeps a show out of the plan without changing its status, until "Put back". While a day has time left, up to 5 Planning titles that should have finished airing (counting an episode a week from the season's start) are offered, in the order you ranked them. Adding one asks AniList first: if it isn't all out, it says so and isn't added. An added one stays in Planning until its first +1, which moves it to Watching. |
+| FR-345 | **Watch today.** A Home section with today's episodes (up to 5) and +1. With nothing today it names what's next, and with nothing all week it's left out, unless that's because no day has any time or AniList hasn't said what's out. |
 | FR-346 | **Storage.** The times, what's left out or added, and where the day began are kept on this computer, for each account, by AniList id. The plan itself isn't stored. |
 
 ## 4.62 Time Left
@@ -1617,6 +1617,13 @@ Response: {
 // FR-228: asks AniList for what's due, if anything. Sequels does one request (50 titles) a call; call again while sequels_due. 502 when AniList can't be reached.
 ```
 
+## POST /upcoming/airing/{anilist_id}
+
+```
+{"airing_status": "FINISHED"}   // AniList's status, null if it doesn't have the title
+// FR-344: asks AniList about one title, whatever its status in the library, and stores the answer. 502 when AniList can't be reached.
+```
+
 ## POST /upcoming/seen
 
 ```
@@ -2168,7 +2175,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M55 | Recommend to a friend (4.58, FR-322 to FR-325, backlog idea 87): a title and a note as a code, listed for the friend and added only when they choose; the `recommendation` table (schema version 12). |
 | M56 | Add many titles (4.59, FR-328 to FR-334): tick covers or paste a list, and add them together with one status; GET /catalog/popular, POST /catalog/match and POST /library/add, no schema change. |
 | M57 | Changes made elsewhere (4.60, FR-335 and FR-336): AniList is checked every few minutes and on coming back to the app, and finished shows offer a rating; POST /sync/check, no schema change. |
-| M58 | Weekly planner (4.61, FR-340 to FR-346, backlog idea 71): the next seven days of watching, fitted to your time, and Watch today on Home; `airing_unchecked` on GET /upcoming, no schema change. |
+| M58 | Weekly planner (4.61, FR-340 to FR-346, backlog idea 71): the next seven days of watching, fitted to your time, and Watch today on Home; `airing_unchecked` on GET /upcoming and POST /upcoming/airing/{anilist_id}, no schema change. |
 | M59 | Time left (4.62, FR-350 to FR-354): how long an anime takes to finish, on its page, in the Anime tab with a sort, and on Home; UI only. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)

@@ -10193,6 +10193,13 @@ async fn airing_calendar_lists_what_you_watch_by_when_it_airs() {
     call(&st, "POST", "/upcoming/airing", None).await;
     call(&st, "POST", "/upcoming/airing", None).await;
     assert_eq!(fake.calls().len(), 2, "a show AniList doesn't answer for isn't asked about every time");
+
+    // One title, not started yet: for the weekly planner.
+    nodes.lock().unwrap().extend([show(5, "FINISHED", Value::Null)]);
+    for (id, status) in [(5, json!("FINISHED")), (8, Value::Null)] {
+        let (s, r) = call(&st, "POST", &format!("/upcoming/airing/{id}"), None).await;
+        assert_eq!((s, &r["airing_status"]), (200, &status), "{id}");
+    }
 }
 
 #[tokio::test]

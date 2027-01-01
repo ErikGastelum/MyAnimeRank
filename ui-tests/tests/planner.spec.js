@@ -81,9 +81,22 @@ test('shows take turns, and an episode longer than any day still gets one', asyn
   const week = await plan(page);
   expect(week[0]).toEqual(['Salt and Thunder 1', 'Moth Parade 1']);
   expect(week[1]).toEqual(['Clockwork Orchard 1', 'Salt and Thunder 2']);
+  expect(week.map((d) => d.length)).toEqual([2, 2, 2, 2, 2, 2, 2]);
   await watching(page, [['Last Train to Hoshimi', 0, null], ['Moth Parade', 10, null]]);
   expect((await plan(page)).slice(0, 3)).toEqual([['Last Train to Hoshimi 1'], ['Moth Parade 11,12'], []]);
   await expect(day(page, 0)).toContainText('Movie · 1h 50m');
+});
+
+test('they take turns within a long day too', async ({ ui, page }) => {
+  await withTime(page, 120); // five episodes, so more than one round
+  await openPlan(ui);
+  await watching(page, [['Salt and Thunder', 0, null], ['Moth Parade', 0, null]]);
+  expect((await plan(page)).slice(0, 3)).toEqual([
+    ['Salt and Thunder 1,2,3', 'Moth Parade 1,2'], ['Moth Parade 3,4,5', 'Salt and Thunder 4,5'], ['Salt and Thunder 6,7,8', 'Moth Parade 6,7'],
+  ]);
+  // The newest episode of a show goes first once, and doesn't keep the others waiting.
+  await watching(page, [['Salt and Thunder', 0, null], ['Paper Comets', 3, { episode: 6, at: noon(9) }]]);
+  expect((await plan(page))[0]).toEqual(['Salt and Thunder 1,2,3', 'Paper Comets 4,5']);
 });
 
 test('the time for a weekday changes the plan, and is kept', async ({ ui, page }) => {
@@ -128,6 +141,7 @@ test('a Planning title can join the plan, and its first +1 starts it', async ({ 
   await withTime(page, 60);
   await openPlan(ui);
   await ui.act('planAdd', '1014').click();
+  await ui.settle();
   await expect(ui.act('planAdd', '1014')).toHaveCount(0);
   const row = day(page, 0).locator('[data-plan="1014"]');
   await expect(row).toContainText('New');
@@ -150,14 +164,43 @@ test('works from the keyboard and keeps the focus', async ({ ui, page }) => {
   await expect(page.getByRole('heading', { name: 'Home', exact: true })).toBeVisible();
 });
 
-test('until AniList was asked, a current show is not planned past what is out', async ({ ui, page }) => {
+test('a title that is not all out is not added', async ({ ui, page, anilist }) => {
+  await withTime(page, 60);
+  await openPlan(ui);
+  ui.expectError(/502|plan failed/);
+  anilist.down = true;
+  await ui.act('planAdd', '1014').click();
+  await expect(page.locator('#main-scroll')).toContainText("Couldn't reach AniList to check it's all out.");
+  anilist.down = false;
+  anilist.media.get(1014).status = 'RELEASING';
+  await ui.act('planAdd', '1014').click();
+  await expect(page.locator('#main-scroll')).toContainText("Hasn't finished airing.");
+  await expect(ui.act('planAdd', '1014')).toHaveCount(0);
+  expect((await plan(page)).flat().join()).not.toContain('Rooftop Astronomers');
+  await isSound(ui);
+});
+
+test('nothing is planned on a guess while AniList can not be asked what is out', async ({ ui, page }) => {
   ui.expectError(/502|airing check failed/);
   await page.route('**/upcoming/airing', (route) => route.fulfill({ status: 502, json: { detail: 'down' } }));
   await openPlan(ui);
-  const titles = (await plan(page)).flat().join();
-  expect(titles).not.toContain('Paper Comets');
-  expect(titles).toContain('Nine Lives of Mio 12');
+  expect((await plan(page)).flat()).toEqual([]);
+  await expect(page.getByRole('heading', { name: 'Not checked yet' })).toBeVisible();
   await expect(page.locator('#main-scroll')).toContainText("Couldn't reach AniList");
+  // One checked when it was added stays, also once its first +1 makes it a show you're watching.
+  await ui.act('planAdd', '1014').click();
+  await ui.settle();
+  await day(page, 0).getByRole('button', { name: '+1 for Rooftop Astronomers' }).click();
+  await ui.settle();
+  expect((await plan(page))[0].join()).toContain('Rooftop Astronomers 1');
+});
+
+test('with no time on any day, Home still leads to the planner', async ({ ui, page }) => {
+  await withTime(page, 0);
+  await ui.openHome();
+  await expect(page.locator('[data-home="plan"]')).toContainText('No day of the week has time');
+  await ui.act('openPlan').click();
+  await expect(day(page, 0)).toContainText('A day off');
 });
 
 test('fits the smallest window and is readable in each theme', async ({ ui, page }) => {

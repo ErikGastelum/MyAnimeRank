@@ -283,6 +283,7 @@ const api={
   getSeason:(s)=>apiFetch(s?`/season?season=${s.season}&year=${s.year}`:'/season'),
   getUpcoming:()=>apiFetch('/upcoming'),
   checkAiring:()=>apiFetch('/upcoming/airing',{method:'POST'}),
+  checkAiringOf:(anilistId)=>apiFetch(`/upcoming/airing/${anilistId}`,{method:'POST'}),
   checkSequels:()=>apiFetch('/upcoming/sequels',{method:'POST'}),
   sequelsSeen:(ids)=>apiFetch('/upcoming/seen',{method:'POST',body:JSON.stringify({anilist_ids:ids})}),
   hideSequel:(anilistId,hidden)=>apiFetch(`/upcoming/sequels/${anilistId}`,{method:'PUT',body:JSON.stringify({hidden})}),
@@ -7179,6 +7180,7 @@ function seasonView(){
 //   time   minutes for each weekday, Sunday first
 //   left   titles to leave out, by AniList id
 //   added  Planning titles to plan as well, by AniList id
+//   ended  those of them AniList said had finished airing
 //   day    the day `start` is of
 //   start  [AniList id, episodes watched when the day began], in the order the
 //          titles take turns. Today is planned from these, so an episode you
@@ -7192,7 +7194,7 @@ function planPrefs(){
   const ids=k=>Array.isArray(v[k])?v[k].filter(Number.isInteger):[];
   return {
     time:PLAN_DEFAULT.map((d,i)=>Array.isArray(v.time)&&PLAN_TIMES.includes(v.time[i])?v.time[i]:d),
-    left:ids('left'),added:ids('added'),day:v.day,
+    left:ids('left'),added:ids('added'),ended:ids('ended'),day:v.day,
     start:Array.isArray(v.start)?v.start.filter(s=>Array.isArray(s)&&s.length===2&&s.every(Number.isInteger)):[],
   };
 }
@@ -7200,8 +7202,8 @@ function savePlan(p){try{localStorage.setItem(planKey(),JSON.stringify(p));}catc
 function changePlan(change){const p=planPrefs();change(p);savePlan(p);render();}
 
 const watchingNow=it=>it.status==='watching'||it.status==='rewatching';
-// Whether all of it must be out by now, an episode a week from its season's
-// start. For titles whose air dates AniList hasn't been asked about.
+// Whether all of it should be out by now, an episode a week from its season's
+// start. Only a guess, for what to offer: AniList is asked before it's planned.
 function longAired(it){
   if(!it.year)return false;
   const month={WINTER:0,SPRING:3,SUMMER:6,FALL:9}[it.season];
@@ -7209,14 +7211,14 @@ function longAired(it){
 }
 // The last episode that's out, and the one that comes out this week, if any.
 // Null when it isn't known what's out.
-function planOut(it,airing,unchecked){
+function planOut(it,airing,unchecked,ended){
   const a=airing.get(it.anilist_id),cap=it.episodes||Infinity;
   if(a){
     if(!a.airing_at||!a.next_episode)return null;
     if(a.airing_at*1000<=Date.now())return {last:Math.min(a.next_episode,cap),newest:a.next_episode,next:null};
     return {last:Math.min(a.next_episode-1,cap),newest:a.next_episode-1,next:{ep:a.next_episode,at:a.airing_at,day:daysAway(a.airing_at*1000)}};
   }
-  if(!it.episodes||((it.status==='planning'||unchecked.has(it.anilist_id))&&!longAired(it)))return null;
+  if(!it.episodes||((it.status==='planning'||unchecked.has(it.anilist_id))&&!ended.has(it.anilist_id)))return null;
   return {last:it.episodes,newest:null,next:null};
 }
 // The day's start: on a new day, what was watched on the last one goes to the
@@ -7235,7 +7237,8 @@ function planStart(p,mine){
   const now=([id])=>[id,mine.get(id).progress],moved=([id,n])=>mine.get(id).progress!==n;
   return [...kept.filter(s=>!moved(s)).map(now),...fresh,...kept.filter(moved).map(now)];
 }
-// {days: [{date, minutes, used, items: [{it, eps, airs}]}], left, added}, or
+// {days: [{date, minutes, used, items: [{it, eps, airs}]}], left, added, and the
+// shows left out of it: no air date (unknown), AniList not asked yet (unasked)}, or
 // null while the air dates stored on this computer are still being read.
 let _planDay=null; // the day the plan on screen is for
 function planWeek(){
@@ -7243,17 +7246,17 @@ function planWeek(){
   _planDay=localDay();
   const p=planPrefs(),mine=new Map(library.filter(x=>x.media_type==='anime').map(x=>[x.anilist_id,x]));
   // Choices about titles that have moved on are dropped with them.
-  const next={...p,day:localDay(),added:p.added.filter(id=>mine.has(id)&&mine.get(id).status==='planning'),left:p.left.filter(id=>mine.has(id)&&watchingNow(mine.get(id)))};
+  const next={...p,day:localDay(),added:p.added.filter(id=>p.ended.includes(id)&&mine.has(id)&&mine.get(id).status==='planning'),ended:p.ended.filter(id=>mine.has(id)),left:p.left.filter(id=>mine.has(id)&&watchingNow(mine.get(id)))};
   next.start=planStart({...p,added:next.added},mine);
   if(library.length&&JSON.stringify(next)!==JSON.stringify(p))savePlan(next);
-  const airing=new Map((_upcoming.airing||[]).map(a=>[a.anilist_id,a])),unchecked=new Set(_upcoming.airing_unchecked||[]),unknown=[];
+  const airing=new Map((_upcoming.airing||[]).map(a=>[a.anilist_id,a])),unchecked=new Set(_upcoming.airing_unchecked||[]),ended=new Set(next.ended),unknown=[],unasked=[];
   const shows=next.start.filter(([id])=>!next.left.includes(id)).map(([id,from])=>{
-    const it=mine.get(id),out=planOut(it,airing,unchecked);
-    if(!out){if(watchingNow(it)&&!(_checking.airing&&unchecked.has(id)))unknown.push(it);return null;}
-    return {it,out,next:from+1,length:epMinutes(it),turn:-1};
+    const it=mine.get(id),out=planOut(it,airing,unchecked,ended);
+    if(!out){if(watchingNow(it)&&!(_checking.airing&&unchecked.has(id)))(unchecked.has(id)?unasked:unknown).push(it);return null;}
+    return {it,out,next:from+1,length:epMinutes(it),turn:0,day:-1};
   }).filter(Boolean);
   const most=Math.max(...next.time),today=new Date();today.setHours(12,0,0,0);
-  const days=[];
+  const days=[];let turns=0;
   for(let d=0;d<PLAN_DAYS;d++){
     const date=new Date(today);date.setDate(date.getDate()+d);
     const day={date,minutes:next.time[date.getDay()],used:0,items:[]};days.push(day);
@@ -7268,7 +7271,7 @@ function planWeek(){
         if(!(day.used+s.length<=day.minutes||(day.minutes&&!day.items.length&&s.length>most)))continue;
         // The newest episode of a show you're up to date with comes first, then
         // whichever show has waited longest.
-        const r=[s.out.newest!=null&&s.next>=s.out.newest&&s.turn!==d?0:1,s.turn];
+        const r=[s.out.newest!=null&&s.next>=s.out.newest&&s.day!==d?0:1,s.turn];
         if(!best||r[0]<rank[0]||(r[0]===rank[0]&&r[1]<rank[1])){best=s;rank=r;}
       }
       if(!best)break;
@@ -7276,10 +7279,10 @@ function planWeek(){
       if(!item)day.items.push(item={it:best.it,eps:[],airs:null});
       item.eps.push(best.next);
       if(best.out.next&&best.out.next.ep===best.next&&best.out.next.day===d)item.airs=best.out.next.at;
-      best.next++;best.turn=d;day.used+=best.length;
+      best.next++;best.turn=++turns;best.day=d;day.used+=best.length;
     }
   }
-  return {days,unknown,left:next.left.map(id=>mine.get(id)),added:next.added};
+  return {days,unknown,unasked,left:next.left.map(id=>mine.get(id)),added:next.added};
 }
 // What you could start in the time that's left over: the Planning list, in the
 // order you ranked it.
@@ -7307,11 +7310,12 @@ function planRow(x,first,today){
 function homePlan(){
   const week=planWeek();if(!week)return '';
   const [today,...rest]=week.days,ahead=rest.find(d=>d.items.length);
-  if(!today.items.length&&!ahead)return '';
+  const off=week.days.every(d=>!d.minutes)&&library.some(x=>x.media_type==='anime'&&watchingNow(x));
+  if(!today.items.length&&!ahead&&!off&&!week.unasked.length)return '';
   const line=text=>`<div style="padding:10px 0;font-size:var(--fs-small);color:var(--t3);">${esc(text)}</div>`;
   const more=today.items.length-HOME_ROWS;
   return upcomingCard(today.items.length?today.items.slice(0,HOME_ROWS).map((x,i)=>planRow(x,!i,true)).join('')+(more>0?line(`And ${more} more today.`):'')
-    :line(`Nothing planned for today. Next is ${displayTitle(ahead.items[0].it)}, ${dayName(ahead.date)[0]==='Tomorrow'?'tomorrow':'on '+dayName(ahead.date)[0]}.`));
+    :off?line('No day of the week has time for anything.'):!ahead?line("AniList hasn't said which episodes are out yet."):line(`Nothing planned for today. Next is ${displayTitle(ahead.items[0].it)}, ${dayName(ahead.date)[0]==='Tomorrow'?'tomorrow':'on '+dayName(ahead.date)[0]}.`));
 }
 function planView(){
   const back=`<div data-act="backPlan" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);margin-bottom:24px;"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>`;
@@ -7342,8 +7346,12 @@ function planView(){
   const part=(title,sub,body)=>`<section style="margin-top:28px;"><h2 style="font-size:var(--fs-head);font-weight:700;">${title}</h2><div style="font-size:var(--fs-small);color:var(--t3);line-height:1.5;margin:4px 0 12px;">${sub}</div>${body}</section>`;
   return page(`${planned?'':`<div style="margin-bottom:18px;">${upcomingNote(ideas.length?'Nothing to plan yet. Set a show to Watching, or add one from your Planning list below.':"Nothing to plan. Shows you're watching appear here while they have episodes out, or due this week, and a day has time for them.")}</div>`}
     ${upcomingCard(days)}
-    ${ideas.length?part('Start something new',`You have ${fmtRunTotal(free)} free this week. These are next on your Planning list. One you add moves to Watching at its first +1.`,rows(ideas,it=>actBtn('Add to plan','planAdd',it.anilist_id,false,false,`Add ${displayTitle(it)} to your week`))):''}
+    ${ideas.length?part('Start something new',`You have ${fmtRunTotal(free)} free this week. These are next on your Planning list. One you add moves to Watching at its first +1.`,rows(ideas,it=>{
+      const n=_planAsked.get(it.anilist_id),note=n&&n!=='busy'?`<span style="flex:0 1 auto;font-size:var(--fs-small);color:var(--t3);line-height:1.4;text-align:right;">${n==='airing'?"Hasn't finished airing. Set it to Watching and its episodes are planned as they come out.":"Couldn't reach AniList to check it's all out."}</span>`:'';
+      return note+(n==='airing'?'':actBtn(n==='busy'?'Checking…':'Add to plan','planAdd',it.anilist_id,false,n==='busy',`Add ${displayTitle(it)} to your week`));
+    })):''}
     ${week.unknown.length?part('Not planned',"AniList has no date for their next episode, so it isn't known what's out.",rows(week.unknown)):''}
+    ${week.unasked.length?part('Not checked yet',"AniList hasn't said which of their episodes are out. They're planned once it has.",rows(week.unasked)):''}
     ${week.left.length?part('Left out','Still on your list as Watching, only not in the plan.',rows(week.left,it=>actBtn('Put back','planReturn',it.anilist_id,false,false,`Put ${displayTitle(it)} back in the plan`))):''}`);
 }
 H.openPlan = ()=>{const backTab=navTab();state.plan={back:state.view,backTab};go('plan');};
@@ -7351,8 +7359,23 @@ H.backPlan = ()=>{const p=state.plan;backTo(p.back,p.backTab);};
 H.planTime = (el)=>changePlan(p=>{p.time[+el.dataset.arg]=+el.value;});
 H.planLeave = (el)=>changePlan(p=>{const id=+el.dataset.arg;if(p.added.includes(id))p.added=p.added.filter(x=>x!==id);else p.left.push(id);});
 H.planReturn = (el)=>changePlan(p=>{p.left=p.left.filter(x=>x!==+el.dataset.arg);});
-// Asked for, so its turn comes first.
-H.planAdd = (el)=>changePlan(p=>{const id=+el.dataset.arg,it=library.find(x=>x.anilist_id===id);if(!it)return;p.added.push(id);p.start=[[id,it.progress],...p.start.filter(s=>s[0]!==id)];});
+// What came of adding a title: 'busy' while AniList is asked, 'airing' when it
+// isn't all out, 'failed' when there was no answer.
+const _planAsked=new Map();
+H.planAdd = async (el)=>{
+  const id=+el.dataset.arg;if(_planAsked.get(id)==='busy')return;
+  _planAsked.set(id,'busy');render();
+  let ended=false;
+  try{ended=(await api.checkAiringOf(id)).airing_status==='FINISHED';_planAsked.set(id,ended?null:'airing');}
+  catch(e){console.error('checking a title for the plan failed:',e);_planAsked.set(id,'failed');}
+  const p=planPrefs(),it=library.find(x=>x.anilist_id===id);
+  if(ended&&it&&it.status==='planning'&&!p.added.includes(id)){
+    p.added.push(id);p.ended=[...p.ended.filter(x=>x!==id),id];
+    p.start=[[id,it.progress],...p.start.filter(s=>s[0]!==id)]; // asked for, so its turn comes first
+    savePlan(p);
+  }
+  if(['plan','home'].includes(state.view))renderSoon();
+};
 H.planWatched = (el)=>{
   const it=byId(+el.dataset.arg);if(!it)return;
   if(it.status==='planning'){it.status='watching';backgroundSync(it.id,()=>api.putStatus(it.id,'watching'));}
