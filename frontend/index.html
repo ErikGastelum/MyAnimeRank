@@ -282,6 +282,7 @@ const api={
   getTasteMap:(mt)=>apiFetch(`/taste-map?media_type=${mt}`),
   getYearReview:(year)=>apiFetch(year?`/year-review?year=${year}`:'/year-review'),
   getSeason:(s)=>apiFetch(s?`/season?season=${s.season}&year=${s.year}`:'/season'),
+  onThisDay:(day)=>apiFetch('/on-this-day'+(day?'?day='+day:'')),
   getUpcoming:()=>apiFetch('/upcoming'),
   checkAiring:()=>apiFetch('/upcoming/airing',{method:'POST'}),
   checkAiringOf:(anilistId)=>apiFetch(`/upcoming/airing/${anilistId}`,{method:'POST'}),
@@ -424,7 +425,7 @@ async function askAgain(cache,key,ask){
   cache[key]=got;
   if(state.view==='detail')render();
 }
-function invalidateInsights(){ _insights=null; _tasteMapGen++; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); if(state.view==='home')loadHome(); if(state.view==='changes')loadChanges(); }
+function invalidateInsights(){ _insights=null; _tasteMapGen++; [_history,_rewatches,_prediction].forEach(c=>outdate(c)); if(state.view==='insights'||state.view==='profile')loadInsights(); if(state.view==='achievements')loadAchievements(); else _achievements=null; invalidateReview(); invalidateSeason(); loadUpcoming(); if(state.view==='home')loadHome(); if(state.view==='changes')loadChanges(); if(state.view==='past')loadPast(); }
 // Year in Review: _review[year] is undefined while loading, false when the
 // last fetch failed, or the recap. state.reviewYear null = the current year.
 let _review={};
@@ -1277,6 +1278,7 @@ function enterView(view){
   if(view==='lists')loadSmartLists();
   if(view==='changes')loadChanges();
   if(view==='plan')loadUpcoming();
+  if(view==='past')loadPast();
   if(view==='profile'){
     if(!_profileStats)loadProfileData();
     if(!_insights)loadInsights();
@@ -2087,7 +2089,7 @@ H.disconnect = async ()=>{
   state.compare=null;state.group=null;state.taste=null;state.together=null;state.friendError=null;state.friendInput='';
   _changes=null;_swap=undefined;state.fduel=null;state.recommend=null;Object.assign(state.swap,{text:'',error:null,note:null});
   state.bulk=null;state.add=null;state.lists=null;_smartLists=null;_smartSeq++;_stalledKept=null;dropBulkJob();
-  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_tasteMaps={};_review={};_homeStats='';
+  state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_tasteMaps={};_review={};_homeStats='';_pastToday=null;_pastPage=null;
   render();
 };
 H.pull = async ()=>{
@@ -2192,7 +2194,7 @@ H.reviewYear = (el)=>{
 // There is one of each of these pages at a time, so opening a second franchise,
 // comparison, person and so on takes the place of the first. This keeps the ones
 // there are now, with where each leads back to, and restorePages() puts them back.
-const PAGE_STATE=['franchise','season','seasonTab','plan','fduel','cleanup','lists',
+const PAGE_STATE=['franchise','season','seasonTab','plan','past','fduel','cleanup','lists',
   'compare','compareReturn','compareReturnTab','compareReturnDetail','compareTab','compareSort','compareShowAll','compareScroll','compareOpen',
   'person','personStack','personReturn','personReturnTab','personFrom','studio','studioReturn','studioReturnTab','studioFrom','user','userReturn','userReturnTab','userFrom'];
 function keepPages(){return {...Object.fromEntries(PAGE_STATE.map(k=>[k,state[k]])),personStack:[...state.personStack]};}
@@ -3669,6 +3671,7 @@ function shell(){
     case 'changes': body=changesView(); break;
     case 'season': body=seasonView(); break;
     case 'plan': body=planView(); break;
+    case 'past': body=pastView(); break;
     case 'person': body=personView(); break;
     case 'studio': body=studioView(); break;
     case 'user': body=userView(); break;
@@ -3749,6 +3752,7 @@ const HOME_SECTIONS=[
   {id:'airing',name:'Airing this week',about:"The next episodes of what you're watching.",body:homeAiring,link:['openSeason','airing','See all']},
   {id:'stalled',name:'Stalled shows',about:"Shows you're watching that you haven't got any further in for 3 weeks.",body:homeStalled,link:['openSeason','stalled','See all']},
   {id:'daily',name:'Daily duel',about:'One pair a day to compare, for anime and for manga.',body:homeDaily},
+  {id:'past',name:'On this day',about:'What you started and finished on this date in past years.',body:homePast,load:loadPastToday,link:['openPast','','See all']},
   {id:'backlog',name:'Next in your backlog',about:'The top of your Planning lists, in the order you ranked them.',body:homeBacklog},
   {id:'lists',name:'Your smart lists',about:'The lists that fill themselves, and how many titles are in each.',body:homeSmart},
   {id:'rate',name:'Rate and rank',about:'Unrated titles, This or That? and the other ways to rank.',body:homeRate},
@@ -7420,6 +7424,93 @@ H.planWatched = (el)=>{
   applyProgress(it,it.progress+1);backgroundSync(it.id,()=>api.putProgress(it.id,it.progress));render();
 };
 
+/* ---- on this day (PRD 4.66) ----
+   What you started and finished on a date in past years, from the whole dates
+   on your titles and their rewatches. Home has today's; the page also goes to
+   the other days that have something. Both are GET /on-this-day. */
+let _pastToday=null,_pastPage=null; // null until the first answer; false on the page when it never came
+let _pastAsk=0,_pastPageAsk=0;
+const PAST_HOME=3;
+async function loadPastToday(){
+  const ask=++_pastAsk;
+  try{
+    await _dateSaves; // a date still being saved counts
+    const r=await api.onThisDay();
+    if(ask!==_pastAsk||JSON.stringify(r)===JSON.stringify(_pastToday))return;
+    _pastToday=r;
+    if(state.view==='home')renderSoon();
+  }catch(e){console.error('on this day fetch failed:',e);}
+}
+// The day asked for, else the one the page is on. What's shown stays until the
+// answer is in.
+async function loadPast(day=state.past.day){
+  const ask=++_pastPageAsk,st=state.past;
+  let r;
+  try{await _dateSaves;r=await api.onThisDay(day);}
+  catch(e){console.error('on this day fetch failed:',e);r=false;}
+  if(ask!==_pastPageAsk||st!==state.past)return;
+  st.failed=r===false;
+  if(r){_pastPage=r;st.day=day;}
+  if(state.view==='past')renderSoon();
+}
+const pastItems=P=>P.items.filter(m=>byId(m.media_id)); // deleted since, perhaps
+const dayOfYear=md=>new Date(2024,+md.slice(0,2)-1,+md.slice(3)).toLocaleDateString('en-US',{month:'long',day:'numeric'});
+const yearsAgo=(m,P)=>{const n=+P.today.slice(0,4)-+m.date.slice(0,4);return `${n} year${n===1?'':'s'} ago`;};
+function pastWhat(m,it){
+  const anime=it.media_type==='anime',both=m.started&&m.finished;
+  if(m.rewatch)return both?(anime?'Rewatched':'Reread'):`${m.finished?'Finished':'Started'} ${anime?'rewatching':'rereading'}`;
+  if(m.finished&&it.status==='dropped')return 'Dropped';
+  return both?(anime?'Watched':'Read'):m.finished?'Finished':'Started';
+}
+function pastRow(m,P,first,ago){
+  const it=byId(m.media_id),day=m.date.slice(5);
+  const sub=joinMeta([pastWhat(m,it)+(ago?' '+yearsAgo(m,P):'')+(day===P.day?'':` on ${dayOfYear(day)}`),it.format?enumLabel(it.format):null,totalCount(it)>1?countLabel(it):null]);
+  return `<div data-past="${m.date}" data-act="openDetail" data-arg="${it.id}" style="display:flex;align-items:center;gap:12px;padding:8px 0;cursor:pointer;${first?'':'border-top:1px solid var(--line2);'}">${titleThumb(it,32,45)}
+    <div style="flex:1;min-width:0;">${upcomingTitle(it)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${esc(sub)}</div></div>
+    ${it.rating?`<span title="Your score" style="flex:0 0 auto;font-family:'Overpass Mono',monospace;font-size:var(--fs-body);font-weight:700;color:var(--accent);">${fmtScore(it.rating.overall)}</span>`:''}</div>`;
+}
+// A few, from as many years as there are: a day on which you filled in your
+// whole list would otherwise hide the others.
+function pastPick(items,n){
+  const inYear={};
+  return items.map((m,i)=>{const y=m.date.slice(0,4);inYear[y]=(inYear[y]||0)+1;return {m,i,nth:inYear[y]};})
+    .sort((a,b)=>a.nth-b.nth||a.i-b.i).slice(0,n).sort((a,b)=>a.i-b.i).map(x=>x.m);
+}
+function homePast(){
+  const P=_pastToday;if(!P||P.today!==localDay())return '';
+  const items=pastItems(P),more=items.length-PAST_HOME;
+  return items.length?upcomingCard(pastPick(items,PAST_HOME).map((m,i)=>pastRow(m,P,!i,true)).join('')+(more>0?`<div style="padding:10px 0;font-size:var(--fs-small);color:var(--t3);">And ${more} more.</div>`:'')):'';
+}
+function pastView(){
+  const P=_pastPage,st=state.past;
+  const page=(tools,body)=>`<div style="padding:24px 24px 60px;max-width:1000px;margin:0 auto;animation:rk-fade .25s ease;">
+    <div data-act="backPast" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);margin-bottom:24px;"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>
+    <h1 style="font-size:var(--fs-page);font-weight:700;letter-spacing:-.4px;">On this day</h1>
+    <div style="font-size:var(--fs-small);color:var(--t3);line-height:1.5;margin:8px 0 18px;">What you started and finished on this date in past years, rewatches and rereads included. A date with only a month or a year isn't on any day, so it's not here.</div>
+    ${st.failed?`<div role="alert" style="font-size:var(--fs-small);color:var(--bad);margin-bottom:14px;">Couldn't load ${P?'that':'this page'}. ${P?'Try again.':'Open it again to retry.'}</div>`:''}${tools}${body}</div>`;
+  if(!P)return page('',st.failed?'':upcomingNote('Loading…'));
+  const today=P.day===P.today.slice(5),items=pastItems(P),name=dayOfYear(P.day);
+  const step=(dir,path)=>{
+    const to=P[dir],tip=to?`${dir==='prev'?'Previous':'Next'} day with something: ${dayOfYear(to)}`:'No other day has anything';
+    return `<div data-act="pastDay" data-arg="${dir}" title="${tip}" aria-label="${tip}"${to?' data-hover="border-color:var(--accent);color:var(--t1)"':' aria-disabled="true"'} style="flex:0 0 34px;width:34px;height:34px;border-radius:9px;border:1px solid var(--line);background:var(--s2);display:flex;align-items:center;justify-content:center;color:${to?'var(--t2)':'var(--line)'};cursor:${to?'pointer':'default'};"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg></div>`;
+  };
+  const tools=`<div style="display:flex;align-items:center;gap:12px;margin-bottom:18px;">${step('prev','M15 6l-6 6 6 6')}<h2 aria-live="polite" style="min-width:150px;text-align:center;font-size:var(--fs-head);font-weight:700;">${name}</h2>${step('next','M9 6l6 6-6 6')}${today?'':actBtn('Today','pastDay','today')}</div>`;
+  if(!items.length)return page(tools,upcomingNote(P.next?`Nothing on ${name} in past years. The next day with something is ${dayOfYear(P.next)}.`
+    :'Nothing yet. This fills up from the start and finish dates of your titles, once they are from a past year.'));
+  const years=[...new Set(items.map(m=>m.date.slice(0,4)))];
+  return page(tools,years.map(y=>{
+    const of=items.filter(m=>m.date.startsWith(y));
+    return `<section aria-label="${y}" style="margin-bottom:22px;"><h3 style="display:flex;align-items:baseline;gap:10px;font-size:var(--fs-body);font-weight:700;margin-bottom:8px;">${y}${today?`<span style="font-size:var(--fs-small);font-weight:400;color:var(--t3);">${yearsAgo(of[0],P)}</span>`:''}</h3>
+      ${upcomingCard(of.map((m,i)=>pastRow(m,P,!i)).join(''))}</section>`;
+  }).join(''));
+}
+H.openPast = ()=>{const backTab=navTab();state.past={back:state.view,backTab,day:null};_pastPage=_pastToday;go('past');};
+H.backPast = ()=>{const p=state.past;backTo(p.back,p.backTab);};
+H.pastDay = (el)=>{
+  const dir=el.dataset.arg,day=dir==='today'?null:_pastPage[dir];
+  if(dir==='today'||day)loadPast(day);
+};
+
 /* ============================================================= sequel radar, airing calendar (PRD 4.43) */
 // Two tabs of the season page, and Stalled (4.63), which goes by the same air
 // dates as Airing next. The backend stores what AniList last said and
@@ -7492,8 +7583,10 @@ setInterval(checkUpcoming,UPCOMING_EVERY_MS);
 // Times left tick on their own, without a render; an episode that has aired
 // is looked up again.
 setInterval(()=>{
+  if(state.view==='past'&&_pastPage&&_pastPage.today!==localDay())loadPast();
   if(!['season','home','plan'].includes(state.view))return;
   if(state.view!=='season'&&_planDay&&_planDay!==localDay())render(); // a new day, a new plan
+  if(state.view==='home'&&_pastToday&&_pastToday.today!==localDay()&&homeShown().some(s=>s.id==='past'))loadPastToday();
   screenEl.querySelectorAll('[data-airs]').forEach(n=>{n.textContent=airsIn(+n.dataset.airs);});
   if((['home','plan'].includes(state.view)||state.seasonTab==='airing')&&((_upcoming||{}).airing||[]).some(a=>a.airing_at&&a.airing_at*1000<=Date.now()&&!a._aired)){
     _upcoming.airing.forEach(a=>{a._aired=a.airing_at&&a.airing_at*1000<=Date.now();});
@@ -10886,6 +10979,7 @@ function paletteCommands(){
     page('plan','Your week','weekly watch planner plan schedule today time',()=>{from('library','anime');H.openPlan();}),
     page('sequels','Sequels coming up','upcoming announced radar',season('sequels')),
     page('stalled','Stalled shows','dropped off stopped unfinished watching',season('stalled')),
+    page('past','On this day','past years anniversary history memories started finished watched read',()=>{from('library','anime');H.openPast();}),
     page('changes','Recent changes','undo redo history revert mistake log edits',()=>{from('profile');H.openChanges();}),
     page('settings','Settings','preferences options tray theme disconnect log out',settings()),
     ...['anime','manga'].flatMap(mt=>[

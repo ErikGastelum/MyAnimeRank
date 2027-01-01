@@ -66,6 +66,9 @@ specials included, and says which one is next for you.
 **Stalled shows** on Home lists the shows you dropped off: watching, with an episode
 out, and no progress for 3 weeks. Keep, pause or drop each from there.
 
+**On this day** on Home shows what you started and finished on today's date in past
+years. Its page goes to other days too.
+
 **Select** on the Anime and Manga tabs changes the status of many titles at once.
 It says how many before it does, and names any title AniList didn't take.
 

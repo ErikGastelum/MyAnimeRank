@@ -37,7 +37,7 @@ use crate::predict;
 use crate::sync::{self, SyncError};
 use crate::season::Season;
 use crate::smart_list;
-use crate::{oauth, upcoming, Shared};
+use crate::{oauth, past, upcoming, Shared};
 
 const FRONTEND_HTML: &str = include_str!("../../frontend/index.html");
 /// The tray mini-player's page, for `--serve`.
@@ -289,6 +289,7 @@ pub fn router(st: Shared) -> Router {
         .route("/taste-map", get(get_taste_map))
         .route("/year-review", get(get_year_review))
         .route("/season", get(get_season))
+        .route("/on-this-day", get(on_this_day))
         .route("/upcoming", get(get_upcoming))
         .route("/upcoming/airing", post(check_airing))
         .route("/upcoming/airing/{id}", post(check_one_airing))
@@ -2035,6 +2036,18 @@ async fn get_season(State(st): State<Shared>, q: Params) -> ApiResult {
         return Err(ApiError::new(422, "that season hasn't started yet"));
     }
     ok(st.db.get_season(season, today)?)
+}
+
+// ------------------------------------------------------------ on this day ----
+
+/// PRD 4.66: what you started and finished on a day in past years. `day` is
+/// "MM-DD"; without it, today. Stored data only.
+async fn on_this_day(State(st): State<Shared>, Query(q): Params) -> ApiResult {
+    let day = q.get("day").map(String::as_str);
+    if day.is_some_and(|d| !past::valid_day(d)) {
+        return Err(ApiError::new(422, "day must be a month and a day, like 12-17"));
+    }
+    ok(st.db.on_this_day(chrono::Local::now().date_naive(), day)?)
 }
 
 // ---------------------------------------- sequel radar, airing calendar ----
