@@ -3476,8 +3476,9 @@ function criteriaConflictDialog(){
   const open=!!(list&&list.length&&idx!=null&&list[idx]);
   const c=open?list[idx]:{title:'',media_type:'anime',criteria:[]};
   const label=k=>(crits(c.media_type).find(x=>x.key===k)||{label:k}).label;
-  const rows=c.criteria.map(d=>`<div style="display:flex;padding:7px 10px;border-top:1px solid var(--line2);font-size:var(--fs-body);">
-      <span style="flex:1;font-weight:600;">${esc(label(d.criterion))}</span>
+  // AniList's overall only when it's set apart from its criteria.
+  const rows=[...(c.overall?[c.overall]:[]),...c.criteria].map(d=>`<div style="display:flex;padding:7px 10px;border-top:1px solid var(--line2);font-size:var(--fs-body);">
+      <span style="flex:1;font-weight:600;">${d.criterion?esc(label(d.criterion)):'Overall'}</span>
       <span style="width:80px;text-align:right;font-family:'Overpass Mono',monospace;">${fmtScore(d.local)}</span>
       <span style="width:80px;text-align:right;font-family:'Overpass Mono',monospace;">${fmtScore(d.anilist)}</span></div>`).join('');
   return `<div id="modal-criteria" data-act="closeCriteriaConflicts" style="position:fixed;inset:0;z-index:90;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--scrim);backdrop-filter:blur(4px);opacity:${open?'1':'0'};pointer-events:${open?'auto':'none'};">

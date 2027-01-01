@@ -6360,7 +6360,7 @@ async fn an_open_criteria_conflict_keeps_the_rating_off_every_push() {
     let st = state_with(&fake);
     login(&st);
     let id = rated_locally(&st, 7, neverland());
-    st.db.save_criteria_conflict(id, &anilist_criteria).unwrap();
+    st.db.save_criteria_conflict(id, &anilist_criteria, None).unwrap();
 
     // A guarded push (say, a progress change) still sends status and
     // progress, but neither the overall nor the criteria.
@@ -10946,7 +10946,7 @@ async fn a_change_that_waits_never_goes_to_the_next_account() {
         };
         st.db.upsert_rating(id, &scores(7.0)).unwrap();
         if how == "keep rating" {
-            st.db.save_criteria_conflict(id, &scores(6.0)).unwrap();
+            st.db.save_criteria_conflict(id, &scores(6.0), None).unwrap();
         }
         fill(&st.anilist, limiter::BUDGET - 1, Duration::ZERO).await;
         let request = |method: &'static str, path: String, body: Value| {
