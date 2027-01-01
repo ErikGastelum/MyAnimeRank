@@ -153,7 +153,7 @@ test('Pull lists every rating that differs, and answering one leaves the rest', 
     for (const value of [6, 6, 6, 6, 7]) await ui.score(value);
     await expect(ui.act('editCurrent')).toHaveText('Your score 6.2');
     await expect.poll(() => anilist.requests.some((r) => r.includes(`"mediaId":${id}`))).toBe(true);
-    anilist.edit(id, { advanced: [9, 9, 9, 9, 9], score: 9 });
+    anilist.edit(id, { advanced: [9, 9, 9, 9, 9], score: 8 });
   }
   anilist.down = false;
 
@@ -163,6 +163,8 @@ test('Pull lists every rating that differs, and answering one leaves the rest', 
   await ui.isOpen('#modal-criteria');
   const dialog = page.locator('#modal-criteria');
   await expect(dialog).toContainText('Rating differs from AniList (1/2)');
+  // AniList's overall was set apart from its categories.
+  await expect(dialog).toContainText(/Overall\s*6\.2\s*8\.0\s*Story\s*6\.0\s*9\.0/);
   const first = (await dialog.innerText()).includes('Clockwork Orchard') ? 1003 : 1005;
   const second = 1003 + 1005 - first;
   await ui.act('resolveCriteria', 'local').click();
@@ -172,7 +174,7 @@ test('Pull lists every rating that differs, and answering one leaves the rest', 
   await expect.poll(() => anilist.entry(first).advanced).toEqual([6, 6, 6, 6, 7]);
   expect(anilist.entry(second).advanced).toEqual([9, 9, 9, 9, 9]);
   await ui.openTitle(second === 1003 ? 'Clockwork Orchard' : 'Moth Parade');
-  await expect(ui.act('editCurrent')).toHaveText('Your score 9.0');
+  await expect(ui.act('editCurrent')).toHaveText('Your score 8.0');
 });
 
 test("using AniList's side with no score there takes the score away, and it can be put back", async ({ ui, page, anilist }) => {
