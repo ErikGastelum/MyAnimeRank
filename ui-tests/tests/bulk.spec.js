@@ -52,7 +52,7 @@ test('says what will change, then changes just that, here and on AniList', async
   await apply(ui, 'paused');
   await expect(bar(ui)).toHaveCount(0);
   await ui.unfold('anime:paused');
-  await expect(ui.act('toggleSec', 'anime:paused')).toHaveText(/Paused\s*2/);
+  await expect(ui.act('toggleSec', 'anime:paused')).toHaveText(/Paused\s*8h 24m left\s*2/);
   await expect(ui.row('Paper Comets')).toContainText('3 / 12 eps');
   await expect(line(ui)).toContainText('All 2 done.');
   expect(anilist.saved.map((s) => [s.mediaId, s.status]).sort()).toEqual([[1010, 'PAUSED'], [1012, 'PAUSED']]);
@@ -61,7 +61,7 @@ test('says what will change, then changes just that, here and on AniList', async
 
   // The library kept it.
   await ui.reload();
-  await expect(ui.act('toggleSec', 'anime:paused')).toHaveText(/Paused\s*2/);
+  await expect(ui.act('toggleSec', 'anime:paused')).toHaveText(/Paused\s*8h 24m left\s*2/);
 });
 
 test('selects a whole status, or what a search leaves of it', async ({ ui, page, anilist }) => {
