@@ -220,7 +220,7 @@ class FakeAniList {
       popularity_lesser: (m, v) => m.popularity < v,
     };
     const { sort: [sort] = ['ID'], ...filters } = a;
-    const hits = C.MEDIA.filter((m) => Object.entries(filters).every(([key, value]) => value == null || keeps[key](m, value)));
+    const hits = [...this.media.values()].filter((m) => Object.entries(filters).every(([key, value]) => value == null || keeps[key](m, value)));
     const by = { ID: (m) => m.id, ID_DESC: (m) => -m.id, SCORE_DESC: (m) => -(m.averageScore ?? 0) }[sort] ?? ((m) => -m.popularity);
     return hits.sort((x, y) => by(x) - by(y));
   }

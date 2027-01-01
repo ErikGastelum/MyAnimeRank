@@ -266,6 +266,9 @@ test('just a year, or a month and a year, is enough', async ({ ui, page, anilist
   await expect(train.getByLabel('Finished, month')).toBeFocused();
   await expect(train.getByLabel('Started, year')).toHaveValue('2024');
   await expect(train).toContainText('Feb 3, 2024');
+  await expect(train.getByText('Save as Feb 2024')).toBeVisible();
+  await isSound(ui);
+  await isReadable(ui);
   await train.getByLabel('Finished, year').fill('2023');
   await page.keyboard.press('Enter');
   ui.expectError(/422|date save failed/);
