@@ -142,7 +142,8 @@ fn is_activity(changed: &State) -> bool {
 
 /// An undone change wasn't watching: a stalled show is stalled again, unless
 /// something else happened to it since. Put back, it counts as of when it was
-/// made.
+/// made. Later changes to the title, which can be undone after this one, go
+/// back to what is left without it, or with it again.
 fn revert_activity(tx: &Connection, edit_id: i64, media_id: i64, redo: bool) -> DbResult<()> {
     let at = if redo { "MAX(COALESCE(m.active_at, ''), e.created_at)" } else { "t.active_before" };
     tx.execute(
@@ -151,6 +152,15 @@ fn revert_activity(tx: &Connection, edit_id: i64, media_id: i64, redo: bool) -> 
                  WHERE t.edit_id = ?1 AND t.media_id = ?2 AND (?3 OR m.active_at <= e.created_at)), active_at) WHERE id = ?2"
         ),
         params![edit_id, media_id, redo],
+    )?;
+    let (to, which) = if redo { ("e.created_at", "<") } else { ("t.active_before", "=") };
+    tx.execute(
+        &format!(
+            "UPDATE edit_title SET active_before = {to} FROM edit_title t JOIN edit e ON e.id = t.edit_id
+             WHERE t.edit_id = ?1 AND t.media_id = ?2 AND t.active_before IS NOT NULL
+               AND edit_title.media_id = ?2 AND edit_title.edit_id > ?1 AND edit_title.active_before {which} e.created_at"
+        ),
+        params![edit_id, media_id],
     )?;
     Ok(())
 }
