@@ -418,7 +418,7 @@ async fn scores_wait_while_anilists_are_asked_about() {
     let (_list, st) = app([1]).await;
     let id = title(&st, 1).id;
     put(&st, id, "rating", scores(7.0)).await;
-    st.db.save_criteria_conflict(id, &Scores { story: 5.0, characters: 5.0, animation: 5.0, audio: 5.0, enjoyment: 5.0 }).unwrap();
+    st.db.save_criteria_conflict(id, &Scores { story: 5.0, characters: 5.0, animation: 5.0, audio: 5.0, enjoyment: 5.0 }, None).unwrap();
     assert_eq!(undo(&st).await["skipped"][0]["why"], "asked");
     assert!(title(&st, 1).rating.is_some());
 }
@@ -996,4 +996,72 @@ async fn a_pull_keeps_a_score_removed_on_anilist() {
     list.edit(1, json!({"score": 0.0, "advancedScores": [0.0, 0.0, 0.0, 0.0, 0.0], "progress": 7}));
     sync::pull(&st).await.unwrap();
     assert_eq!((title(&st, 1).progress, title(&st, 1).rating.unwrap().overall), (7, 4.0));
+}
+
+/// AniList's overall set apart from its criteria: "Use AniList's" keeps both
+/// as they are there, by a sync conflict and by the question about criteria.
+#[tokio::test]
+async fn using_anilists_keeps_an_overall_its_criteria_dont_match() {
+    for (here, by_question) in [(Some(4.0), false), (Some(7.0), false), (None, false), (Some(7.0), true)] {
+        let (list, st) = app([1]).await;
+        let id = title(&st, 1).id;
+        if let Some(v) = here {
+            put(&st, id, "rating", scores(v)).await;
+            sent(&st).await;
+        }
+        if by_question {
+            *list.down.lock().unwrap() = true;
+            put(&st, id, "rating", scores(6.0)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            *list.down.lock().unwrap() = false;
+        }
+        let there = json!({"score": 9.0, "advancedScores": [4.0, 4.0, 4.0, 4.0, 4.0], "progress": 7});
+        if by_question {
+            list.edit(1, there);
+            sync::pull(&st).await.unwrap();
+            let asked = call(&st, "GET", "/sync/criteria-conflicts", Value::Null).await.1["criteria_conflicts"][0].clone();
+            assert_eq!(asked["overall"], json!({"local": 6.0, "anilist": 9.0}));
+            assert_eq!(call(&st, "POST", &format!("/sync/criteria-conflicts/{id}"), json!({"winner": "anilist"})).await.0, 200);
+            let r = title(&st, 1).rating.unwrap();
+            assert_eq!((r.overall, r.story), (9.0, 4.0));
+            assert_eq!(call(&st, "POST", &format!("/sync/criteria-conflicts/{id}"), json!({"winner": "anilist"})).await.0, 404);
+            call(&st, "POST", &format!("/sync/resolve/{id}"), json!({"winner": "remote"})).await;
+        } else {
+            use_anilists(&list, &st, there).await;
+        }
+        let now = || {
+            let r = title(&st, 1).rating.unwrap();
+            (r.overall, r.story, r.source, list.get(1, "score"), list.get(1, "advancedScores")["Story"].clone())
+        };
+        let want = (9.0, 4.0, "app".to_string(), json!(9.0), json!(4.0));
+        assert_eq!(now(), want, "{here:?} {by_question}");
+        for progress in [8, 9] {
+            put(&st, id, "progress", json!({"progress": progress})).await;
+            sent(&st).await;
+            sync::pull(&st).await.unwrap();
+            assert_eq!(now(), want, "{here:?} {by_question}");
+        }
+        assert!(!title(&st, 1).pending_conflict);
+    }
+}
+
+/// An open question from before AniList's overall was kept still has an answer.
+#[test]
+fn a_question_from_an_older_library_still_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let s = |v: f64| Scores { story: v, characters: v, animation: v, audio: v, enjoyment: v };
+    let id = {
+        let db = Db::open(&path).unwrap();
+        let id = db.insert_or_update_media(&MediaFields { anilist_id: 1, media_type: "anime".into(), title: Some("One".into()), ..Default::default() }, Some("completed")).unwrap();
+        db.upsert_rating(id, &s(7.0)).unwrap();
+        db.save_criteria_conflict(id, &s(4.0), Some(9.0)).unwrap();
+        id
+    };
+    rusqlite::Connection::open(&path).unwrap().execute_batch("ALTER TABLE criteria_conflict DROP COLUMN overall; PRAGMA user_version = 14;").unwrap();
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.list_backups().unwrap().len(), 1);
+    assert_eq!(db.get_criteria_conflicts().unwrap()[0].get("overall"), None);
+    assert!(db.take_criteria_conflict(id).unwrap());
+    assert_eq!(db.get_media_by_id(id).unwrap().unwrap().rating.unwrap().overall, 4.0);
 }

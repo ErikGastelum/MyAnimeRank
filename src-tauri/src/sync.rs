@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use serde_json::{json, Value};
 
 use crate::anilist::{AlError, AniList, DateChanges, EntryState, FriendLookup, ListEntry};
-use crate::db::{detect_conflict_on_both_clocks, now_iso, HistoryCause, ListDates, Media, Scores, SyncOutcome};
+use crate::db::{detect_conflict_on_both_clocks, now_iso, ListDates, Media, Scores, SyncOutcome};
 use crate::limiter::{Lane, Priority};
 use crate::scoring::{self, ListOptions};
 use crate::Shared;
@@ -623,7 +623,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         && local.rating.as_ref().is_none_or(|r| r.source != "app")
         && st.db.rating_cleared_at(local.id)?.is_none();
     match &step {
-        CriteriaStep::Ask(remote) => st.db.save_criteria_conflict(local.id, remote)?,
+        CriteriaStep::Ask(remote) => st.db.save_criteria_conflict(local.id, remote, entry.score)?,
         CriteriaStep::Agree(remote) => st.db.set_criteria_synced(local.id, remote)?,
         _ => {}
     }
@@ -715,14 +715,11 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
 /// criteria stay and are pushed to AniList as advanced scores right away.
 /// The answer is about the rating alone: see `push_kept_rating`.
 pub async fn resolve_criteria(st: &Shared, media_id: i64, winner: &str) -> SyncResult<Value> {
-    let anilist = st
-        .db
-        .get_criteria_conflict(media_id)?
-        .ok_or_else(|| SyncError::NotFound("no criteria conflict for this title".into()))?;
+    let none = || SyncError::NotFound("no criteria conflict for this title".into());
     if winner == "anilist" {
-        st.db.set_criteria_from_anilist_as(media_id, &anilist, HistoryCause::Conflict)?;
-        return Ok(json!({"pushed": false}));
+        return if st.db.take_criteria_conflict(media_id)? { Ok(json!({"pushed": false})) } else { Err(none()) };
     }
+    st.db.get_criteria_conflict(media_id)?.ok_or_else(none)?;
     let auth = auth(st)?;
     let _turn = push_lock(st, media_id).await;
     push_kept_rating(st, &auth, media_id).await?;

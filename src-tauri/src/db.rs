@@ -33,7 +33,7 @@ pub type DbResult<T> = rusqlite::Result<T>;
 /// a `migration` backup before anything is changed (`Db::open`). Libraries
 /// from before versioning read 0, so the first launch of this build backs
 /// them up once.
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS media (
@@ -139,7 +139,8 @@ CREATE TABLE IF NOT EXISTS friend_entry (
 
 -- Criteria AniList has (advanced scores, on this app's scale) for a title
 -- whose own real criteria differ and can't be settled from criteria_synced.
--- Neither side is changed until the user picks one.
+-- Neither side is changed until the user picks one. `overall` is AniList's
+-- own score, which needn't be the mean of its criteria; NULL for none.
 CREATE TABLE IF NOT EXISTS criteria_conflict (
     media_id INTEGER PRIMARY KEY REFERENCES media(id),
     story REAL NOT NULL,
@@ -147,7 +148,8 @@ CREATE TABLE IF NOT EXISTS criteria_conflict (
     animation REAL NOT NULL,
     audio REAL NOT NULL DEFAULT 0.0,
     enjoyment REAL NOT NULL,
-    found_at TEXT NOT NULL
+    found_at TEXT NOT NULL,
+    overall REAL
 );
 
 -- The criteria this app and AniList last agreed on for a title: taken from
@@ -1938,7 +1940,9 @@ impl Db {
         prune_rewatches(tx, media_id)?;
         edits::unmark_cleared(tx, media_id)?;
         if let Some(c) = criteria {
-            return Self::write_anilist_criteria(tx, media_id, c, ts, cause);
+            // The user who picked AniList's side was shown its overall.
+            let overall = score.filter(|_| cause == HistoryCause::Conflict);
+            return Self::write_anilist_criteria(tx, media_id, c, overall, ts, cause);
         }
         // AniList's 0 means "no score entered", not a real rating.
         if let Some(score) = score.filter(|s| *s != 0.0) {
@@ -1973,21 +1977,34 @@ impl Db {
     /// media.updated_at alone: taking AniList's values is not a local edit,
     /// so it never triggers a push.
     pub fn set_criteria_from_anilist(&self, media_id: i64, criteria: &Scores) -> DbResult<()> {
-        self.set_criteria_from_anilist_as(media_id, criteria, HistoryCause::Pull)
-    }
-
-    /// `set_criteria_from_anilist`, recorded in the score history under
-    /// `cause` (Conflict when the user picked AniList's criteria).
-    pub fn set_criteria_from_anilist_as(&self, media_id: i64, criteria: &Scores, cause: HistoryCause) -> DbResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        Self::write_anilist_criteria(&tx, media_id, criteria, &now_iso(), cause)?;
+        Self::write_anilist_criteria(&tx, media_id, criteria, None, &now_iso(), HistoryCause::Pull)?;
         tx.commit()
     }
 
-    fn write_anilist_criteria(tx: &Connection, media_id: i64, c: &Scores, ts: &str, cause: HistoryCause) -> DbResult<()> {
+    /// The user picked AniList's rating in a criteria conflict. False when
+    /// there's none for this title.
+    pub fn take_criteria_conflict(&self, media_id: i64) -> DbResult<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let asked = tx
+            .query_row("SELECT story, characters, animation, audio, enjoyment, overall FROM criteria_conflict WHERE media_id = ?", [media_id], |r| {
+                Ok((Scores { story: r.get(0)?, characters: r.get(1)?, animation: r.get(2)?, audio: r.get(3)?, enjoyment: r.get(4)? }, r.get(5)?))
+            })
+            .optional()?;
+        let Some((criteria, overall)) = asked else { return Ok(false) };
+        Self::write_anilist_criteria(&tx, media_id, &criteria, overall, &now_iso(), HistoryCause::Conflict)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// `overall` is AniList's own, which can be set there apart from its
+    /// criteria: kept as it is, or the next push would replace it with their
+    /// mean. None works it out from them.
+    fn write_anilist_criteria(tx: &Connection, media_id: i64, c: &Scores, overall: Option<f64>, ts: &str, cause: HistoryCause) -> DbResult<()> {
         let media_type: String = tx.query_row("SELECT media_type FROM media WHERE id = ?", [media_id], |r| r.get(0))?;
-        let overall = compute_overall(&media_type, c);
+        let overall = overall.unwrap_or_else(|| compute_overall(&media_type, c));
         let audio = if media_type == "anime" { c.audio } else { 0.0 };
         tx.execute(
             "INSERT INTO rating (media_id, story, characters, animation, audio, enjoyment, overall, updated_at, source)
@@ -2005,30 +2022,31 @@ impl Db {
 
     /// Pull found AniList criteria that differ from this title's real local
     /// ones and couldn't tell which side changed. Replaces an earlier finding.
-    pub fn save_criteria_conflict(&self, media_id: i64, anilist: &Scores) -> DbResult<()> {
+    pub fn save_criteria_conflict(&self, media_id: i64, anilist: &Scores, overall: Option<f64>) -> DbResult<()> {
         self.conn().execute(
-            "INSERT OR REPLACE INTO criteria_conflict (media_id, story, characters, animation, audio, enjoyment, found_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![media_id, anilist.story, anilist.characters, anilist.animation, anilist.audio, anilist.enjoyment, now_iso()],
+            "INSERT OR REPLACE INTO criteria_conflict (media_id, story, characters, animation, audio, enjoyment, found_at, overall)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![media_id, anilist.story, anilist.characters, anilist.animation, anilist.audio, anilist.enjoyment, now_iso(), overall.filter(|s| *s != 0.0)],
         )?;
         Ok(())
     }
 
     /// Every open criteria conflict: the title and, per criterion that
-    /// differs, local vs AniList.
+    /// differs, local vs AniList. And both overalls, when they differ and
+    /// AniList's isn't the mean of its criteria.
     pub fn get_criteria_conflicts(&self) -> DbResult<Vec<Value>> {
-        let rows: Vec<(i64, Scores)> = {
+        let rows: Vec<(i64, Scores, Option<f64>)> = {
             let conn = self.conn();
             let mut stmt = conn.prepare(
-                "SELECT media_id, story, characters, animation, audio, enjoyment FROM criteria_conflict ORDER BY media_id",
+                "SELECT media_id, story, characters, animation, audio, enjoyment, overall FROM criteria_conflict ORDER BY media_id",
             )?;
             let rows = stmt.query_map([], |r| {
-                Ok((r.get(0)?, Scores { story: r.get(1)?, characters: r.get(2)?, animation: r.get(3)?, audio: r.get(4)?, enjoyment: r.get(5)? }))
+                Ok((r.get(0)?, Scores { story: r.get(1)?, characters: r.get(2)?, animation: r.get(3)?, audio: r.get(4)?, enjoyment: r.get(5)? }, r.get(6)?))
             })?;
             rows.collect::<DbResult<_>>()?
         };
         let mut out = Vec::new();
-        for (media_id, anilist) in rows {
+        for (media_id, anilist, overall) in rows {
             let Some(m) = self.get_media_by_id(media_id)? else { continue };
             let Some(r) = m.rating.as_ref() else { continue };
             let criteria: Vec<Value> = criteria_for(&m.fields.media_type)
@@ -2039,13 +2057,18 @@ impl Db {
                     ((local - theirs).abs() > 1e-9).then(|| json!({"criterion": k, "local": local, "anilist": theirs}))
                 })
                 .collect();
-            out.push(json!({
+            let mut row = json!({
                 "media_id": media_id,
                 "title": m.fields.title,
                 "title_english": m.fields.title_english,
                 "media_type": m.fields.media_type,
                 "criteria": criteria,
-            }));
+            });
+            let differs = |o: &f64, from: f64| (o - from).abs() > 1e-9;
+            if let Some(o) = overall.filter(|o| differs(o, r.overall) && differs(o, compute_overall(&m.fields.media_type, &anilist))) {
+                row["overall"] = json!({"local": r.overall, "anilist": o});
+            }
+            out.push(row);
         }
         Ok(out)
     }
@@ -3480,6 +3503,7 @@ fn migrate(conn: &Connection) -> DbResult<()> {
     migrate_rating_source(conn)?;
     migrate_friend_table(conn)?;
     migrate_comparison_margin(conn)?;
+    migrate_criteria_conflict(conn)?;
     let account = sync_account(conn)?;
     let unclaimed = add_account_columns(conn)?;
     seed_rating_history(conn)?;
@@ -3649,6 +3673,17 @@ fn migrate_friend_table(conn: &Connection) -> DbResult<()> {
 /// the new column is written.
 /// FR-95: a `comparison` table from before margins gains the column. Older
 /// answers keep NULL, read as "slightly", which is what they meant.
+/// A question from before AniList's overall was kept has none until the next
+/// Pull, which finds every open one again.
+fn migrate_criteria_conflict(conn: &Connection) -> DbResult<()> {
+    let has = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('criteria_conflict') WHERE name = 'overall'", [], |r| r.get::<_, bool>(0))?;
+    if !has {
+        conn.execute_batch("ALTER TABLE criteria_conflict ADD COLUMN overall REAL")?;
+        log::info!("migrated: added criteria_conflict.overall");
+    }
+    Ok(())
+}
+
 fn migrate_comparison_margin(conn: &Connection) -> DbResult<()> {
     let has = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('comparison') WHERE name = 'margin'", [], |r| r.get::<_, bool>(0))?;
     if !has {
