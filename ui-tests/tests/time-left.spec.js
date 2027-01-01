@@ -85,6 +85,35 @@ test('without an episode length the time is a guess, and says so', async ({ ui, 
   await expect(fact(page, 'Time left')).toHaveText('about 24 min, 1 episode');
 });
 
+test('a total names only the titles without an episode count', async ({ ui, anilist }) => {
+  // One at its last episode that AniList still has as Watching, one past it.
+  anilist.entry(1011).progress = 12;
+  Object.assign(anilist.entry(1012), { status: 'CURRENT', progress: 14 });
+  await ui.open();
+  await expect(total(ui, 'watching')).toHaveText('3h 36m left');
+  await expect(total(ui, 'watching')).toHaveAttribute('title', 'To watch all of these to the end');
+});
+
+test('a total says how many titles have no episode count', async ({ ui, anilist }) => {
+  anilist.entry(1011).progress = 12;
+  change(anilist, 1012, { episodes: null });
+  Object.assign(anilist.entry(1012), { status: 'CURRENT' });
+  await ui.open();
+  await expect(total(ui, 'watching')).toHaveAttribute('title', 'To watch all of these to the end, without 1 that AniList has no episode count for');
+});
+
+test('starting an airing show on its page brings in its dates', async ({ ui, page, anilist }) => {
+  anilist.entry(1010).status = 'PLANNING';
+  await ui.open();
+  await ui.openTitle('Paper Comets');
+  await expect(fact(page, 'Time left')).toHaveText('3h 36m, 9 episodes');
+  await expect(page.getByText('Out now', { exact: true })).toHaveCount(0);
+  await ui.act('toggleStatusEditor').click();
+  await ui.act('setStatus', 'watching').click();
+  await expect(fact(page, 'Out now')).toHaveText('48 min, 2 episodes');
+  await expect(fact(page, 'Last episode')).toContainText('around');
+});
+
 test('a rewatch counts from its own start', async ({ ui, anilist }) => {
   Object.assign(anilist.entry(1003), { status: 'REPEATING', progress: 2 });
   await ui.open();
