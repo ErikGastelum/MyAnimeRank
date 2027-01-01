@@ -4042,7 +4042,7 @@ function timeLeftFacts(it){
 }
 // Under a status: what all of its titles add up to.
 function timeLeftTotal(rows){
-  const all=rows.map(timeLeft).filter(t=>t&&t.eps!=null),none=rows.length-all.length;
+  const all=rows.map(timeLeft).filter(t=>t&&t.eps!=null),none=rows.filter(x=>!x.episodes).length;
   if(!all.length)return null;
   return {text:fmtWatchTime(all.reduce((n,t)=>n+t.min,0),all.some(t=>t.about)),
     tip:`To watch all of these to the end${none?`, without ${none} that AniList has no episode count for`:''}`};
@@ -7197,15 +7197,15 @@ function setUpcoming(r,seq){
   if(!same)renderUpcoming();
   return true;
 }
-function renderUpcoming(){if(!_drag&&['home','season','library'].includes(state.view))renderSoon();}
+function renderUpcoming(){if(!_drag&&['home','season','library','detail'].includes(state.view))renderSoon();}
 // Any edit can change both lists (a show started, a title rated), so they're
 // read again; that never asks AniList.
 async function loadUpcoming(){
   const seq=++_upcomingSeq;
   try{setUpcoming(await api.getUpcoming(),seq);}
   catch(e){console.error('upcoming fetch failed:',e);}
-  // A show just started has no date yet.
-  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&(state.view==='home'||(state.view==='season'&&tabCheck()==='airing')))runCheck('airing');
+  // A show just started has no date yet, and time left (PRD 4.62) shows it too.
+  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&(['home','detail'].includes(state.view)||(state.view==='season'&&tabCheck()==='airing')))runCheck('airing');
 }
 // Either answer has both lists, and with two checks at once the later one can
 // have been put together before the other check was done. So then they're read
