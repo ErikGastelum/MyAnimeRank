@@ -34,6 +34,7 @@ pub mod review;
 pub mod scoring;
 pub mod season;
 pub mod smart_list;
+pub mod stalled;
 pub mod sync;
 pub mod taste;
 pub mod together;

@@ -80,6 +80,7 @@ type Media {
   synonyms: [String]
   status(version: Int): MediaStatus
   startDate: FuzzyDate
+  endDate: FuzzyDate
   isAdult: Boolean
   relations: MediaConnection
   characters(sort: [CharacterSort], role: CharacterRole, page: Int, perPage: Int): CharacterConnection

@@ -28,7 +28,7 @@ const AIRED_RETRY: i64 = 10 * 60;
 /// Statuses that put a sequel on the radar.
 const COMING: [&str; 3] = ["NOT_YET_RELEASED", "RELEASING", "HIATUS"];
 
-const WATCHING: &str = "m.media_type = 'anime' AND m.status IN ('watching','rewatching')";
+pub(crate) const WATCHING: &str = "m.media_type = 'anime' AND m.status IN ('watching','rewatching')";
 
 /// What a check found out about a sequel that you haven't seen yet.
 /// `known` is the status stored before (None: never stored); `since` is when
@@ -135,19 +135,24 @@ impl Db {
             let show = found.iter().find(|s| s.anilist_id == *id);
             let next = show.and_then(|s| s.next);
             tx.execute(
-                "INSERT OR REPLACE INTO airing (anilist_id, status, episode, airing_at, checked_at) VALUES (?1,?2,?3,?4,?5)",
-                params![id, show.and_then(|s| s.status.as_deref()), next.map(|n| n.0), next.map(|n| n.1), now.timestamp()],
+                "INSERT OR REPLACE INTO airing (anilist_id, status, episode, airing_at, ended_on, checked_at) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    id, show.and_then(|s| s.status.as_deref()), next.map(|n| n.0), next.map(|n| n.1),
+                    show.and_then(|s| s.ended_on.as_deref()), now.timestamp(),
+                ],
             )?;
         }
         tx.commit()
     }
 
-    /// Both lists as last checked, for the library as it is now, and whether
-    /// either is due a check.
+    /// Both lists as last checked, for the library as it is now, whether
+    /// either is due a check, and the stalled shows (stalled.rs), which go by
+    /// the same air dates.
     pub fn upcoming(&self, now: DateTime<Utc>) -> DbResult<Value> {
         Ok(json!({
             "airing": self.airing_list()?,
             "sequels": self.sequel_list()?,
+            "stalled": self.stalled_list(now)?,
             "airing_due": !self.airing_due(now)?.is_empty(),
             "sequels_due": !self.sequels_due(now)?.is_empty(),
         }))

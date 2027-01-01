@@ -286,6 +286,7 @@ const api={
   checkSequels:()=>apiFetch('/upcoming/sequels',{method:'POST'}),
   sequelsSeen:(ids)=>apiFetch('/upcoming/seen',{method:'POST',body:JSON.stringify({anilist_ids:ids})}),
   hideSequel:(anilistId,hidden)=>apiFetch(`/upcoming/sequels/${anilistId}`,{method:'PUT',body:JSON.stringify({hidden})}),
+  keepStalled:(mediaId,kept)=>apiFetch(`/upcoming/stalled/${mediaId}`,{method:'PUT',body:JSON.stringify({kept})}),
   getWrap:(year,group)=>apiFetch(`/wrap?year=${year}${group&&group.length?`&group=${group.join(',')}`:''}`),
   wrapCover:(url)=>apiFetch(`/wrap/cover?url=${encodeURIComponent(url)}`),
   getFriends:()=>apiFetch('/friends'),
@@ -1212,7 +1213,7 @@ const state = {
   swap:{mediaType:'anime',text:'',busy:false,error:null,note:null,adding:null}, // PRD 4.57: Social's Duels & recs page
   fduel:null,                // PRD 4.57 friend duel, see openFriendDuel
   recommend:null,            // PRD 4.58: the Recommend dialog, {anilistId, title, note, busy, error, message}
-  seasonTab:'ranking',       // the season page's tab: ranking, airing or sequels (PRD 4.43)
+  seasonTab:'ranking',       // the season page's tab: ranking, airing, sequels (PRD 4.43) or stalled (4.63)
   season:null,               // PRD 4.34 seasonal tracker: {pick: null (the current season) | {season,year}, col: null (latest) | column index, back, backTab}
   compareTab:'overview', compareSort:{key:'your_score',dir:-1}, compareReturn:null,
   // FR-77: which completed lists show everything, and where the page was
@@ -2081,7 +2082,7 @@ H.disconnect = async ()=>{
   _friends=null;_friendSync=null;_friendsHidden=[];_friendScores={};_compare=undefined;_group=undefined;_taste=undefined;_together=undefined;clearTimeout(_friendsPoll);
   state.compare=null;state.group=null;state.taste=null;state.together=null;state.friendError=null;state.friendInput='';
   _changes=null;_swap=undefined;state.fduel=null;state.recommend=null;Object.assign(state.swap,{text:'',error:null,note:null});
-  state.bulk=null;state.add=null;state.lists=null;_smartLists=null;_smartSeq++;dropBulkJob();
+  state.bulk=null;state.add=null;state.lists=null;_smartLists=null;_smartSeq++;_stalledKept=null;dropBulkJob();
   state.socialTab='feed';state.friendsManage=false;state.friendAddOpen=false;state.favTab=null;state.favShowAll=false;_insights=null;_tasteMaps={};_review={};_homeStats='';
   render();
 };
@@ -3739,6 +3740,7 @@ function bottomNav(){
 const HOME_SECTIONS=[
   {id:'now',name:'Continue watching and reading',about:"Everything you're in the middle of, with +1. Anime and manga each have their own list.",body:homeNow,tools:homeNowSwitch},
   {id:'airing',name:'Airing this week',about:"The next episodes of what you're watching.",body:homeAiring,link:['openSeason','airing','See all']},
+  {id:'stalled',name:'Stalled shows',about:"Shows you're watching that you haven't got any further in for 3 weeks.",body:homeStalled,link:['openSeason','stalled','See all']},
   {id:'daily',name:'Daily duel',about:'One pair a day to compare, for anime and for manga.',body:homeDaily},
   {id:'backlog',name:'Next in your backlog',about:'The top of your Planning lists, in the order you ranked them.',body:homeBacklog},
   {id:'lists',name:'Your smart lists',about:'The lists that fill themselves, and how many titles are in each.',body:homeSmart},
@@ -3817,6 +3819,10 @@ function homeNow(){
 function homeAiring(){
   const list=((_upcoming||{}).airing||[]).filter(a=>a.airing_at&&daysAway(a.airing_at*1000)<7).slice(0,HOME_ROWS);
   return list.length?upcomingCard(list.map((a,i)=>airingRow(a,!i,true)).join('')):'';
+}
+function homeStalled(){
+  const list=stalledShows();
+  return stalledLine()+(list.length?upcomingCard(list.slice(0,HOME_ROWS).map((s,i)=>stalledRow(s,!i)).join('')):'');
 }
 function homeDaily(){
   const cards=dailyCard('anime','Anime')+dailyCard('manga','Manga');
@@ -4116,7 +4122,7 @@ function libraryView(){
   const bulk=state.bulk&&state.bulk.mt===mt?state.bulk:null;
   // Both rows sit on one grid, so each button lines up with the one below it.
   // The top row fills from the right: Manga has no This season.
-  const top=[mt==='anime'?btn('data-act="openSeason" title="Your season ranking, what airs next and the sequels coming up"','This season'):'',btn(`data-act="openSmart" data-arg="${mt}" title="Lists that fill themselves by rules you set"`,'Smart lists'),rankMenu,
+  const top=[mt==='anime'?btn('data-act="openSeason" title="Your season ranking, what airs next, the sequels coming up and what you stopped watching"','This season'):'',btn(`data-act="openSmart" data-arg="${mt}" title="Lists that fill themselves by rules you set"`,'Smart lists'),rankMenu,
     `<div data-act="openPick" data-arg="${mt}" title="Pick a random ${mt} to ${mt==='manga'?'read':'watch'} next" data-hover="filter:brightness(1.1)" style="height:40px;padding:0 15px;border-radius:10px;background:var(--accent);color:var(--on);display:flex;align-items:center;justify-content:center;cursor:pointer;font-weight:700;font-size:var(--fs-body);white-space:nowrap;">${mt==='manga'?'Pick a manga':'Pick an anime'}</div>`].filter(Boolean);
   const header=`<div style="max-width:1000px;margin:0 auto;padding:24px 24px 10px;animation:rk-fade .25s ease;">
     <div data-libhead style="display:grid;grid-template-columns:minmax(0,1fr) auto auto auto auto;gap:12px 8px;align-items:center;">
@@ -7112,7 +7118,7 @@ function seasonMove(prev,now){
   const d=prev.rank-now.rank;
   return d>0?t('▲'+d,'var(--good)',`Up ${d}`):d<0?t('▼'+-d,'var(--bad)',`Down ${-d}`):t('–','var(--t4)','Same place');
 }
-const SEASON_TABS=[['ranking','Ranking'],['airing','Airing next'],['sequels','Sequels']];
+const SEASON_TABS=[['ranking','Ranking'],['airing','Airing next'],['sequels','Sequels'],['stalled','Stalled']];
 function seasonPage(st,title,tools,body){
   const back=`<div data-act="backSeasonPage" data-hover="color:var(--t1)" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-family:'Overpass Mono',monospace;font-size:var(--fs-small);color:var(--t2);margin-bottom:24px;"><svg width="14" height="14" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</div>`;
   const fresh=((_upcoming||{}).sequels||[]).some(s=>s.news&&!s.hidden);
@@ -7127,7 +7133,7 @@ function seasonPage(st,title,tools,body){
 }
 function seasonView(){
   const st=state.season;
-  if(state.seasonTab!=='ranking')return seasonPage(st,'This season','',state.seasonTab==='airing'?airingBody():sequelsBody());
+  if(state.seasonTab!=='ranking')return seasonPage(st,'This season','',{airing:airingBody,sequels:sequelsBody,stalled:stalledBody}[state.seasonTab]());
   const S=seasonData(st.pick);
   const button=(act,text,primary)=>`<div data-act="${act}" data-hover="${primary?'filter:brightness(1.1)':'border-color:var(--accent);color:var(--t1)'}" style="display:inline-flex;align-items:center;height:38px;padding:0 15px;border-radius:10px;cursor:pointer;font-weight:700;font-size:var(--fs-body);white-space:nowrap;${primary?'background:var(--accent);color:var(--on);':'background:var(--s1);border:1px solid var(--line);color:var(--t2);'}">${text}</div>`;
   if(!S){
@@ -7169,7 +7175,8 @@ function seasonView(){
 }
 
 /* ============================================================= sequel radar, airing calendar (PRD 4.43) */
-// Two tabs of the season page. The backend stores what AniList last said and
+// Two tabs of the season page, and Stalled (4.63), which goes by the same air
+// dates as Airing next. The backend stores what AniList last said and
 // decides what's due a check; this page asks for one at launch, every half
 // hour, and when a tab is opened, so nothing is checked while the app is closed.
 // _upcoming: undefined until the first answer, then GET /upcoming.
@@ -7198,7 +7205,7 @@ async function loadUpcoming(){
   try{setUpcoming(await api.getUpcoming(),seq);}
   catch(e){console.error('upcoming fetch failed:',e);}
   // A show just started has no date yet, and time left (PRD 4.62) shows it too.
-  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&(['home','detail'].includes(state.view)||(state.view==='season'&&state.seasonTab==='airing')))runCheck('airing');
+  if(_upcoming&&_upcoming.airing_due&&!_checkFailed.airing&&(['home','detail'].includes(state.view)||(state.view==='season'&&tabCheck()==='airing')))runCheck('airing');
 }
 // Either answer has both lists, and with two checks at once the later one can
 // have been put together before the other check was done. So then they're read
@@ -7219,8 +7226,10 @@ async function runCheck(kind){
   }catch(e){console.error(`${kind} check failed:`,e);_checkFailed[kind]=true;}
   _checking[kind]=false;
   if(_checksOverlap&&!_checking.airing&&!_checking.sequels){_checksOverlap=false;if(state.connected)loadUpcoming();}
-  if(state.view==='season'&&state.seasonTab===kind)renderUpcoming();
+  if(state.view==='season'&&tabCheck()===kind)renderUpcoming();
 }
+// What the open tab has to have checked.
+const tabCheck=()=>({airing:'airing',stalled:'airing',sequels:'sequels'})[state.seasonTab];
 function checkUpcoming(){runCheck('airing');runCheck('sequels');}
 setInterval(checkUpcoming,UPCOMING_EVERY_MS);
 // Times left tick on their own, without a render; an episode that has aired
@@ -7235,7 +7244,7 @@ setInterval(()=>{
 },60*1000);
 function openSeasonTab(){
   if(state.seasonTab==='sequels'){_sequelsNew=new Map();markSequelsSeen();}
-  if(state.seasonTab!=='ranking')runCheck(state.seasonTab);
+  if(tabCheck())runCheck(tabCheck());
 }
 async function markSequelsSeen(){
   const fresh=((_upcoming||{}).sequels||[]).filter(s=>s.news&&!s.hidden);if(!fresh.length)return;
@@ -7339,6 +7348,66 @@ function sequelsBody(){
   return `${intro}${none}${group('Out now',out)}${group('Coming up',coming.filter(at).sort(byDate))}${group('Announced, no date yet',coming.filter(s=>!at(s)).sort((a,b)=>b.source.score-a.source.score))}
     ${hidden.length?`<div data-act="toggleHiddenSequels" data-hover="color:var(--t1)" style="display:inline-block;font-size:var(--fs-small);font-weight:600;color:var(--t3);cursor:pointer;margin-bottom:12px;">${_sequelHiddenOpen?'Hide':'Show'} ${hidden.length} hidden</div>${_sequelHiddenOpen?upcomingCard(hidden.map((s,i)=>sequelRow(s,!i)).join('')):''}`:''}`;
 }
+/* ---- stalled shows (PRD 4.63) ---- */
+// What the backend found, without what has changed here since.
+const stalledShows=()=>((_upcoming||{}).stalled||[]).filter(s=>{const it=byId(s.media_id);return it&&inProgress(it)&&it.progress===s.progress;});
+function longAgo(at){
+  const d=Math.max(0,-daysAway(at*1000)),n=(k,unit)=>`${k} ${unit}${k===1?'':'s'}`;
+  return d<60?n(Math.max(1,Math.floor(d/7)),'week'):d<365?n(Math.floor(d/30.44),'month'):n(Math.floor(d/365),'year');
+}
+let _stalledBusy=null,_stalledKept=null; // the title a button was pressed for, and the last one kept
+function stalledRow(s,first){
+  const name=esc(displayTitle(s)),busy=_stalledBusy===s.media_id;
+  const small=(act,arg,text,title)=>`<div data-act="${busy?'':act}" data-arg="${arg}" title="${title}" aria-label="${text}: ${name}" data-hover="border-color:var(--accent);color:var(--accent)" style="flex:0 0 auto;padding:6px 12px;border-radius:8px;border:1px solid var(--line);font-size:var(--fs-small);font-weight:700;color:var(--t2);cursor:pointer;white-space:nowrap;${busy?'opacity:.5;':''}">${text}</div>`;
+  const sub=[s.progress?`${s.progress}${s.episodes?` of ${s.episodes}`:''} watched`:'No episode watched yet',`<span style="color:var(--t2);">${s.left} ${s.finished?'left':'to catch up on'}</span>`,`no progress in ${longAgo(s.active_at)}`].join(' &middot; ');
+  return `<div class="stalled-row" data-media-id="${s.media_id}" style="display:flex;align-items:center;gap:8px;padding:10px 0;${first?'':'border-top:1px solid var(--line2);'}">
+    <div data-act="openDetail" data-arg="${s.media_id}" style="display:flex;align-items:center;gap:14px;flex:1;min-width:0;cursor:pointer;">${upcomingThumb(s)}
+      <div style="flex:1;min-width:0;">${upcomingTitle(s)}<div style="font-size:var(--fs-small);color:var(--t3);margin-top:3px;">${sub}</div></div></div>
+    ${small('keepStalled',s.media_id,'Still watching','Leave it out of this list for 3 weeks')}${small('setStalled',s.media_id+':paused','Pause','Move it to Paused, here and on AniList')}${small('setStalled',s.media_id+':dropped','Drop','Move it to Dropped, here and on AniList')}
+  </div>`;
+}
+// What the last button did, with its Undo.
+function stalledLine(){
+  const kept=_stalledKept&&byId(_stalledKept),job=state.bulkJob;
+  return (job&&job.stalled?`<div style="margin:0 -24px 12px;">${bulkLine()}</div>`:'')
+    +(kept?`<div role="status" style="display:flex;align-items:center;gap:10px;margin-bottom:12px;background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:11px 14px;font-size:var(--fs-body);color:var(--t2);">
+      <span style="flex:1;min-width:0;">${esc(displayTitle(kept))} is left out for 3 weeks.</span>
+      <span data-act="unkeepStalled" data-hover="filter:brightness(1.15)" style="cursor:pointer;font-weight:700;color:var(--accent);">Undo</span>
+      <span data-act="hideStalledKept" title="Dismiss" data-hover="color:var(--t1)" style="cursor:pointer;color:var(--t3);font-size:var(--fs-head);line-height:1;padding:0 2px;">&times;</span></div>`:'');
+}
+function stalledBody(){
+  const list=stalledShows(),due=!_upcoming||(_checking.airing&&_upcoming.airing_due);
+  return `<div style="font-size:var(--fs-small);color:var(--t3);margin-bottom:18px;">Shows you're watching that have an episode out, and that you haven't got any further in for 3 weeks. The ones you left last come first.</div>${checkFailedLine('airing')}${stalledLine()}
+    ${list.length?upcomingCard(list.map((s,i)=>stalledRow(s,!i)).join('')):upcomingNote(due?'Checking AniList…':'Nothing has stalled. A show that only waits for its next episode is never listed here.')}`;
+}
+async function keepStalled(id,kept){
+  if(_stalledBusy)return;
+  _stalledBusy=id;render();
+  const seq=++_upcomingSeq;
+  try{const r=await api.keepStalled(id,kept);_stalledKept=kept?id:null;if(!setUpcoming(r,seq))loadUpcoming();}
+  catch(e){console.error('keeping a stalled show failed:',e);alert('Could not save this. Try again.');}
+  _stalledBusy=null;render();
+}
+H.keepStalled = (el)=>keepStalled(+el.dataset.arg,true);
+H.unkeepStalled = ()=>keepStalled(_stalledKept,false);
+H.hideStalledKept = ()=>{_stalledKept=null;render();};
+// As a bulk edit of one title: it goes to AniList the same way, and its line
+// has the Undo.
+H.setStalled = async (el)=>{
+  const [id,status]=el.dataset.arg.split(':');if(_stalledBusy)return;
+  _stalledBusy=+id;render();
+  try{
+    await editsSaved();
+    const {changed,edit}=await api.putStatuses([+id],status);
+    changed.forEach(r=>{const it=byId(r.id);if(it)Object.assign(it,r);outdate(_rewatches,r.id);});
+    _stalledKept=null;
+    followBulk(changed.map(r=>r.id),edit);
+    if(changed.length&&state.bulkJob)Object.assign(state.bulkJob,{stalled:true,note:`${displayTitle(byId(+id))} is now ${STATUS_LABEL[status]}.`});
+    invalidateInsights();
+  }catch(e){console.error('changing a stalled show failed:',e);alert('Could not save this, so nothing was changed. Try again.');}
+  _stalledBusy=null;render();
+};
+
 let _sequelAdding=null,_sequelHiddenOpen=false;
 H.toggleHiddenSequels = ()=>{_sequelHiddenOpen=!_sequelHiddenOpen;render();};
 async function setSequelHidden(id,hidden){
@@ -10476,6 +10545,7 @@ function paletteCommands(){
     page('season','This season','seasonal ranking weekly',season('ranking')),
     page('airing','Airing calendar','next episode schedule upcoming',season('airing')),
     page('sequels','Sequels coming up','upcoming announced radar',season('sequels')),
+    page('stalled','Stalled shows','dropped off stopped unfinished watching',season('stalled')),
     page('changes','Recent changes','undo redo history revert mistake log edits',()=>{from('profile');H.openChanges();}),
     page('settings','Settings','preferences options tray theme disconnect log out',settings()),
     ...['anime','manga'].flatMap(mt=>[
