@@ -138,6 +138,16 @@ async fn wait_for(done: impl Fn() -> bool) {
     }
 }
 
+/// `wait_for` that fails when it never happens, with time to spare for a busy
+/// computer.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn media_node(id: i64, al_type: &str) -> Value {
     json!({
         "id": id, "type": al_type,
@@ -10182,16 +10192,24 @@ async fn airing_calendar_lists_what_you_watch_by_when_it_airs() {
     let list: Vec<(i64, Option<i64>)> =
         r["airing"].as_array().unwrap().iter().map(|a| (a["anilist_id"].as_i64().unwrap(), a["next_episode"].as_i64())).collect();
     assert_eq!(list, [(2, Some(3)), (1, Some(8)), (3, None)]);
-    assert_eq!(r["airing_due"], false);
+    assert_eq!((&r["airing_due"], &r["airing_unchecked"]), (&json!(false), &json!([])));
 
     // Due again once an episode has aired, after six hours, and for a show just started.
     let due = |minutes: i64| !st.db.airing_due(now + chrono::Duration::minutes(minutes)).unwrap().is_empty();
     assert_eq!([due(30), due(61), due(6 * 60 + 1)], [false, true, true]);
     add_title(&st, &fields(7, "anime"), "watching", None);
-    assert_eq!(st.db.upcoming(now).unwrap()["airing_due"], true);
+    let before = st.db.upcoming(now).unwrap();
+    assert_eq!((&before["airing_due"], &before["airing_unchecked"]), (&json!(true), &json!([7])));
     call(&st, "POST", "/upcoming/airing", None).await;
     call(&st, "POST", "/upcoming/airing", None).await;
     assert_eq!(fake.calls().len(), 2, "a show AniList doesn't answer for isn't asked about every time");
+
+    // One title, not started yet: for the weekly planner.
+    nodes.lock().unwrap().extend([show(5, "FINISHED", Value::Null)]);
+    for (id, status) in [(5, json!("FINISHED")), (8, Value::Null)] {
+        let (s, r) = call(&st, "POST", &format!("/upcoming/airing/{id}"), None).await;
+        assert_eq!((s, &r["airing_status"]), (200, &status), "{id}");
+    }
 }
 
 // ------------------------------------------------ stalled shows (PRD 4.63) ----
@@ -11041,9 +11059,11 @@ fn saves_as(fake: &Fake, token: &str) -> usize {
 /// so a push would add it to their list. Signing back in to the first account
 /// doesn't bring an edit back either, as the switch dropped it; an answer to
 /// a question about that account's list still counts there.
+///
+/// The budget is held, not used up, so a change waits until the test lets it
+/// go, however slow the computer is.
 #[tokio::test]
 async fn a_change_that_waits_never_goes_to_the_next_account() {
-    let window = Duration::from_millis(1200);
     let work = ["status", "progress", "rating", "bulk", "duel", "off list", "forced", "behind another", "resolve", "keep rating"];
     let runs = work.into_iter().flat_map(|how| [(how, false), (how, true)]).map(|(how, back)| async move {
         let fake = fake_anilist_seeing_auth(|q, _, auth| {
@@ -11058,7 +11078,7 @@ async fn a_change_that_waits_never_goes_to_the_next_account() {
             }
         })
         .await;
-        let st = AppState::new(Db::open_in_memory().unwrap(), AniList::with_window(&fake.url, window), Config { client_id: "1".into() });
+        let st = AppState::new(Db::open_in_memory().unwrap(), AniList::with_window(&fake.url, limiter::WINDOW), Config { client_id: "1".into() });
         st.db.save_auth("token-a", None, 1, "a", Some("POINT_10_DECIMAL")).unwrap();
         let id = if how == "off list" {
             st.db.insert_or_update_media(&fields(1, "anime"), Some("watching")).unwrap()
@@ -11069,10 +11089,14 @@ async fn a_change_that_waits_never_goes_to_the_next_account() {
         if how == "keep rating" {
             st.db.save_criteria_conflict(id, &scores(6.0), None).unwrap();
         }
-        fill(&st.anilist, limiter::BUDGET - 1, Duration::ZERO).await;
+        let budget = st.anilist.holding(Priority::Interactive, limiter::BUDGET - 1).await.unwrap();
         let request = |method: &'static str, path: String, body: Value| {
             let st = st.clone();
             tokio::spawn(async move { call(&st, method, &path, Some(body)).await })
+        };
+        let waiting = || {
+            let snap = st.anilist.limiter().snapshot();
+            snap["queued"].as_object().unwrap().values().map(|n| n.as_u64().unwrap()).sum::<u64>()
         };
         let status = || request("PUT", format!("/media/{id}/status"), json!({"status": "paused"}));
         let mut asked = vec![match how {
@@ -11084,21 +11108,38 @@ async fn a_change_that_waits_never_goes_to_the_next_account() {
             "keep rating" => request("POST", format!("/sync/criteria-conflicts/{id}"), json!({"winner": "local"})),
             _ => status(),
         }];
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        until(&format!("{how}: waits for budget"), || waiting() == 1).await;
         if how == "forced" || how == "behind another" {
             asked.push(if how == "forced" { request("POST", format!("/sync/push/{id}"), json!({})) } else { request("PUT", format!("/media/{id}/progress"), json!({"progress": 4})) });
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(saves_as(&fake, "token-a"), 0, "{how}: still waiting");
+        // The second one waits for the first, which the budget doesn't show.
+        // All of this runs on one thread, and nothing before that wait needs
+        // the network or a timer, so a few turns take it there.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!((waiting(), fake.calls_containing("SaveMediaListEntry").len()), (1, 0), "{how}: still waiting");
         st.db.clear_auth().unwrap();
         st.db.save_auth("token-b", None, 2, "b", Some("POINT_10_DECIMAL")).unwrap();
         if back {
             st.db.save_auth("token-a2", None, 1, "a", Some("POINT_10_DECIMAL")).unwrap();
         }
-        tokio::time::sleep(window * 3).await;
+        drop(budget);
         for a in asked {
-            assert!(a.await.unwrap().0 != 404, "{how}: a wrong path would test nothing");
+            let (code, _) = tokio::time::timeout(Duration::from_secs(60), a).await.expect("an answer").unwrap();
+            assert!(code != 404, "{how}: a wrong path would test nothing");
         }
+        // Pushes go on after the answer: until none waits, holds a turn or is
+        // on its way, and none follows.
+        let mut idle = 0;
+        until(&format!("{how}: everything is done"), || {
+            let snap = st.anilist.limiter().snapshot();
+            let out: u64 = snap["in_flight"].as_object().unwrap().values().map(|n| n.as_u64().unwrap()).sum();
+            let held = limiter::BUDGET as u64 - snap["used"].as_u64().unwrap() - snap["remaining"].as_u64().unwrap();
+            idle = if waiting() + out + held == 0 { idle + 1 } else { 0 };
+            idle == 20
+        })
+        .await;
         assert_eq!(saves_as(&fake, "token-b"), 0, "{how}: went to the next account");
         if !["forced", "resolve", "keep rating"].contains(&how) {
             assert_eq!(saves_as(&fake, "token-a2"), 0, "{how}: was dropped");

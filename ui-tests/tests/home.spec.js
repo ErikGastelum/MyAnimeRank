@@ -2,7 +2,7 @@
 
 const { test, expect } = require('../lib/test');
 
-const ALL = ['now', 'airing', 'stalled', 'daily', 'backlog', 'lists', 'rate', 'sequels', 'top', 'stats'];
+const ALL = ['now', 'plan', 'airing', 'stalled', 'daily', 'backlog', 'lists', 'rate', 'sequels', 'top', 'stats'];
 // Without a smart list, its section has nothing to show.
 const filled = (ids) => ids.filter((id) => id !== 'lists');
 const shown = (page) => page.locator('[data-home]').evaluateAll((els) => els.map((el) => el.dataset.home));
@@ -25,7 +25,7 @@ test('sections move and hide, and stay that way', async ({ ui, page }) => {
   await ui.act('homeMove', 'top:-1').click();
   await ui.act('homeMove', 'now:-1').click({ force: true }); // first already: stays
   await ui.act('homeToggle', 'daily').click();
-  const order = ['now', 'airing', 'stalled', 'daily', 'backlog', 'lists', 'top', 'rate', 'sequels', 'stats'];
+  const order = ['now', 'plan', 'airing', 'stalled', 'daily', 'backlog', 'lists', 'top', 'rate', 'sequels', 'stats'];
   expect(await listed(page)).toEqual(order);
   await ui.act('homeCustomize').click();
   const without = order.filter((id) => id !== 'daily');
@@ -46,20 +46,20 @@ test('sections move and hide, and stay that way', async ({ ui, page }) => {
 });
 
 test('a section can be dragged down and up', async ({ ui, page }) => {
-  await page.setViewportSize({ width: 1180, height: 3200 }); // the whole page, so nothing scrolls mid-drag
+  await page.setViewportSize({ width: 1180, height: 3600 }); // the whole page, so nothing scrolls mid-drag
   await ui.openHome();
   await ui.act('homeCustomize').click();
   const row = (id) => page.locator(`[data-home-row="${id}"]`);
   await row('now').dragTo(row('backlog'), { targetPosition: { x: 200, y: 200 } });
-  await expect.poll(() => listed(page)).toEqual(['airing', 'stalled', 'daily', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top', 'stats']);
-  await row('stats').dragTo(row('airing'), { targetPosition: { x: 200, y: 5 } });
-  await expect.poll(() => listed(page)).toEqual(['stats', 'airing', 'stalled', 'daily', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top']);
+  await expect.poll(() => listed(page)).toEqual(['plan', 'airing', 'stalled', 'daily', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top', 'stats']);
+  await row('stats').dragTo(row('plan'), { targetPosition: { x: 200, y: 5 } });
+  await expect.poll(() => listed(page)).toEqual(['stats', 'plan', 'airing', 'stalled', 'daily', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top']);
   await expect(page.locator('[data-drop-mark]')).toHaveCount(0);
   await expect(row('stats')).toHaveCSS('opacity', '1');
 });
 
 test('customizing shows the sections themselves, which open nothing', async ({ ui, page }) => {
-  await page.setViewportSize({ width: 1180, height: 3200 });
+  await page.setViewportSize({ width: 1180, height: 3600 });
   await ui.openHome();
   const size = (sel) => page.locator(`${sel} [data-act="openDetail"]`).first().boundingBox();
   const before = await size('[data-home="top"]');
@@ -96,7 +96,7 @@ test('a moved section keeps its place on screen', async ({ ui, page }) => {
   await down.evaluate((el) => el.scrollIntoView({ block: 'center' }));
   const at = await ui.place(down);
   for (let i = 0; i < 3; i++) await page.mouse.click(at.x + 10, at.y + 10);
-  expect((await listed(page)).indexOf('daily')).toBe(6);
+  expect((await listed(page)).indexOf('daily')).toBe(7);
   expect(Math.abs((await ui.place(down)).y - at.y)).toBeLessThan(2);
   await expect(ui.act('homeCustomize')).toBeInViewport(); // Done stays at hand
 });
@@ -121,14 +121,14 @@ test('dragging to the edge scrolls the page', async ({ ui, page }) => {
 test('a section dropped just above the first one goes first', async ({ ui, page }) => {
   await ui.openHome();
   await ui.act('homeCustomize').click();
-  const from = await ui.place(page.getByRole('heading', { name: 'Airing this week' }));
+  const from = await ui.place(page.getByRole('heading', { name: 'Watch today' }));
   const first = await ui.place(page.locator('[data-home-row="now"]'));
   await page.mouse.move(from.x + 5, from.y + 5);
   await page.mouse.down();
   for (const x of [300, 302, 304]) await page.mouse.move(x, first.y - 7);
   await expect(page.locator('[data-home-row="now"]')).toHaveAttribute('data-drop-mark', '');
   await page.mouse.up();
-  await expect.poll(async () => (await listed(page)).slice(0, 2)).toEqual(['airing', 'now']);
+  await expect.poll(async () => (await listed(page)).slice(0, 2)).toEqual(['plan', 'now']);
 });
 
 test('a drop shows at once, even when the end of the drag is reported late or never', async ({ ui, page }) => {
@@ -145,7 +145,7 @@ test('a drop shows at once, even when the end of the drag is reported late or ne
 });
 
 test('a drag outlives a redraw, and dropping it elsewhere changes nothing', async ({ ui, page }) => {
-  await page.setViewportSize({ width: 1180, height: 3200 }); // the whole page, so nothing scrolls mid-drag
+  await page.setViewportSize({ width: 1180, height: 3600 }); // the whole page, so nothing scrolls mid-drag
   await ui.openHome();
   await ui.act('homeCustomize').click();
   const row = (id) => page.locator(`[data-home-row="${id}"]`);
@@ -174,7 +174,7 @@ test('arranging works from the keyboard and keeps the focus', async ({ ui, page 
   for (let i = 0; i < ALL.length + 1; i++) await page.keyboard.press('Enter');
   expect((await listed(page)).at(-1)).toBe('now');
   await expect(down).toBeFocused();
-  await expect(down).toHaveAccessibleName('Move Continue watching and reading down, now 10 of 10');
+  await expect(down).toHaveAccessibleName('Move Continue watching and reading down, now 11 of 11');
   await ui.act('homeToggle', 'now').focus();
   await page.keyboard.press('Space');
   await expect(ui.act('homeToggle', 'now')).toHaveAccessibleName('Show Continue watching and reading');
@@ -184,7 +184,7 @@ test('arranging works from the keyboard and keeps the focus', async ({ ui, page 
 test('a layout from another version keeps its order, and new sections find their place', async ({ ui, page }) => {
   await saveLayout(page, { order: ['stats', 'gone', 'backlog', 'now', 'now'], hidden: ['gone', 'stats'] });
   await ui.openHome();
-  await expect.poll(() => shown(page)).toEqual(['backlog', 'rate', 'sequels', 'top', 'now', 'airing', 'stalled', 'daily']);
+  await expect.poll(() => shown(page)).toEqual(['backlog', 'rate', 'sequels', 'top', 'now', 'plan', 'airing', 'stalled', 'daily']);
 });
 
 for (const broken of ['not json', 'null', '[]', '{"order":3,"hidden":{}}']) {

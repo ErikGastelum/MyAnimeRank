@@ -135,7 +135,7 @@ test('every page opens, and has a way back', async ({ ui, page }) => {
   await page.keyboard.press('Escape');
   const shows = {
     anime: 'Your Anime', manga: 'Your Manga', discover: 'Discover', 'social-feed': 'Activity', 'social-friends': 'Aiko', 'social-taste': 'Recommended', 'social-together': 'Watch together', 'social-group': 'Group ranking', 'social-swap': 'Start a friend duel',
-    achievements: 'Achievements', profile: 'Tester', stats: 'Stats', review: 'in Review', season: 'Ranking', airing: 'Paper Comets', sequels: 'Harbor of Glass III', stalled: 'Nine Lives of Mio',
+    achievements: 'Achievements', profile: 'Tester', stats: 'Stats', review: 'in Review', season: 'Ranking', airing: 'Paper Comets', sequels: 'Harbor of Glass III', stalled: 'Nine Lives of Mio', plan: 'Your week',
     'openDuel-anime': 'Which has the better', 'openDuel-manga': 'Which has the better', 'openBacklog-anime': 'Rank your backlog', 'openBacklog-manga': 'Rank your backlog',
     'openCleanup-anime': 'Clean up your anime', 'openCleanup-manga': 'Clean up your manga',
     'startUnratedQueue-anime': 'Story', 'startUnratedQueue-manga': 'Story', 'startRateAll-anime': 'Story', 'startRateAll-manga': 'Story', guess: 'Guess', search: 'Find something to rate',
@@ -148,7 +148,7 @@ test('every page opens, and has a way back', async ({ ui, page }) => {
     await ui.act('paletteRun', id).click();
     await expect(page.locator('#main-scroll'), id).toContainText(text);
     await ui.settle();
-    for (const back of ['backInsights', 'backSeasonPage', 'duelExit', 'backlogExit', 'backCleanup', 'guessExit', 'cancelRating']) {
+    for (const back of ['backInsights', 'backSeasonPage', 'backPlan', 'duelExit', 'backlogExit', 'backCleanup', 'guessExit', 'cancelRating']) {
       const button = ui.act(back).first();
       if (!(await button.count())) continue;
       await button.click();
