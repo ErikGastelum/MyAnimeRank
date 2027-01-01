@@ -131,3 +131,36 @@ test('the finish date switches too when completing the title just filled it in',
   await page.keyboard.press('Enter');
   await expect.poll(() => anilist.entry(1003)).toMatchObject({ startedAt: date(null), completedAt: date(2019) });
 });
+
+test('a whole date is cut to its own month in one press', async ({ ui, page, anilist }) => {
+  await page.getByText(REMEMBER).click();
+  // The finish is a year already, so only the start has a day to drop.
+  const cut = page.getByText('Save as Jun 2024');
+  await expect(page.getByText(/^Save as/)).toHaveCount(1);
+  await cut.click();
+  await expect(page.getByLabel('Started, month')).toBeFocused();
+  await expect(cut).toHaveCount(0);
+  await expect.poll(() => anilist.entry(1003)).toMatchObject({ startedAt: date(2024, 6), completedAt: date(2024) });
+  await ui.settle();
+  await expect(page.getByLabel('Started, month')).toHaveValue('06');
+  await expect(page.getByLabel('Started, year')).toHaveValue('2024');
+  expect(sent).toEqual([{ started_at: '2024-06', completed_at: '2024' }]);
+});
+
+test('a double click on the switch changes no date', async ({ ui, page }) => {
+  await page.getByText(REMEMBER).dblclick();
+  await ui.settle();
+  expect(sent).toEqual([]);
+  await expect(page.getByText(/^Save as/)).toHaveCount(0); // there and back
+});
+
+test('a rewatch is cut to its month too, with the keyboard', async ({ ui, page }) => {
+  await page.evaluate(async () => { const it = library.find((x) => x.anilist_id === 1003); await api.putRepeat(it.id, 1); await api.putRewatch(it.id, { number: 1, started_at: '2025-02-03', finished_at: '2025-03-04' }); await loadRealLibrary(); _rewatches[it.id] = undefined; render(); });
+  await expect(page.locator('#watch-dates')).toContainText('Rewatch #1');
+  await ui.settle();
+  await page.locator('#watch-dates').getByText(REMEMBER).last().click();
+  await page.getByRole('button', { name: 'Finished: save as Mar 2025' }).focus();
+  await page.keyboard.press('Enter');
+  const saved = () => page.evaluate(async () => { const e = (await api.getRewatches(library.find((x) => x.anilist_id === 1003).id)).items[0]; return [e.started_at, e.finished_at]; });
+  await expect.poll(saved).toEqual(['2025-02-03', '2025-03']);
+});
