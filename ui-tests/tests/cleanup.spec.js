@@ -260,10 +260,12 @@ test('just a year, or a month and a year, is enough', async ({ ui, page, anilist
   await ui.settle();
   await expect(moth).toContainText('Done');
 
-  // One whole date stays one; only the missing one is switched.
+  // Both switch, and a whole date is kept until it's changed.
   const train = row(page, 'Last Train to Hoshimi');
   await train.getByText('I only remember the month or year').click();
-  await expect(train.locator('[data-change="setStartedAt"]')).toHaveValue('2024-02-03');
+  await expect(train.getByLabel('Finished, month')).toBeFocused();
+  await expect(train.getByLabel('Started, year')).toHaveValue('2024');
+  await expect(train).toContainText('Feb 3, 2024');
   await train.getByLabel('Finished, year').fill('2023');
   await page.keyboard.press('Enter');
   ui.expectError(/422|date save failed/);
