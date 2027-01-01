@@ -659,7 +659,7 @@ A page of sections to put in your own order, and the one the app opens on (backl
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-262 | **Where.** Home is the first tab of the bottom bar, and the app opens on it. A title or page opened from it leads back to it. The actions under "Rate and rank" run as from that tab's Rank menu (FR-207) and end on that tab. |
-| FR-263 | **Sections.** Continue watching and reading (with +1; titles keep their places while you count; anime and manga are never in one row: an Anime/Manga switch beside the heading picks which is shown, this computer remembers it, and with only one of the two in progress that one shows without the switch), Watch today (today's part of the weekly planner, FR-345), Airing this week (up to 5 episodes within 7 days, FR-225's dates), Stalled shows (FR-362), Daily duel (both media types, FR-209), Next in your backlog (the top 5 Planning titles of each type, ranked ones first, with Pick for me), Your smart lists (FR-313), Rate and rank, Sequels to what you rated (3, news first), Your top titles (5 of each type), and Your stats and year (Profile's two previews). A section with nothing to show is left out. One that appears or goes away later, when its data comes in, doesn't move what you're looking at; at the top of the page it moves the rest down. |
+| FR-263 | **Sections.** Continue watching and reading (with +1; titles keep their places while you count; anime and manga are never in one row: an Anime/Manga switch beside the heading picks which is shown, this computer remembers it, and with only one of the two in progress that one shows without the switch), Watch today (today's part of the weekly planner, FR-345), Airing this week (up to 5 episodes within 7 days, FR-225's dates), Stalled shows (FR-362), Daily duel (both media types, FR-209), On this day (FR-392), Next in your backlog (the top 5 Planning titles of each type, ranked ones first, with Pick for me), Your smart lists (FR-313), Rate and rank, Sequels to what you rated (3, news first), Your top titles (5 of each type), and Your stats and year (Profile's two previews). A section with nothing to show is left out. One that appears or goes away later, when its data comes in, doesn't move what you're looking at; at the top of the page it moves the rest down. |
 | FR-264 | **Customize.** The page itself, edited in place: every section is drawn as it really looks, with your own titles, in a frame with its up and down buttons and Hide. What's in a section can't be clicked meanwhile, so a section can be dragged from anywhere on it. A hidden section is one line in its place, with Show; so is one with nothing to show now. A section moved with the buttons stays where it was on screen while the page moves around it, and dragging near the top or bottom edge scrolls. A bar with Done stays in sight while scrolling. Each change is saved at once, on this computer. "Reset" (to the original layout) shows once something was changed. All of it works from the keyboard, and the command palette (4.47) has Home and Customize Home. |
 | FR-265 | **Adding sections.** Each section is one entry in `HOME_SECTIONS` (frontend/index.html), in the original order. In a layout already saved, a new section comes right after the section before it in that order, and one that no longer exists is ignored. |
 
@@ -827,6 +827,17 @@ The shows you started and dropped off, so you can go on with them or let them go
 | FR-362 | **Where.** A "Stalled shows" section on Home (FR-263), up to 5, after Airing this week and left out when empty, and all of them in a Stalled tab on the season page (FR-224), also in the command palette (4.47). The ones you left last come first. Each row has how far you got, how many episodes are left (or out, for one still airing) and how long it's been, and opens the title. |
 | FR-363 | **Deciding.** "Still watching" leaves the show out for 3 more weeks; it's only kept here and AniList isn't told. Pause and Drop change its status here and on AniList (FR-24), as a bulk edit of one title does. Each has Undo, and the show is then back on the list. |
 | FR-364 | **When you last watched.** Kept per title from every change of progress or status, made here or on AniList (then with AniList's time). For a library from before this, it starts as the last change of any kind, so a title edited lately can take up to 3 weeks to show up. Undoing a change puts the earlier time back. Air dates are checked as in FR-228; no extra requests. |
+
+## 4.66 On This Day
+
+What you started and finished on today's date in past years, anime and manga alike. It only reads what's stored: no schema change and no AniList request. The logic lives in `src-tauri/src/past.rs`.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-390 | **What counts.** The start and finish dates on a title's page (4.31) and those in its rewatch log, from years before this one. A title started and finished on the same day is one line, "Watched" or "Read". A finish date on a dropped title says "Dropped". Scores given on that day aren't listed, and Recent changes (4.53) can't add anything: it goes back 90 days. |
+| FR-391 | **Dates without a day.** One known only to the month or the year belongs to no day and is never listed. In a year without a February 29, what happened on one is shown on the 28th, with its real date. |
+| FR-392 | **On Home.** An "On this day" section (FR-263) after Daily duel, with up to 3 titles, how many years ago, and your score now. They come from as many different years as possible, so a day on which a whole list was filled in doesn't hide the rest; under them is how many more there are. On a day with nothing it's left out. It changes at midnight. |
+| FR-393 | **The page.** "See all" and the command palette (4.47) open every title of that day by year, the latest first; within a year what you finished comes first, then by score. The arrows go to the nearest other days that have something, round the end of the year, and "Today" comes back. A day with nothing names the next that has something. |
 
 # 5. Data Model
 
@@ -1612,6 +1623,14 @@ Show = { media_id, anilist_id, title, title_english, cover_url, format, status, 
 // PRD 4.34 (FR-196 to FR-198). Without parameters, the current season. 422 for one parameter without the other, an unknown season, a bad year or a season that hasn't started.
 ```
 
+## GET /on-this-day?day=12-17
+
+```
+Response: { today: "2026-12-17", day: "12-17", prev, next: "MM-DD" | null,   // the nearest other days with something
+  items: [ { media_id, date: "2023-12-17", started, finished: boolean, rewatch: int } ] }   // rewatch: 0 for the first time through
+// PRD 4.66. Without `day`, today on this computer. Stored data only. 422 when `day` isn't a day.
+```
+
 ## GET /upcoming
 
 ```
@@ -2199,6 +2218,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M58 | Weekly planner (4.61, FR-340 to FR-346, backlog idea 71): the next seven days of watching, fitted to your time, and Watch today on Home; `airing_unchecked` on GET /upcoming and POST /upcoming/airing/{anilist_id}, no schema change. |
 | M59 | Time left (4.62, FR-350 to FR-354): how long an anime takes to finish, on its page, in the Anime tab with a sort, and on Home; UI only. |
 | M60 | Stalled shows (4.63, FR-360 to FR-364): shows you dropped off, on Home and the season page, with Still watching, Pause and Drop; PUT /upcoming/stalled/{media_id}, `stalled` on GET /upcoming, four added columns (schema version 18). |
+| M63 | On this day (4.66, FR-390 to FR-393): what you started and finished on this date in past years, on Home and its own page; GET /on-this-day, no schema change. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 

@@ -10212,6 +10212,97 @@ async fn airing_calendar_lists_what_you_watch_by_when_it_airs() {
     }
 }
 
+// -------------------------------------------------- on this day (PRD 4.66) ----
+
+fn on(year: i32, month: u32, day: u32) -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap()
+}
+
+fn dated(st: &Shared, n: i64, media_type: &str, overall: Option<f64>, started: Option<&str>, finished: Option<&str>) -> i64 {
+    let id = add_title(st, &fields(n, media_type), "completed", overall);
+    st.db.set_dates(id, &db::ListDates { started_at: started.map(Into::into), completed_at: finished.map(Into::into) }).unwrap();
+    id
+}
+
+/// (media id, date, started, finished, rewatch) of each item.
+fn moments(v: &Value) -> Vec<(i64, String, bool, bool, i64)> {
+    let of = |i: &Value| {
+        (i["media_id"].as_i64().unwrap(), i["date"].as_str().unwrap().to_string(), i["started"] == true, i["finished"] == true, i["rewatch"].as_i64().unwrap())
+    };
+    v["items"].as_array().unwrap().iter().map(of).collect()
+}
+
+#[tokio::test]
+async fn on_this_day_lists_past_years_latest_first_and_skips_what_has_no_day() {
+    let st = offline_state().await;
+    let low = dated(&st, 1, "anime", Some(6.0), Some("2023-03-01"), Some("2023-03-14"));
+    let high = dated(&st, 2, "manga", Some(9.0), Some("2022-01-05"), Some("2023-03-14"));
+    let begun = dated(&st, 3, "anime", Some(10.0), Some("2023-03-14"), Some("2023-04"));
+    let film = dated(&st, 4, "anime", None, Some("2025-03-14"), Some("2025-03-14"));
+    dated(&st, 5, "anime", None, Some("2024-03"), Some("2024"));
+    dated(&st, 6, "anime", None, None, Some("2026-03-14")); // this year
+    let r = st.db.on_this_day(on(2026, 3, 14), None).unwrap();
+    assert_eq!((&r["today"], &r["day"]), (&json!("2026-03-14"), &json!("03-14")));
+    assert_eq!(
+        moments(&r),
+        [
+            (film, "2025-03-14".into(), true, true, 0),
+            (high, "2023-03-14".into(), false, true, 0),
+            (low, "2023-03-14".into(), false, true, 0),
+            (begun, "2023-03-14".into(), true, false, 0),
+        ]
+    );
+    // The nearest other days with something, going round at the year's end.
+    assert_eq!((&r["prev"], &r["next"]), (&json!("03-01"), &json!("01-05")));
+    let r = st.db.on_this_day(on(2026, 3, 14), Some("01-05")).unwrap();
+    assert_eq!((moments(&r).len(), &r["prev"], &r["next"]), (1, &json!("03-14"), &json!("03-01")));
+    let r = st.db.on_this_day(on(2026, 3, 14), Some("07-01")).unwrap();
+    assert_eq!((moments(&r).len(), &r["prev"], &r["next"]), (0, &json!("03-14"), &json!("01-05")));
+}
+
+#[tokio::test]
+async fn on_this_day_has_rewatches_too() {
+    let st = offline_state().await;
+    let id = dated(&st, 1, "manga", None, None, Some("2020-05-02"));
+    st.db.update_repeat_count(id, 2).unwrap();
+    st.db.set_rewatch_dates(id, 1, Some("2022-05-01"), Some("2022-05-02")).unwrap();
+    st.db.set_rewatch_dates(id, 2, Some("2024-05-02"), Some("2024-05")).unwrap();
+    let r = st.db.on_this_day(on(2026, 5, 2), None).unwrap();
+    assert_eq!(
+        moments(&r),
+        [(id, "2024-05-02".into(), true, false, 2), (id, "2022-05-02".into(), false, true, 1), (id, "2020-05-02".into(), false, true, 0)]
+    );
+}
+
+#[tokio::test]
+async fn a_leap_day_is_shown_on_the_28th_in_other_years() {
+    let st = offline_state().await;
+    let leap = dated(&st, 1, "anime", None, None, Some("2024-02-29"));
+    let before = dated(&st, 2, "anime", None, None, Some("2023-02-28"));
+    let ids = |r: &Value| moments(r).iter().map(|m| m.0).collect::<Vec<_>>();
+    let r = st.db.on_this_day(on(2027, 2, 28), None).unwrap();
+    assert_eq!((ids(&r), &r["prev"], &r["next"]), (vec![leap, before], &Value::Null, &Value::Null));
+    assert_eq!(st.db.on_this_day(on(2027, 1, 1), Some("02-29")).unwrap()["day"], "02-28");
+    assert_eq!(st.db.on_this_day(on(2027, 1, 1), None).unwrap()["next"], "02-28");
+    assert!(ids(&st.db.on_this_day(on(2027, 3, 1), None).unwrap()).is_empty());
+    // A leap year has both days.
+    let r = st.db.on_this_day(on(2028, 2, 28), None).unwrap();
+    assert_eq!((ids(&r), &r["next"]), (vec![before], &json!("02-29")));
+    assert_eq!(ids(&st.db.on_this_day(on(2028, 2, 29), None).unwrap()), [leap]);
+}
+
+#[tokio::test]
+async fn on_this_day_is_today_unless_asked_and_refuses_what_is_no_day() {
+    let st = offline_state().await;
+    login(&st);
+    let (s, r) = call(&st, "GET", "/on-this-day", None).await;
+    assert_eq!((s, &r["today"], &r["items"], &r["next"]), (200, &json!(db::today()), &json!([]), &Value::Null));
+    assert_eq!(call(&st, "GET", "/on-this-day?day=02-29", None).await.0, 200);
+    for bad in ["02-30", "13-01", "2-3", "", "2024-01-01", "today", "%C3%A9-01"] {
+        assert_eq!(call(&st, "GET", &format!("/on-this-day?day={bad}"), None).await.0, 422, "{bad}");
+    }
+}
+
 // ------------------------------------------------ stalled shows (PRD 4.63) ----
 
 fn stalled_ids(v: &Value) -> Vec<i64> {

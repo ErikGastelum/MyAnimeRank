@@ -138,6 +138,11 @@ class FakeAniList {
     };
   }
 
+  /** As if no date was ever filled in, so that none falls on the day the tests run. */
+  clearDates() {
+    for (const entry of this.entries.values()) Object.assign(entry, { startedAt: NO_DATE, completedAt: NO_DATE });
+  }
+
   save({ mediaId, advancedScores, startedAt, completedAt, ...fields }) {
     if (this.refuseSaves) fail(this.refuseSaves, 400);
     this.saved.push({ mediaId, advancedScores, startedAt, completedAt, ...fields });

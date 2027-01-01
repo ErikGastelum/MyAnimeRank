@@ -29,6 +29,7 @@ pub mod reorder;
 pub mod insights;
 pub mod limiter;
 pub mod oauth;
+pub mod past;
 pub mod predict;
 pub mod review;
 pub mod scoring;

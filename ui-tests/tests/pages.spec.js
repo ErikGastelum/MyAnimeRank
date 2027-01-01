@@ -31,6 +31,7 @@ const PAGES = [
   ['Airing next', async (ui) => { await ui.act('openSeason').click(); await ui.act('setSeasonTab', 'airing').click(); }, ['Paper Comets', 'Episode 6']],
   ['Sequels', async (ui) => { await ui.act('openSeason').click(); await ui.act('setSeasonTab', 'sequels').click(); }, ['Harbor of Glass III', 'You gave Harbor of Glass II an 8.4']],
   ['Your week', async (ui) => { await ui.nav('home'); await ui.act('openPlan').click(); }, ['Your week', 'Paper Comets', 'Start something new', 'Rooftop Astronomers']],
+  ['On this day', async (ui) => { await ui.page.keyboard.press('Control+k'); await ui.page.keyboard.type('on this day'); await ui.page.keyboard.press('Enter'); }, ['On this day', 'What you started and finished']],
   ['Guess the score', async (ui) => { await ui.nav('discover'); await ui.act('openGuess').click(); }, ['What does AniList rate it?', 'Lock in guess']],
   ['Rank your backlog', async (ui) => { await ui.act('toggleLibMenu', 'Rank').click(); await ui.act('openBacklog').click(); }, ['Your Planning list', 'Rooftop Astronomers', 'Start ranking']],
   ['Title', (ui) => ui.openTitle('Harbor of Glass'), ['硝子の港', '#1 in your rankings', 'Spring 2012', 'Studio Kite', '#11 all time']],
