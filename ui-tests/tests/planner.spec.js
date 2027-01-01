@@ -195,6 +195,41 @@ test('nothing is planned on a guess while AniList can not be asked what is out',
   expect((await plan(page))[0].join()).toContain('Rooftop Astronomers 1');
 });
 
+test('a failed first check is tried again by itself, and the page says what is happening', async ({ ui, page }) => {
+  ui.expectError(/502|airing check failed/);
+  let asked = 0, answer = (route) => route.fulfill({ status: 502, json: { detail: 'down' } });
+  await page.route('**/upcoming/airing', (route) => { asked++; return answer(route); });
+  await page.clock.install();
+  await openPlan(ui);
+  const main = page.locator('#main-scroll');
+  await expect(main).toContainText("planned once AniList has said which episodes are out. It's asked again every few minutes.");
+  await expect(main).not.toContainText('Nothing to plan');
+  expect(asked).toBe(1);
+  await page.clock.fastForward(61e3);
+  await expect.poll(() => asked).toBe(2);
+  await ui.settle();
+  // Failing again waits longer, and then the week fills in on Home as well.
+  await ui.act('backPlan').click();
+  const home = page.locator('[data-home="plan"]');
+  await expect(home).toContainText("AniList hasn't said which episodes are out yet.");
+  let go;
+  const held = new Promise((done) => { go = done; });
+  answer = async (route) => { await held; await route.continue(); };
+  await page.clock.fastForward(61e3);
+  expect(asked).toBe(2);
+  await page.clock.fastForward(61e3);
+  await expect.poll(() => asked).toBe(3);
+  await ui.act('openPlan').click();
+  await expect(main).toContainText('Asking AniList which episodes are out');
+  await ui.act('backPlan').click();
+  await expect(home).toContainText('Asking AniList which episodes are out');
+  go();
+  await expect(home).toContainText('Paper Comets');
+  await page.clock.fastForward(10 * 60e3);
+  await ui.settle();
+  expect(asked).toBe(3);
+});
+
 test('with no time on any day, Home still leads to the planner', async ({ ui, page }) => {
   await withTime(page, 0);
   await ui.openHome();
