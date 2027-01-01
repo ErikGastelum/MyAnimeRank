@@ -1930,7 +1930,7 @@ async fn media_franchise(State(st): State<Shared>, Id(id): Id) -> ApiResult {
     franchise_json(&st, local.fields.anilist_id, &local.fields.media_type).await
 }
 
-/// FR-394: the same for a title that isn't in the library.
+/// FR-399: the same for a title that isn't in the library.
 async fn media_franchise_by_anilist(State(st): State<Shared>, Id(anilist_id): Id, q: Params) -> ApiResult {
     let media_type = required(&q, "media_type")?;
     if !matches!(media_type, "anime" | "manga") {
@@ -1941,7 +1941,7 @@ async fn media_franchise_by_anilist(State(st): State<Shared>, Id(anilist_id): Id
 
 async fn franchise_json(st: &Shared, anilist_id: i64, media_type: &str) -> ApiResult {
     let series = st.anilist.get_series(anilist_id, media_type).await;
-    // FR-391: a film or OVA beside a series gets that series' watch order, as
+    // FR-396: a film or OVA beside a series gets that series' watch order, as
     // long as it's in it.
     let mut whole = None;
     if let Some(parent) = crate::watch_order::parent(&series).filter(|_| series.error.is_none()) {

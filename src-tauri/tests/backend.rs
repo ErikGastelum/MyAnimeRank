@@ -5993,7 +5993,7 @@ async fn franchise_needs_a_library_row_and_a_login() {
     assert!(fake.calls().is_empty());
 }
 
-// ------------------------------------------------ watch order (PRD 4.66) ----
+// ------------------------------------------------ watch order (PRD 4.67) ----
 
 /// `/media/by-anilist/{opened}/franchise`'s watch order over `catalog`, with `library`'s statuses.
 async fn order_of(catalog: &[Value], library: &[(i64, &str)], opened: i64) -> Value {

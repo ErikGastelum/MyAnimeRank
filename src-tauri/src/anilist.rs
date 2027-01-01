@@ -1463,12 +1463,12 @@ pub struct Series {
     /// Idea 10: the other media type's entries one ADAPTATION or SOURCE edge
     /// from any chain entry, in FR-44's order. Never part of the chain.
     pub adaptations: Vec<Value>,
-    /// FR-390: how each id beside or in the chain is related to a chain entry,
+    /// FR-395: how each id beside or in the chain is related to a chain entry,
     /// by FR-69's side edges.
     pub relations: BTreeMap<i64, BTreeSet<String>>,
-    /// FR-390: (earlier, later) pairs joined by a PREQUEL or SEQUEL edge.
+    /// FR-395: (earlier, later) pairs joined by a PREQUEL or SEQUEL edge.
     pub sequels: BTreeSet<(i64, i64)>,
-    /// FR-390: pairs joined by an ALTERNATIVE edge, both ways round.
+    /// FR-395: pairs joined by an ALTERNATIVE edge, both ways round.
     pub versions: BTreeSet<(i64, i64)>,
     /// Idea 10: (chain entry, adaptation) pairs, each joined by such an edge.
     pub adaptation_links: Vec<(i64, i64)>,

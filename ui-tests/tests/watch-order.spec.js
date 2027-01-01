@@ -1,4 +1,4 @@
-// Watch order (PRD 4.66): a series in the order it came out, and what's next.
+// Watch order (PRD 4.67): a series in the order it came out, and what's next.
 // Harbor of Glass: I (1001) and II (1002) completed, III (1020) not out yet.
 
 const { test, expect } = require('../lib/test');

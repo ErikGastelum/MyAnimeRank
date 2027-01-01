@@ -1,4 +1,4 @@
-//! Watch order (PRD 4.66): a series in the order to watch or read it, and
+//! Watch order (PRD 4.67): a series in the order to watch or read it, and
 //! which title is next for you.
 //!
 //! AniList has no watch order, so this one is worked out: the chain and side
@@ -29,7 +29,7 @@ fn id_of(e: &Value) -> i64 {
     e["anilist_id"].as_i64().unwrap_or_default()
 }
 
-/// FR-391: the title whose series to show instead, when `series` is only a
+/// FR-396: the title whose series to show instead, when `series` is only a
 /// film, OVA or special beside one: AniList links those to their series by
 /// PARENT alone.
 pub fn parent(series: &Series) -> Option<i64> {
@@ -40,7 +40,7 @@ pub fn parent(series: &Series) -> Option<i64> {
     series.side_entries.iter().find(is_parent).map(id_of)
 }
 
-/// FR-390: what an entry is to the series. A chain entry is part of it unless
+/// FR-395: what an entry is to the series. A chain entry is part of it unless
 /// AniList calls it a summary of another; of several relations beside the
 /// chain, the one that says most about whether to watch it counts.
 fn role(series: &Series, id: i64, in_chain: bool) -> &'static str {
@@ -77,7 +77,7 @@ pub fn build(opened: i64, series: &Series, rows: &HashMap<i64, Media>) -> Value 
         })
         .collect();
     entries.sort_by_key(series_order);
-    // FR-390: versions of the same part, among the entries of the series.
+    // FR-395: versions of the same part, among the entries of the series.
     let main: Vec<i64> = entries.iter().filter(|e| e["role"] == "main").map(id_of).collect();
     for e in &mut entries {
         let id = id_of(e);
@@ -87,7 +87,7 @@ pub fn build(opened: i64, series: &Series, rows: &HashMap<i64, Media>) -> Value 
     json!({ "next": next(series, &entries), "entries": entries })
 }
 
-/// FR-392: where you are. Null while part of the series couldn't be read,
+/// FR-397: where you are. Null while part of the series couldn't be read,
 /// since what's missing may come first.
 fn next(series: &Series, entries: &[Value]) -> Value {
     if series.error.is_some() {
@@ -128,7 +128,7 @@ fn next(series: &Series, entries: &[Value]) -> Value {
     }
 }
 
-/// FR-393: whether you've seen another version of `id`, as a film of a season,
+/// FR-398: whether you've seen another version of `id`, as a film of a season,
 /// and nothing that follows needs this one: whatever does has another prequel
 /// you've seen, or is a version of something you've seen itself.
 fn covered(series: &Series, id: i64, seen: &[i64]) -> bool {

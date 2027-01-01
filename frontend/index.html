@@ -1225,7 +1225,7 @@ const state = {
   compareOpen:null,          // FR-82: the one expanded title, "dis:<id>" / "agr:<id>" / "all:<id>"
   lists:null,                // smart lists (PRD 4.55), see openSmart
   reorder:null,              // drag to reorder (PRD 4.18): {mt, sort, movedId, phase, result, accept, applied, error}
-  franchise:null,            // PRD 4.24/4.25/4.66 franchise view: {mediaId (null when not in the library), anilistId, tab, title, from:{current,detailReturn,detailReturnTab}}
+  franchise:null,            // PRD 4.24/4.25/4.67 franchise view: {mediaId (null when not in the library), anilistId, tab, title, from:{current,detailReturn,detailReturnTab}}
   backlog:null,              // PRD 4.22 rank your backlog: {mt, phase, data, pairs, idx, answers, flips, error, moved, confirmClear, lastRound}
   cleanup:null,              // PRD 4.54 cleanup page: {mt, tab, rows, limit, skippedOpen, scroll}, see openCleanup
   guess:null,                // PRD 4.33 guess the community score: {mt, source, phase, titles, idx, value, guesses, live, best, newBest, error}
@@ -9397,7 +9397,7 @@ ${esc(s.text)}</textarea>
     ${kept?'':S.recommendations.length?S.recommendations.map(recRow).join(''):note('Nothing yet. To recommend something yourself, open a title and press Recommend.')}`);
 }
 
-/* ============================================================= franchise view, watch order (PRD 4.24, 4.25, 4.66) */
+/* ============================================================= franchise view, watch order (PRD 4.24, 4.25, 4.67) */
 // Backlog ideas 16 and 10. GET /media/{id}/franchise walks the same franchise
 // as Rate Series, live each time (FR-49): the chain and its side entries
 // ranked together by your overall, and the other media type's adaptations
@@ -9449,7 +9449,7 @@ function franchiseView(){
       <span style="font-size:var(--fs-small);color:var(--t2);flex:1;">Couldn't load the whole franchise, so some entries may be missing.</span>${actBtn('Retry','retryFranchise','',false)}</div>`:'';
   return page(partial+(f.tab==='order'?watchOrderHtml(F,f.anilistId):franchiseRankingHtml(F)+faceoffHtml(F)));
 }
-// What an entry that isn't part of the series itself is to it (FR-390).
+// What an entry that isn't part of the series itself is to it (FR-395).
 const ORDER_ROLES={optional:'Optional',recap:'Recap',spin_off:'Spin-off',other_version:'Other version',main_series:'Main series'};
 const orderSeen=(e)=>['completed','rewatching','rereading'].includes(e.status);
 function orderDate(e){
