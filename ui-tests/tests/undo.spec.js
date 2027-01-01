@@ -75,7 +75,7 @@ test('undoes one title of a bulk edit, then the rest, and puts it back', async (
   await expect(row.getByRole('button', { name: 'Undo: 3 titles set to Paused' })).toBeVisible();
   await isSound(ui);
   await ui.nav('anime');
-  await expect(ui.act('toggleSec', 'anime:paused')).toHaveText(/Paused\s*3/);
+  await expect(ui.act('toggleSec', 'anime:paused')).toHaveText(/Paused\s*13h 12m left\s*3/);
 });
 
 test('undoes a change to one title, and leads back to where it was opened', async ({ ui, page, anilist }) => {

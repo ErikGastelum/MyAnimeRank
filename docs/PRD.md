@@ -790,6 +790,18 @@ An episode logged on AniList by something else, such as a browser extension, sho
 | FR-335 | **Checking.** While the app runs it asks AniList what changed every 5 minutes, and when you come back to its window or open the mini-player (at most every 30 seconds; a sooner return is checked when those are over). A check is one request for the 25 entries changed last, at normal priority (FR-86). Only those changed since the last Pull or check are applied, under FR-23's rules, and only their titles are redrawn, so a search, an open page or a half-done rating stays. In a half-done rating, criteria you haven't moved take a new AniList score. A title whose own edit is still on its way is left to that push, which compares both sides itself (FR-58); a Pull waits up to 3 seconds for a push that's running, then leaves the title to it too. What AniList answered before a save of yours went through is never applied to that title; the next look reads it afresh. A title with an open conflict waits for your answer. If all 25 are new, or no Pull has got through yet, both lists are read whole. A failed check is only logged. A check makes a "before Pull" backup only when there's none from the last 20 hours, so checks don't push out the older ones (FR-103), and it doesn't bring back what a restored backup undid; the next Pull does. |
 | FR-336 | **Rate it.** When a Pull or a check finds a title newly Completed on AniList, a bar at the bottom offers "Rate it", "Re-rate" after a rewatch, or "Rate them" for several. It stays, also after a restart, until they're rated or it's hidden. Titles brought in by a first Pull don't count, nor does one at its last episode that AniList still has as Watching. |
 
+## 4.62 Time Left
+
+How long an anime takes to finish, in watching time. Anime only: AniList has no reading times. UI only: no endpoint, schema change or extra AniList request. `timeLeft(it)` and `epMinutes(it)` in `frontend/index.html` do the counting, for anything else that needs it.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-350 | **What it is.** The episodes from your progress to the end, times AniList's episode length. It follows every +1 at once, and a rewatch counts from its own start. Completed titles and ones at their last episode have none. |
+| FR-351 | **Where it shows.** On a title's page as "Time left", or "Time to watch" when it isn't started, in your library or not (a movie's length is beside its format already). In each row of the Anime tab, on Home's Continue watching cards, and added up beside Watching, Rewatching, Paused and Planning for the titles listed there. |
+| FR-352 | **Airing shows.** For one you're watching or rewatching, its page also says how much of it is out now that you haven't seen, or that you're caught up, and when the last episode airs: AniList's date when that is the next one, else "around" the day it would be with one episode a week. In rows and cards this is in the tooltip. The dates are the calendar's (FR-225). |
+| FR-353 | **Not known.** Without an episode length it counts 24 minutes an episode (a movie 100, a TV short 5, a music video 4) and says "about". Without an episode count there's no time left; an airing show you're watching then says what is out now, and any other says nothing. A status's total leaves such titles out, and its tooltip says how many. |
+| FR-354 | **Sorting.** "Time left" in the Anime tab's Sort puts the shortest first in every status, and titles without one last. Manga, which shares the choice of sort, stays by score meanwhile. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -2141,6 +2153,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M55 | Recommend to a friend (4.58, FR-322 to FR-325, backlog idea 87): a title and a note as a code, listed for the friend and added only when they choose; the `recommendation` table (schema version 12). |
 | M56 | Add many titles (4.59, FR-328 to FR-334): tick covers or paste a list, and add them together with one status; GET /catalog/popular, POST /catalog/match and POST /library/add, no schema change. |
 | M57 | Changes made elsewhere (4.60, FR-335 and FR-336): AniList is checked every few minutes and on coming back to the app, and finished shows offer a rating; POST /sync/check, no schema change. |
+| M59 | Time left (4.62, FR-350 to FR-354): how long an anime takes to finish, on its page, in the Anime tab with a sort, and on Home; UI only. |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
