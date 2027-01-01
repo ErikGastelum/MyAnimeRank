@@ -1121,6 +1121,134 @@ async fn an_overall_set_apart_is_asked_about_when_sync_starts_over() {
     }
 }
 
+/// A title whose overall came in as the mean of AniList's criteria, as from a
+/// version before a Pull kept AniList's own: 4 here, `there` on AniList.
+async fn came_in_wrong(there: f64) -> (List, Shared, i64) {
+    let (list, st) = app([1]).await;
+    let id = title(&st, 1).id;
+    list.edit(1, json!({"score": 4.0, "advancedScores": [4.0, 4.0, 4.0, 4.0, 4.0]}));
+    sync::pull(&st).await.unwrap();
+    let at = list.get(1, "updatedAt");
+    list.edit(1, json!({"score": there}));
+    list.entries.lock().unwrap().get_mut(&1).unwrap()["updatedAt"] = at;
+    (list, st, id)
+}
+
+fn asked(st: &Shared) -> Option<(f64, f64, f64)> {
+    let m = title(st, 1);
+    m.score_check.map(|q| (q.here, q.anilist, m.rating.unwrap().overall))
+}
+
+async fn settle(st: &Shared, id: i64, shown: f64, winner: &str) -> Value {
+    let (code, b) = call(st, "POST", "/sync/scores", json!({"titles": [{"id": id, "anilist": shown}], "winner": winner})).await;
+    assert_eq!(code, 200, "{b}");
+    b
+}
+
+#[tokio::test]
+async fn a_score_that_came_in_wrong_is_asked_about_and_settled_either_way() {
+    for winner in ["anilist", "local"] {
+        let (list, st, id) = came_in_wrong(9.0).await;
+        sync::pull(&st).await.unwrap();
+        assert_eq!(asked(&st), Some((4.0, 9.0, 4.0)), "nothing changed by itself");
+        // Until it's answered, no edit sends the 4, and no Pull takes the 9.
+        put(&st, id, "progress", json!({"progress": 5})).await;
+        sent(&st).await;
+        assert_eq!((list.get(1, "progress"), list.get(1, "score")), (json!(5), json!(9.0)));
+        list.edit(1, json!({"progress": 6}));
+        sync::pull(&st).await.unwrap();
+        assert_eq!((title(&st, 1).progress, asked(&st)), (6, Some((4.0, 9.0, 4.0))));
+
+        // Another score than the one that was shown settles nothing.
+        assert_eq!(settle(&st, id, 8.0, winner).await["changed"], json!([]));
+        let rated_at = title(&st, 1).rating.unwrap().updated_at;
+        let got = settle(&st, id, 9.0, winner).await;
+        assert_eq!(got["changed"], json!([id]));
+        sent(&st).await;
+        let want = if winner == "anilist" { 9.0 } else { 4.0 };
+        let now = |st: &Shared| {
+            let r = title(st, 1).rating.unwrap();
+            (r.overall, r.story, title(st, 1).score_check.is_some())
+        };
+        assert_eq!((now(&st), list.get(1, "score")), ((want, 4.0, false), json!(want)));
+        sync::pull(&st).await.unwrap();
+        assert_eq!(now(&st), (want, 4.0, false), "not asked again");
+
+        assert_eq!(title(&st, 1).rating.unwrap().updated_at, rated_at, "no new rating");
+        let edit = edits(&st).await[0].clone();
+        assert_eq!((&edit["action"], &edit["id"]), (&json!("score_check"), &got["edit"]));
+        for _ in 0..2 {
+            revert(&st, &edit, "undo").await;
+            sent(&st).await;
+            assert_eq!((asked(&st), list.get(1, "score")), (Some((4.0, 9.0, 4.0)), json!(9.0)), "{winner}: as before the answer");
+            sync::pull(&st).await.unwrap();
+            assert_eq!(asked(&st), Some((4.0, 9.0, 4.0)), "{winner}");
+            revert(&st, &edit, "redo").await;
+            sent(&st).await;
+            assert_eq!((now(&st), list.get(1, "score")), ((want, 4.0, false), json!(want)), "{winner}");
+        }
+        assert!(!title(&st, 1).pending_conflict);
+    }
+}
+
+/// Rating the title answers it, also with the scores it has, and Undo asks again.
+#[tokio::test]
+async fn a_new_rating_settles_a_score_to_check() {
+    for v in [4.0, 7.0] {
+        let (list, st, id) = came_in_wrong(9.0).await;
+        sync::pull(&st).await.unwrap();
+        put(&st, id, "rating", scores(v)).await;
+        sent(&st).await;
+        assert_eq!((asked(&st), list.get(1, "score")), (None, json!(v)));
+        let edit = undo(&st).await;
+        sent(&st).await;
+        assert_eq!((asked(&st), list.get(1, "score")), (Some((4.0, 9.0, 4.0)), json!(9.0)), "{v}: {edit}");
+    }
+}
+
+#[tokio::test]
+async fn a_score_to_check_follows_what_anilist_has() {
+    let (list, st, id) = came_in_wrong(9.0).await;
+    sync::pull(&st).await.unwrap();
+    // A new score set there is an answer too.
+    list.edit(1, json!({"score": 8.0}));
+    sync::pull(&st).await.unwrap();
+    assert_eq!((title(&st, 1).rating.unwrap().overall, asked(&st)), (8.0, None));
+    // Another account has nothing to do with it.
+    let (_list, st2, _) = came_in_wrong(9.0).await;
+    sync::pull(&st2).await.unwrap();
+    assert!(asked(&st2).is_some());
+    st2.db.save_auth("test-token", None, 2, "another", Some("POINT_10_DECIMAL")).unwrap();
+    assert_eq!(asked(&st2), None);
+    assert!(st.db.delete_media(id).unwrap());
+}
+
+/// Scores that differ for another reason aren't listed.
+#[tokio::test]
+async fn only_scores_that_came_in_wrong_are_asked_about() {
+    // Off by rounding.
+    let (_list, st, _) = came_in_wrong(4.1).await;
+    sync::pull(&st).await.unwrap();
+    assert_eq!(asked(&st), None);
+    // Rated here.
+    let (list, st) = app([1]).await;
+    put(&st, title(&st, 1).id, "rating", scores(4.0)).await;
+    sent(&st).await;
+    let at = list.get(1, "updatedAt");
+    list.edit(1, json!({"score": 9.0}));
+    list.entries.lock().unwrap().get_mut(&1).unwrap()["updatedAt"] = at;
+    sync::pull(&st).await.unwrap();
+    assert_eq!(asked(&st), None);
+    // A change here that AniList doesn't have yet.
+    let (list, st, id) = came_in_wrong(9.0).await;
+    *list.down.lock().unwrap() = true;
+    put(&st, id, "progress", json!({"progress": 5})).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    *list.down.lock().unwrap() = false;
+    sync::pull(&st).await.unwrap();
+    assert_eq!(asked(&st), None);
+}
+
 /// An open question from before AniList's overall was kept still has an answer.
 #[test]
 fn a_question_from_an_older_library_still_works() {

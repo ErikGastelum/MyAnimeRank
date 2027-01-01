@@ -78,7 +78,9 @@ same This or That questions and compare, or recommend a title with a note. Each
 is a message to copy into any chat, which your friend pastes into their app.
 
 **Clean up** in the Rank menu lists titles with no score, missing progress or missing
-dates, to fill in from one page. It never fills in anything itself.
+dates, to fill in from one page. It never fills in anything itself. Titles whose
+score an older version brought in wrong from AniList are there too, with both
+scores to pick from.
 
 Everything works from the keyboard too: Tab to move, Enter or Space to press,
 the arrows within a list or menu, Escape to close. Ctrl+K (Cmd+K on a Mac)
