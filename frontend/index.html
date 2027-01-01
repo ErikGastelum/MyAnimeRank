@@ -9583,22 +9583,26 @@ function watchNextHtml(O,anime,byAid,names){
   const box=(html)=>`<div id="watch-next" style="display:flex;align-items:center;gap:16px;background:var(--s1);border:1px solid color-mix(in srgb,var(--accent) 45%,var(--line));border-radius:14px;padding:14px 16px;">${html}</div>`;
   const head=(t)=>`<div style="font-size:var(--fs-small);font-weight:700;color:var(--accent);margin-bottom:3px;">${t}</div>`;
   const line=(t)=>t?`<div style="font-size:var(--fs-small);color:var(--t3);line-height:1.5;margin-top:3px;">${t}</div>`:'';
+  // FR-397: numbered ones that are out, which you dropped or went past.
+  const left=N.left,unfinished=left.length?`You haven't finished ${esc(names(left.slice(0,3)))}${left.length>3?` and ${left.length-3} more`:''}.`:'';
   if(N.kind==='done'){
-    const left=O.entries.filter(e=>e.role==='optional'&&!orderSeen(e)&&e.airing_status!=='NOT_YET_RELEASED').length;
-    return box(`<div>${head("You're all caught up")}<div style="font-size:var(--fs-body);font-weight:600;">You've ${anime?'seen':'read'} the whole series${left?`, with ${left} optional ${left===1?'title':'titles'} left`:''}.</div></div>`);
+    const extra=O.entries.filter(e=>e.role==='optional'&&!orderSeen(e)&&e.airing_status!=='NOT_YET_RELEASED').length;
+    return box(`<div>${head(left.length?"You're at the end of this list":"You're all caught up")}<div style="font-size:var(--fs-body);font-weight:600;line-height:1.5;">${unfinished||`Nothing numbered below is left to ${anime?'watch':'read'} next.`}${extra?` ${extra} optional ${extra===1?'title':'titles'} left.`:''}</div></div>`);
   }
   const e=byAid.get(N.anilist_id),mine=library.find(x=>x.anilist_id===e.anilist_id);
-  const lead={continue:anime?"You're watching":"You're reading",start:'Start with',next:anime?'Watch next':'Read next',waiting:"You're caught up. Still to come",dropped:'You dropped this one'}[N.kind];
+  const lead={continue:anime?"You're watching":"You're reading",start:'Start with',next:anime?'Watch next':'Read next',waiting:left.length||!O.entries.some(orderSeen)?'Still to come':"You're caught up. Still to come",dropped:'You dropped this one'}[N.kind];
   const other=e.versions.filter(id=>!orderSeen(byAid.get(id)));
+  const paused=e.status==='paused'&&(N.kind==='start'||N.kind==='next');
   const why=[
-    N.kind==='continue'&&mine?esc(progressLabel(mine)):[e.format?esc(enumLabel(e.format)):'',esc(orderDate(e))].filter(Boolean).join(' &middot; '),
+    (N.kind==='continue'||paused)&&mine?esc(progressLabel(mine)):[e.format?esc(enumLabel(e.format)):'',esc(orderDate(e))].filter(Boolean).join(' &middot; '),
     N.kind==='dropped'?'It comes next in the series, if you want to pick it up again.':'',
+    N.kind==='waiting'?unfinished:'',
     N.later_seen?`You've finished a later one, but this one isn't marked as Completed.`:'',
     other.length&&N.kind!=='waiting'?`AniList also lists another version: ${esc(names(other))}. You may only need one.`:'',
   ];
   const add=e.in_library?'':actBtn(_orderAdding===e.anilist_id?'Adding…':'Add to Planning','planOrder',e.anilist_id,true,_orderAdding===e.anilist_id);
   return box(`<div data-act="openRelation" data-arg="${e.anilist_id}" data-hover="filter:brightness(1.1)" style="flex:1;min-width:0;display:flex;align-items:center;gap:16px;cursor:pointer;">${titleThumb(e,54,76)}
-      <div style="min-width:0;">${head(lead)}<div style="font-size:var(--fs-head);font-weight:700;line-height:1.3;">${esc(displayTitle(e))}</div>${why.map(line).join('')}</div></div>${add}`);
+      <div style="min-width:0;">${head(paused?'You paused this one':lead)}<div style="font-size:var(--fs-head);font-weight:700;line-height:1.3;">${esc(displayTitle(e))}</div>${why.map(line).join('')}</div></div>${add}`);
 }
 let _orderAdding=null;
 H.planOrder=async (el)=>{

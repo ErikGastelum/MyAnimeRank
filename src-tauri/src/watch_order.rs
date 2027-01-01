@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use chrono::NaiveDate;
 use serde_json::{json, Value};
 
 use crate::anilist::{series_order, Series};
@@ -77,6 +78,7 @@ pub fn build(opened: i64, series: &Series, rows: &HashMap<i64, Media>) -> Value 
         })
         .collect();
     entries.sort_by_key(series_order);
+    prequels_first(series, &mut entries);
     // FR-395: versions of the same part, among the entries of the series.
     let main: Vec<i64> = entries.iter().filter(|e| e["role"] == "main").map(id_of).collect();
     for e in &mut entries {
@@ -87,6 +89,34 @@ pub fn build(opened: i64, series: &Series, rows: &HashMap<i64, Media>) -> Value 
     json!({ "next": next(series, &entries), "entries": entries })
 }
 
+/// FR-395: release order, except that a prequel goes before its sequel when
+/// their dates don't tell them apart: within a month of each other, or not
+/// known well enough. One made long after stays where it came out.
+fn prequels_first(series: &Series, entries: &mut Vec<Value>) {
+    // A loop of prequels would go round for ever.
+    for _ in 0..entries.len() {
+        let place = |id: i64| entries.iter().position(|e| id_of(e) == id);
+        let wrong = series.sequels.iter().find_map(|&(before, after)| {
+            let (b, a) = (place(before)?, place(after)?);
+            (a < b && close(&entries[a], &entries[b])).then_some((a, b))
+        });
+        let Some((a, b)) = wrong else { return };
+        entries[a..=b].rotate_right(1);
+    }
+}
+
+fn close(a: &Value, b: &Value) -> bool {
+    let part = |e: &Value, key: &str| e["start_date"][key].as_i64();
+    let day = |e: &Value| NaiveDate::from_ymd_opt(part(e, "year")? as i32, part(e, "month")? as u32, part(e, "day")? as u32);
+    match (day(a), day(b)) {
+        (Some(x), Some(y)) => (x - y).num_days().abs() <= 31,
+        _ => {
+            part(a, "year") == part(b, "year")
+                && (part(a, "month").is_none() || part(b, "month").is_none() || part(a, "month") == part(b, "month"))
+        }
+    }
+}
+
 /// FR-397: where you are. Null while part of the series couldn't be read,
 /// since what's missing may come first.
 fn next(series: &Series, entries: &[Value]) -> Value {
@@ -95,7 +125,7 @@ fn next(series: &Series, entries: &[Value]) -> Value {
     }
     let chain: Vec<&Value> = entries.iter().filter(|e| e["role"] == "main" && e["airing_status"] != "CANCELLED").collect();
     let status = |e: &Value, among: &[&str]| among.contains(&text(e, "status"));
-    let found = |kind: &str, e: &Value, later: bool| json!({"kind": kind, "anilist_id": e["anilist_id"], "later_seen": later});
+    let found = |kind: &str, e: &Value, later: bool| json!({"kind": kind, "anilist_id": e["anilist_id"], "later_seen": later, "left": []});
     if let Some(e) = chain.iter().rev().find(|e| status(e, &IN_PROGRESS)) {
         return found("continue", e, false);
     }
@@ -121,11 +151,19 @@ fn next(series: &Series, entries: &[Value]) -> Value {
         }
         return found(if last.is_none() { "start" } else { "next" }, e, passed);
     }
-    match waiting {
+    // What's out and still unseen here was dropped or gone past.
+    let left: Vec<i64> = chain
+        .iter()
+        .filter(|e| !status(e, &SEEN) && e["airing_status"] != "NOT_YET_RELEASED" && !covered(series, id_of(e), &seen))
+        .map(|e| id_of(e))
+        .collect();
+    let mut out = match waiting {
         Some(e) => found("waiting", e, false),
-        None if chain.is_empty() => Value::Null,
+        None if chain.is_empty() => return Value::Null,
         None => json!({"kind": "done", "anilist_id": null, "later_seen": false}),
-    }
+    };
+    out["left"] = json!(left);
+    out
 }
 
 /// FR-398: whether you've seen another version of `id`, as a film of a season,

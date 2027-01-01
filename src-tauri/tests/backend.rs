@@ -6095,6 +6095,42 @@ async fn watch_order_offers_a_special_in_its_place_but_not_once_passed() {
     assert_eq!(next_of(&order_of(&ovas, &[], 1).await), ("start", Some(1), false));
 }
 
+#[tokio::test]
+async fn watch_order_names_what_was_dropped_or_passed_at_the_end() {
+    let mut line = anime_line(4);
+    line[2]["format"] = json!("SPECIAL");
+    let library = [(1, "completed"), (2, "dropped"), (4, "completed")];
+    let order = order_of(&line, &library, 1).await;
+    assert_eq!((next_of(&order), &order["next"]["left"]), (("done", None, false), &json!([2, 3])));
+    line[3]["status"] = json!("NOT_YET_RELEASED");
+    let order = order_of(&line, &[(1, "completed"), (2, "completed"), (3, "dropped")], 1).await;
+    assert_eq!((next_of(&order), &order["next"]["left"]), (("waiting", Some(4), false), &json!([3])));
+    let order = order_of(&line, &[(1, "completed"), (2, "completed"), (3, "completed")], 1).await;
+    assert_eq!((next_of(&order), &order["next"]["left"]), (("waiting", Some(4), false), &json!([])));
+}
+
+/// Gintama's The Semi-Final came out a week after The Final it leads up to.
+#[tokio::test]
+async fn watch_order_puts_a_prequel_first_when_dates_hardly_differ() {
+    let on = |id, date, edges: &[(&str, i64, &str)]| series_node(id, "ANIME", "TV", date, edges);
+    let pair = |second, first| vec![on(1, second, &[("SEQUEL", 2, "ANIME")]), on(2, first, &[("PREQUEL", 1, "ANIME")])];
+    let day = |m, d| (Some(2021), Some(m), Some(d));
+    for (prequel, sequel, want) in [
+        (day(1, 15), day(1, 8), [1, 2]),
+        (day(3, 15), day(1, 8), [2, 1]),
+        ((Some(2021), None, None), day(1, 8), [1, 2]),
+        ((Some(2022), None, None), day(1, 8), [2, 1]),
+        ((None, None, None), day(1, 8), [2, 1]),
+    ] {
+        let order = order_of(&pair(prequel, sequel), &[], 1).await;
+        assert_eq!(roles(&order).iter().map(|r| r.0).collect::<Vec<_>>(), want, "{prequel:?} leads to {sequel:?}");
+    }
+    // Each the prequel of the other: still an answer.
+    let same = day(1, 8);
+    let loops = vec![on(1, same, &[("SEQUEL", 2, "ANIME"), ("PREQUEL", 2, "ANIME")]), on(2, same, &[])];
+    assert_eq!(roles(&order_of(&loops, &[], 1).await).len(), 2);
+}
+
 /// Demon Slayer's Mugen Train, as AniList has it: a film, and the season that tells it again.
 #[tokio::test]
 async fn watch_order_takes_either_version_of_the_same_part() {

@@ -59,6 +59,39 @@ test('it follows your list: next, watching, finished', async ({ ui, page, anilis
   await expect(next(page)).toContainText('0 / 12 eps');
 });
 
+test('at the end it says what was dropped, and never claims the whole series', async ({ ui, page, anilist }) => {
+  change(anilist, 1020, { status: 'FINISHED', episodes: 12, startDate: { year: 2016, month: 1, day: 1 } });
+  Object.assign(anilist.entry(1002), { status: 'DROPPED' });
+  anilist.entries.set(1020, { ...anilist.entry(1001), id: 701020, mediaId: 1020 });
+  await ui.open();
+  await openOrder(ui, 'Harbor of Glass');
+  await expect(next(page)).toContainText("You're at the end of this list");
+  await expect(next(page)).toContainText("You haven't finished Harbor of Glass II.");
+  await expect(next(page)).not.toContainText(/caught up|whole series/);
+  await isSound(ui);
+  anilist.edit(1002, { status: 'COMPLETED' });
+  await ui.reload();
+  await openOrder(ui, 'Harbor of Glass');
+  await expect(next(page)).toContainText("You're all caught up");
+  await expect(next(page)).toContainText('Nothing numbered below is left to watch next.');
+});
+
+test('still to come does not say caught up when one was dropped, and a paused one says so', async ({ ui, page, anilist }) => {
+  anilist.entry(1002).status = 'DROPPED';
+  change(anilist, 1020, { status: 'NOT_YET_RELEASED' });
+  change(anilist, 1002, { format: 'OVA' });
+  await ui.open();
+  await openOrder(ui, 'Harbor of Glass');
+  await expect(next(page)).toContainText('Still to come');
+  await expect(next(page)).toContainText("You haven't finished Harbor of Glass II.");
+  await expect(next(page)).not.toContainText('caught up');
+  anilist.edit(1001, { status: 'PAUSED', progress: 5 });
+  await ui.reload();
+  await openOrder(ui, 'Harbor of Glass');
+  await expect(next(page)).toContainText('You paused this one');
+  await expect(next(page)).toContainText('5 / 12 eps');
+});
+
 test('a title outside your library has one too, and its next can be added', async ({ ui, page, anilist }) => {
   longer(anilist);
   await ui.open();
@@ -100,6 +133,7 @@ test('only a title with a series offers it, also from the command palette', asyn
   await ui.openTitle('Clockwork Orchard');
   await expect(ui.act('openWatchOrder')).toHaveCount(0);
   await ui.openTitle('Harbor of Glass II');
+  await expect(ui.act('openWatchOrder')).toBeVisible();
   await page.keyboard.press('Control+k');
   await page.keyboard.type('watch order');
   await page.keyboard.press('Enter');
