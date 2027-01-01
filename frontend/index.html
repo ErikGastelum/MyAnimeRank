@@ -576,18 +576,19 @@ function roughDateField(id,label,value,act,arg){
 }
 // The start and finish of a title, or of one rewatch, with the way to switch
 // between whole dates and a month or year. fields: [label, value, action, off].
-// A whole date stays one when the other is switched.
+// Both switch, also a whole date: it may only be the day the title was marked
+// as completed. It stays saved as it is until its month or year is changed.
 function dateFields(id,arg,fields,width){
-  const on=fields.filter(f=>!f[3]),exact=on.filter(([,v,act])=>!isRough(id,arg,act,v)),empty=exact.filter(([,v])=>!isFullDate(v));
-  const rough=empty.length||exact.length===on.length,to=(empty.length?empty:on).map(f=>f[2]);
+  const on=fields.filter(f=>!f[3]),exact=on.filter(([,v,act])=>!isRough(id,arg,act,v)),rough=exact.length>0;
+  const to=rough?exact:on,first=to.find(([,v])=>!isFullDate(v))||to[0]; // first: gets the focus
   return `<div><div style="display:flex;gap:10px;">${fields.map(([label,v,act,off])=>width?`<div style="flex:0 0 ${width}px;width:${width}px;display:flex;">${dateField(id,label,v,act,arg,off)}</div>`:dateField(id,label,v,act,arg,off)).join('')}</div>
-    <div style="margin-top:6px;"><span data-act="${rough?'roughDates':'exactDates'}" data-title="${id}" data-arg="${arg}" data-fields="${to.join()}" data-hover="color:var(--t1)" style="font-size:var(--fs-small);color:var(--t3);cursor:pointer;">${rough?'I only remember the month or year':`Pick the exact date${on.length>1?'s':''}`}</span></div></div>`;
+    <div style="margin-top:6px;"><span data-act="${rough?'roughDates':'exactDates'}" data-title="${id}" data-arg="${arg}" data-fields="${to.map(f=>f[2]).join()}" data-first="${first[2]}" data-hover="color:var(--t1)" style="font-size:var(--fs-small);color:var(--t3);cursor:pointer;">${rough?'I only remember the month or year':`Pick the exact date${on.length>1?'s':''}`}</span></div></div>`;
 }
 function switchDates(el,rough){
-  const {title,arg,fields}=el.dataset,acts=fields.split(',');
-  for(const act of acts){_rough.set(`${title}:${arg}:${act}`,rough);_roughMonths.delete(`${title}:${arg}:${act}`);}
+  const {title,arg,fields,first:act0}=el.dataset;
+  for(const act of fields.split(',')){_rough.set(`${title}:${arg}:${act}`,rough);_roughMonths.delete(`${title}:${arg}:${act}`);}
   render();
-  const first=rough?document.getElementById(`in-roughmonth-${title}-${arg}-${acts[0]}`):screenEl.querySelector(`[data-change="${acts[0]}"][data-title="${title}"][data-arg="${arg}"]`);
+  const first=rough?document.getElementById(`in-roughmonth-${title}-${arg}-${act0}`):screenEl.querySelector(`[data-change="${act0}"][data-title="${title}"][data-arg="${arg}"]`);
   if(first)first.focus();
 }
 function setRoughDate(el){

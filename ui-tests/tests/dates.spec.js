@@ -33,7 +33,8 @@ test('a date AniList has in part opens as its month and year', async ({ page, an
 });
 
 test('switching alone saves nothing, and goes back to the calendar', async ({ ui, page, anilist }) => {
-  // The start is whole and the finish is a month or year already: this is the way back.
+  // The start is whole and the finish is a year: first both are switched, then both back.
+  await page.getByText(REMEMBER).click();
   await page.getByText('Pick the exact dates').click();
   await expect(page.locator('[data-change="setCompletedAt"]')).toBeVisible();
   await expect(page.locator('#watch-dates')).toContainText('2024');
@@ -107,8 +108,26 @@ test('rewatches take a year too', async ({ ui, page }) => {
   await page.evaluate(async () => { const it = library.find((x) => x.anilist_id === 1003); await api.putRepeat(it.id, 1); await loadRealLibrary(); _rewatches[it.id] = undefined; render(); });
   const log = page.locator('#watch-dates');
   await expect(log).toContainText('Rewatch #1');
-  await log.getByText(REMEMBER).click();
+  await log.getByText(REMEMBER).last().click();
   await log.getByLabel('Finished, year').last().fill('2025');
   await page.keyboard.press('Enter');
   await expect.poll(() => page.evaluate(async () => (await api.getRewatches(library.find((x) => x.anilist_id === 1003).id)).items[0].finished_at)).toBe('2025');
+});
+
+test('the finish date switches too when completing the title just filled it in', async ({ ui, page, anilist }) => {
+  // No start, and a finish stamped with the day it was marked as completed.
+  await page.evaluate(async () => { const it = library.find((x) => x.anilist_id === 1003); await api.putDates(it.id, { started_at: null, completed_at: '2026-12-30' }); await loadRealLibrary(); render(); });
+  await expect.poll(() => anilist.entry(1003).completedAt).toEqual(date(2026, 12, 30));
+  await ui.settle();
+  sent.length = 0;
+  await page.getByText(REMEMBER).click();
+  await expect(page.getByLabel('Started, month')).toBeFocused();
+  await expect(page.getByLabel('Finished, year')).toHaveValue('2026');
+  await expect(page.locator('#watch-dates')).toContainText('Dec 30, 2026');
+  expect(sent).toEqual([]);
+  await page.getByLabel('Finished, month').selectOption('');
+  await expect.poll(() => anilist.entry(1003).completedAt).toEqual(date(2026));
+  await page.getByLabel('Finished, year').fill('2019');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => anilist.entry(1003)).toMatchObject({ startedAt: date(null), completedAt: date(2019) });
 });
