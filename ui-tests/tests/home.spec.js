@@ -46,11 +46,11 @@ test('sections move and hide, and stay that way', async ({ ui, page }) => {
 });
 
 test('a section can be dragged down and up', async ({ ui, page }) => {
-  await page.setViewportSize({ width: 1180, height: 1000 }); // the whole list, so nothing scrolls mid-drag
+  await page.setViewportSize({ width: 1180, height: 3200 }); // the whole page, so nothing scrolls mid-drag
   await ui.openHome();
   await ui.act('homeCustomize').click();
   const row = (id) => page.locator(`[data-home-row="${id}"]`);
-  await row('now').dragTo(row('backlog'), { targetPosition: { x: 200, y: 50 } });
+  await row('now').dragTo(row('backlog'), { targetPosition: { x: 200, y: 200 } });
   await expect.poll(() => listed(page)).toEqual(['airing', 'daily', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top', 'stats']);
   await row('stats').dragTo(row('airing'), { targetPosition: { x: 200, y: 5 } });
   await expect.poll(() => listed(page)).toEqual(['stats', 'airing', 'daily', 'backlog', 'now', 'lists', 'rate', 'sequels', 'top']);
@@ -58,8 +58,68 @@ test('a section can be dragged down and up', async ({ ui, page }) => {
   await expect(row('stats')).toHaveCSS('opacity', '1');
 });
 
+test('customizing shows the sections themselves, which open nothing', async ({ ui, page }) => {
+  await page.setViewportSize({ width: 1180, height: 3200 });
+  await ui.openHome();
+  const size = (sel) => page.locator(`${sel} [data-act="openDetail"]`).first().boundingBox();
+  const before = await size('[data-home="top"]');
+  await ui.act('homeCustomize').click();
+  const row = (id) => page.locator(`[data-home-row="${id}"]`);
+  await expect(row('top')).toContainText('Last Train to Hoshimi');
+  await expect(row('lists')).toContainText('Nothing to show right now.');
+  const after = await size('[data-home-row="top"]');
+  expect([after.x, after.width, after.height]).toEqual([before.x, before.width, before.height]);
+  await page.mouse.click(after.x + 40, after.y + 10);
+  await expect(ui.act('homeMove', 'top:1')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Home', exact: true })).toBeVisible();
+
+  // Hidden, it's one line in its place; shown, it's back at once.
+  await ui.act('homeToggle', 'top').click();
+  await expect(row('top')).not.toContainText('Last Train to Hoshimi');
+  await expect(row('top')).toContainText('Hidden.');
+  await ui.act('homeToggle', 'top').click();
+  await expect(row('top')).toContainText('Last Train to Hoshimi');
+});
+
+test('a section hidden when the app opened fills in when shown', async ({ ui, page }) => {
+  await saveLayout(page, { order: ALL, hidden: ['stats'] });
+  await ui.openHome();
+  await ui.act('homeCustomize').click();
+  await ui.act('homeToggle', 'stats').click();
+  await expect(page.locator('[data-home-row="stats"]')).toContainText('Your anime average');
+});
+
+test('a moved section keeps its place on screen', async ({ ui, page }) => {
+  await ui.openHome();
+  await ui.act('homeCustomize').click();
+  const down = ui.act('homeMove', 'daily:1');
+  await down.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  const at = await ui.place(down);
+  for (let i = 0; i < 3; i++) await page.mouse.click(at.x + 10, at.y + 10);
+  expect((await listed(page)).indexOf('daily')).toBe(5);
+  expect(Math.abs((await ui.place(down)).y - at.y)).toBeLessThan(2);
+  await expect(ui.act('homeCustomize')).toBeInViewport(); // Done stays at hand
+});
+
+test('dragging to the edge scrolls the page', async ({ ui, page }) => {
+  await ui.openHome();
+  await ui.act('homeCustomize').click();
+  const main = await page.locator('#main-scroll').boundingBox();
+  const from = await ui.place(page.getByRole('heading', { name: 'Continue watching and reading' }));
+  const drag = async (y) => { await page.mouse.move(400, y); await page.mouse.move(402, y + 1); };
+  const top = () => page.locator('#main-scroll').evaluate((el) => [el.scrollTop, el.scrollHeight - el.clientHeight]);
+  await page.mouse.move(from.x + 5, from.y + 5);
+  await page.mouse.down();
+  await drag(main.y + main.height - 20);
+  await expect.poll(async () => { const [at, end] = await top(); return end - at; }).toBeLessThan(2);
+  await drag(main.y + main.height - 20);
+  await page.mouse.up();
+  await expect.poll(async () => (await listed(page)).at(-1)).toBe('now');
+  await expect(page.getByRole('heading', { name: 'Continue watching and reading' })).toBeInViewport();
+});
+
 test('a drag outlives a redraw, and dropping it elsewhere changes nothing', async ({ ui, page }) => {
-  await page.setViewportSize({ width: 1180, height: 1000 }); // the whole list, so nothing scrolls mid-drag
+  await page.setViewportSize({ width: 1180, height: 3200 }); // the whole page, so nothing scrolls mid-drag
   await ui.openHome();
   await ui.act('homeCustomize').click();
   const row = (id) => page.locator(`[data-home-row="${id}"]`);
