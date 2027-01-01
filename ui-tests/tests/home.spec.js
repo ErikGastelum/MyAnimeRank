@@ -463,3 +463,42 @@ test('Ctrl+K opens Home, and Customize from any page', async ({ ui, page }) => {
   await ui.nav('home');
   await expect.poll(() => shown(page)).toEqual(filled(ALL));
 });
+
+// The air dates come in late, and with them three sections. Gives what lets them in.
+async function openWithoutDates(ui, page) {
+  await page.setViewportSize({ width: 1000, height: 700 });
+  const dates = /\/upcoming(\/|$)/;
+  let answer;
+  const late = new Promise((done) => { answer = done; });
+  await page.route(dates, async (route) => { await late; await route.continue(); });
+  await page.goto(ui.url);
+  await expect(section(page, 'stats')).toBeVisible();
+  await expect.poll(() => [...ui.loading].filter((r) => !dates.test(r.url())).length).toBe(0);
+  await expect(section(page, 'airing')).toHaveCount(0);
+  // The page slides in, which would be measured along.
+  await expect.poll(() => page.locator('#main-scroll').evaluate((el) => el.getAnimations({ subtree: true }).length)).toBe(0);
+  return async () => {
+    answer();
+    await expect(section(page, 'airing')).toHaveCount(1);
+    await expect(section(page, 'stalled')).toHaveCount(1);
+    await ui.settle();
+  };
+}
+const scrolled = (page) => page.locator('#main-scroll').evaluate((el) => el.scrollTop);
+
+test('what you look at stays in place when a section appears above it', async ({ ui, page }) => {
+  const dates = await openWithoutDates(ui, page);
+  const top = () => section(page, 'top').evaluate((el) => Math.round(el.getBoundingClientRect().top));
+  await page.locator('#main-scroll').evaluate((el) => { el.scrollTop += el.querySelector('[data-home="top"]').getBoundingClientRect().top - 60; });
+  const [y, before] = [await top(), await scrolled(page)];
+  expect(before).toBeGreaterThan(300);
+  await dates();
+  await expect.poll(top).toBe(y); // once it has faded in
+  expect(await scrolled(page)).toBeGreaterThan(before + 100);
+});
+
+test('at the top of Home, a new section moves the rest down', async ({ ui, page }) => {
+  const dates = await openWithoutDates(ui, page);
+  await dates();
+  expect(await scrolled(page)).toBe(0);
+});

@@ -306,7 +306,8 @@ for (const [name, picks] of Object.entries(HARD)) {
     await withThemes(page, { id: 'my-hard', name, base: 'midnight', picks });
     await ui.openHome();
     await isReadable(ui, 'on Home');
-    await page.locator('[data-home="stats"]').scrollIntoViewIfNeeded();
+    // Again when Home is redrawn meanwhile, which replaces the section.
+    await expect(() => page.locator('[data-home="stats"]').scrollIntoViewIfNeeded({ timeout: 2000 })).toPass({ timeout: 15000 });
     await isReadable(ui, 'at the end of Home');
     await ui.act('homeCustomize').click();
     await ui.act('homeToggle', 'daily').click();

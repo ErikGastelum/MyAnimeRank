@@ -3463,6 +3463,7 @@ function render(){
   const shelves={},kept={};
   if(samePage)screenEl.querySelectorAll('[data-shelf]').forEach(n=>{shelves[n.dataset.shelf]=n.scrollLeft;});
   if(samePage)screenEl.querySelectorAll('[data-keep-scroll]').forEach(n=>{kept[n.id]=n.scrollTop;});
+  const inView=top?homeInView(scroller):[];
 
   const html=view(),around=samePage&&act&&screenEl.contains(act)&&act.matches(KEPT_FIELD)&&redrawAround(act,html);
   if(!around){
@@ -3473,7 +3474,7 @@ function render(){
   }
 
   if(focusId&&!around){const n=document.getElementById(focusId);if(n){n.focus();try{n.setSelectionRange(selStart,selEnd);}catch(e){}}}
-  if(top){const n=document.getElementById('main-scroll');if(n)n.scrollTop=top;}
+  if(top){const n=document.getElementById('main-scroll');if(n){n.scrollTop=top;homeKeepInView(n,inView);}}
   screenEl.querySelectorAll('[data-shelf]').forEach(n=>{if(shelves[n.dataset.shelf])n.scrollLeft=shelves[n.dataset.shelf];});
   Object.keys(kept).forEach(id=>{const n=document.getElementById(id);if(n)n.scrollTop=kept[id];});
   wireHover(screenEl);
@@ -3923,6 +3924,24 @@ function homeCustomizer(){
       ${changed?actBtn('Reset','homeReset','',false,false,'Back to the original layout'):''}${actBtn('Done','homeCustomize','',true)}
     </div>
     ${''/* its padding reaches from the bar to the page's end, so a section can be dropped above the first and below the last */}<div data-home-list style="display:flex;flex-direction:column;gap:12px;padding:14px 0 60px;margin-bottom:-60px;">${order.map(section).join('')}</div>`;
+}
+// The sections of Home in view and where their tops are, the one you're on
+// first, then by how much of it shows. One that appears, grows or goes above
+// them when its data comes in would otherwise move the page under you.
+// Places are measured from the page's own top: it slides in when it's drawn.
+const homePlace=(scroller,n)=>scroller.getBoundingClientRect().top+n.getBoundingClientRect().top-n.parentNode.getBoundingClientRect().top;
+function homeInView(scroller){
+  const box=scroller.getBoundingClientRect(),on=usesKeys()?':focus-within':':hover';
+  return [...scroller.querySelectorAll('[data-home]')].map(n=>{
+    const b=n.getBoundingClientRect(),shows=Math.min(b.bottom,box.bottom)-Math.max(b.top,box.top);
+    return {id:n.dataset.home,y:homePlace(scroller,n),shows:shows>0&&n.matches(on)?Infinity:shows};
+  }).filter(s=>s.shows>0).sort((a,b)=>b.shows===a.shows?0:b.shows-a.shows);
+}
+function homeKeepInView(scroller,inView){
+  for(const {id,y} of inView){
+    const n=scroller.querySelector(`[data-home="${id}"]`);
+    if(n){scroller.scrollTop+=homePlace(scroller,n)-y;return;}
+  }
 }
 // Scrolls so that a section just moved has its top at this height in the
 // window: its buttons stay under the pointer, and it's never lost from sight.
