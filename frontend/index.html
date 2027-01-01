@@ -3413,9 +3413,15 @@ function redrawAround(field,html){
 }
 // Not between a press and its click either: the click would be lost. Dragging
 // the window by its title bar never reports the release, so it doesn't count.
+// A drag ends in a drop or a dragend, and no pointerup.
 let _pressed=false;
-for(const [type,down] of [['pointerdown',true],['pointerup',false],['pointercancel',false],['dragend',false]])document.addEventListener(type,(e)=>{_pressed=down&&!(e.target.closest&&e.target.closest('[data-tauri-drag-region]'));},true);
-function renderSoon(then){setTimeout(()=>{if(_pressed)document.addEventListener('pointerup',()=>renderSoon(then),{once:true});else{render();if(then)then();}});}
+for(const [type,down] of [['pointerdown',true],['pointerup',false],['pointercancel',false],['drop',false],['dragend',false]])document.addEventListener(type,(e)=>{_pressed=down&&!(e.target.closest&&e.target.closest('[data-tauri-drag-region]'));},true);
+const RELEASES=['pointerup','drop','dragend'];
+function renderSoon(then){setTimeout(()=>{
+  if(!_pressed){render();if(then)then();return;}
+  const released=()=>{RELEASES.forEach(t=>document.removeEventListener(t,released,true));renderSoon(then);};
+  RELEASES.forEach(t=>document.addEventListener(t,released,true));
+});}
 
 function render(){
   if(isMidMove()||isPickingColor()){_heldRender=true;return;}
@@ -3884,11 +3890,11 @@ function homeCustomizer(){
     </section>`;
   };
   const changed=hidden.length||order.some((id,i)=>id!==HOME_SECTIONS[i].id);
-  return `<div data-home-tools style="position:sticky;top:12px;z-index:5;display:flex;align-items:center;gap:10px;margin:0 -15px 14px;padding:10px 14px;background:var(--s1);border:1px solid var(--line);border-radius:14px;box-shadow:0 8px 24px var(--shadow);">
+  return `<div data-home-tools style="position:sticky;top:12px;z-index:5;display:flex;align-items:center;gap:10px;margin:0 -15px;padding:10px 14px;background:var(--s1);border:1px solid var(--line);border-radius:14px;box-shadow:0 8px 24px var(--shadow);">
       <div style="flex:1;min-width:0;font-size:var(--fs-body);color:var(--t2);line-height:1.4;">Drag a section or use its arrows. Changes are saved as you make them.</div>
       ${changed?actBtn('Reset','homeReset','',false,false,'Back to the original layout'):''}${actBtn('Done','homeCustomize','',true)}
     </div>
-    ${''/* the padding takes in the page's own, so a section can be dropped at the very end */}<div data-home-list style="display:flex;flex-direction:column;gap:12px;padding-bottom:60px;margin-bottom:-60px;">${order.map(section).join('')}</div>`;
+    ${''/* its padding reaches from the bar to the page's end, so a section can be dropped above the first and below the last */}<div data-home-list style="display:flex;flex-direction:column;gap:12px;padding:14px 0 60px;margin-bottom:-60px;">${order.map(section).join('')}</div>`;
 }
 // Scrolls so that a section just moved has its top at this height in the
 // window: its buttons stay under the pointer, and it's never lost from sight.
@@ -3948,7 +3954,7 @@ root.addEventListener('dragstart',(e)=>{
   requestAnimationFrame(()=>{if(_drag&&_drag.row===row)row.style.opacity='.4';});
 });
 root.addEventListener('dragover',(e)=>{
-  const to=homeDrop(e);if(!to)return;
+  const to=homeDrop(e);if(!to){if(_drag&&_drag.home)clearDropMarks();return;} // no line where a drop does nothing
   try{e.dataTransfer.dropEffect='move';}catch(err){}
   clearDropMarks();
   const mark=to.rows[to.idx]||to.rows[to.rows.length-1];

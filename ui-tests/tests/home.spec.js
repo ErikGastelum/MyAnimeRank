@@ -118,6 +118,32 @@ test('dragging to the edge scrolls the page', async ({ ui, page }) => {
   await expect(page.getByRole('heading', { name: 'Continue watching and reading' })).toBeInViewport();
 });
 
+test('a section dropped just above the first one goes first', async ({ ui, page }) => {
+  await ui.openHome();
+  await ui.act('homeCustomize').click();
+  const from = await ui.place(page.getByRole('heading', { name: 'Airing this week' }));
+  const first = await ui.place(page.locator('[data-home-row="now"]'));
+  await page.mouse.move(from.x + 5, from.y + 5);
+  await page.mouse.down();
+  for (const x of [300, 302, 304]) await page.mouse.move(x, first.y - 7);
+  await expect(page.locator('[data-home-row="now"]')).toHaveAttribute('data-drop-mark', '');
+  await page.mouse.up();
+  await expect.poll(async () => (await listed(page)).slice(0, 2)).toEqual(['airing', 'now']);
+});
+
+test('a drop shows at once, even when the end of the drag is reported late or never', async ({ ui, page }) => {
+  await ui.openHome();
+  await ui.act('homeCustomize').click();
+  await page.evaluate(() => {
+    const row = (id) => document.querySelector(`[data-home-row="${id}"]`);
+    const send = (el, type, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, clientX: 300, clientY: y, dataTransfer: new DataTransfer() }));
+    row('airing').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    send(row('airing'), 'dragstart', 0);
+    send(row('now'), 'drop', row('now').getBoundingClientRect().top + 5);
+  });
+  await expect.poll(async () => (await listed(page)).slice(0, 2)).toEqual(['airing', 'now']);
+});
+
 test('a drag outlives a redraw, and dropping it elsewhere changes nothing', async ({ ui, page }) => {
   await page.setViewportSize({ width: 1180, height: 3200 }); // the whole page, so nothing scrolls mid-drag
   await ui.openHome();
