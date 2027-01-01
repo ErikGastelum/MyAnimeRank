@@ -126,8 +126,31 @@ pub fn record(conn: &Connection, action: &str, media_id: i64, before: Option<Sta
         }
     };
     conn.execute(
-        "INSERT INTO edit_title (edit_id, media_id, before, after) VALUES (?, ?, ?, ?)",
+        "INSERT INTO edit_title (edit_id, media_id, before, after, active_before) SELECT ?1, id, ?3, ?4, active_at FROM media WHERE id = ?2",
         params![id, media_id, text(&before), text(&after)],
+    )?;
+    if is_activity(&after) {
+        conn.execute("UPDATE media SET active_at = (SELECT created_at FROM edit WHERE id = ?) WHERE id = ?", [id, media_id])?;
+    }
+    Ok(())
+}
+
+/// Whether a change says you're watching or reading it (stalled.rs).
+fn is_activity(changed: &State) -> bool {
+    changed.contains_key("progress") || changed.contains_key("status")
+}
+
+/// An undone change wasn't watching: a stalled show is stalled again, unless
+/// something else happened to it since. Put back, it counts as of when it was
+/// made.
+fn revert_activity(tx: &Connection, edit_id: i64, media_id: i64, redo: bool) -> DbResult<()> {
+    let at = if redo { "MAX(COALESCE(m.active_at, ''), e.created_at)" } else { "t.active_before" };
+    tx.execute(
+        &format!(
+            "UPDATE media SET active_at = COALESCE((SELECT {at} FROM edit_title t JOIN edit e ON e.id = t.edit_id JOIN media m ON m.id = t.media_id
+                 WHERE t.edit_id = ?1 AND t.media_id = ?2 AND (?3 OR m.active_at <= e.created_at)), active_at) WHERE id = ?2"
+        ),
+        params![edit_id, media_id, redo],
     )?;
     Ok(())
 }
@@ -417,6 +440,9 @@ impl Db {
                 tx.execute("DELETE FROM rating_history WHERE media_id = ? AND id > ?", [t.media_id, kept])?;
             }
             write(&tx, t.media_id, to, &now)?;
+            if is_activity(to) {
+                revert_activity(&tx, id, t.media_id, redo)?;
+            }
             if theirs && to.get("rating").is_some_and(Value::is_null) {
                 unmark_cleared(&tx, t.media_id)?;
             }

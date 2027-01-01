@@ -56,6 +56,9 @@ to choose the colors yourself.
 The app opens on **Home**. **Customize** there moves its sections up and down and
 hides the ones you don't want.
 
+**Stalled shows** on Home lists the shows you dropped off: watching, with an episode
+out, and no progress for 3 weeks. Keep, pause or drop each from there.
+
 **Select** on the Anime and Manga tabs changes the status of many titles at once.
 It says how many before it does, and names any title AniList didn't take.
 

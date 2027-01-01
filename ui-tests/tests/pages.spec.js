@@ -27,6 +27,7 @@ const PAGES = [
   ['Recent changes', async (ui) => { await ui.nav('profile'); await ui.act('openChanges').click(); }, ['Recent changes', 'Nothing yet']],
   ['Year in review', async (ui) => { await ui.nav('profile'); await ui.act('openReview').click(); await ui.act('reviewYear', YEAR - 1).click(); }, [`${YEAR - 1} in Review`, 'Top Titles', 'Harbor of Glass']],
   ['Season', (ui) => ui.act('openSeason').click(), ['This season', 'Not scored yet', 'Paper Comets']],
+  ['Stalled', async (ui) => { await ui.act('openSeason').click(); await ui.act('setSeasonTab', 'stalled').click(); }, ['Nine Lives of Mio', '11 of 12 watched', '1 left', 'Still watching']],
   ['Airing next', async (ui) => { await ui.act('openSeason').click(); await ui.act('setSeasonTab', 'airing').click(); }, ['Paper Comets', 'Episode 6']],
   ['Sequels', async (ui) => { await ui.act('openSeason').click(); await ui.act('setSeasonTab', 'sequels').click(); }, ['Harbor of Glass III', 'You gave Harbor of Glass II an 8.4']],
   ['Guess the score', async (ui) => { await ui.nav('discover'); await ui.act('openGuess').click(); }, ['What does AniList rate it?', 'Lock in guess']],

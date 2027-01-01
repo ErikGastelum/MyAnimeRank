@@ -1187,11 +1187,18 @@ impl AniList {
 
     /// Backlog idea 29: when the next episode of each of `ids` (at most 50) airs.
     pub async fn airing(&self, ids: &[i64]) -> AlResult<Vec<AiringShow>> {
-        let q = format!("query ($idIn: [Int]) {{ Page(page: 1, perPage: 50) {{ media(id_in: $idIn) {{ id status {NEXT_EPISODE} }} }} }}");
+        let q = format!("query ($idIn: [Int]) {{ Page(page: 1, perPage: 50) {{ media(id_in: $idIn) {{ id status endDate {{ year month day }} {NEXT_EPISODE} }} }} }}");
         let data = self.graphql(&q, Some(json!({"idIn": ids})), None, 15).await?;
         Ok(arr(&data["Page"]["media"])
             .iter()
-            .filter_map(|m| Some(AiringShow { anilist_id: m["id"].as_i64()?, status: str_of(&m["status"]), next: next_episode(m) }))
+            .filter_map(|m| {
+                Some(AiringShow {
+                    anilist_id: m["id"].as_i64()?,
+                    status: str_of(&m["status"]),
+                    next: next_episode(m),
+                    ended_on: fuzzy_date(&m["endDate"]),
+                })
+            })
             .collect())
     }
 
@@ -1491,12 +1498,13 @@ pub struct Sequel {
     pub next: Option<(i64, i64)>,
 }
 
-/// A show's release status and next episode (AniList::airing).
+/// A show's release status, next episode and last day (AniList::airing).
 #[derive(Debug, Clone, Default)]
 pub struct AiringShow {
     pub anilist_id: i64,
     pub status: Option<String>,
     pub next: Option<(i64, i64)>,
+    pub ended_on: Option<String>,
 }
 
 const SERIES_FIELDS: &str = "id type format title { romaji english native } coverImage { large } startDate { year month day }";

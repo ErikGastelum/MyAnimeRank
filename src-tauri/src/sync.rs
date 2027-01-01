@@ -576,6 +576,7 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
         )?;
         st.db.take_notes(media_id, &entry.notes, None)?;
         st.db.set_synced(media_id, now, entry.updated_at.as_deref())?;
+        st.db.set_active(media_id, entry.updated_at.as_deref().unwrap_or(now))?;
         return Ok(Pulled::Imported(media_id));
     };
     let notes = settle_notes(st, local.id, &entry.notes, entry.updated_at.as_deref())?;
@@ -672,6 +673,9 @@ fn pull_entry(st: &Shared, entry: &ListEntry, ctx: &PullContext) -> SyncResult<P
             };
             st.db.apply_remote_entry(local.id, &entry.status, entry.progress, entry.repeat_count, &entry.dates, score, criteria, now)?;
             st.db.set_synced(local.id, now, entry.updated_at.as_deref())?;
+            if (&local.status, local.progress) != (&entry.status, entry.progress) {
+                st.db.set_active(local.id, entry.updated_at.as_deref().unwrap_or(now))?;
+            }
             Pulled::Updated { id: local.id, finished: local.status != "completed" && entry.status == "completed" }
         }
         other => {

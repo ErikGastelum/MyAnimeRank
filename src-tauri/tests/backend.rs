@@ -10194,6 +10194,107 @@ async fn airing_calendar_lists_what_you_watch_by_when_it_airs() {
     assert_eq!(fake.calls().len(), 2, "a show AniList doesn't answer for isn't asked about every time");
 }
 
+// ------------------------------------------------ stalled shows (PRD 4.63) ----
+
+fn stalled_ids(v: &Value) -> Vec<i64> {
+    v["stalled"].as_array().unwrap().iter().map(|s| s["anilist_id"].as_i64().unwrap()).collect()
+}
+
+/// A finished show of 12 episodes each, left at episode 4 as many days ago.
+async fn stalled_state(shows: &[(i64, &str, i64)]) -> (Fake, Shared, Vec<i64>) {
+    let (fake, nodes, st) = upcoming_state().await;
+    let mut ids = Vec::new();
+    for &(n, status, days) in shows {
+        let id = add_title(&st, &MediaFields { episodes: Some(12), ..fields(n, "anime") }, status, None);
+        st.db.update_progress(id, 4).unwrap();
+        st.db.set_active(id, &(chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339()).unwrap();
+        nodes.lock().unwrap().insert(n, json!({"id": n, "status": "FINISHED", "nextAiringEpisode": null, "endDate": {"year": 2020, "month": 3, "day": 27}}));
+        ids.push(id);
+    }
+    call(&st, "POST", "/upcoming/airing", None).await;
+    (fake, st, ids)
+}
+
+#[tokio::test]
+async fn stalled_shows_are_the_ones_youre_watching_and_left() {
+    let (_fake, st, ids) =
+        stalled_state(&[(1, "watching", 90), (2, "watching", 5), (3, "rewatching", 30), (4, "paused", 90), (5, "dropped", 90)]).await;
+    let (_, r) = call(&st, "GET", "/upcoming", None).await;
+    assert_eq!(stalled_ids(&r), [3, 1], "left last first");
+    let row = &r["stalled"][1];
+    assert_eq!((&row["media_id"], &row["progress"], &row["left"], &row["finished"]), (&json!(ids[0]), &json!(4), &json!(8), &json!(true)));
+
+    // A score or a note isn't watching it; an episode is.
+    st.db.upsert_rating(ids[0], &scores(8.0)).unwrap();
+    st.db.set_notes(ids[0], "slow start", "").unwrap();
+    assert_eq!(stalled_ids(&call(&st, "GET", "/upcoming", None).await.1), [3, 1]);
+    st.db.update_progress(ids[0], 5).unwrap();
+    assert_eq!(stalled_ids(&call(&st, "GET", "/upcoming", None).await.1), [3]);
+}
+
+#[tokio::test]
+async fn a_show_youre_still_watching_leaves_the_stalled_list_and_nothing_else_changes() {
+    let (fake, st, ids) = stalled_state(&[(1, "watching", 90), (2, "planning", 90)]).await;
+    let (before, calls) = (st.db.get_media_by_id(ids[0]).unwrap(), fake.calls().len());
+    let path = format!("/upcoming/stalled/{}", ids[0]);
+    let (s, r) = call(&st, "PUT", &path, Some(json!({"kept": true}))).await;
+    assert_eq!((s, stalled_ids(&r)), (200, vec![]));
+    assert_eq!(stalled_ids(&st.db.upcoming(chrono::Utc::now() + chrono::Duration::days(22)).unwrap()), [1], "three weeks later");
+    let (_, r) = call(&st, "PUT", &path, Some(json!({"kept": false}))).await;
+    assert_eq!(stalled_ids(&r), [1]);
+    assert_eq!((st.db.get_media_by_id(ids[0]).unwrap(), st.db.queued_pushes().unwrap(), fake.calls().len()), (before, vec![], calls));
+    for id in [ids[1], 999] {
+        assert_eq!(call(&st, "PUT", &format!("/upcoming/stalled/{id}"), Some(json!({"kept": true}))).await.0, 404);
+    }
+}
+
+#[tokio::test]
+async fn undoing_a_change_to_a_stalled_show_makes_it_stalled_again() {
+    let (_fake, st, ids) = stalled_state(&[(1, "watching", 90), (2, "watching", 60)]).await;
+    let listed = || stalled_ids(&st.db.upcoming(chrono::Utc::now()).unwrap());
+    let (_, edit) = st.db.update_statuses(&ids, "paused").unwrap();
+    assert_eq!(listed(), Vec::<i64>::new());
+    st.db.revert_edit(edit.unwrap(), false, None).unwrap();
+    assert_eq!(listed(), [2, 1]);
+
+    st.db.update_progress(ids[0], 5).unwrap();
+    assert_eq!(listed(), [2]);
+    let plus_one = st.db.edits(None, 1).unwrap()["edits"][0]["id"].as_i64().unwrap();
+    st.db.revert_edit(plus_one, false, None).unwrap();
+    assert_eq!(listed(), [2, 1]);
+    st.db.revert_edit(plus_one, true, None).unwrap();
+    assert_eq!(listed(), [2]);
+}
+
+#[test]
+fn an_older_library_knows_when_each_title_was_last_touched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let db = Db::open(&path).unwrap();
+    let ids: Vec<i64> = (1..=2).map(|n| db.insert_or_update_media(&fields(n, "anime"), Some("watching")).unwrap()).collect();
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    // The first came with a Pull in June, last changed there in January; the
+    // second was changed here since.
+    conn.execute_batch(
+        "ALTER TABLE media DROP COLUMN active_at; ALTER TABLE media DROP COLUMN kept_at; ALTER TABLE airing DROP COLUMN ended_on;
+         ALTER TABLE edit_title DROP COLUMN active_before; PRAGMA user_version = 14;
+         UPDATE media SET updated_at = '2026-06-01T00:00:00+00:00', last_synced_at = '2026-06-01T00:00:00+00:00', remote_synced_at = '2026-01-01T00:00:00+00:00';
+         UPDATE media SET updated_at = '2026-07-01T00:00:00+00:00' WHERE anilist_id = 2;",
+    )
+    .unwrap();
+    drop(conn);
+    let db = Db::open(&path).unwrap();
+    assert_eq!((kinds(&db.list_backups().unwrap()), user_version(&path)), (vec![Kind::Migration], db::SCHEMA_VERSION));
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let at = |id: i64| conn.query_row("SELECT active_at FROM media WHERE id = ?", [id], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!([at(ids[0]), at(ids[1])], ["2026-01-01T00:00:00+00:00", "2026-07-01T00:00:00+00:00"]);
+    for (table, col) in [("media", "kept_at"), ("airing", "ended_on"), ("edit_title", "active_before")] {
+        assert!(has_column(&path, table, col), "{table}.{col}");
+    }
+}
+
 #[tokio::test]
 async fn sequel_radar_lists_a_late_link_to_a_running_sequel_without_news() {
     let (_fake, nodes, st) = upcoming_state().await;

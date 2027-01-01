@@ -572,7 +572,7 @@ Backlog ideas 28 and 29. Two tabs on the season page (4.34) next to its ranking:
 
 | **ID** | **Requirement** |
 | --- | --- |
-| FR-224 | **Season page tabs.** Ranking (FR-196 to FR-199), Airing next and Sequels. "This season" on the Anime tab opens the tab last used in this session, "Your ranking" on Discover always the ranking. The season picker and "Score this week" belong to Ranking. |
+| FR-224 | **Season page tabs.** Ranking (FR-196 to FR-199), Airing next, Sequels and Stalled (4.63). "This season" on the Anime tab opens the tab last used in this session, "Your ranking" on Discover always the ranking. The season picker and "Score this week" belong to Ranking. |
 | FR-225 | **Airing next.** Every Watching or Rewatching anime with episodes left to air, grouped by day in the computer's time zone, soonest first: the next episode's number, its time and how long until then, and for a Watching show how many aired episodes you haven't watched. Shows AniList has no date for come last under "No date yet". |
 | FR-226 | **Sequel radar.** The direct SEQUEL relations, same media type and not music videos, of every rated anime and manga that are announced, airing or on a break. A sequel leaves the list once it's in the library with any status but Planning, when AniList cancels it, or when none of the titles it follows is rated any more; one that finishes stays as "Out now". Three groups: Out now, Coming up (by date) and Announced, no date yet. Each row names the rated title it follows (the best rated of several) and your score, opens the title, and has "+ Planning" and a hide button; hidden ones can be shown and brought back. |
 | FR-227 | **News.** A sequel that turned up since the title it follows was last checked is "New", and one that has started since is "Now out". Until seen, news is one line on the Anime or Manga tab and a dot on the Sequels tab; opening the tab or dismissing the line clears it. What a title's first check finds is listed without being news. A sequel that is already out, airing or on a break counts as news only if it came out since the last check; otherwise AniList added the link late, and it's listed quietly. One already in Planning is only news when it starts. |
@@ -659,7 +659,7 @@ A page of sections to put in your own order, and the one the app opens on (backl
 | **ID** | **Requirement** |
 | --- | --- |
 | FR-262 | **Where.** Home is the first tab of the bottom bar, and the app opens on it. A title or page opened from it leads back to it. The actions under "Rate and rank" run as from that tab's Rank menu (FR-207) and end on that tab. |
-| FR-263 | **Sections.** Continue watching and reading (with +1; titles keep their places while you count; anime and manga are never in one row: an Anime/Manga switch beside the heading picks which is shown, this computer remembers it, and with only one of the two in progress that one shows without the switch), Airing this week (up to 5 episodes within 7 days, FR-225's dates), Daily duel (both media types, FR-209), Next in your backlog (the top 5 Planning titles of each type, ranked ones first, with Pick for me), Your smart lists (FR-313), Rate and rank, Sequels to what you rated (3, news first), Your top titles (5 of each type), and Your stats and year (Profile's two previews). A section with nothing to show is left out. |
+| FR-263 | **Sections.** Continue watching and reading (with +1; titles keep their places while you count; anime and manga are never in one row: an Anime/Manga switch beside the heading picks which is shown, this computer remembers it, and with only one of the two in progress that one shows without the switch), Airing this week (up to 5 episodes within 7 days, FR-225's dates), Stalled shows (FR-362), Daily duel (both media types, FR-209), Next in your backlog (the top 5 Planning titles of each type, ranked ones first, with Pick for me), Your smart lists (FR-313), Rate and rank, Sequels to what you rated (3, news first), Your top titles (5 of each type), and Your stats and year (Profile's two previews). A section with nothing to show is left out. |
 | FR-264 | **Customize.** Lists every section with its place, what it's for, and whether it has anything to show now. A section moves by dragging it or with its up and down buttons, and Hide takes it off the page. Each change is saved at once, on this computer. "Reset to the original layout" shows once something was changed. All of it works from the keyboard, and the command palette (4.47) has Home and Customize Home. |
 | FR-265 | **Adding sections.** Each section is one entry in `HOME_SECTIONS` (frontend/index.html), in the original order. In a layout already saved, a new section comes right after the section before it in that order, and one that no longer exists is ignored. |
 
@@ -790,6 +790,18 @@ An episode logged on AniList by something else, such as a browser extension, sho
 | FR-335 | **Checking.** While the app runs it asks AniList what changed every 5 minutes, and when you come back to its window or open the mini-player (at most every 30 seconds; a sooner return is checked when those are over). A check is one request for the 25 entries changed last, at normal priority (FR-86). Only those changed since the last Pull or check are applied, under FR-23's rules, and only their titles are redrawn, so a search, an open page or a half-done rating stays. In a half-done rating, criteria you haven't moved take a new AniList score. A title whose own edit is still on its way is left to that push, which compares both sides itself (FR-58); a Pull waits up to 3 seconds for a push that's running, then leaves the title to it too. What AniList answered before a save of yours went through is never applied to that title; the next look reads it afresh. A title with an open conflict waits for your answer. If all 25 are new, or no Pull has got through yet, both lists are read whole. A failed check is only logged. A check makes a "before Pull" backup only when there's none from the last 20 hours, so checks don't push out the older ones (FR-103), and it doesn't bring back what a restored backup undid; the next Pull does. |
 | FR-336 | **Rate it.** When a Pull or a check finds a title newly Completed on AniList, a bar at the bottom offers "Rate it", "Re-rate" after a rewatch, or "Rate them" for several. It stays, also after a restart, until they're rated or it's hidden. Titles brought in by a first Pull don't count, nor does one at its last episode that AniList still has as Watching. |
 
+## 4.63 Stalled Shows
+
+The shows you started and dropped off, so you can go on with them or let them go. Anime only: for a manga still coming out, AniList doesn't say how many chapters there are to read. Unlike library cleanup (4.54) nothing is missing from these titles, and unlike a smart list (4.55) it goes by when you last watched and what has aired. The logic lives in `src-tauri/src/stalled.rs`.
+
+| **ID** | **Requirement** |
+| --- | --- |
+| FR-360 | **What counts.** A Watching or Rewatching anime with an episode out that you haven't watched, whose progress and status haven't changed for 3 weeks. Paused and Dropped titles are never listed: you decided about those. Scoring a show or writing a note doesn't count as watching it. |
+| FR-361 | **Waiting isn't stalling.** A show you're up to date with is never listed, however long the wait for its next episode. The 3 weeks start when the first episode you haven't seen came out, if that's later than your last one, so a last episode that came late gets its own 3 weeks. AniList gives the next episode's date and a finished show's last day; episodes before that are taken to be a week apart. On a break without a date AniList doesn't say how many episodes are out, so such a show isn't listed. |
+| FR-362 | **Where.** A "Stalled shows" section on Home (FR-263), up to 5, after Airing this week and left out when empty, and all of them in a Stalled tab on the season page (FR-224), also in the command palette (4.47). The ones you left last come first. Each row has how far you got, how many episodes are left (or out, for one still airing) and how long it's been, and opens the title. |
+| FR-363 | **Deciding.** "Still watching" leaves the show out for 3 more weeks; it's only kept here and AniList isn't told. Pause and Drop change its status here and on AniList (FR-24), as a bulk edit of one title does. Each has Undo, and the show is then back on the list. |
+| FR-364 | **When you last watched.** Kept per title from every change of progress or status, made here or on AniList (then with AniList's time). For a library from before this, it starts as the last change of any kind, so a title edited lately can take up to 3 weeks to show up. Undoing a change puts the earlier time back. Air dates are checked as in FR-228; no extra requests. |
+
 # 5. Data Model
 
 SQLite, six tables. One row per title regardless of media type — this is the structural fix. Sync adds one small auth table; it does not touch the media/rating split. Friend Comparison (4.12) adds three tables of its own (`friend`, `friend_entry`, `friend_sync`) that nothing else reads; they are added with CREATE TABLE IF NOT EXISTS, so an existing library.db gains them on open with no change to its other tables.
@@ -827,6 +839,8 @@ FR-77 and FR-82 add four columns the same way (ALTER TABLE ADD COLUMN, no existi
 | notes | TEXT | FR-230: your note, plain text; empty for none. Synced with AniList's `notes` (FR-232) |
 | notes_synced | TEXT | The note this app and AniList last agreed on; NULL until they've been compared (FR-232) |
 | notes_conflict | TEXT | AniList's note while a note changed on both sides waits for the user; else NULL |
+| active_at | TEXT | FR-364: when progress or status last changed, here or on AniList |
+| kept_at | TEXT | FR-363: when you last pressed "Still watching"; NULL = never |
 | dates_synced | INTEGER | 0/1, default 0. 1 once the dates have been compared with AniList's (FR-182); until then a NULL date means unknown, not none |
 | popularity | INTEGER | AniList popularity (members with the title on their list), used only to break ties in FR-77. Written when a title is added (`POST /media`, from the same AniList lookup that sets `media_type`, never from the client) or imported by Pull, and refreshed by every Pull for titles already in the library; an AniList answer without it leaves the stored value. NULL for titles added before this column until their next Pull. |
 
@@ -1007,7 +1021,7 @@ FR-225 to FR-228. Created on open if missing; schema version 10. All keyed by An
 
 | **Table** | **Fields** |
 | --- | --- |
-| airing | anilist_id (PK), status, episode and airing_at (the next episode; NULL without a date), checked_at |
+| airing | anilist_id (PK), status, episode and airing_at (the next episode; NULL without a date), checked_at, ended_on (the day a finished show ended, or less when only part is known; added in schema version 18) |
 | sequel | anilist_id (PK), media_type, title, title_english, cover_url, format, status (AniList's), start_date ("YYYY-MM-DD", or less when only part is known), episode, airing_at, news ('announced', 'released' or NULL), dismissed |
 | sequel_link | source_id (the rated title), sequel_id; PK both |
 | sequel_check | source_id (PK), checked_at |
@@ -1047,7 +1061,7 @@ FR-290 to FR-295. Created on open if missing; schema version 13. Entries older t
 | **Table** | **Columns** |
 | --- | --- |
 | edit | id (PK, in the order they were made), account (the AniList user it was made under, NULL when none was known), action ('status', 'progress', 'repeat', 'dates', 'notes', 'rewatch', 'rating', 'duel', 'reorder', 'restore', 'conflict'), created_at |
-| edit_title | edit_id, media_id (both ON DELETE CASCADE), before and after (JSON, only the fields the edit changed), undone |
+| edit_title | edit_id, media_id (both ON DELETE CASCADE), before and after (JSON, only the fields the edit changed), undone, active_before (the title's `active_at` before it, FR-364; added in schema version 18) |
 | rating_cleared | media_id (PK), cleared_at: scores taken back here that AniList may still have; gone once it has let go of them or the title is rated again |
 
 ## smart_list
@@ -1063,7 +1077,7 @@ FR-306 to FR-313. Created on open if missing; schema version 14.
 
 ## Schema version
 
-`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 14: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`, 13 `edit`, `edit_title`, `rating_cleared` and `rating_history.account`, 14 `smart_list`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
+`PRAGMA user_version` records the schema (`db::SCHEMA_VERSION`, currently 18: version 2 added `prediction`, 3 `push_queue`, 4 `backlog_comparison`, 5 `friend_entry.criteria`, 6 `media.push_rejected` and `rerate_kept`, 7 `daily_duel` and `achievement`, 8 the dates and rewatch log: `media.started_at`, `completed_at`, `dates_synced` and `rewatch`, 10 the sequel radar and airing calendar's tables, 11 the notes: `media.notes`, `notes_synced`, `notes_conflict`, and `sync_account`, 12 `friend_duel` and `recommendation`, 13 `edit`, `edit_title`, `rating_cleared` and `rating_history.account`, 14 `smart_list`, 18 `media.active_at` and `kept_at`, `airing.ended_on` and `edit_title.active_before`). Every migration must bump it. Opening an existing library whose version is lower takes a `migration` backup (FR-102) before any migration runs; libraries from before versioning read 0, so they are backed up once on the first launch of a build with backups. A fresh library is created at the current version with no backup.
 
 # 6. Technical Architecture
 
@@ -1579,6 +1593,7 @@ Response: {
   airing: [ { media_id, anilist_id, title, title_english, cover_url, status, progress, episodes, next_episode, airing_at } ],   // airing_at: Unix seconds; both null without a date
   sequels: [ { anilist_id, media_type, title, title_english, cover_url, format, airing_status, start_date, next_episode, airing_at,
                news: "announced" | "released" | null, hidden, in_planning, source: { title, title_english, score } } ],
+  stalled: [ { media_id, anilist_id, title, title_english, cover_url, status, progress, episodes, left, finished: boolean, active_at } ],  // PRD 4.63; active_at in Unix seconds
   airing_due, sequels_due: boolean
 }
 // PRD 4.43. Stored data only. Every route below answers with the same body.
@@ -1594,6 +1609,12 @@ Response: {
 
 ```
 Request: { anilist_ids: [int] }   // clears those sequels' news
+```
+
+## PUT /upcoming/stalled/{media_id}
+
+```
+Request: { kept: boolean }   // FR-363: "Still watching", or its Undo. 404 unless it's an anime you're watching. Never calls AniList.
 ```
 
 ## PUT /upcoming/sequels/{anilist_id}
@@ -2141,6 +2162,7 @@ The existing app has an established dark visual identity — keep it, don't rede
 | M55 | Recommend to a friend (4.58, FR-322 to FR-325, backlog idea 87): a title and a note as a code, listed for the friend and added only when they choose; the `recommendation` table (schema version 12). |
 | M56 | Add many titles (4.59, FR-328 to FR-334): tick covers or paste a list, and add them together with one status; GET /catalog/popular, POST /catalog/match and POST /library/add, no schema change. |
 | M57 | Changes made elsewhere (4.60, FR-335 and FR-336): AniList is checked every few minutes and on coming back to the app, and finished shows offer a rating; POST /sync/check, no schema change. |
+| M60 | Stalled shows (4.63, FR-360 to FR-364): shows you dropped off, on Home and the season page, with Still watching, Pause and Drop; PUT /upcoming/stalled/{media_id}, `stalled` on GET /upcoming, four added columns (schema version 18). |
 
 # 10. Appendix: Reference App Feature Set (MyAniList)
 
